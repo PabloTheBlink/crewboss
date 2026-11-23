@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import { main } from '../src/cli.js';
+import { loadConfig } from '../src/config.js';
+import { manageLaunchd, onCalendarToLaunchd, renderPlist } from '../src/launchd.js';
+import { schedulerFor } from '../src/schedule.js';
+import { ROUTINE, makeRoutineWorkspace, sink, tmpDir } from './helpers.js';
+
+const PATHS = { env: { PATH: '/opt/homebrew/bin:/usr/bin', HOME: '/Users/test' }, execPath: '/opt/homebrew/bin/node', binPath: '/opt/foreman/bin/foreman.js' };
+
+test('OnCalendar shorthands become launchd calendar intervals', () => {
+  assert.deepEqual(onCalendarToLaunchd('hourly'), [{ Minute: 0 }]);
+  assert.deepEqual(onCalendarToLaunchd('daily'), [{ Hour: 0, Minute: 0 }]);
+  assert.deepEqual(onCalendarToLaunchd('Weekly'), [{ Weekday: 1, Hour: 0, Minute: 0 }]);
+  assert.deepEqual(onCalendarToLaunchd('monthly'), [{ Day: 1, Hour: 0, Minute: 0 }]);
+  assert.deepEqual(onCalendarToLaunchd('yearly'), [{ Month: 1, Day: 1, Hour: 0, Minute: 0 }]);
+});
+
+test('weekdays, dates, times, lists, ranges and steps are translated', () => {
+  assert.deepEqual(onCalendarToLaunchd('Mon *-*-* 09:00:00'), [{ Weekday: 1, Hour: 9, Minute: 0 }]);
+  assert.deepEqual(onCalendarToLaunchd('Sat,Sun 10:30'), [{ Weekday: 0, Hour: 10, Minute: 30 }, { Weekday: 6, Hour: 10, Minute: 30 }]);
+  assert.deepEqual(onCalendarToLaunchd('Mon..Fri 08:30').map((e) => e.Weekday), [1, 2, 3, 4, 5]);
+  assert.deepEqual(onCalendarToLaunchd('*-*-* 00/4:00:00').map((e) => e.Hour), [0, 4, 8, 12, 16, 20]);
+  assert.deepEqual(onCalendarToLaunchd('*-*-* 9,17:15'), [{ Hour: 9, Minute: 15 }, { Hour: 17, Minute: 15 }]);
+  assert.deepEqual(onCalendarToLaunchd('*-*-01 06:00'), [{ Day: 1, Hour: 6, Minute: 0 }]);
+  assert.deepEqual(onCalendarToLaunchd('*-01,07-15 03:00'), [{ Month: 1, Day: 15, Hour: 3, Minute: 0 }, { Month: 7, Day: 15, Hour: 3, Minute: 0 }]);
+  assert.deepEqual(onCalendarToLaunchd('*-*-* *:00/15:00').map((e) => e.Minute), [0, 15, 30, 45]);
+  assert.deepEqual(onCalendarToLaunchd('Tue'), [{ Weekday: 2, Hour: 0, Minute: 0 }]);
+});
+
+test('schedules launchd cannot express are refused with a hint', () => {
+  for (const [schedule, reason] of [
+    ['2026-12-24 10:00', /specific year/],
+    ['*-*-* 10:00:30', /seconds/],
+    ['*-*-* *:*:00', /every minute/],
+    ['Mon *-*-01 10:00', /weekdays with specific days/],
+    ['Funday 10:00', /invalid weekday/],
+    ['*-*-* 25:00', /hour 25 is out of range/],
+    ['*-*-* 10:00 extra', /unexpected 'extra'/],
+    ['minutely', /invalid weekday/],
+  ]) {
+    assert.throws(() => onCalendarToLaunchd(schedule), (err) => reason.test(err.message) && /use forms like/.test(err.message), schedule);
+  }
+});
+
+test('the plist runs foreman routines run with the config, PATH, HOME, logs and calendar', () => {
+  const ws = makeRoutineWorkspace([{ ...ROUTINE, schedule: 'Mon..Tue 09:00' }]);
+  const config = loadConfig(ws.configPath);
+  const plist = renderPlist(config, config.routines[0], PATHS);
+  const log = path.join(ws.root, 'logs/foreman/routines/audit.log');
+  assert.match(plist, /<key>Label<\/key><string>foreman-audit<\/string>/);
+  assert.ok(plist.includes([
+    '    <string>/opt/homebrew/bin/node</string>',
+    '    <string>/opt/foreman/bin/foreman.js</string>',
+    '    <string>--config</string>',
+    `    <string>${ws.configPath}</string>`,
+    '    <string>routines</string>',
+    '    <string>run</string>',
+    '    <string>audit</string>',
+  ].join('\n')));
+  assert.ok(plist.includes(`<key>WorkingDirectory</key><string>${ws.root}</string>`));
+  assert.match(plist, /<key>PATH<\/key><string>\/opt\/homebrew\/bin:\/usr\/bin<\/string>/);
+  assert.match(plist, /<key>HOME<\/key><string>\/Users\/test<\/string>/);
+  assert.ok(plist.includes(`<key>StandardOutPath</key><string>${log}</string>`));
+  assert.ok(plist.includes(`<key>StandardErrorPath</key><string>${log}</string>`));
+  assert.equal(plist.match(/<key>Weekday<\/key>/g).length, 2);
+  assert.match(plist, /<key>RunAtLoad<\/key><false\/>/);
+});
+
+test('plist values are XML-escaped', () => {
+  const ws = makeRoutineWorkspace();
+  const config = loadConfig(ws.configPath);
+  const plist = renderPlist({ ...config, path: '/a & b/<foreman>.json' }, config.routines[0], PATHS);
+  assert.ok(plist.includes('<string>/a &amp; b/&lt;foreman&gt;.json</string>'));
+});
+
+function fakeLaunchctl() {
+  const calls = [];
+  const launchctl = (args, { check }) => { calls.push([args.join(' '), check]); return 0; };
+  launchctl.calls = calls;
+  return launchctl;
+}
+
+test('install writes a plist per enabled routine, removes stale ones and bootstraps them', () => {
+  const ws = makeRoutineWorkspace([ROUTINE, { ...ROUTINE, name: 'paused', enabled: false }]);
+  const config = loadConfig(ws.configPath);
+  const agentsDir = tmpDir();
+  for (const file of ['foreman-paused.plist', 'foreman-gone.plist', 'com.other.plist']) fs.writeFileSync(path.join(agentsDir, file), 'old');
+  const launchctl = fakeLaunchctl();
+  const result = manageLaunchd(config, { agentsDir, launchctl, uid: 501, ...PATHS });
+  assert.deepEqual(result, { installed: ['audit'], removed: ['gone', 'paused'] });
+  assert.deepEqual(fs.readdirSync(agentsDir).sort(), ['com.other.plist', 'foreman-audit.plist']);
+  assert.match(fs.readFileSync(path.join(agentsDir, 'foreman-audit.plist'), 'utf8'), /<key>Minute<\/key><integer>0<\/integer>/);
+  assert.deepEqual(launchctl.calls, [
+    ['bootout gui/501/foreman-gone', false],
+    ['bootout gui/501/foreman-paused', false],
+    ['bootout gui/501/foreman-audit', false],
+    [`bootstrap gui/501 ${path.join(agentsDir, 'foreman-audit.plist')}`, true],
+  ]);
+});
+
+test('uninstall removes every plist with the prefix', () => {
+  const ws = makeRoutineWorkspace();
+  const config = loadConfig(ws.configPath);
+  const agentsDir = tmpDir();
+  manageLaunchd(config, { agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS });
+  const launchctl = fakeLaunchctl();
+  assert.deepEqual(manageLaunchd(config, { uninstall: true, agentsDir, launchctl, uid: 501, ...PATHS }), { installed: [], removed: ['audit'] });
+  assert.deepEqual(fs.readdirSync(agentsDir), []);
+  assert.deepEqual(launchctl.calls, [['bootout gui/501/foreman-audit', false]]);
+});
+
+test('an untranslatable schedule fails before anything is written', () => {
+  const ws = makeRoutineWorkspace([ROUTINE, { ...ROUTINE, name: 'odd', schedule: '2026-12-24 10:00' }]);
+  const config = loadConfig(ws.configPath);
+  const agentsDir = path.join(tmpDir(), 'LaunchAgents');
+  const launchctl = fakeLaunchctl();
+  assert.throws(() => manageLaunchd(config, { agentsDir, launchctl, uid: 501, ...PATHS }), /schedule '2026-12-24 10:00' cannot be used with launchd/);
+  assert.equal(fs.existsSync(agentsDir), false);
+  assert.deepEqual(launchctl.calls, []);
+});
+
+test('the scheduler is systemd on Linux, launchd on macOS and unsupported elsewhere', () => {
+  assert.equal(schedulerFor('linux'), 'systemd');
+  assert.equal(schedulerFor('darwin'), 'launchd');
+  assert.throws(() => schedulerFor('win32'), /not supported on win32/);
+});
+
+test('routines install on macOS goes through launchd from the CLI', async () => {
+  const { root } = makeRoutineWorkspace();
+  const agentsDir = tmpDir();
+  const launchctl = fakeLaunchctl();
+  const stdout = sink();
+  const code = await main(['routines', 'install'], { cwd: root, env: {}, stdout, stderr: sink(), platform: 'darwin', agentsDir, launchctl, uid: 501 });
+  assert.equal(code, 0);
+  assert.match(stdout.text(), /installed foreman-audit \(launchd\)/);
+  assert.deepEqual(fs.readdirSync(agentsDir), ['foreman-audit.plist']);
+  const stderr = sink();
+  assert.equal(await main(['routines', 'install'], { cwd: root, env: {}, stdout: sink(), stderr, platform: 'win32' }), 1);
+  assert.match(stderr.text(), /not supported on win32/);
+});

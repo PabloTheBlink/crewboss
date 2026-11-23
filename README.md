@@ -11,7 +11,7 @@ foreman runs AI coding agents from the command line (Claude Code, Codex, agy and
 
 - **Node.js 22.13 or later.** Check with `node --version`.
 - **At least one agent CLI**, installed and signed in: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), Codex (`codex`), agy (`agy`) or opencode (`opencode`). foreman runs them for you; it does not replace them.
-- **Linux with systemd**, only if you want foreman to schedule routines for you (`foreman routines install`). On other systems you can run routines by hand or from cron or launchd.
+- **Linux (systemd) or macOS (launchd)**, only if you want foreman to schedule routines for you (`foreman routines install`). Anywhere else you can run routines by hand or from your own scheduler.
 
 ## Install
 
@@ -164,8 +164,8 @@ then end with:
 foreman routines list                       # every routine with its last run
 foreman routines run deps-audit --dry-run   # runs collector and agent (read mode), prints the report, publishes nothing
 foreman routines run deps-audit             # runs it and publishes the report
-foreman routines install                    # creates a systemd user timer per enabled routine
-foreman routines uninstall                  # removes them
+foreman routines install                    # schedules every enabled routine (systemd or launchd)
+foreman routines uninstall                  # removes the schedules
 ```
 
 What a run does:
@@ -177,7 +177,14 @@ What a run does:
 5. Turns `high` and `medium` findings into tasks for the routine's `project` and `assignee`, unless an open task with the same title and assignee already exists.
 6. Publishes **exactly one report** per run, also when something fails (`error`, with the end of the logs) or nothing could run (`skipped`).
 
-Logs of each run are in `logs/foreman/routines/<name>/<date>/`. `routines install` writes `~/.config/systemd/user/foreman-<name>.service` and `.timer`, with `schedule` as `OnCalendar`.
+Logs of each run are in `logs/foreman/routines/<name>/<date>/`.
+
+`routines install` schedules the enabled routines and removes the schedules of disabled or deleted ones. Run it again after changing `routines`:
+
+- **Linux:** a systemd user timer per routine (`~/.config/systemd/user/foreman-<name>.service` and `.timer`), with `schedule` as `OnCalendar`.
+- **macOS:** a launchd agent per routine (`~/Library/LaunchAgents/foreman-<name>.plist`). `schedule` is translated to launchd's calendar: shorthands (`hourly`, `daily`, `weekly`, `monthly`, `yearly`) and forms like `Mon *-*-* 09:00:00`, `Mon..Fri 08:30`, `Sat,Sun 10:00`, `*-*-* 00/4:00:00` or `*-*-01 06:00` work; a specific year, seconds other than `00`, every minute, or weekdays combined with specific days do not, and `install` says so before changing anything. A run missed while the Mac was asleep starts when it wakes up.
+
+The scheduled job runs with the `PATH` you had when you ran `install`, so the agent CLIs must be found there.
 
 ## Tasks
 
@@ -250,7 +257,7 @@ Security:
 | `tracker` | `{"type": "local"}` | Where tasks go: `local` (the database), `{"type": "file", "dir": "reports"}` (JSON and Markdown files) or a `command` plugin (see below). |
 | `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
 | `memory_max_bytes` | `8192` | Size limit of the memory section of each prompt; 0 turns it off. |
-| `unit_prefix` | `foreman-` | Prefix of the systemd unit names. |
+| `unit_prefix` | `foreman-` | Prefix of the systemd unit and launchd agent names. |
 | `routines` | `[]` | List of routines. |
 
 Routine keys:
@@ -259,7 +266,7 @@ Routine keys:
 |---|---|
 | `name` | Lowercase name. |
 | `enabled` | `true` or `false`. |
-| `schedule` | systemd `OnCalendar` expression, e.g. `Mon *-*-* 09:00:00` or `hourly`. |
+| `schedule` | systemd `OnCalendar` expression, e.g. `Mon *-*-* 09:00:00` or `hourly` (on macOS, the subset described in [Routines](#routines)). |
 | `size`, or `tool` + `model` (+ `effort`) | Which models may run it. |
 | `prompt` | Markdown file inside the workspace. |
 | `timeout_minutes` | 1 to 1440. |
@@ -319,7 +326,7 @@ stdin `{"candidate": {"tool", "model", "effort"?, "paid"}}`, stdout `{"skip": nu
 ## Troubleshooting
 
 - **Exit codes:** 0 success, 1 error, 2 wrong usage (or a tracker operation the plugin does not support). `foreman --help` lists every command.
-- **"Required binary 'claude' not found in PATH":** install the agent CLI, or make sure it is in the `PATH` of the shell (or of the systemd service, which copies the `PATH` you had when you ran `routines install`).
+- **"Required binary 'claude' not found in PATH":** install the agent CLI, or make sure it is in the `PATH` of the shell (scheduled routines use the `PATH` you had when you ran `routines install`; run it again after fixing it).
 - **The web UI says "Not signed in":** open the full link printed by `foreman serve`; the token changes on every start unless you set `FOREMAN_TOKEN`.
 - **"database schema version N is newer than this foreman supports":** the workspace was used by a newer foreman. Upgrade with `npm install -g @pablotheblink/foreman`.
 

@@ -13,7 +13,7 @@ import {
 import {
   LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
 } from './tasks.js';
-import { manageUnits } from './units.js';
+import { manageSchedules } from './schedule.js';
 
 export const USAGE = `usage: foreman [--config PATH] <command> ...
 
@@ -233,13 +233,17 @@ async function runRoutinesCommand(config, parsed, deps) {
       stderr: deps.stderr,
     });
   }
-  const { installed, removed } = manageUnits(config, {
+  const { scheduler, installed, removed } = manageSchedules(config, {
     uninstall: parsed.action === 'uninstall',
+    platform: deps.platform,
     unitDir: deps.unitDir,
     systemctl: deps.systemctl,
+    agentsDir: deps.agentsDir,
+    launchctl: deps.launchctl,
+    uid: deps.uid,
   });
-  for (const name of removed) stdout.write(`removed ${config.unitPrefix}${name}\n`);
-  for (const name of installed) stdout.write(`installed ${config.unitPrefix}${name}\n`);
+  for (const name of removed) stdout.write(`removed ${config.unitPrefix}${name} (${scheduler})\n`);
+  for (const name of installed) stdout.write(`installed ${config.unitPrefix}${name} (${scheduler})\n`);
   return 0;
 }
 

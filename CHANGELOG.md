@@ -24,6 +24,8 @@ foreman now works on its own, without connecting anything: tasks, run history, m
 - **Web UI**: `foreman serve [--port 4317] [--host 127.0.0.1] [--public-url URL]` with a task board (create, edit, comment), routines with their last run and a "run now" button, the run history, reports with their findings, and memory (list, search, add, delete). It is a JSON API under `/api` plus static HTML, CSS and JavaScript served by `node:http`, with no build step. "Run now" starts `foreman routines run` as a separate process and answers 409 while the routine lock is held.
 - **Web security**: a token is always required (`FOREMAN_TOKEN` or a random one printed in the URL, then kept in an `HttpOnly`, `SameSite=Strict` cookie, `Secure` behind https; scripts can send it as a Bearer header). Only the expected `Host` headers are accepted (against DNS rebinding): on loopback, the listening address and `localhost`; with `--public-url`, only that address. Foreign origins are refused, writes must be JSON with its `Content-Type`, and strict security headers are sent. `--public-url` is required with `--host 0.0.0.0` or `::`, and any non-loopback host prints a warning.
 
+- **macOS scheduling**: on macOS, `foreman routines install|uninstall` manages one launchd agent per routine (`~/Library/LaunchAgents/<prefix><name>.plist`), translating the `OnCalendar` schedule to launchd's calendar; schedules launchd cannot express are refused before anything changes. Linux keeps systemd timers.
+
 ### Changed
 
 - Usage errors print only the error and "Run foreman --help for usage." instead of the whole help.

@@ -92,11 +92,11 @@ test('routines install and uninstall manage units without calling systemctl for 
   const unitDir = tmpDir();
   const calls = [];
   const systemctl = (args) => { calls.push(args.join(' ')); return 0; };
-  const installed = await run(['routines', 'install'], { cwd: root, unitDir, systemctl });
+  const installed = await run(['routines', 'install'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(installed.code, 0);
-  assert.match(installed.out, /installed foreman-audit/);
+  assert.match(installed.out, /installed foreman-audit \(systemd\)/);
   assert.deepEqual(fs.readdirSync(unitDir).sort(), ['foreman-audit.service', 'foreman-audit.timer']);
-  const removed = await run(['routines', 'uninstall'], { cwd: root, unitDir, systemctl });
+  const removed = await run(['routines', 'uninstall'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(removed.code, 0);
   assert.match(removed.out, /removed foreman-audit/);
   assert.deepEqual(fs.readdirSync(unitDir), []);
