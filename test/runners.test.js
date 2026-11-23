@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import { runAgent } from '../src/agent.js';
+import { loadConfig } from '../src/config.js';
+import { buildCommand, isStartupFailure, launch, launchWithFallback } from '../src/runners/index.js';
+import { MIXED_TIERS, fakeSpawn, makeWorkspace, sink, tmpDir } from './helpers.js';
+
+const run = '/run';
+const root = '/root';
+const cmd = (candidate, mode, extra = {}) => buildCommand(candidate, 'My Prompt', { runDir: run, workDir: root, mode, ...extra });
+
+test('codex write mode command', () => {
+  assert.deepEqual(cmd({ tool: 'codex', model: 'gpt-sol', effort: 'high' }, 'write'), [
+    'codex', 'exec', '-C', root, '-s', 'workspace-write', '-m', 'gpt-sol', '-c', 'features.apps=false',
+    '-c', 'model_reasoning_effort=high', '-o', path.join(run, 'answer.md'), 'My Prompt',
+  ]);
+});
+
+test('agy write mode command', () => {
+  assert.deepEqual(cmd({ tool: 'agy', model: 'flash-high' }, 'write'), [
+    'agy', '--model', 'flash-high', '--output-format', 'text', '--dangerously-skip-permissions', '-p=My Prompt',
+  ]);
+  assert.deepEqual(cmd({ tool: 'agy', model: 'm', effort: 'low' }, 'write').slice(5, 7), ['--effort', 'low']);
+});
+
+test('opencode write mode command', () => {
+  assert.deepEqual(cmd({ tool: 'opencode', model: 'opencode-go/beam-free' }, 'write'), [
+    'opencode', 'run', '--auto', '-m', 'opencode-go/beam-free', '--dir', root, 'My Prompt',
+  ]);
+});
+
+test('read mode commands for every CLI', () => {
+  const codex = cmd({ tool: 'codex', model: 'gpt-luna', effort: 'medium' }, 'read');
+  assert.ok(codex.includes('read-only'));
+  const at = codex.indexOf('gpt-luna');
+  assert.deepEqual(codex.slice(at + 1, at + 5), ['-c', 'features.apps=false', '-c', 'model_reasoning_effort=medium']);
+  assert.deepEqual(codex.slice(-2), [path.join(run, 'answer.md'), 'My Prompt']);
+
+  assert.deepEqual(cmd({ tool: 'agy', model: 'pro', effort: 'high' }, 'read'), [
+    'agy', '-p', 'My Prompt', '--model', 'pro', '--mode', 'plan', '--sandbox', '--output-format', 'text', '--effort', 'high',
+  ]);
+  assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read'), ['opencode', 'run', '-m', 'beam-free', '--agent', 'plan', 'My Prompt']);
+  assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read', { attachment: '/run/collect.txt' }).slice(-3),
+    ['-f', '/run/collect.txt', 'My Prompt']);
+});
+
+test('a working dir is never mistaken for an attachment', () => {
+  const command = cmd({ tool: 'opencode', model: 'beam-free' }, 'write', { workDir: '/some_file.txt' });
+  assert.equal(command[command.indexOf('--dir') + 1], '/some_file.txt');
+  assert.ok(!command.includes('-f'));
+});
+
+test('codex launch sends stdout and stderr to agent.log and leaves answer.md to -o', async () => {
+  const runDir = tmpDir();
+  const spawn = fakeSpawn({ stdout: 'progress', stderr: 'warn' });
+  await launch({ tool: 'codex', model: 'gpt-sol' }, 'Prompt', runDir, tmpDir(), { spawn, which: () => '/bin/codex' });
+  const { opts, args } = spawn.calls[0];
+  assert.equal(opts.stdio[0], 'ignore');
+  assert.equal(opts.stdio[1], opts.stdio[2]);
+  assert.ok(args.includes(path.join(runDir, 'answer.md')));
+  assert.ok(!fs.existsSync(path.join(runDir, 'answer.md')));
+  assert.equal(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), 'progresswarn');
+});
+
+test('agy and opencode launches close stdin and capture stdout as the answer', async () => {
+  for (const tool of ['agy', 'opencode']) {
+    const runDir = tmpDir();
+    const spawn = fakeSpawn({ stdout: 'answer text' });
+    await launch({ tool, model: 'm' }, 'Prompt', runDir, tmpDir(), { spawn, which: () => `/bin/${tool}` });
+    assert.equal(spawn.calls[0].opts.stdio[0], 'ignore');
+    assert.equal(fs.readFileSync(path.join(runDir, 'answer.md'), 'utf8'), 'answer text');
+  }
+});
+
+test('startup failure is recognized by error strings', () => {
+  for (const err of ['429', 'model_not_found', 'Free usage limit', 'quota']) {
+    const [failed, reason] = isStartupFailure(0, 5, `Some log with ${err} inside`);
+    assert.equal(failed, true);
+    assert.ok(reason.includes(err));
+  }
+  assert.equal(isStartupFailure(0, 5, 'QUOTA reached')[0], true);
+});
+
+test('a long run with error strings is not a startup failure', () => {
+  assert.deepEqual(isStartupFailure(0, 65, 'Log with 429 and quota limits mentioned'), [false, '']);
+  assert.equal(isStartupFailure(1, 70, 'Log with 429 and quota')[0], false);
+});
+
+test('a short run with model_not_found is a startup failure', () => {
+  const [failed, reason] = isStartupFailure(0, 5, 'Error: model_not_found in provider registry');
+  assert.equal(failed, true);
+  assert.match(reason, /model_not_found/);
+});
+
+test('a short run with exit 1 is a startup failure', () => {
+  const [failed, reason] = isStartupFailure(1, 5, 'Clean log with no recognized error words');
+  assert.equal(failed, true);
+  assert.match(reason, /non-zero exit 1/);
+});
+
+test('startup failure never inspects answer.md', async () => {
+  const runDir = tmpDir();
+  fs.writeFileSync(path.join(runDir, 'agent.log'), 'All normal during startup\n');
+  const launcher = async (candidate, prompt, dir) => {
+    fs.writeFileSync(path.join(dir, 'answer.md'), 'Report with 429 status and quota discussion and model_not_found\n');
+    return { returncode: 0, duration: 5 };
+  };
+  const result = await launchWithFallback([{ tool: 'codex', model: 'gpt-luna' }], 'prompt', runDir, tmpDir(), {
+    launcher, stdout: sink(), stderr: sink(),
+  });
+  assert.ok(result.chosen);
+  assert.equal(result.skipped.length, 0);
+});
+
+test('only the log written by the current candidate counts', async () => {
+  const runDir = tmpDir();
+  const tried = [];
+  const launcher = async (candidate, prompt, dir) => {
+    tried.push(candidate.tool);
+    fs.appendFileSync(path.join(dir, 'agent.log'), candidate.tool === 'agy' ? 'Error 429\n' : 'fine\n');
+    return { returncode: 0, duration: 5 };
+  };
+  const result = await launchWithFallback([{ tool: 'agy', model: 'a' }, { tool: 'codex', model: 'b' }], 'p', runDir, tmpDir(), {
+    launcher, stdout: sink(), stderr: sink(),
+  });
+  assert.deepEqual(tried, ['agy', 'codex']);
+  assert.equal(result.chosen.tool, 'codex');
+});
+
+test('without checkStartup a failing candidate is not retried', async () => {
+  let calls = 0;
+  const launcher = async () => { calls += 1; return { returncode: 1, duration: 1 }; };
+  const result = await launchWithFallback([{ tool: 'codex', model: 'a' }, { tool: 'agy', model: 'b' }], 'p', tmpDir(), tmpDir(), {
+    launcher, checkStartup: false, stdout: sink(), stderr: sink(),
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.proc.returncode, 1);
+});
+
+function mixedWorkspace() {
+  const { configPath } = makeWorkspace({ tiers: MIXED_TIERS });
+  return { config: loadConfig(configPath), stdout: sink(), stderr: sink() };
+}
+
+function choiceOf(config) {
+  const base = path.join(config.logsDir, 'agents', 'dev');
+  const [dir] = fs.readdirSync(base);
+  return JSON.parse(fs.readFileSync(path.join(base, dir, 'choice.json'), 'utf8'));
+}
+
+test('startup failure falls back within the same tier, never to another', async () => {
+  const { config, stdout, stderr } = mixedWorkspace();
+  const attempts = [];
+  const launcher = async (candidate, prompt, runDir) => {
+    attempts.push(candidate.tool);
+    if (candidate.tool === 'agy') {
+      fs.writeFileSync(path.join(runDir, 'agent.log'), 'Failed early\n');
+      return { returncode: 1, duration: 5 };
+    }
+    fs.writeFileSync(path.join(runDir, 'agent.log'), 'Success\n');
+    fs.writeFileSync(path.join(runDir, 'answer.md'), 'Report markdown');
+    return { returncode: 0, duration: 10 };
+  };
+  assert.equal(await runAgent(config, 'dev', 'Run test task', { size: 'medium', launch: launcher, quota: null, stdout, stderr }), 0);
+  assert.deepEqual(attempts, ['agy', 'codex']);
+  const choice = choiceOf(config);
+  assert.equal(choice.chosen.tool, 'codex');
+  assert.equal(choice.skipped.length, 1);
+  assert.match(choice.skipped[0].reason, /startup failure/);
+  assert.match(stderr.text(), /Candidate agy:flash-high failed at startup/);
+});
+
+test('all candidates unusable exits 1 with reasons', async () => {
+  const { config, stdout, stderr } = mixedWorkspace();
+  const launcher = async (candidate, prompt, runDir) => {
+    fs.writeFileSync(path.join(runDir, 'agent.log'), 'Error 429\n');
+    return { returncode: 1, duration: 2 };
+  };
+  assert.equal(await runAgent(config, 'dev', 'Run test task', { size: 'medium', launch: launcher, quota: null, stdout, stderr }), 1);
+  assert.match(stderr.text(), /No usable agent candidate left in tier 'medium'/);
+  assert.match(stderr.text(), /startup failure/);
+});
+
+test('the agent skips candidates over quota and records them in choice.json', async () => {
+  const { config, stdout, stderr } = mixedWorkspace();
+  const tried = [];
+  const launcher = async (candidate, prompt, runDir) => {
+    tried.push(candidate.tool);
+    fs.writeFileSync(path.join(runDir, 'agent.log'), 'ok\n');
+    return { returncode: 0, duration: 5 };
+  };
+  const quota = async (candidate) => (candidate.tool === 'agy' ? 'weekly 95%' : null);
+  assert.equal(await runAgent(config, 'dev', 'Task', { size: 'medium', launch: launcher, quota, stdout, stderr }), 0);
+  assert.deepEqual(tried, ['codex']);
+  assert.equal(choiceOf(config).skipped[0].reason, 'quota limit exceeded: weekly 95%');
+});
+
+test('a forced model warns about quota and is never retried', async () => {
+  const { config, stdout, stderr } = mixedWorkspace();
+  let calls = 0;
+  const launcher = async (candidate, prompt, runDir) => {
+    calls += 1;
+    fs.writeFileSync(path.join(runDir, 'agent.log'), 'Error 429\n');
+    return { returncode: 1, duration: 2 };
+  };
+  const code = await runAgent(config, 'dev', 'Task', { model: 'codex:gpt-sol@high', launch: launcher, quota: async () => '5h 92%', stdout, stderr });
+  assert.equal(code, 1);
+  assert.equal(calls, 1);
+  assert.match(stderr.text(), /warning: quota limit exceeded: 5h 92% for codex:gpt-sol@high/);
+});
+
+test('the attachment is named in the prompt and passed to the launcher for every CLI', async () => {
+  const { config, stdout, stderr } = mixedWorkspace();
+  const attachment = path.join(config.root, 'historico.md');
+  fs.writeFileSync(attachment, 'weekly context');
+  const seen = [];
+  const launcher = async (candidate, prompt, runDir, workDir, opts) => {
+    seen.push({ prompt, attachment: opts.attachment });
+    return { returncode: 0, duration: 5 };
+  };
+  await runAgent(config, 'dev', 'Write post', { size: 'small', attachment, launch: launcher, quota: null, stdout, stderr });
+  assert.equal(seen[0].attachment, attachment);
+  assert.ok(seen[0].prompt.includes(`Read the attached context file: ${attachment}`));
+});

@@ -6,12 +6,19 @@ import { formatCandidateLabel, parseModelArg, selectCandidates } from './candida
 import { TIER_SIZES } from './config.js';
 import { isDir, isFile, writeJson } from './fsutil.js';
 import { buildPrompt, loadPersona } from './personas.js';
-import { isoNow, newRunDir } from './rundir.js';
+import { makeQuotaChecker } from './quota.js';
+import { newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
 
+function printSkipped(stderr, header, skipped) {
+  stderr.write(`${header}\n`);
+  for (const item of skipped) stderr.write(`  - ${formatCandidateLabel(item.candidate)}: ${item.reason}\n`);
+}
+
 /**
- * Load the persona, pick the first usable candidate, launch it in write mode
- * and write prompt.txt, agent.log, answer.md and choice.json. Resolves with the exit code.
+ * Load the persona, choose candidates (paid filter, quota), launch in write mode with
+ * fallback within the tier, and write prompt.txt, agent.log, answer.md and choice.json.
+ * A forced --model is never retried. Resolves with the exit code.
  */
 export async function runAgent(config, personaName, task, {
   size = null,
@@ -21,6 +28,8 @@ export async function runAgent(config, personaName, task, {
   dryRun = false,
   attachment = null,
   launch = runners.launch,
+  quota = undefined,
+  clock = undefined,
   stdout = process.stdout,
   stderr = process.stderr,
 } = {}) {
@@ -32,46 +41,62 @@ export async function runAgent(config, personaName, task, {
   if (attachment && !isFile(attachment)) throw new Error(`attachment not found: ${attachment}`);
 
   const forced = model ? parseModelArg(model) : null;
-  const { usable, skipped } = selectCandidates(tier, config.tiers, { allowPaid, forced });
+  const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
+  const { usable, skipped } = await selectCandidates(tier, config.tiers, {
+    allowPaid, forced, quota: check, warn: (message) => stderr.write(`${message}\n`),
+  });
   if (!usable.length) {
-    stderr.write(`No usable agent candidate in tier '${tier}':\n`);
-    for (const item of skipped) stderr.write(`  - ${formatCandidateLabel(item.candidate)}: ${item.reason}\n`);
+    printSkipped(stderr, `No usable agent candidate in tier '${tier}':`, skipped);
     return 1;
   }
-  const chosen = usable[0];
 
   const runDir = newRunDir(path.join(config.logsDir, 'agents', persona.name));
   let prompt = buildPrompt(persona, task, config.root, config.preamble);
-  if (attachment && !runners.getRunner(chosen.tool).SUPPORTS_ATTACHMENT) {
-    prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
-  }
+  if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
   const promptPath = path.join(runDir, 'prompt.txt');
   fs.writeFileSync(promptPath, prompt, 'utf8');
-  const choice = { tier, chosen, forced: forced !== null, skipped };
+  const choiceFile = path.join(runDir, 'choice.json');
+  const base = { tier, forced: forced !== null };
 
   if (dryRun) {
-    writeJson(path.join(runDir, 'choice.json'), { ...choice, dry_run: true });
-    stdout.write(`Choice: ${formatCandidateLabel(chosen)} (tier: ${tier})\n`);
+    writeJson(choiceFile, { ...base, chosen: usable[0], skipped, dry_run: true });
+    stdout.write(`Choice: ${formatCandidateLabel(usable[0])} (tier: ${tier})\n`);
     stdout.write(`Prompt: ${promptPath}\n`);
     return 0;
   }
 
-  stdout.write(`Chosen candidate: ${formatCandidateLabel(chosen)}\n`);
-  const startTime = isoNow();
-  let exitCode;
-  try {
-    const proc = await launch(chosen, prompt, runDir, workDir, {
-      mode: 'write',
-      attachment,
-      allowedTools: persona.allowedTools,
-    });
-    exitCode = proc.returncode;
-  } catch (err) {
-    fs.appendFileSync(path.join(runDir, 'agent.log'), `\nLaunch exception: ${err.message}\n`, 'utf8');
-    stderr.write(`agent launch failed: ${err.message}\n`);
-    exitCode = 1;
+  const result = await runners.launchWithFallback(usable, prompt, runDir, workDir, {
+    mode: 'write',
+    attachment,
+    allowedTools: persona.allowedTools,
+    checkStartup: !forced,
+    launcher: launch,
+    clock,
+    stdout,
+    stderr,
+  });
+  const allSkipped = [...skipped, ...result.skipped];
+
+  if (!result.chosen) {
+    writeJson(choiceFile, { ...base, chosen: null, skipped: allSkipped, exit_code: 1 });
+    printSkipped(stderr, `No usable agent candidate left in tier '${tier}':`, allSkipped);
+    return 1;
   }
-  writeJson(path.join(runDir, 'choice.json'), { ...choice, start_time: startTime, end_time: isoNow(), exit_code: exitCode });
+  let exitCode;
+  if (result.error) {
+    stderr.write(`agent launch failed: ${result.error.message}\n`);
+    exitCode = 1;
+  } else {
+    exitCode = result.proc.returncode;
+  }
+  writeJson(choiceFile, {
+    ...base,
+    chosen: result.chosen,
+    skipped: allSkipped,
+    start_time: result.startTime,
+    end_time: result.endTime,
+    exit_code: exitCode,
+  });
   stdout.write(`Answer: ${path.join(runDir, 'answer.md')}\n`);
   return exitCode;
 }

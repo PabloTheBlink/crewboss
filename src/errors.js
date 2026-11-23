@@ -14,6 +14,14 @@ export class TrackerError extends Error {
   }
 }
 
+/** An executable plugin failed: non-zero exit, timeout or invalid JSON. */
+export class PluginError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'PluginError';
+  }
+}
+
 /** A child process exceeded its time limit and its process group was killed. */
 export class TimeoutError extends Error {
   constructor(message) {

@@ -11,6 +11,25 @@ export const TIERS = {
   large: [{ tool: 'claude', model: 'opus', paid: true }],
 };
 
+/** Tiers like the reference implementation, mixing every CLI. */
+export const MIXED_TIERS = {
+  small: [
+    { tool: 'opencode', model: 'opencode-go/beam-free', paid: false },
+    { tool: 'agy', model: 'flash-low', paid: false },
+    { tool: 'codex', model: 'gpt-luna', effort: 'medium', paid: false },
+  ],
+  medium: [
+    { tool: 'agy', model: 'flash-high', paid: false },
+    { tool: 'codex', model: 'gpt-luna', effort: 'medium', paid: false },
+    { tool: 'opencode', model: 'opencode-go/beam-free', paid: false },
+  ],
+  large: [
+    { tool: 'codex', model: 'gpt-sol', effort: 'high', paid: false },
+    { tool: 'agy', model: 'flash-high', paid: false },
+    { tool: 'claude', model: 'opus', paid: true },
+  ],
+};
+
 export const DEV_PERSONA = [
   '---',
   'name: dev',
@@ -74,14 +93,14 @@ export function fakeSpawn({ stdout = '', stderr = '', code = 0, hang = false } =
 }
 
 /** Fake runners.launch for agent tests. */
-export function fakeLaunch({ returncode = 0, answer = 'Done.', error = null } = {}) {
+export function fakeLaunch({ returncode = 0, answer = 'Done.', error = null, duration = 1 } = {}) {
   const calls = [];
   const launch = async (candidate, prompt, runDir, workDir, opts) => {
     calls.push({ candidate, prompt, runDir, workDir, opts });
     if (error) throw error;
     fs.writeFileSync(path.join(runDir, 'answer.md'), answer, 'utf8');
     fs.writeFileSync(path.join(runDir, 'agent.log'), answer, 'utf8');
-    return { returncode, duration: 1 };
+    return { returncode, duration };
   };
   launch.calls = calls;
   return launch;

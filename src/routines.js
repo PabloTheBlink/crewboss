@@ -2,10 +2,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { selectCandidates } from './candidates.js';
+import { formatCandidateLabel, selectCandidates } from './candidates.js';
 import { collectData } from './collect.js';
 import { findBinary, writeJson } from './fsutil.js';
 import { acquireLock } from './lock.js';
+import { makeQuotaChecker, quotaReason } from './quota.js';
 import { humanStamp, isoNow, newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
 import { makeTracker } from './trackers/index.js';
@@ -164,11 +165,14 @@ function writeStatus(runDir, status, summary) {
   writeJson(path.join(runDir, 'status.json'), { status, summary, time: isoNow() });
 }
 
-/** Candidates for a routine: tier (never paid) or its fixed tool + model. */
-function routineCandidates(config, routine, which) {
+/**
+ * Candidates for a routine: its tier (never paid, filtered by quota) or its fixed
+ * tool + model (binary must exist; skipped if the quota plugin says so).
+ */
+async function routineCandidates(config, routine, which, quota) {
   if ('size' in routine) {
-    const { usable, skipped } = selectCandidates(routine.size, config.tiers, { allowPaid: false });
-    const reasons = skipped.map((s) => s.reason).join('; ');
+    const { usable, skipped } = await selectCandidates(routine.size, config.tiers, { allowPaid: false, quota });
+    const reasons = skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ');
     return { candidates: usable, skipReason: usable.length ? null : `Skipped because no candidate is usable${reasons ? `: ${reasons}` : ''}` };
   }
   if (!which(routine.tool)) {
@@ -176,12 +180,23 @@ function routineCandidates(config, routine, which) {
   }
   const candidate = { tool: routine.tool, model: routine.model, paid: false };
   if (routine.effort) candidate.effort = routine.effort;
-  return { candidates: [candidate], skipReason: null };
+  const reason = await quotaReason(quota, candidate);
+  return { candidates: reason ? [] : [candidate], skipReason: reason ? `Skipped because of ${reason}` : null };
+}
+
+function startupFailureMessage(routine, candidates, skipped) {
+  const reasons = skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ');
+  const head = 'size' in routine
+    ? `All candidates in tier '${routine.size}' failed at startup`
+    : `Candidate ${formatCandidateLabel(candidates[0])} failed at startup`;
+  return reasons ? `${head}: ${reasons}` : head;
 }
 
 /**
  * Run one routine under its lock and publish exactly one report (ok, issues, error
- * or skipped). Resolves with 0 for ok/issues/skipped and 1 otherwise.
+ * or skipped). Candidates are filtered by quota and tried with fallback on startup
+ * failure. With dryRun the agent always runs in read mode and the tracker is only read.
+ * Resolves with 0 for ok/issues/skipped and 1 otherwise.
  */
 export async function runRoutine(config, routine, {
   dryRun = false,
@@ -189,12 +204,16 @@ export async function runRoutine(config, routine, {
   launch = runners.launch,
   collect = collectData,
   which = findBinary,
+  quota = undefined,
+  clock = undefined,
   lock = {},
   stdout = process.stdout,
   stderr = process.stderr,
 } = {}) {
   const { name } = routine;
   const activeTracker = tracker ?? makeTracker(config.tracker, config.root);
+  const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
+  const mode = dryRun ? 'read' : routine.mode;
   const base = path.join(config.logsDir, 'routines');
   const title = `${name} ${humanStamp()}`;
   const print = (line) => stdout.write(`${line}\n`);
@@ -230,7 +249,7 @@ export async function runRoutine(config, routine, {
     let collected = '';
 
     try {
-      const { candidates, skipReason } = routineCandidates(config, routine, which);
+      const { candidates, skipReason } = await routineCandidates(config, routine, which, check);
       if (skipReason) {
         status = 'skipped';
         summary = skipReason;
@@ -241,16 +260,23 @@ export async function runRoutine(config, routine, {
           fs.writeFileSync(collectPath, collected, 'utf8');
         }
         const openTasks = await activeTracker.openTasks(routine.project);
-        const { prompt, attachment } = buildRoutinePrompt(config, routine, { openTasks, collected, collectPath });
+        const { prompt, attachment } = buildRoutinePrompt(config, { ...routine, mode }, { openTasks, collected, collectPath });
         fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt, 'utf8');
 
-        const proc = await launch(candidates[0], prompt, runDir, config.root, {
-          mode: routine.mode,
+        const result = await runners.launchWithFallback(candidates, prompt, runDir, config.root, {
+          mode,
           attachment,
           allowedTools: routine.allowed_tools,
           timeoutSeconds: routine.timeout_minutes * 60,
+          checkStartup: true,
+          launcher: launch,
+          clock,
+          stdout,
+          stderr,
         });
-        if (proc.returncode) throw new Error(`agent exited ${proc.returncode}; log: ${tail(agentLog, 1200)}`);
+        if (!result.chosen) throw new Error(startupFailureMessage(routine, candidates, result.skipped));
+        if (result.error) throw result.error;
+        if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}; log: ${tail(agentLog, 1200)}`);
         const answer = fs.readFileSync(answerPath, 'utf8');
         try {
           report = parseReport(answer);

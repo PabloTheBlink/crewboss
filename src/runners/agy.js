@@ -1,0 +1,17 @@
+/** Runner for the `agy` CLI. The working directory is the process cwd. */
+
+export const ANSWER_ON_STDOUT = true;
+export const SUPPORTS_ATTACHMENT = false;
+
+export function buildCommand(candidate, prompt, { mode } = {}) {
+  const effort = candidate.effort ? ['--effort', candidate.effort] : [];
+  if (mode === 'write') {
+    return ['agy', '--model', candidate.model, '--output-format', 'text', ...effort,
+      '--dangerously-skip-permissions', `-p=${prompt}`];
+  }
+  return ['agy', '-p', prompt, '--model', candidate.model, '--mode', 'plan', '--sandbox', '--output-format', 'text', ...effort];
+}
+
+export function warnings() {
+  return [];
+}

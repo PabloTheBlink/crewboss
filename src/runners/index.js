@@ -1,15 +1,22 @@
-/** CLI runners: build each tool's command and launch it, collecting answer.md and agent.log. */
+/** CLI runners: build each tool's command, launch it, and fall back within a tier on startup failure. */
 import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { findBinary } from '../fsutil.js';
+import { formatCandidateLabel } from '../label.js';
 import { waitForExit } from '../process.js';
+import { isoNow } from '../rundir.js';
+import * as agy from './agy.js';
 import * as claude from './claude.js';
+import * as codex from './codex.js';
+import * as opencode from './opencode.js';
 
-export const RUNNERS = { claude };
+export const RUNNERS = { claude, codex, agy, opencode };
 export const TOOLS = new Set(Object.keys(RUNNERS));
 export const MODES = new Set(['read', 'write']);
+export const STARTUP_ERROR_STRINGS = ['429', 'model_not_found', 'Free usage limit', 'quota'];
+const STARTUP_WINDOW_SECONDS = 60;
 
 export function getRunner(tool) {
   const runner = RUNNERS[tool];
@@ -71,4 +78,77 @@ export async function launch(candidate, prompt, runDir, workDir, {
     if (answerFd !== null) fs.closeSync(answerFd);
     fs.closeSync(logFd);
   }
+}
+
+/**
+ * A run failed at startup if it ended within 60 s and either its log shows a known
+ * startup error (429, model_not_found, Free usage limit, quota) or it exited non-zero.
+ * Only the log is inspected, never answer.md. Returns [failed, reason].
+ */
+export function isStartupFailure(returncode, duration, logText) {
+  if (duration > STARTUP_WINDOW_SECONDS) return [false, ''];
+  for (const err of STARTUP_ERROR_STRINGS) {
+    if (logText.includes(err) || (err === 'quota' && logText.toLowerCase().includes('quota'))) {
+      return [true, `log contains '${err}'`];
+    }
+  }
+  if (returncode !== 0) return [true, `non-zero exit ${returncode} within 60 s (${duration.toFixed(1)}s)`];
+  return [false, ''];
+}
+
+function readLogFrom(logPath, offset) {
+  if (!fs.existsSync(logPath)) return '';
+  const text = fs.readFileSync(logPath, 'utf8');
+  const bytes = Buffer.from(text, 'utf8');
+  const start = bytes.length < offset ? 0 : offset;
+  return bytes.subarray(start).toString('utf8');
+}
+
+/**
+ * Try candidates in order, moving to the next one of the same list only when a
+ * candidate fails at startup (and checkStartup is on). A launch exception counts as
+ * exit 1 with its real duration, so a timeout after a long run is not retried.
+ * Resolves with {proc, chosen, error, skipped, startTime, endTime}; chosen is null
+ * when every candidate failed at startup.
+ */
+export async function launchWithFallback(candidates, prompt, runDir, workDir, {
+  mode = 'write',
+  attachment = null,
+  allowedTools = [],
+  timeoutSeconds = null,
+  checkStartup = true,
+  launcher = launch,
+  clock = () => performance.now(),
+  stdout = process.stdout,
+  stderr = process.stderr,
+} = {}) {
+  const logPath = path.join(runDir, 'agent.log');
+  const skipped = [];
+  for (const candidate of candidates) {
+    const label = formatCandidateLabel(candidate);
+    stdout.write(`Chosen candidate: ${label}\n`);
+    const offset = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+    const startTime = isoNow();
+    const started = clock();
+    let proc = null;
+    let error = null;
+    try {
+      proc = await launcher(candidate, prompt, runDir, workDir, { mode, attachment, allowedTools, timeoutSeconds });
+    } catch (err) {
+      error = err;
+      fs.appendFileSync(logPath, `\nLaunch exception: ${err.message}\n`, 'utf8');
+    }
+    const duration = proc?.duration ?? (clock() - started) / 1000;
+    const returncode = proc ? proc.returncode : 1;
+    if (checkStartup) {
+      const [failed, reason] = isStartupFailure(returncode, duration, readLogFrom(logPath, offset));
+      if (failed) {
+        skipped.push({ candidate, reason: `startup failure: ${reason}` });
+        stderr.write(`Candidate ${label} failed at startup (${reason}); trying next candidate in tier...\n`);
+        continue;
+      }
+    }
+    return { proc, chosen: candidate, error, skipped, startTime, endTime: isoNow() };
+  }
+  return { proc: null, chosen: null, error: null, skipped, startTime: null, endTime: null };
 }

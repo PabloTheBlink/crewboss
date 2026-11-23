@@ -59,7 +59,7 @@ test('a routine with size is skipped with one report when no candidate is usable
   const reports = ctx.tracker.reports();
   assert.equal(reports.length, 1);
   assert.equal(reports[0].status, 'skipped');
-  assert.match(reports[0].summary, /no candidate is usable: paid model not allowed/);
+  assert.match(reports[0].summary, /no candidate is usable: claude:opus: paid model not allowed/);
 });
 
 test('collect timeout defaults to ten minutes and uses the configured value', async () => {
@@ -131,20 +131,46 @@ test('issues create deduplicated tasks and one report linking them', async () =>
   assert.ok(!reports[0].body.includes('```json'));
 });
 
-test('an agent that exits non-zero yields one error report and its answer is not parsed', async () => {
-  const ctx = setup(sizedRoutine());
+function failingLaunch({ duration = 3 } = {}) {
+  const calls = [];
   const launch = async (candidate, prompt, runDir) => {
+    calls.push(candidate);
     fs.writeFileSync(path.join(runDir, 'agent.log'), 'Failed early\n');
     fs.writeFileSync(path.join(runDir, 'answer.md'), answerWith({ status: 'ok', summary: 'Should not be parsed', findings: [] }));
-    return { returncode: 1, duration: 3 };
+    return { returncode: 1, duration };
   };
+  launch.calls = calls;
+  return launch;
+}
+
+test('when every candidate fails at startup the error report says so and the answer is not parsed', async () => {
+  const ctx = setup(sizedRoutine());
+  const launch = failingLaunch();
   assert.equal(await run(ctx, { launch }), 1);
+  assert.deepEqual(launch.calls.map((c) => c.model), ['sonnet', 'opus']);
   const reports = ctx.tracker.reports();
   assert.equal(reports.length, 1);
   assert.equal(reports[0].status, 'error');
-  assert.match(reports[0].summary, /^agent exited 1; log: Failed early/);
+  assert.match(reports[0].summary, /^All candidates in tier 'medium' failed at startup/);
   assert.ok(!reports[0].summary.includes('Should not be parsed'));
   assert.deepEqual(reports[0].findings, []);
+});
+
+test('an explicit tool that fails at startup reports an error', async () => {
+  const ctx = setup();
+  assert.equal(await run(ctx, { launch: failingLaunch() }), 1);
+  const [report] = ctx.tracker.reports();
+  assert.equal(report.status, 'error');
+  assert.match(report.summary, /^Candidate claude:sonnet failed at startup/);
+  assert.ok(!report.summary.includes('Should not be parsed'));
+});
+
+test('an agent that exits non-zero after the startup window yields an error report', async () => {
+  const ctx = setup();
+  assert.equal(await run(ctx, { launch: failingLaunch({ duration: 120 }) }), 1);
+  const [report] = ctx.tracker.reports();
+  assert.match(report.summary, /^agent exited 1; log: Failed early/);
+  assert.ok(!report.summary.includes('Should not be parsed'));
 });
 
 test('an invalid answer yields an error report with the tails of agent.log, answer.md and collect.txt', async () => {
@@ -159,10 +185,14 @@ test('an invalid answer yields an error report with the tails of agent.log, answ
   assert.equal(status.status, 'error');
 });
 
-test('an agent timeout yields one error report', async () => {
-  const ctx = setup();
-  const launch = async () => { throw new Error('process timed out after 900s'); };
-  assert.equal(await run(ctx, { launch }), 1);
+test('an agent timeout yields one error report and is not retried', async () => {
+  const ctx = setup(sizedRoutine());
+  let calls = 0;
+  const launch = async () => { calls += 1; throw new Error('process timed out after 900s'); };
+  const times = [0, 900_000];
+  const clock = () => times.shift() ?? 900_000;
+  assert.equal(await run(ctx, { launch, clock }), 1);
+  assert.equal(calls, 1);
   const reports = ctx.tracker.reports();
   assert.equal(reports.length, 1);
   assert.match(reports[0].summary, /timed out/);
@@ -275,6 +305,72 @@ test('works end to end with the file tracker', async () => {
   assert.equal(open.length, 1, 'the second run reuses the open task');
   const reports = fs.readdirSync(path.join(ctx.root, 'reports', 'audit')).filter((f) => f.endsWith('.json'));
   assert.equal(reports.length, 2);
+});
+
+test('a fixed tool over quota is skipped with one report and no launch', async () => {
+  const ctx = setup();
+  const launch = fakeLaunch({ answer: OK });
+  const seen = [];
+  const quota = async (candidate) => { seen.push(candidate); return 'weekly 95%'; };
+  assert.equal(await run(ctx, { launch, quota }), 0);
+  assert.equal(launch.calls.length, 0);
+  assert.deepEqual(seen, [{ tool: 'claude', model: 'sonnet', paid: false }]);
+  const [report] = ctx.tracker.reports();
+  assert.equal(report.status, 'skipped');
+  assert.equal(report.summary, 'Skipped because of quota limit exceeded: weekly 95%');
+});
+
+test('a failing quota plugin skips a fixed tool', async () => {
+  const ctx = setup();
+  const quota = async () => { throw new Error("plugin 'q' exited 1; stderr: boom"); };
+  assert.equal(await run(ctx, { launch: fakeLaunch({ answer: OK }), quota }), 0);
+  assert.match(ctx.tracker.reports()[0].summary, /^Skipped because of quota check failed: plugin 'q' exited 1/);
+});
+
+test('a tier routine skips candidates over quota and runs the next one', async () => {
+  const ctx = setup(sizedRoutine());
+  const launch = fakeLaunch({ answer: OK });
+  const quota = async (candidate) => (candidate.model === 'sonnet' ? '5h 99%' : null);
+  assert.equal(await run(ctx, { launch, quota }), 0);
+  assert.deepEqual(launch.calls.map((c) => c.candidate.model), ['opus']);
+});
+
+test('a tier routine with every candidate over quota is skipped with the reasons', async () => {
+  const ctx = setup(sizedRoutine());
+  assert.equal(await run(ctx, { launch: fakeLaunch(), quota: async () => 'weekly 95%' }), 0);
+  const [report] = ctx.tracker.reports();
+  assert.equal(report.status, 'skipped');
+  assert.match(report.summary, /claude:sonnet: quota limit exceeded: weekly 95%; claude:opus@high: quota limit exceeded/);
+});
+
+test('a routine falls back to the next candidate when the first fails at startup', async () => {
+  const ctx = setup(sizedRoutine());
+  const tried = [];
+  const launch = async (candidate, prompt, runDir) => {
+    tried.push(candidate.model);
+    if (candidate.model === 'sonnet') {
+      fs.writeFileSync(path.join(runDir, 'agent.log'), 'Error 429\n');
+      return { returncode: 1, duration: 2 };
+    }
+    fs.appendFileSync(path.join(runDir, 'agent.log'), 'working\n');
+    fs.writeFileSync(path.join(runDir, 'answer.md'), OK);
+    return { returncode: 0, duration: 30 };
+  };
+  assert.equal(await run(ctx, { launch }), 0);
+  assert.deepEqual(tried, ['sonnet', 'opus']);
+  assert.equal(ctx.tracker.reports()[0].status, 'ok');
+  assert.match(ctx.stderr.text(), /Candidate claude:sonnet failed at startup/);
+});
+
+test('dry run of a write routine launches the agent in read mode', async () => {
+  const ctx = setup({ ...ROUTINE, mode: 'write' }, { write_instructions: 'Fix things.' });
+  const launch = fakeLaunch({ answer: OK });
+  assert.equal(await run(ctx, { launch, dryRun: true }), 0);
+  const [call] = launch.calls;
+  assert.equal(call.opts.mode, 'read');
+  assert.match(call.prompt, /Do not edit files or run writing commands/);
+  assert.ok(!call.prompt.includes('Fix things.'));
+  assert.equal(ctx.tracker.reports().length, 0);
 });
 
 test('list shows each routine with its last status', async () => {

@@ -29,7 +29,7 @@ test('claude read mode ignores allowedTools', () => {
 
 test('buildCommand rejects unknown modes and tools', () => {
   assert.throws(() => buildCommand(candidate, 'x', { mode: 'yolo' }), /invalid mode/);
-  assert.throws(() => buildCommand({ tool: 'codex', model: 'm' }, 'x', { mode: 'read' }), /unknown tool/);
+  assert.throws(() => buildCommand({ tool: 'nope', model: 'm' }, 'x', { mode: 'read' }), /unknown tool/);
 });
 
 test('launch closes stdin, writes answer.md and copies it to agent.log', async () => {

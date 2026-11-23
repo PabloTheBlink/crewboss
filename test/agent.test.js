@@ -61,7 +61,7 @@ test('launches the first usable candidate in write mode in the persona dir', asy
 
 test('returns the agent exit code', async () => {
   const { config, stdout, stderr } = setup();
-  assert.equal(await runAgent(config, 'dev', 'Task', { launch: fakeLaunch({ returncode: 7 }), stdout, stderr }), 7);
+  assert.equal(await runAgent(config, 'dev', 'Task', { launch: fakeLaunch({ returncode: 7, duration: 120 }), stdout, stderr }), 7);
 });
 
 test('--size, --dir and --model override the persona defaults', async () => {
@@ -115,8 +115,20 @@ test('a launch error is logged and recorded with exit code 1', async () => {
   assert.equal(await runAgent(config, 'dev', 'Task', { launch, stdout, stderr }), 1);
   const runDir = onlyRunDir(path.join(config.logsDir, 'agents', 'dev'));
   assert.match(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), /Launch exception: Required binary 'claude'/);
-  assert.equal(readJson(path.join(runDir, 'choice.json')).exit_code, 1);
-  assert.match(stderr.text(), /agent launch failed/);
+  const choice = readJson(path.join(runDir, 'choice.json'));
+  assert.equal(choice.exit_code, 1);
+  assert.equal(choice.chosen, null);
+  assert.match(stderr.text(), /No usable agent candidate left in tier 'medium'/);
+});
+
+test('a forced model that throws late is reported without retry', async () => {
+  const { config, stdout, stderr } = setup();
+  const launch = fakeLaunch({ error: new Error('process timed out after 60s') });
+  assert.equal(await runAgent(config, 'dev', 'Task', { model: 'claude:opus', launch, stdout, stderr }), 1);
+  assert.equal(launch.calls.length, 1);
+  assert.match(stderr.text(), /agent launch failed: process timed out/);
+  const runDir = onlyRunDir(path.join(config.logsDir, 'agents', 'dev'));
+  assert.equal(readJson(path.join(runDir, 'choice.json')).chosen.model, 'opus');
 });
 
 test('uses the tiers from the config, not a fixed list', async () => {

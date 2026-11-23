@@ -120,8 +120,8 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 | `codex`, `agy`, `opencode` | copiar exactamente `build_command()` de `reference/agent.py` | ídem |
 
 - En `claude`, `effort` no aplica: si llega, se ignora y se avisa en `agent.log`. La respuesta es stdout, que va a `answer.md` (y se copia también a `agent.log`).
-- `claude` no admite adjuntos: con `--attachment` se añade al prompt `Read the attached context file: <ruta>`.
-- Se conserva el **fallback**: si un candidato falla al arrancar (`is_startup_failure`: salida rápida con 429, quota, model_not_found…), se prueba el siguiente del nivel.
+- Con `--attachment` se añade siempre al prompt `Read the attached context file: <ruta>`; `opencode` además lo recibe con `-f`. `allowed_tools` solo lo aplica `claude`; `effort` lo ignoran `claude` y `opencode` (avisando en `agent.log`).
+- Se conserva el **fallback**, en `agent` y en las rutinas: si un candidato falla al arrancar (`is_startup_failure`: en menos de 60 s, salida distinta de 0 o 429, quota, model_not_found… en su parte de `agent.log`), se prueba el siguiente del nivel. Una excepción al lanzar (binario ausente, timeout) cuenta como salida 1 con su duración real, así que un timeout tras una ejecución larga no se reintenta. Con `--model` no hay reintentos.
 - Los candidatos con `paid: true` se excluyen salvo `--allow-paid`. Las rutinas nunca usan candidatos de pago.
 
 ## Comportamiento de rutinas (portar de `reference/routines.py`)
@@ -134,7 +134,7 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 6. Los hallazgos `high` y `medium` se convierten en tareas, deduplicadas contra las abiertas por (título, asignado). Cada finding guarda el id de su tarea, existente o nueva.
 7. **Exactamente un informe por ejecución**, también en error y skipped: el error lleva el final de `agent.log`, `answer.md` y `collect.txt`. Los datos recogidos van en un `<details>` de hasta unos 50 KB. `notify` se queda como línea en el cuerpo y no envía nada.
 8. Logs en `<logs_dir>/routines/<rutina>/<YYYYmmdd-HHMM>[-n]/`: `prompt.txt`, `agent.log`, `answer.md`, `collect.txt` y `status.json`.
-9. `--dry-run` ejecuta colector y agente como siempre (igual que el original; ojo con las rutinas `write`), lee tareas para simular la deduplicación, imprime el informe y las tareas previstas, y no escribe nada en el tracker.
+9. `--dry-run` ejecuta el colector y el agente, pero el agente va **siempre en modo `read`** (con la instrucción de solo lectura, aunque la rutina sea `write`); lee tareas para simular la deduplicación, imprime el informe y las tareas previstas, y no escribe nada en el tracker.
 10. `install` crea un `.service` y un `.timer` de usuario por rutina activa, con `OnCalendar` = `schedule`, y retira los de rutinas desactivadas o borradas. `uninstall` los quita todos. El nombre de las unidades lleva el prefijo `unit_prefix` (por defecto `foreman-`). `ExecStart` = `<process.execPath> <ruta absoluta de bin/foreman.js> --config <config> routines run <rutina>`, con `PATH` y `HOME` del entorno, como en el original.
 
 ## Agentes
