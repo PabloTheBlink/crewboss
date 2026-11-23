@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -118,4 +118,24 @@ test('bin/foreman.js runs as an executable', () => {
   const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'foreman.js');
   const out = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   assert.match(out, /usage: foreman/);
+});
+
+test('bin/foreman.js exits 0 and silently when stdout is closed early (EPIPE)', async () => {
+  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'foreman.js');
+  const { root, configPath } = makeWorkspace();
+  // Enough output (about 600 KB) to overflow the pipe buffer, so the writes really hit a closed pipe.
+  for (let i = 0; i < 200; i++) {
+    const { code } = await run(['--config', configPath, 'task', 'add', 'web', `${i} ${'x'.repeat(3000)}`], { cwd: root });
+    assert.equal(code, 0);
+  }
+  const child = spawn(process.execPath, [bin, '--config', configPath, 'task', 'list'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal })));
+  await new Promise((resolve) => child.stdout.once('data', resolve)); // like `| head -1`: read a bit, then close
+  child.stdout.destroy();
+  const { code, signal } = await exited;
+  assert.equal(signal, null);
+  assert.equal(code, 0);
+  assert.equal(stderr, '');
 });

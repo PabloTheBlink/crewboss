@@ -18,6 +18,11 @@ All notable changes to this project are documented here. The format follows [Kee
 - `allowed_tools` is now passed to Claude Code in read mode too, not only in write mode.
 - Runners other than `claude` note in `agent.log` that they ignored `allowed_tools` / `disallowed_tools`.
 
+### Fixed
+
+- systemd units and launchd agents no longer store the versioned path of Node (they stopped starting after updating Node with mise, nvm or Homebrew); they store a stable one instead: the `node` on the stored PATH that is the same file as the running Node or lives in a `shims` directory, or `/usr/bin/env node` otherwise.
+- `foreman … | head -1` no longer fails with "Error: write EPIPE": a closed stdout makes foreman exit silently with code 0.
+
 ## [0.2.0] — 2026-11-23
 
 foreman now works on its own, without connecting anything: tasks, run history, memory and a web UI live in a local SQLite database. External trackers keep working as before.

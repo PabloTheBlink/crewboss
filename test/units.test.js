@@ -8,7 +8,7 @@ import { manageUnits, renderUnits } from '../src/units.js';
 import { ROUTINE, makeRoutineWorkspace, tmpDir } from './helpers.js';
 
 const ENV = { PATH: '/tools/bin:/usr/bin', HOME: '/home/test' };
-const PATHS = { env: ENV, execPath: '/usr/bin/node', binPath: '/opt/foreman/bin/foreman.js' };
+const PATHS = { env: ENV, nodeCommand: ['/usr/bin/node'], binPath: '/opt/foreman/bin/foreman.js' };
 
 function setup(routines = [ROUTINE], config = {}) {
   const ws = makeRoutineWorkspace(routines, config);
@@ -59,10 +59,16 @@ test('renders the service and timer for a routine', () => {
 test('units quote paths with spaces and escape % specifiers', () => {
   const { config } = setup();
   const { service } = renderUnits({ ...config, path: '/my ws/foreman.json' }, config.routines[0], {
-    env: { PATH: '/a b:/c%d', HOME: '/h' }, execPath: '/usr/bin/node', binPath: '/opt/foreman/bin/foreman.js',
+    env: { PATH: '/a b:/c%d', HOME: '/h' }, nodeCommand: ['/usr/bin/node'], binPath: '/opt/foreman/bin/foreman.js',
   });
   assert.match(service, /^Environment="PATH=\/a b:\/c%%d"$/m);
   assert.match(service, /--config "\/my ws\/foreman.json" routines run audit$/m);
+});
+
+test('without a nodeCommand the unit uses a stable node, never a versioned path', () => {
+  const { config } = setup();
+  const { service } = renderUnits(config, config.routines[0], { env: { PATH: '/nonexistent-dir', HOME: '/h' }, binPath: '/opt/foreman/bin/foreman.js' });
+  assert.match(service, /^ExecStart=\/usr\/bin\/env node \/opt\/foreman\/bin\/foreman\.js --config /m);
 });
 
 test('the unit prefix comes from unit_prefix', () => {

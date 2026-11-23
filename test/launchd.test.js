@@ -9,7 +9,14 @@ import { manageLaunchd, nextRunAt, onCalendarToLaunchd, renderPlist } from '../s
 import { schedulerFor } from '../src/schedule.js';
 import { ROUTINE, makeRoutineWorkspace, sink, tmpDir } from './helpers.js';
 
-const PATHS = { env: { PATH: '/opt/homebrew/bin:/usr/bin', HOME: '/Users/test' }, execPath: '/opt/homebrew/bin/node', binPath: '/opt/foreman/bin/foreman.js' };
+const PATHS = { env: { PATH: '/opt/homebrew/bin:/usr/bin', HOME: '/Users/test' }, nodeCommand: ['/opt/homebrew/bin/node'], binPath: '/opt/foreman/bin/foreman.js' };
+
+test('without a nodeCommand the plist uses a stable node, never a versioned path', () => {
+  const ws = makeRoutineWorkspace();
+  const config = loadConfig(ws.configPath);
+  const plist = renderPlist(config, config.routines[0], { env: { PATH: '/nonexistent-dir', HOME: '/h' }, binPath: '/opt/foreman/bin/foreman.js' });
+  assert.match(plist, /<array>\n    <string>\/usr\/bin\/env<\/string>\n    <string>node<\/string>\n    <string>\/opt\/foreman\/bin\/foreman\.js<\/string>/);
+});
 
 test('OnCalendar shorthands become launchd calendar intervals', () => {
   assert.deepEqual(onCalendarToLaunchd('hourly'), [{ Minute: 0 }]);

@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { stableNodeCommand } from './node-command.js';
+
 export const BIN_PATH = fileURLToPath(new URL('../bin/foreman.js', import.meta.url));
 
 export function defaultUnitDir() {
@@ -28,10 +30,10 @@ export function unitName(config, routineName) {
 }
 
 /** Render the .service and .timer for one routine. */
-export function renderUnits(config, routine, { env = process.env, execPath = process.execPath, binPath = BIN_PATH } = {}) {
+export function renderUnits(config, routine, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
   const unit = unitName(config, routine.name);
   const logFile = escapeSpecifiers(path.join(config.logsDir, 'routines', `${routine.name}.log`));
-  const execStart = [execPath, binPath, '--config', config.path, 'routines', 'run', routine.name].map(quote).join(' ');
+  const execStart = [...nodeCommand, binPath, '--config', config.path, 'routines', 'run', routine.name].map(quote).join(' ');
   const service = [
     '[Unit]',
     `Description=foreman routine ${routine.name}`,
@@ -81,7 +83,7 @@ export function manageUnits(config, {
   unitDir = defaultUnitDir(),
   systemctl = runSystemctl,
   env = process.env,
-  execPath = process.execPath,
+  nodeCommand = stableNodeCommand({ env }),
   binPath = BIN_PATH,
 } = {}) {
   const prefix = config.unitPrefix;
@@ -101,7 +103,7 @@ export function manageUnits(config, {
     for (const ext of ['service', 'timer']) fs.rmSync(path.join(unitDir, `${prefix}${name}.${ext}`), { force: true });
   }
   for (const routine of desired) {
-    const { unit, service, timer } = renderUnits(config, routine, { env, execPath, binPath });
+    const { unit, service, timer } = renderUnits(config, routine, { env, nodeCommand, binPath });
     fs.writeFileSync(path.join(unitDir, `${unit}.service`), service, 'utf8');
     fs.writeFileSync(path.join(unitDir, `${unit}.timer`), timer, 'utf8');
   }
