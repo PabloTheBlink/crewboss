@@ -24,6 +24,8 @@ import { BIN_PATH } from './units.js';
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
 export const COOKIE_NAME = 'foreman_token';
+/** The session cookie lasts 30 days; a new token (restart without FOREMAN_TOKEN) invalidates it anyway. */
+export const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
 const WEB_DIR = fileURLToPath(new URL('./web/', import.meta.url));
 const STATIC_FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -333,7 +335,7 @@ function serveStatic(req, res, url, ctx) {
     const secure = ctx.origin.startsWith('https:') ? '; Secure' : '';
     return send(res, 303, '', {
       Location: '/',
-      'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(ctx.token)}; HttpOnly; SameSite=Strict; Path=/${secure}`,
+      'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(ctx.token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${COOKIE_MAX_AGE}${secure}`,
     });
   }
   const body = fs.readFileSync(path.join(WEB_DIR, file));

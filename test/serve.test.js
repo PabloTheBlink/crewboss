@@ -106,6 +106,7 @@ test('opening the printed URL sets an HttpOnly SameSite=Strict cookie and drops 
   assert.match(cookie, /HttpOnly/);
   assert.match(cookie, /SameSite=Strict/);
   assert.match(cookie, /Path=\//);
+  assert.match(cookie, /Max-Age=2592000/, 'the cookie survives closing the browser for 30 days');
   const wrong = await request(srv, 'GET', '/?token=wrong', { auth: 'none' });
   assert.equal(wrong.status, 200);
   assert.equal(wrong.headers['set-cookie'], undefined);
@@ -347,7 +348,7 @@ test('an https public URL makes the session cookie Secure', async (t) => {
   assert.equal(srv.url, `https://foreman.example.com/?token=${TOKEN}`);
   const signIn = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none', headers: { Host: 'foreman.example.com' } });
   assert.equal(signIn.status, 303);
-  assert.match(signIn.headers['set-cookie'][0], /HttpOnly; SameSite=Strict; Path=\/; Secure$/);
+  assert.match(signIn.headers['set-cookie'][0], /HttpOnly; SameSite=Strict; Path=\/; Max-Age=2592000; Secure$/);
   const plain = await serve(t);
   const local = await request(plain.srv, 'GET', `/?token=${TOKEN}`, { auth: 'none' });
   assert.ok(!local.headers['set-cookie'][0].includes('Secure'));

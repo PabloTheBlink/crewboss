@@ -227,7 +227,7 @@ The newest notes go first, up to `memory_max_bytes` per prompt (8 KB by default;
 foreman serve [--port 4317] [--host 127.0.0.1] [--public-url URL]
 ```
 
-It prints a link with an access token. Open it once: the token is stored in a cookie and removed from the address. The UI shows a task board (create, edit, comment), routines with their last run and a **Run now** button, the run history, reports with their findings, and the memory (list, search, add, delete).
+It prints a link with an access token. Open it once: the token is stored in a cookie for 30 days and removed from the address. The UI shows a task board (create, edit, comment), routines with their last run and a **Run now** button, the run history, reports with their findings, and the memory (list, search, add, delete).
 
 Security:
 
