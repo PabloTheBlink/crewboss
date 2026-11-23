@@ -279,7 +279,9 @@ async function renderReports() {
     ? el('ul', { class: 'list' }, reports.map((report) => el('li', {},
       el('button', { type: 'button', class: 'card', onclick: () => showReport(report.id) },
         el('span', { class: 'title', text: report.title }),
-        el('span', { class: 'meta' }, badge(report.status), el('span', { text: report.summary }))))))
+        el('span', { class: 'meta' }, badge(report.status),
+          report.tasks_total ? el('span', { class: report.tasks_done === report.tasks_total ? 'badge done' : 'badge open', text: `${report.tasks_done}/${report.tasks_total} tasks done` }) : null,
+          el('span', { text: report.summary }))))))
     : el('p', { class: 'muted', text: 'No reports yet.' }));
 }
 
@@ -295,7 +297,9 @@ async function showReport(id) {
           el('div', { class: 'head' }, el('strong', { text: f.title }), badge(f.severity)),
           el('p', {}, el('strong', { text: 'Evidence: ' }), f.evidence),
           el('p', {}, el('strong', { text: 'Proposal: ' }), f.proposal),
-          f.task_id ? el('p', { class: 'muted', text: `Task ${f.task_id}` }) : null)))
+          f.task_id
+            ? el('p', { class: 'meta' }, el('span', { text: `Task ${f.task_id}` }), f.task_status ? badge(f.task_status) : el('span', { text: 'status unknown' }))
+            : null)))
         : el('p', { class: 'muted', text: 'No findings.' }),
       report.body ? el('details', {}, el('summary', { text: 'Full report' }), el('pre', { class: 'body', text: report.body })) : null);
   } catch (err) { showError(err); }

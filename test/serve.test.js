@@ -264,6 +264,45 @@ test('runs and reports with their findings come from the history', async (t) => 
   assert.equal((await request(srv, 'GET', '/api/reports/999')).status, 404);
 });
 
+test('reports show the current status of the tasks of their findings', async (t) => {
+  const { srv, root } = await serve(t);
+  const openId = (await request(srv, 'POST', '/api/tasks', { body: { project: 'p', title: 'Still open' } })).json.id;
+  const doneId = (await request(srv, 'POST', '/api/tasks', { body: { project: 'p', title: 'Fixed' } })).json.id;
+  await request(srv, 'PATCH', `/api/tasks/${doneId}`, { body: { status: 'done' } });
+  const store = openStore(root);
+  const reportId = store.recordReport({
+    project: 'p', source: 'audit', title: 'audit report', status: 'issues', summary: 's', body: '',
+    findings: [
+      { severity: 'high', title: 'Fixed', evidence: 'e', proposal: 'p', task: doneId },
+      { severity: 'medium', title: 'Still open', evidence: 'e', proposal: 'p', task: openId },
+      { severity: 'low', title: 'Gone', evidence: 'e', proposal: 'p', task: 'missing' },
+      { severity: 'low', title: 'Nit', evidence: 'e', proposal: 'p' },
+    ],
+  });
+  store.close();
+  const report = (await request(srv, 'GET', `/api/reports/${reportId}`)).json;
+  assert.deepEqual(report.findings.map((f) => f.task_status), ['done', 'open', null, null]);
+  assert.equal(report.tasks_total, 3);
+  assert.equal(report.tasks_done, 1);
+  const [summary] = (await request(srv, 'GET', '/api/reports')).json;
+  assert.equal(summary.tasks_done, 1);
+  assert.equal(summary.tasks_total, 3);
+  assert.equal(summary.findings, undefined, 'the list stays light');
+});
+
+test('with a tracker that cannot list tasks, reports show no task status', async (t) => {
+  const { srv, root } = await serve(t, { config: { tracker: { type: 'file', dir: 'reports' } } });
+  const store = openStore(root);
+  const reportId = store.recordReport({
+    project: 'p', source: 'audit', title: 't', status: 'issues', summary: 's', body: '',
+    findings: [{ severity: 'high', title: 'x', evidence: 'e', proposal: 'p', task: 'abc' }],
+  });
+  store.close();
+  const report = (await request(srv, 'GET', `/api/reports/${reportId}`)).json;
+  assert.equal(report.findings[0].task_status, null);
+  assert.equal(report.tasks_done, 0);
+});
+
 test('memory can be listed, searched, added and deleted through the API', async (t) => {
   const { srv } = await serve(t);
   const added = await request(srv, 'POST', '/api/memory', { body: { scope: 'routine:audit', text: 'The API is rate limited' } });

@@ -226,6 +226,34 @@ function makeRoutes(ctx) {
 
   const lockFile = (name) => path.join(ctx.config.logsDir, 'routines', `${name}.lock`);
 
+  /**
+   * Current status of the given task ids in the tracker, as a Map id → status. Trackers
+   * that cannot list tasks, or fail, give an empty Map: reports still show, without status.
+   */
+  const taskStatuses = async (ids) => {
+    const unique = [...new Set(ids.filter(Boolean))];
+    const tracker = ctx.tracker();
+    if (!unique.length || typeof tracker.listTasks !== 'function') return new Map();
+    try {
+      const tasks = await tracker.listTasks({ ids: unique, status: 'all' });
+      return new Map(tasks.map((task) => [String(task.id), task.status]));
+    } catch {
+      return new Map();
+    }
+  };
+
+  /** A report's findings with `task_status`, plus how many of its tasks are done. */
+  const withTaskStatus = (report, statuses) => {
+    const findings = report.findings.map((f) => ({ ...f, task_status: f.task_id ? statuses.get(String(f.task_id)) ?? null : null }));
+    const withTasks = findings.filter((f) => f.task_id);
+    return {
+      ...report,
+      findings,
+      tasks_total: withTasks.length,
+      tasks_done: withTasks.filter((f) => f.task_status === 'done').length,
+    };
+  };
+
   return [
     ['GET', /^\/api\/status$/, () => ({
       tracker: ctx.config.tracker.type, routines: ctx.config.routines.length, fullTextSearch: store.fts,
@@ -293,11 +321,19 @@ function makeRoutes(ctx) {
       if (kind !== null && kind !== 'agent' && kind !== 'routine') throw new HttpError(400, 'kind must be agent or routine');
       return store.listRuns({ kind, name: query.get('name'), limit: limitOf(query) });
     }],
-    ['GET', /^\/api\/reports$/, (_, query) => store.listReports({ source: query.get('source'), limit: limitOf(query) })],
-    ['GET', /^\/api\/reports\/([0-9]+)$/, ([id]) => {
+    ['GET', /^\/api\/reports$/, async (_, query) => {
+      const reports = store.listReports({ source: query.get('source'), limit: limitOf(query) })
+        .map((report) => ({ ...report, findings: store.getReport(report.id).findings }));
+      const statuses = await taskStatuses(reports.flatMap((r) => r.findings.map((f) => f.task_id)));
+      return reports.map((report) => {
+        const { findings, ...summary } = withTaskStatus(report, statuses);
+        return summary;
+      });
+    }],
+    ['GET', /^\/api\/reports\/([0-9]+)$/, async ([id]) => {
       const report = store.getReport(Number(id));
       if (!report) throw new HttpError(404, `report not found: ${id}`);
-      return report;
+      return withTaskStatus(report, await taskStatuses(report.findings.map((f) => f.task_id)));
     }],
 
     ['GET', /^\/api\/memory$/, (_, query) => {
