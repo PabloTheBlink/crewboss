@@ -10,7 +10,7 @@ Se distribuye por npm para que cualquiera lo instale: paquete **`@pablotheblink/
 
 ## Estado
 
-Hay especificación y código de referencia, pero todavía no hay implementación. `reference/` contiene la versión original en Python, acoplada a Devetty (`agent.py`, `routines.py`, sus tests, configs y docs). **Léela entera antes de empezar:** el comportamiento ya está resuelto y probado allí, y hay que portarlo a Node, no reinventarlo. Cuando esté todo portado, borra `reference/`.
+Pasos 1–3 del «Orden de trabajo» hechos. `reference/` contiene la versión original en Python, acoplada a Devetty (`agent.py`, `routines.py`, sus tests, configs y docs). **Léela entera antes de empezar:** el comportamiento ya está resuelto y probado allí, y hay que portarlo a Node, no reinventarlo. Cuando esté todo portado, borra `reference/`.
 
 ## Reglas
 
@@ -152,6 +152,17 @@ Formato de `reference/dani.md`: front matter con `name`, `size`, `skills` (rutas
 3. Runners `codex`, `agy` y `opencode`, plugins ejecutables (tracker `command` y cupo) y fallback, con los tests de `reference/test_agent.py`.
 4. Tracker del trabajo: como plugin `command` en el workspace del trabajo. Si es un gestor común con API pública (Jira, Linear, GitHub Issues…), puede entrar como tracker integrado, configurable por URL y token desde variables de entorno.
 5. README breve con un ejemplo de punta a punta usando el tracker `file`, y `package.json` listo para `npm publish` (sin publicar).
+
+## Fase 2: foreman autónomo (después del paso 5; no empezar sin que se pida)
+
+Objetivo: que quien instale foreman lo tenga todo sin conectar nada (tareas, historial, memoria y una interfaz web), y que quien quiera siga conectando su propio gestor como ahora.
+
+- **Almacén propio** en SQLite con `node:sqlite` (sigue sin dependencias; sube `engines` a Node ≥ 22.13): `<raíz>/.foreman/foreman.db`. Tablas: tareas (estado `open|in_progress|done`, prioridad, asignado, proyecto, notas), comentarios de tarea, ejecuciones (rutina o persona, candidato, estado, inicio, fin, duración, ruta de logs), informes con sus hallazgos, y memoria.
+- **Dos papeles separados:** el **historial** (ejecuciones, informes y memoria) se guarda **siempre** en el almacén local, haya o no tracker externo. Las **tareas** van a `tracker`, que pasa a ser `local` por defecto; `command` y `file` siguen igual. Con tracker externo, los informes se publican en él y además quedan en local.
+- **CLI de tareas para personas y agentes:** `foreman task list|show|add|update|done|comment` (con `--json`). Con tracker `local` opera en SQLite; con `command`, añade al contrato las operaciones `list_tasks`, `update_task` y `comment_task` (opcionales: si el plugin responde `{"error": "unsupported"}`, se avisa).
+- **Memoria:** notas con ámbito (`persona:<nombre>`, `project:<id>`, `routine:<nombre>` o global) y búsqueda FTS5. Se escriben con `foreman memory add|list|search|rm` o con un campo opcional `memory: [{scope, text}]` en el JSON del informe de una rutina. Al construir un prompt se inyectan las notas de su ámbito (con tope de tamaño configurable).
+- **Interfaz web:** `foreman serve [--port 4317] [--host 127.0.0.1]`, con `node:http` y HTML, CSS y JS estáticos servidos desde el paquete, sin build. Muestra un tablero de tareas, las rutinas con su última ejecución y un botón «ejecutar ahora», los informes con sus hallazgos y la memoria editable. Lee y escribe el mismo SQLite mediante una API JSON local. Por defecto escucha solo en localhost; si se expone fuera, exige un token (`FOREMAN_TOKEN`).
+- **Orden:** 6) almacén, tracker `local` por defecto e historial de ejecuciones; 7) CLI de tareas; 8) memoria; 9) `serve`. Cada paso, con sus tests y publicable por sí solo.
 
 ## Adopción en Devetty (después; no se hace aquí)
 
