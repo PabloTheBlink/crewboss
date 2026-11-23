@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import { loadConfig } from '../src/config.js';
+import { manageUnits, renderUnits } from '../src/units.js';
+import { ROUTINE, makeRoutineWorkspace, tmpDir } from './helpers.js';
+
+const ENV = { PATH: '/tools/bin:/usr/bin', HOME: '/home/test' };
+const PATHS = { env: ENV, execPath: '/usr/bin/node', binPath: '/opt/foreman/bin/foreman.js' };
+
+function setup(routines = [ROUTINE], config = {}) {
+  const ws = makeRoutineWorkspace(routines, config);
+  return { ...ws, config: loadConfig(ws.configPath), unitDir: tmpDir() };
+}
+
+function fakeSystemctl() {
+  const calls = [];
+  const systemctl = (args, opts) => { calls.push([args.join(' '), opts.check]); return 0; };
+  systemctl.calls = calls;
+  return systemctl;
+}
+
+test('renders the service and timer for a routine', () => {
+  const { root, configPath, config } = setup();
+  const { unit, service, timer } = renderUnits(config, config.routines[0], PATHS);
+  const log = path.join(root, 'logs/foreman/routines/audit.log');
+  assert.equal(unit, 'foreman-audit');
+  assert.equal(service, [
+    '[Unit]',
+    'Description=foreman routine audit',
+    '',
+    '[Service]',
+    'Type=oneshot',
+    'Environment=PATH=/tools/bin:/usr/bin',
+    'Environment=HOME=/home/test',
+    `WorkingDirectory=${root}`,
+    `ExecStart=/usr/bin/node /opt/foreman/bin/foreman.js --config ${configPath} routines run audit`,
+    `StandardOutput=append:${log}`,
+    `StandardError=append:${log}`,
+    '',
+  ].join('\n'));
+  assert.equal(timer, [
+    '[Unit]',
+    'Description=foreman routine audit timer',
+    '',
+    '[Timer]',
+    'OnCalendar=hourly',
+    'Persistent=true',
+    'Unit=foreman-audit.service',
+    '',
+    '[Install]',
+    'WantedBy=timers.target',
+    '',
+  ].join('\n'));
+});
+
+test('units quote paths with spaces and escape % specifiers', () => {
+  const { config } = setup();
+  const { service } = renderUnits({ ...config, path: '/my ws/foreman.json' }, config.routines[0], {
+    env: { PATH: '/a b:/c%d', HOME: '/h' }, execPath: '/usr/bin/node', binPath: '/opt/foreman/bin/foreman.js',
+  });
+  assert.match(service, /^Environment="PATH=\/a b:\/c%%d"$/m);
+  assert.match(service, /--config "\/my ws\/foreman.json" routines run audit$/m);
+});
+
+test('the unit prefix comes from unit_prefix', () => {
+  const { config } = setup([ROUTINE], { unit_prefix: 'work-' });
+  const { unit, timer } = renderUnits(config, config.routines[0], PATHS);
+  assert.equal(unit, 'work-audit');
+  assert.match(timer, /^Unit=work-audit\.service$/m);
+});
+
+test('install writes units for enabled routines, removes stale ones and enables timers', () => {
+  const disabled = { ...ROUTINE, name: 'paused', enabled: false };
+  const { config, unitDir } = setup([ROUTINE, disabled]);
+  for (const file of ['foreman-paused.service', 'foreman-paused.timer', 'foreman-gone.timer', 'other-unit.timer']) {
+    fs.writeFileSync(path.join(unitDir, file), 'old');
+  }
+  const systemctl = fakeSystemctl();
+  const result = manageUnits(config, { unitDir, systemctl, ...PATHS });
+
+  assert.deepEqual(result, { installed: ['audit'], removed: ['gone', 'paused'] });
+  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['foreman-audit.service', 'foreman-audit.timer', 'other-unit.timer']);
+  assert.match(fs.readFileSync(path.join(unitDir, 'foreman-audit.timer'), 'utf8'), /OnCalendar=hourly/);
+  assert.deepEqual(systemctl.calls, [
+    ['--user disable --now foreman-gone.timer', false],
+    ['--user disable --now foreman-paused.timer', false],
+    ['--user daemon-reload', true],
+    ['--user enable --now foreman-audit.timer', true],
+  ]);
+  assert.ok(fs.existsSync(path.join(config.logsDir, 'routines')));
+});
+
+test('uninstall removes every unit with the prefix', () => {
+  const { config, unitDir } = setup();
+  const systemctl = fakeSystemctl();
+  manageUnits(config, { unitDir, systemctl, ...PATHS });
+  const uninstall = fakeSystemctl();
+  const result = manageUnits(config, { uninstall: true, unitDir, systemctl: uninstall, ...PATHS });
+  assert.deepEqual(result, { installed: [], removed: ['audit'] });
+  assert.deepEqual(fs.readdirSync(unitDir), []);
+  assert.deepEqual(uninstall.calls, [
+    ['--user disable --now foreman-audit.timer', false],
+    ['--user daemon-reload', true],
+  ]);
+});
+
+test('a failing systemctl check propagates', () => {
+  const { config, unitDir } = setup();
+  const systemctl = (args, { check }) => {
+    if (check) throw new Error(`systemctl ${args.join(' ')} failed: exit 1`);
+    return 1;
+  };
+  assert.throws(() => manageUnits(config, { unitDir, systemctl, ...PATHS }), /daemon-reload failed/);
+});

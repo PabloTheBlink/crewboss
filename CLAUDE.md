@@ -72,7 +72,7 @@ La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por ú
 - `tiers`: exactamente `small`, `medium` y `large`; cada uno, lista de candidatos `{tool, model, effort?, paid?}` de más barato a más caro. `paid` es opcional y vale `false` por defecto. `tool` tiene que ser un runner existente.
 - `tracker.type`: `file` (integrado) o `command` (plugin ejecutable, ver «Plugins»).
 - `quota`: `null`, o bien un plugin ejecutable `{"command": [...]}`.
-- Una rutina indica `size` (elige de `tiers`) **o** `tool` + `model` (+ `effort`), igual que en el original.
+- Una rutina indica `size` (elige de `tiers`) **o** `tool` + `model` (+ `effort`), nunca ambos. `mode` vale `read` (por defecto) o `write`. Opcionales: `allowed_tools` (lista) y `options` (objeto libre que foreman ignora, para que lo lean los colectores). Cualquier otra clave es un error.
 - El `prompt` de una rutina debe ser un fichero existente dentro de la raíz.
 - `project` y `assignee` son cadenas opacas no vacías: solo las interpreta el tracker.
 - Valida la configuración al cargarla, con errores claros y rechazando claves desconocidas (ver `load_config` y `load_tiers` en la referencia).
@@ -134,7 +134,7 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 6. Los hallazgos `high` y `medium` se convierten en tareas, deduplicadas contra las abiertas por (título, asignado). Cada finding guarda el id de su tarea, existente o nueva.
 7. **Exactamente un informe por ejecución**, también en error y skipped: el error lleva el final de `agent.log`, `answer.md` y `collect.txt`. Los datos recogidos van en un `<details>` de hasta unos 50 KB. `notify` se queda como línea en el cuerpo y no envía nada.
 8. Logs en `<logs_dir>/routines/<rutina>/<YYYYmmdd-HHMM>[-n]/`: `prompt.txt`, `agent.log`, `answer.md`, `collect.txt` y `status.json`.
-9. `--dry-run` lee tareas para simular la deduplicación, imprime el informe y las tareas previstas, y no escribe nada.
+9. `--dry-run` ejecuta colector y agente como siempre (igual que el original; ojo con las rutinas `write`), lee tareas para simular la deduplicación, imprime el informe y las tareas previstas, y no escribe nada en el tracker.
 10. `install` crea un `.service` y un `.timer` de usuario por rutina activa, con `OnCalendar` = `schedule`, y retira los de rutinas desactivadas o borradas. `uninstall` los quita todos. El nombre de las unidades lleva el prefijo `unit_prefix` (por defecto `foreman-`). `ExecStart` = `<process.execPath> <ruta absoluta de bin/foreman.js> --config <config> routines run <rutina>`, con `PATH` y `HOME` del entorno, como en el original.
 
 ## Agentes

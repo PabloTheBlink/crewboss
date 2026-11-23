@@ -1,0 +1,113 @@
+/** systemd user units (.service + .timer) for enabled routines. */
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const BIN_PATH = fileURLToPath(new URL('../bin/foreman.js', import.meta.url));
+
+export function defaultUnitDir() {
+  return path.join(os.homedir(), '.config/systemd/user');
+}
+
+/** Escape systemd specifiers (%). */
+function escapeSpecifiers(value) {
+  return value.replaceAll('%', '%%');
+}
+
+/** Quote a word for systemd when it contains whitespace, quotes or backslashes. */
+function quote(word) {
+  const escaped = escapeSpecifiers(word);
+  if (!/[\s"'\\]/.test(escaped)) return escaped;
+  return `"${escaped.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+}
+
+export function unitName(config, routineName) {
+  return `${config.unitPrefix}${routineName}`;
+}
+
+/** Render the .service and .timer for one routine. */
+export function renderUnits(config, routine, { env = process.env, execPath = process.execPath, binPath = BIN_PATH } = {}) {
+  const unit = unitName(config, routine.name);
+  const logFile = escapeSpecifiers(path.join(config.logsDir, 'routines', `${routine.name}.log`));
+  const execStart = [execPath, binPath, '--config', config.path, 'routines', 'run', routine.name].map(quote).join(' ');
+  const service = [
+    '[Unit]',
+    `Description=foreman routine ${routine.name}`,
+    '',
+    '[Service]',
+    'Type=oneshot',
+    `Environment=${quote(`PATH=${env.PATH ?? ''}`)}`,
+    `Environment=${quote(`HOME=${env.HOME ?? os.homedir()}`)}`,
+    `WorkingDirectory=${escapeSpecifiers(config.root)}`,
+    `ExecStart=${execStart}`,
+    `StandardOutput=append:${logFile}`,
+    `StandardError=append:${logFile}`,
+    '',
+  ].join('\n');
+  const timer = [
+    '[Unit]',
+    `Description=foreman routine ${routine.name} timer`,
+    '',
+    '[Timer]',
+    `OnCalendar=${routine.schedule}`,
+    'Persistent=true',
+    `Unit=${unit}.service`,
+    '',
+    '[Install]',
+    'WantedBy=timers.target',
+    '',
+  ].join('\n');
+  return { unit, service, timer };
+}
+
+/** Run `systemctl args`; with check, a failure throws. */
+export function runSystemctl(args, { check = true } = {}) {
+  const result = spawnSync('systemctl', args, { stdio: ['ignore', 'inherit', 'inherit'] });
+  if (check && (result.error || result.status !== 0)) {
+    const reason = result.error ? result.error.message : `exit ${result.status}`;
+    throw new Error(`systemctl ${args.join(' ')} failed: ${reason}`);
+  }
+  return result.status;
+}
+
+/**
+ * Install units for enabled routines and remove those of disabled or deleted ones
+ * (every unit with the configured prefix). With uninstall, remove them all.
+ */
+export function manageUnits(config, {
+  uninstall = false,
+  unitDir = defaultUnitDir(),
+  systemctl = runSystemctl,
+  env = process.env,
+  execPath = process.execPath,
+  binPath = BIN_PATH,
+} = {}) {
+  const prefix = config.unitPrefix;
+  fs.mkdirSync(unitDir, { recursive: true });
+  fs.mkdirSync(path.join(config.logsDir, 'routines'), { recursive: true });
+  const desired = uninstall ? [] : config.routines.filter((routine) => routine.enabled);
+  const desiredNames = new Set(desired.map((routine) => routine.name));
+  const existing = new Set(
+    fs.readdirSync(unitDir)
+      .filter((file) => file.startsWith(prefix) && /\.(service|timer)$/.test(file))
+      .map((file) => file.slice(prefix.length).replace(/\.(service|timer)$/, '')),
+  );
+
+  const removed = [...existing].filter((name) => !desiredNames.has(name)).sort();
+  for (const name of removed) {
+    systemctl(['--user', 'disable', '--now', `${prefix}${name}.timer`], { check: false });
+    for (const ext of ['service', 'timer']) fs.rmSync(path.join(unitDir, `${prefix}${name}.${ext}`), { force: true });
+  }
+  for (const routine of desired) {
+    const { unit, service, timer } = renderUnits(config, routine, { env, execPath, binPath });
+    fs.writeFileSync(path.join(unitDir, `${unit}.service`), service, 'utf8');
+    fs.writeFileSync(path.join(unitDir, `${unit}.timer`), timer, 'utf8');
+  }
+  systemctl(['--user', 'daemon-reload'], { check: true });
+  for (const routine of desired) {
+    systemctl(['--user', 'enable', '--now', `${unitName(config, routine.name)}.timer`], { check: true });
+  }
+  return { installed: [...desiredNames], removed };
+}

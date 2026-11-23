@@ -1,0 +1,302 @@
+/** Scheduled routines: collect data, run an agent, and publish exactly one report per run. */
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { selectCandidates } from './candidates.js';
+import { collectData } from './collect.js';
+import { findBinary, writeJson } from './fsutil.js';
+import { acquireLock } from './lock.js';
+import { humanStamp, isoNow, newRunDir } from './rundir.js';
+import * as runners from './runners/index.js';
+import { makeTracker } from './trackers/index.js';
+
+export const JSON_BLOCK_RE = /```json\s*([\s\S]*?)\s*```/gi;
+const AGENT_STATUSES = ['ok', 'issues'];
+const SEVERITIES = ['high', 'medium', 'low'];
+const TASK_SEVERITIES = new Set(['high', 'medium']);
+const OK_STATUSES = new Set(['ok', 'issues', 'skipped']);
+const INLINE_COLLECT_BYTES = 60_000;
+const DETAILS_BYTES = 50_000;
+const ERROR_TAIL_CHARS = 4000;
+const LOCK_HELD = 'Skipped because the routine lock is held.';
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const nonEmptyString = (v) => typeof v === 'string' && v.trim() !== '';
+
+/** Parse and validate the fenced JSON report at the end of an agent answer. */
+export function parseReport(answer) {
+  const blocks = [...answer.matchAll(JSON_BLOCK_RE)].map((match) => match[1]);
+  if (!blocks.length) throw new Error('missing fenced JSON report');
+  let report;
+  try {
+    report = JSON.parse(blocks.at(-1));
+  } catch (err) {
+    throw new Error(`malformed JSON report: ${err.message}`);
+  }
+  if (!isObject(report) || !AGENT_STATUSES.includes(report.status)) throw new Error('report needs status ok|issues');
+  if (!nonEmptyString(report.summary)) throw new Error('report needs a nonempty summary');
+  if (!Array.isArray(report.findings)) throw new Error('report needs findings array');
+  for (const finding of report.findings) {
+    if (!isObject(finding) || !['title', 'evidence', 'proposal'].every((k) => nonEmptyString(finding[k]))
+        || !SEVERITIES.includes(finding.severity)) {
+      throw new Error('invalid finding');
+    }
+  }
+  if ('notify' in report) {
+    const { notify } = report;
+    if (!isObject(notify) || typeof notify.send !== 'boolean' || typeof notify.message !== 'string') {
+      throw new Error('notify must contain boolean send and string message');
+    }
+  }
+  return report;
+}
+
+/** The agent answer without its JSON block. */
+export function agentMarkdown(answer) {
+  return answer.replace(JSON_BLOCK_RE, '').trim();
+}
+
+export function formatOpenTasks(tasks) {
+  if (!tasks.length) return '';
+  const lines = ['\n\n# Already known open tasks (do not report again unless something got worse; reference the task id instead)'];
+  for (const task of tasks) lines.push(`${task.id}: ${task.title}`);
+  return `${lines.join('\n')}\n`;
+}
+
+function taskNotes(finding) {
+  return `Evidence: ${finding.evidence}\n\nProposal: ${finding.proposal}`;
+}
+
+const taskKey = (title, assignee) => JSON.stringify([title, assignee]);
+
+/**
+ * Decide which high/medium findings need a new task. Dedup is by (title, assignee)
+ * against open tasks and within the report. Findings matching an open task get its id.
+ */
+export function planTasks(findings, openTasks, assignee) {
+  const existing = new Map(openTasks.map((task) => [taskKey(task.title, task.assignee), task.id]));
+  const pending = new Map();
+  const planned = findings.map((finding) => ({ ...finding }));
+  for (const finding of planned) {
+    if (!TASK_SEVERITIES.has(finding.severity)) continue;
+    const key = taskKey(finding.title, assignee);
+    if (existing.has(key)) {
+      if (existing.get(key)) finding.task = existing.get(key);
+    } else if (!pending.has(key)) {
+      pending.set(key, { title: finding.title, notes: taskNotes(finding), priority: finding.severity, assignee });
+    }
+  }
+  return { findings: planned, pending: [...pending.values()] };
+}
+
+/**
+ * Create the pending tasks, link them to their findings and publish the report.
+ * With dryRun, only read open tasks. Returns the lines describing what was (or would be) written.
+ */
+export async function publishRoutineReport(tracker, routine, report, { dryRun = false, title, body, status }) {
+  const { name, project, assignee } = routine;
+  const needsTasks = report.findings.some((finding) => TASK_SEVERITIES.has(finding.severity));
+  const openTasks = needsTasks ? await tracker.openTasks(project) : [];
+  const { findings, pending } = planTasks(report.findings, openTasks, assignee);
+  const lines = [
+    `report ${name}: ${title} [${status}]\nSummary: ${report.summary}\n\n${body}`,
+    ...pending.map((task) => `task project ${project}: ${task.title} (assignee ${task.assignee})\n${task.notes}`),
+  ];
+  if (dryRun) return lines;
+  for (const task of pending) {
+    const id = await tracker.createTask(project, task.title, task.notes, task.priority, task.assignee);
+    for (const finding of findings) {
+      if (TASK_SEVERITIES.has(finding.severity) && finding.title === task.title && !finding.task) finding.task = id;
+    }
+  }
+  await tracker.publishReport(project, name, title, status, report.summary, body, findings);
+  return lines;
+}
+
+function truncateBytes(text, maxBytes) {
+  const buffer = Buffer.from(text, 'utf8');
+  if (buffer.length <= maxBytes) return text;
+  return buffer.subarray(0, maxBytes).toString('utf8').replace(/�+$/, '');
+}
+
+/** Report body: agent markdown, a notify line, and the collected data folded in <details>. */
+export function reportBody(markdown, collected, notify) {
+  let body = markdown.trim();
+  if (notify) body += `${body ? '\n\n' : ''}Notify: send=${notify.send} — ${notify.message}`;
+  if (collected) {
+    body += `\n\n<details><summary>Collected data</summary>\n\n\`\`\`text\n${truncateBytes(collected, DETAILS_BYTES)}\n\`\`\`\n</details>`;
+  }
+  return body;
+}
+
+/** Prompt = preamble + routine prompt + open tasks + collected data + mode instruction. */
+export function buildRoutinePrompt(config, routine, { openTasks = [], collected = '', collectPath = null } = {}) {
+  let prompt = config.preamble.trim() ? `${config.preamble.trim()}\n\n` : '';
+  prompt += fs.readFileSync(path.resolve(config.root, routine.prompt), 'utf8');
+  prompt += formatOpenTasks(openTasks);
+  let attachment = null;
+  if (collected) {
+    if (Buffer.byteLength(collected, 'utf8') < INLINE_COLLECT_BYTES) {
+      prompt += `\n\n# Collected data\n\n${collected}`;
+    } else {
+      attachment = collectPath;
+      prompt += `\n\n# Collected data\nRead the attached context file: ${collectPath}\n`;
+    }
+  }
+  if (routine.mode === 'write') {
+    if (config.writeInstructions.trim()) prompt += `\n\n${config.writeInstructions.trim()}`;
+    prompt += '\n\nReturn the Markdown report and fenced JSON block specified above, documenting what you changed.\n';
+  } else {
+    prompt += '\n\nReturn the Markdown report and fenced JSON block specified above. Do not edit files or run writing commands.\n';
+  }
+  return { prompt, attachment };
+}
+
+function tail(file, chars) {
+  try {
+    return fs.readFileSync(file, 'utf8').slice(-chars);
+  } catch {
+    return '';
+  }
+}
+
+function writeStatus(runDir, status, summary) {
+  writeJson(path.join(runDir, 'status.json'), { status, summary, time: isoNow() });
+}
+
+/** Candidates for a routine: tier (never paid) or its fixed tool + model. */
+function routineCandidates(config, routine, which) {
+  if ('size' in routine) {
+    const { usable, skipped } = selectCandidates(routine.size, config.tiers, { allowPaid: false });
+    const reasons = skipped.map((s) => s.reason).join('; ');
+    return { candidates: usable, skipReason: usable.length ? null : `Skipped because no candidate is usable${reasons ? `: ${reasons}` : ''}` };
+  }
+  if (!which(routine.tool)) {
+    throw new Error(`Required binary '${routine.tool}' not found in PATH: ${process.env.PATH ?? ''}`);
+  }
+  const candidate = { tool: routine.tool, model: routine.model, paid: false };
+  if (routine.effort) candidate.effort = routine.effort;
+  return { candidates: [candidate], skipReason: null };
+}
+
+/**
+ * Run one routine under its lock and publish exactly one report (ok, issues, error
+ * or skipped). Resolves with 0 for ok/issues/skipped and 1 otherwise.
+ */
+export async function runRoutine(config, routine, {
+  dryRun = false,
+  tracker = null,
+  launch = runners.launch,
+  collect = collectData,
+  which = findBinary,
+  lock = {},
+  stdout = process.stdout,
+  stderr = process.stderr,
+} = {}) {
+  const { name } = routine;
+  const activeTracker = tracker ?? makeTracker(config.tracker, config.root);
+  const base = path.join(config.logsDir, 'routines');
+  const title = `${name} ${humanStamp()}`;
+  const print = (line) => stdout.write(`${line}\n`);
+
+  const publish = async (report, body, status) => {
+    try {
+      const lines = await publishRoutineReport(activeTracker, routine, report, { dryRun, title, body, status });
+      for (const line of lines) print(`${dryRun ? 'DRY RUN' : 'POSTED'} ${line}`);
+      return true;
+    } catch (err) {
+      stderr.write(`${name}: reporting error: ${err.message}\n`);
+      return false;
+    }
+  };
+
+  const release = acquireLock(path.join(base, `${name}.lock`), lock);
+  if (!release) {
+    print(`${name}: skipped: already running`);
+    const report = { status: 'skipped', summary: LOCK_HELD, findings: [] };
+    return (await publish(report, LOCK_HELD, 'skipped')) ? 0 : 1;
+  }
+
+  try {
+    const runDir = newRunDir(path.join(base, name));
+    const agentLog = path.join(runDir, 'agent.log');
+    const answerPath = path.join(runDir, 'answer.md');
+    const collectPath = path.join(runDir, 'collect.txt');
+    fs.writeFileSync(agentLog, '', 'utf8');
+    let status = 'error';
+    let summary = 'unknown error';
+    let report = null;
+    let markdown = '';
+    let collected = '';
+
+    try {
+      const { candidates, skipReason } = routineCandidates(config, routine, which);
+      if (skipReason) {
+        status = 'skipped';
+        summary = skipReason;
+      } else {
+        if (routine.collect) {
+          const timeout = (routine.collect_timeout_minutes ?? 10) * 60;
+          collected = await collect(routine.collect, timeout, { cwd: config.root });
+          fs.writeFileSync(collectPath, collected, 'utf8');
+        }
+        const openTasks = await activeTracker.openTasks(routine.project);
+        const { prompt, attachment } = buildRoutinePrompt(config, routine, { openTasks, collected, collectPath });
+        fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt, 'utf8');
+
+        const proc = await launch(candidates[0], prompt, runDir, config.root, {
+          mode: routine.mode,
+          attachment,
+          allowedTools: routine.allowed_tools,
+          timeoutSeconds: routine.timeout_minutes * 60,
+        });
+        if (proc.returncode) throw new Error(`agent exited ${proc.returncode}; log: ${tail(agentLog, 1200)}`);
+        const answer = fs.readFileSync(answerPath, 'utf8');
+        try {
+          report = parseReport(answer);
+        } catch (err) {
+          throw new Error(`${err.message}; raw tail: ${answer.slice(-1500)}`);
+        }
+        status = report.status;
+        summary = report.summary;
+        markdown = agentMarkdown(answer);
+      }
+    } catch (err) {
+      report = null;
+      summary = String(err.message).slice(0, 1800);
+    }
+
+    writeStatus(runDir, status, summary);
+    let body;
+    if (report === null) {
+      let tails = '';
+      for (const file of [agentLog, answerPath, collectPath]) {
+        if (fs.existsSync(file)) tails += `\n\n--- ${path.basename(file)} tail ---\n${tail(file, ERROR_TAIL_CHARS)}`;
+      }
+      report = { status, summary, findings: [] };
+      body = `${status[0].toUpperCase()}${status.slice(1)}: ${summary}${tails}`;
+    } else {
+      body = reportBody(markdown, collected, report.notify);
+    }
+    if (!(await publish(report, body, status))) return 1;
+    print(`${name}: ${status}: ${summary} (${runDir})`);
+    return OK_STATUSES.has(status) ? 0 : 1;
+  } finally {
+    release();
+  }
+}
+
+/** One line per routine: name, on/off, model choice, schedule, last run time and status. */
+export function listRoutines(config, { stdout = process.stdout } = {}) {
+  for (const routine of config.routines) {
+    const base = path.join(config.logsDir, 'routines', routine.name);
+    let last = {};
+    if (fs.existsSync(base)) {
+      const runs = fs.readdirSync(base).filter((dir) => fs.existsSync(path.join(base, dir, 'status.json'))).sort().reverse();
+      if (runs.length) last = JSON.parse(fs.readFileSync(path.join(base, runs[0], 'status.json'), 'utf8'));
+    }
+    const choice = 'size' in routine ? `size=${routine.size}` : `tool=${routine.tool} model=${routine.model}`;
+    stdout.write(`${routine.name.padEnd(16)} ${(routine.enabled ? 'on' : 'off').padEnd(3)} ${choice}  `
+      + `${routine.schedule}  ${last.time ?? '-'}  ${last.status ?? '-'}\n`);
+  }
+}

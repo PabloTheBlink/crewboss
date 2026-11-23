@@ -87,6 +87,56 @@ export function fakeLaunch({ returncode = 0, answer = 'Done.', error = null } = 
   return launch;
 }
 
+/** A routine with a fixed tool, like the reference fixture. */
+export const ROUTINE = {
+  name: 'audit',
+  enabled: true,
+  schedule: 'hourly',
+  tool: 'claude',
+  model: 'sonnet',
+  prompt: 'agents/routines/a.md',
+  timeout_minutes: 15,
+  project: 'project-20',
+  assignee: '12',
+};
+
+/** Workspace with agents/routines/a.md and the given routines in foreman.json. */
+export function makeRoutineWorkspace(routines = [ROUTINE], config = {}) {
+  const ws = makeWorkspace({ routines, ...config });
+  fs.mkdirSync(path.join(ws.root, 'agents/routines'), { recursive: true });
+  fs.writeFileSync(path.join(ws.root, 'agents/routines/a.md'), 'Audit', 'utf8');
+  return ws;
+}
+
+/** An agent answer: markdown plus a fenced JSON report. */
+export function answerWith(report, markdown = 'Report') {
+  return `${markdown}\n\`\`\`json\n${JSON.stringify(report)}\n\`\`\``;
+}
+
+/** In-memory tracker that records every call. */
+export function fakeTracker(rows = []) {
+  const calls = [];
+  const tasks = [...rows];
+  return {
+    calls,
+    tasks,
+    reports: () => calls.filter(([op]) => op === 'publishReport').map(([, args]) => args),
+    async openTasks(project) {
+      calls.push(['openTasks', { project }]);
+      return tasks.filter((t) => t.project === project).map(({ id, title, assignee }) => ({ id, title, assignee }));
+    },
+    async createTask(project, title, notes, priority, assignee) {
+      calls.push(['createTask', { project, title, notes, priority, assignee }]);
+      const id = `task-${tasks.length + 1}`;
+      tasks.push({ id, project, title, assignee });
+      return id;
+    },
+    async publishReport(project, source, title, status, summary, body, findings) {
+      calls.push(['publishReport', { project, source, title, status, summary, body, findings }]);
+    },
+  };
+}
+
 export function onlyRunDir(base) {
   const entries = fs.readdirSync(base);
   if (entries.length !== 1) throw new Error(`expected one run dir in ${base}, got ${entries}`);

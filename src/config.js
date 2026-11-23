@@ -130,6 +130,76 @@ export function loadQuota(data) {
   };
 }
 
+const ROUTINE_KEYS = new Set([
+  'name', 'enabled', 'schedule', 'mode', 'size', 'tool', 'model', 'effort', 'prompt', 'collect',
+  'collect_timeout_minutes', 'timeout_minutes', 'project', 'assignee', 'allowed_tools', 'options',
+]);
+export const ROUTINE_MODES = ['read', 'write'];
+const MAX_MINUTES = 1440;
+
+const nonEmptyString = (v) => typeof v === 'string' && v.trim() !== '';
+const validMinutes = (v) => Number.isInteger(v) && v >= 1 && v <= MAX_MINUTES;
+
+function validateRoutine(routine, seen, root) {
+  if (!isObject(routine)) throw new ConfigError('each routine must be an object');
+  const { name } = routine;
+  if (typeof name !== 'string' || !NAME_RE.test(name) || seen.has(name)) {
+    throw new ConfigError(`invalid or duplicate routine name: ${show(name)}`);
+  }
+  seen.add(name);
+  const where = `routine '${name}'`;
+  const unknown = unknownKeys(routine, ROUTINE_KEYS);
+  if (unknown.length) throw new ConfigError(`${where}: unknown keys: ${unknown.join(', ')}`);
+  if (typeof routine.enabled !== 'boolean') throw new ConfigError(`${where}: enabled must be a boolean`);
+  if (!validModel(routine.schedule)) throw new ConfigError(`${where}: invalid schedule`);
+  const mode = routine.mode ?? 'read';
+  if (!ROUTINE_MODES.includes(mode)) throw new ConfigError(`${where}: mode must be read or write`);
+
+  if ('size' in routine) {
+    if ('tool' in routine || 'model' in routine || 'effort' in routine) {
+      throw new ConfigError(`${where}: use either size or tool + model, not both`);
+    }
+    if (!TIER_SIZES.includes(routine.size)) throw new ConfigError(`${where}: invalid size ${show(routine.size)}`);
+  } else {
+    if (!TOOLS.has(routine.tool)) throw new ConfigError(`${where}: invalid tool ${show(routine.tool)}`);
+    if (!validModel(routine.model)) throw new ConfigError(`${where}: invalid model ${show(routine.model)}`);
+    if ('effort' in routine && !EFFORTS.includes(routine.effort)) {
+      throw new ConfigError(`${where}: invalid effort ${show(routine.effort)}`);
+    }
+  }
+
+  if (!nonEmptyString(routine.prompt)) throw new ConfigError(`${where}: missing prompt`);
+  const promptPath = path.resolve(root, routine.prompt);
+  if (!promptPath.startsWith(root + path.sep) || !isFile(promptPath)) {
+    throw new ConfigError(`${where}: prompt must be an existing file inside ${root}`);
+  }
+  if ('collect' in routine && !nonEmptyString(routine.collect)) throw new ConfigError(`${where}: invalid collect command`);
+  if (!validMinutes(routine.timeout_minutes)) throw new ConfigError(`${where}: timeout_minutes must be 1..${MAX_MINUTES}`);
+  if ('collect_timeout_minutes' in routine) {
+    if (!validMinutes(routine.collect_timeout_minutes)) {
+      throw new ConfigError(`${where}: collect_timeout_minutes must be 1..${MAX_MINUTES}`);
+    }
+    if (routine.collect_timeout_minutes >= routine.timeout_minutes) {
+      throw new ConfigError(`${where}: collect_timeout_minutes must be less than timeout_minutes`);
+    }
+  }
+  if (!nonEmptyString(routine.project)) throw new ConfigError(`${where}: project must be a nonempty string`);
+  if (!nonEmptyString(routine.assignee)) throw new ConfigError(`${where}: assignee must be a nonempty string`);
+  const allowedTools = routine.allowed_tools ?? [];
+  if (!Array.isArray(allowedTools) || !allowedTools.every(nonEmptyString)) {
+    throw new ConfigError(`${where}: allowed_tools must be a list of names`);
+  }
+  if ('options' in routine && !isObject(routine.options)) throw new ConfigError(`${where}: options must be an object`);
+  return { ...routine, mode, allowed_tools: allowedTools };
+}
+
+/** Validate the routines list; prompts must be files inside the root. */
+export function loadRoutines(data, root) {
+  if (!Array.isArray(data)) throw new ConfigError('routines must be a list');
+  const seen = new Set();
+  return data.map((routine) => validateRoutine(routine, seen, root));
+}
+
 /** Load and validate a config file; relative paths resolve against its folder (the root). */
 export function loadConfig(file) {
   const configPath = path.resolve(file);
@@ -149,8 +219,7 @@ export function loadConfig(file) {
   const root = path.dirname(configPath);
   const unitPrefix = optionalString(data, 'unit_prefix', 'foreman-');
   if (!/^[A-Za-z0-9_.-]+$/.test(unitPrefix)) throw new ConfigError(`unit_prefix has invalid characters: ${show(unitPrefix)}`);
-  const routines = data.routines ?? [];
-  if (!Array.isArray(routines)) throw new ConfigError('routines must be a list');
+  const routines = loadRoutines(data.routines ?? [], root);
 
   return {
     path: configPath,

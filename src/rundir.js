@@ -9,6 +9,12 @@ export function stamp(date = new Date()) {
     + `-${pad(date.getHours())}${pad(date.getMinutes())}`;
 }
 
+/** Local time as YYYY-mm-dd HH:MM, for report titles. */
+export function humanStamp(date = new Date()) {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    + ` ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 /** Local time as ISO 8601 with offset, e.g. 2026-11-23T10:00:00+01:00. */
 export function isoNow(date = new Date()) {
   const offset = -date.getTimezoneOffset();

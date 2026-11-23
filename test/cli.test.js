@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
-import { fakeLaunch, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { ROUTINE, answerWith, fakeLaunch, makeRoutineWorkspace, makeWorkspace, sink, tmpDir } from './helpers.js';
 
 async function run(argv, opts = {}) {
   const stdout = sink();
@@ -60,6 +60,57 @@ test('--help prints usage', async () => {
   const { code, out } = await run(['--help']);
   assert.equal(code, 0);
   assert.match(out, /usage: foreman/);
+});
+
+test('routines list prints the configured routines', async () => {
+  const { root } = makeRoutineWorkspace();
+  const { code, out } = await run(['routines', 'list'], { cwd: root });
+  assert.equal(code, 0);
+  assert.match(out, /^audit\s+on\s+tool=claude model=sonnet {2}hourly {2}- {2}-$/m);
+});
+
+test('routines run --dry-run prints the report and writes nothing to the file tracker', async () => {
+  const { root } = makeRoutineWorkspace();
+  const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Fine', findings: [] }) });
+  const { code, out } = await run(['routines', 'run', 'audit', '--dry-run'], { cwd: root, launch, which: () => '/bin/claude' });
+  assert.equal(code, 0);
+  assert.match(out, /DRY RUN report audit: audit .* \[ok\]/);
+  assert.ok(!fs.existsSync(path.join(root, 'reports')));
+});
+
+test('routines run publishes to the configured file tracker', async () => {
+  const { root } = makeRoutineWorkspace([ROUTINE], { tracker: { type: 'file', dir: 'out' } });
+  const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Fine', findings: [] }) });
+  const { code, out } = await run(['routines', 'run', 'audit'], { cwd: root, launch, which: () => '/bin/claude' });
+  assert.equal(code, 0);
+  assert.match(out, /POSTED report audit/);
+  assert.equal(fs.readdirSync(path.join(root, 'out', 'audit')).length, 2);
+});
+
+test('routines install and uninstall manage units without calling systemctl for real', async () => {
+  const { root } = makeRoutineWorkspace();
+  const unitDir = tmpDir();
+  const calls = [];
+  const systemctl = (args) => { calls.push(args.join(' ')); return 0; };
+  const installed = await run(['routines', 'install'], { cwd: root, unitDir, systemctl });
+  assert.equal(installed.code, 0);
+  assert.match(installed.out, /installed foreman-audit/);
+  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['foreman-audit.service', 'foreman-audit.timer']);
+  const removed = await run(['routines', 'uninstall'], { cwd: root, unitDir, systemctl });
+  assert.equal(removed.code, 0);
+  assert.match(removed.out, /removed foreman-audit/);
+  assert.deepEqual(fs.readdirSync(unitDir), []);
+  assert.ok(calls.includes('--user enable --now foreman-audit.timer'));
+  assert.ok(calls.includes('--user disable --now foreman-audit.timer'));
+});
+
+test('routines usage errors exit 2', async () => {
+  const { root } = makeRoutineWorkspace();
+  for (const argv of [['routines'], ['routines', 'run'], ['routines', 'list', 'extra'], ['routines', 'run', 'ghost'], ['routines', 'install', '--dry-run']]) {
+    const { code, err } = await run(argv, { cwd: root });
+    assert.equal(code, 2, argv.join(' '));
+    assert.match(err, /usage: foreman/);
+  }
 });
 
 test('bin/foreman.js runs as an executable', () => {
