@@ -10,7 +10,7 @@ Se distribuye por npm para que cualquiera lo instale: paquete **`@pablotheblink/
 
 ## Estado
 
-Pasos 1–3 del «Orden de trabajo» hechos. `reference/` contiene la versión original en Python, acoplada a Devetty (`agent.py`, `routines.py`, sus tests, configs y docs). **Léela entera antes de empezar:** el comportamiento ya está resuelto y probado allí, y hay que portarlo a Node, no reinventarlo. Cuando esté todo portado, borra `reference/`.
+Pasos 1–3 y 5 del «Orden de trabajo» hechos; el 4 (tracker del trabajo, iERP) está aplazado y documentado fuera de este repo. `reference/` contiene la versión original en Python, acoplada a Devetty (`agent.py`, `routines.py`, sus tests, configs y docs). **Léela entera antes de empezar:** el comportamiento ya está resuelto y probado allí, y hay que portarlo a Node, no reinventarlo. Cuando esté todo portado, borra `reference/`.
 
 ## Reglas
 

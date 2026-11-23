@@ -1,0 +1,134 @@
+# foreman
+
+Run AI coding agents (Claude Code, Codex, agy, opencode) from the command line with personas, model tiers and fallback, and schedule routines that audit something and publish a report with findings to a task tracker.
+
+- **Agents:** `foreman agent <persona> "<task>"` builds the prompt from a persona file, picks the cheapest usable model of a tier, falls back to the next one if it fails at startup, and keeps the prompt, log and answer of every run.
+- **Routines:** scheduled jobs (systemd user timers) that collect data, ask an agent for a report, turn high and medium findings into deduplicated tasks, and publish exactly one report per run.
+- **Pluggable:** the task tracker and the quota check are executables that speak JSON, written in any language. A built-in file tracker works out of the box.
+
+Requires Node.js 20 or later. No dependencies.
+
+## Install
+
+```bash
+npm install -g @pablotheblink/foreman
+foreman --help
+```
+
+## Quick start
+
+Create a workspace with a config, a persona and a routine prompt:
+
+```bash
+mkdir -p demo/agents/routines && cd demo
+```
+
+`foreman.json`:
+
+```json
+{
+  "preamble": "Work only inside this repository.",
+  "tiers": {
+    "small":  [{"tool": "claude", "model": "haiku"}],
+    "medium": [{"tool": "claude", "model": "sonnet"}],
+    "large":  [{"tool": "claude", "model": "opus", "paid": true}]
+  },
+  "tracker": {"type": "file", "dir": "reports"},
+  "routines": [
+    {
+      "name": "deps-audit",
+      "enabled": true,
+      "schedule": "Mon *-*-* 09:00:00",
+      "size": "small",
+      "prompt": "agents/routines/deps-audit.md",
+      "collect": "npm outdated --json || true",
+      "timeout_minutes": 20,
+      "project": "demo",
+      "assignee": "me"
+    }
+  ]
+}
+```
+
+`agents/dev.md` (a persona: front matter plus instructions):
+
+```markdown
+---
+name: dev
+size: medium
+dir: .
+---
+You are a careful developer. Make small, focused changes and list the tests you ran.
+```
+
+`agents/routines/deps-audit.md` (the routine prompt; the answer must end with a fenced JSON report):
+
+````markdown
+Review the outdated dependencies in the collected data. Write a short Markdown summary,
+then end with:
+
+```json
+{"status": "ok" | "issues", "summary": "...",
+ "findings": [{"severity": "high|medium|low", "title": "...", "evidence": "...", "proposal": "..."}]}
+```
+````
+
+Try it:
+
+```bash
+foreman agent dev "Add a README section about testing" --dry-run   # shows the model and prompt, launches nothing
+foreman agent dev "Add a README section about testing"             # runs claude in write mode
+foreman routines list
+foreman routines run deps-audit --dry-run   # runs in read mode, prints the report, writes nothing to the tracker
+foreman routines run deps-audit             # publishes the report
+foreman routines install                    # one systemd user timer per enabled routine
+```
+
+With the file tracker, tasks land in `reports/tasks.json` and each report in `reports/deps-audit/<YYYYmmdd-HHMM>.md` and `.json`. Run logs go to `logs/foreman/agents/<persona>/` and `logs/foreman/routines/<routine>/`. Add both folders to your `.gitignore`.
+
+## Configuration
+
+The config is read from `--config`, then `$FOREMAN_CONFIG`, then `./foreman.json`. Relative paths resolve against the config file's folder.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `tiers` | required | `small`, `medium` and `large`, each a list of `{tool, model, effort?, paid?}` from cheapest to most expensive. Tools: `claude`, `codex`, `agy`, `opencode`. |
+| `personas_dir` | `agents` | Where `<persona>.md` files live. |
+| `logs_dir` | `logs/foreman` | Run logs. |
+| `preamble` | `""` | Text prepended to every prompt. |
+| `write_instructions` | `""` | Added to routines that run in `write` mode. |
+| `tracker` | `{"type": "file"}` | `{"type": "file", "dir": "reports"}` or `{"type": "command", "command": [...], "options": {...}}`. |
+| `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
+| `unit_prefix` | `foreman-` | Prefix of the systemd units. |
+| `routines` | `[]` | See below. |
+
+A routine has `name`, `enabled`, `schedule` (systemd `OnCalendar`), `prompt`, `timeout_minutes`, `project`, `assignee`, and either `size` or `tool` + `model` (+ `effort`). Optional: `mode` (`read` or `write`), `collect` (shell command run in the root), `collect_timeout_minutes`, `allowed_tools` (claude only) and `options` (free-form, for your collectors).
+
+Paid candidates are only used by `foreman agent --allow-paid`; routines never use them. `--model tool:model[@effort]` forces a candidate and disables fallback.
+
+## Plugins
+
+Plugins are executables run without a shell in the config folder. foreman writes one JSON object to stdin and reads one from stdout. A non-zero exit, a timeout (`timeout_seconds`, default 60) or invalid JSON is an error that includes the tail of stderr.
+
+**Tracker** (`"tracker": {"type": "command", "command": ["python3", "tools/my_tracker.py"]}`), one process per operation:
+
+```
+stdin:  {"op": "open_tasks" | "create_task" | "publish_report", "options": {...}, "args": {...}}
+stdout: {"result": ...}  or  {"error": "message"}
+```
+
+| `op` | `args` | `result` |
+|---|---|---|
+| `open_tasks` | `{project}` | `[{"id", "title", "assignee"}]`, open tasks only |
+| `create_task` | `{project, title, notes, priority, assignee}` | the task id |
+| `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
+
+**Quota** (`"quota": {"command": [...]}`): stdin `{"candidate": {"tool", "model", "effort"?, "paid"}}`, stdout `{"skip": null}` or `{"skip": "reason"}`.
+
+## Development
+
+```bash
+npm test
+```
+
+Tests use `node:test` and never call a real CLI or the network.

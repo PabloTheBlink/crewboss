@@ -1,7 +1,26 @@
 {
   "name": "@pablotheblink/foreman",
   "version": "0.1.0",
-  "description": "Tool-agnostic orchestrator for CLI AI agents and scheduled routines",
+  "description": "Run AI coding agents (Claude Code, Codex, agy, opencode) with personas, model tiers and fallback, and schedule routines that report findings to a task tracker",
+  "keywords": [
+    "ai",
+    "agents",
+    "claude",
+    "codex",
+    "opencode",
+    "cli",
+    "orchestrator",
+    "systemd",
+    "routines"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PabloTheBlink/foreman.git"
+  },
+  "homepage": "https://github.com/PabloTheBlink/foreman#readme",
+  "bugs": {
+    "url": "https://github.com/PabloTheBlink/foreman/issues"
+  },
   "type": "module",
   "bin": {
     "foreman": "bin/foreman.js"
@@ -13,7 +32,11 @@
   "engines": {
     "node": ">=20"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "prepublishOnly": "node --test"
   }
 }
