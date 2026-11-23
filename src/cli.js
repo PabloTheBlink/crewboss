@@ -8,6 +8,9 @@ import { UnsupportedError } from './errors.js';
 import { isValidScope, MEMORY_ACTIONS, runMemoryCommand } from './memory.js';
 import { listRoutines, runRoutine } from './routines.js';
 import {
+  DEFAULT_HOST, DEFAULT_PORT, exposureWarning, startServer,
+} from './server.js';
+import {
   LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
 } from './tasks.js';
 import { manageUnits } from './units.js';
@@ -30,6 +33,7 @@ commands:
   memory list [--scope S] [--limit N] [--json]
   memory search "<query>" [--scope S] [--limit N] [--json]
   memory rm <id> [--json]
+  serve [--port 4317] [--host 127.0.0.1]
 
 Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>.
 The config is read from --config, then $FOREMAN_CONFIG, then ./foreman.json.
@@ -160,6 +164,30 @@ function parseMemory(rest) {
   return { action, memoryArgs };
 }
 
+function parseServe(rest) {
+  const { values, positionals } = parseArgs({
+    args: rest,
+    options: { port: { type: 'string' }, host: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+    allowPositionals: true,
+    strict: true,
+  });
+  if (values.help) return { help: true };
+  if (positionals.length) throw new UsageError('serve takes no arguments');
+  const port = values.port ?? String(DEFAULT_PORT);
+  if (!/^[0-9]+$/.test(port) || Number(port) > 65535) throw new UsageError('--port must be a number between 0 and 65535');
+  const host = values.host ?? DEFAULT_HOST;
+  if (!host.trim() || /[\s/]/.test(host)) throw new UsageError('--host must be a host name or address');
+  return { port: Number(port), host };
+}
+
+/** Resolve on SIGINT or SIGTERM. */
+function untilStopped() {
+  return new Promise((resolve) => {
+    process.once('SIGINT', resolve);
+    process.once('SIGTERM', resolve);
+  });
+}
+
 function parseCommand(argv) {
   const global = parseGlobal(argv);
   if (global.help) return global;
@@ -168,6 +196,7 @@ function parseCommand(argv) {
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
   if (global.command === 'task') return { ...global, ...parseTask(global.rest) };
   if (global.command === 'memory') return { ...global, ...parseMemory(global.rest) };
+  if (global.command === 'serve') return { ...global, ...parseServe(global.rest) };
   throw new UsageError(`unknown command '${global.command}'`);
 }
 
@@ -230,6 +259,16 @@ export async function main(argv, {
     const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }));
     if (parsed.command === 'routines') {
       return await runRoutinesCommand(config, parsed, { ...deps, stdout, stderr });
+    }
+    if (parsed.command === 'serve') {
+      const warning = exposureWarning(parsed.host);
+      if (warning) stderr.write(`foreman: ${warning}\n`);
+      const server = await startServer(config, { host: parsed.host, port: parsed.port, env, stderr, ...deps.serve });
+      stdout.write(`foreman serve: open ${server.url}\n`);
+      stdout.write('Press Ctrl+C to stop.\n');
+      await (deps.untilStopped ?? untilStopped)();
+      await server.close();
+      return 0;
     }
     if (parsed.command === 'memory') {
       return await runMemoryCommand(config, parsed.action, parsed.memoryArgs, { store: deps.store, stdout, env });

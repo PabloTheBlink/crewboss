@@ -21,6 +21,15 @@ function readOwner(file) {
   }
 }
 
+/** True if the lock exists and is held by a live process (an empty lock counts as held). */
+export function isLockHeld(file, { isAlive = processAlive } = {}) {
+  const owner = readOwner(file);
+  if (owner === null) return false;
+  if (owner === '') return true;
+  const pid = Number(owner);
+  return Number.isInteger(pid) && pid > 0 && isAlive(pid);
+}
+
 /**
  * Try to take the lock. Returns a release function, or null if another live
  * process holds it. A lock whose PID no longer exists is removed and retried once.

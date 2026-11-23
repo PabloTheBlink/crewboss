@@ -1,0 +1,395 @@
+/**
+ * `foreman serve`: a local web UI and JSON API (under /api) over the same SQLite store.
+ *
+ * Security, even on localhost (other sites in the browser can reach it):
+ * - every API request needs the token (cookie set from the printed URL, or a Bearer header);
+ * - the Host header must be exactly the configured host and port (DNS rebinding);
+ * - a foreign Origin is refused, and writes must send JSON with its Content-Type;
+ * - strict security headers (CSP 'self', no framing, no sniffing, no referrer).
+ */
+import { spawn as nodeSpawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { TrackerError, UnsupportedError } from './errors.js';
+import { isLockHeld } from './lock.js';
+import { isValidScope } from './memory.js';
+import { openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
+import { makeTracker } from './trackers/index.js';
+import { BIN_PATH } from './units.js';
+
+export const DEFAULT_HOST = '127.0.0.1';
+export const DEFAULT_PORT = 4317;
+export const COOKIE_NAME = 'foreman_token';
+const WEB_DIR = fileURLToPath(new URL('./web/', import.meta.url));
+const STATIC_FILES = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/app.css': ['app.css', 'text/css; charset=utf-8'],
+};
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+};
+const MAX_BODY_BYTES = 1_000_000;
+const MAX_LIMIT = 500;
+const LIST_STATUSES = [...TASK_STATUSES, 'all'];
+const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee'];
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
+
+export function isLoopback(host) {
+  return host === 'localhost' || host === '::1' || /^127\./.test(host);
+}
+
+/** The warning printed when the server listens beyond loopback, or null. */
+export function exposureWarning(host) {
+  if (isLoopback(host)) return null;
+  return `warning: foreman serve listens on ${host} and is reachable from the network; `
+    + 'anyone with the token can read and change tasks and memory and run routines';
+}
+
+export function generateToken() {
+  return crypto.randomBytes(24).toString('base64url');
+}
+
+const hostLiteral = (host) => (host.includes(':') ? `[${host}]` : host);
+
+function sameSecret(given, expected) {
+  if (typeof given !== 'string') return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function cookieValue(header, name) {
+  for (const part of (header ?? '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq > 0 && part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/** The command that "run now" launches: the same foreman, `routines run <name>`. */
+export function routineRunCommand(config, name) {
+  return [process.execPath, BIN_PATH, '--config', config.path, 'routines', 'run', name];
+}
+
+/** Start `routines run <name>` as a separate, detached process; the server does not wait for it. */
+function spawnRoutineProcess(config, name) {
+  const [command, ...args] = routineRunCommand(config, name);
+  const child = nodeSpawn(command, args, { cwd: config.root, detached: true, stdio: 'ignore' });
+  child.on('error', () => {});
+  child.unref();
+  return child.pid ?? null;
+}
+
+function send(res, status, body, headers = {}) {
+  res.writeHead(status, { ...SECURITY_HEADERS, ...headers });
+  res.end(body);
+}
+
+function sendJson(res, status, value) {
+  send(res, status, `${JSON.stringify(value)}\n`, { 'Content-Type': 'application/json; charset=utf-8' });
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size <= MAX_BODY_BYTES) chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (size > MAX_BODY_BYTES) reject(new HttpError(413, 'request body too large'));
+      else resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const type = (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+  if (type !== 'application/json') throw new HttpError(415, 'writes must send Content-Type: application/json');
+  const text = await readBody(req);
+  if (!text.trim()) return {};
+  try {
+    const value = JSON.parse(text);
+    if (!isObject(value)) throw new Error('not an object');
+    return value;
+  } catch {
+    throw new HttpError(400, 'the body must be a JSON object');
+  }
+}
+
+function limitOf(query, fallback = 50) {
+  const raw = query.get('limit');
+  if (raw === null) return fallback;
+  if (!/^[1-9][0-9]*$/.test(raw)) throw new HttpError(400, 'limit must be a positive integer');
+  return Math.min(Number(raw), MAX_LIMIT);
+}
+
+function optionalString(body, key) {
+  if (body[key] === undefined) return undefined;
+  if (typeof body[key] !== 'string') throw new HttpError(400, `${key} must be a string`);
+  return body[key];
+}
+
+/** Build the request handler. ctx: {config, store, tracker(), token, expectedHost, origin, spawnRoutine}. */
+function makeRoutes(ctx) {
+  const { config, store } = ctx;
+
+  const taskTracker = () => {
+    const tracker = ctx.tracker();
+    if (typeof tracker.listTasks !== 'function') {
+      throw new HttpError(501, `the ${config.tracker.type} tracker does not support task management`);
+    }
+    return tracker;
+  };
+
+  const routine = (name) => {
+    const found = config.routines.find((r) => r.name === name);
+    if (!found) throw new HttpError(404, `unknown routine: ${name}`);
+    return found;
+  };
+
+  const lockFile = (name) => path.join(config.logsDir, 'routines', `${name}.lock`);
+
+  return [
+    ['GET', /^\/api\/status$/, () => ({
+      tracker: config.tracker.type, routines: config.routines.length, fullTextSearch: store.fts,
+    })],
+
+    ['GET', /^\/api\/tasks$/, async (_, query) => {
+      const status = query.get('status');
+      if (status !== null && !LIST_STATUSES.includes(status)) throw new HttpError(400, `status must be one of ${LIST_STATUSES.join(', ')}`);
+      return taskTracker().listTasks({ project: query.get('project'), status, assignee: query.get('assignee') });
+    }],
+    ['POST', /^\/api\/tasks$/, async (_, __, body) => {
+      if (!nonEmpty(body.project) || !nonEmpty(body.title)) throw new HttpError(400, 'project and title are required');
+      const priority = body.priority ?? 'medium';
+      if (!TASK_PRIORITIES.includes(priority)) throw new HttpError(400, `priority must be one of ${TASK_PRIORITIES.join(', ')}`);
+      const id = await taskTracker().createTask(body.project.trim(), body.title.trim(),
+        optionalString(body, 'notes') ?? '', priority, optionalString(body, 'assignee') ?? '');
+      return [201, { id }];
+    }],
+    ['GET', /^\/api\/tasks\/([^/]+)$/, async ([id]) => {
+      const task = await taskTracker().getTask(id);
+      if (!task) throw new HttpError(404, `task not found: ${id}`);
+      return task;
+    }],
+    ['PATCH', /^\/api\/tasks\/([^/]+)$/, async ([id], __, body) => {
+      const changes = {};
+      for (const field of TASK_FIELDS) {
+        const value = optionalString(body, field);
+        if (value !== undefined) changes[field] = value;
+      }
+      if (!Object.keys(changes).length) throw new HttpError(400, `send at least one of ${TASK_FIELDS.join(', ')}`);
+      if (changes.title !== undefined && !changes.title.trim()) throw new HttpError(400, 'title must not be empty');
+      if (changes.status !== undefined && !TASK_STATUSES.includes(changes.status)) {
+        throw new HttpError(400, `status must be one of ${TASK_STATUSES.join(', ')}`);
+      }
+      if (changes.priority !== undefined && !TASK_PRIORITIES.includes(changes.priority)) {
+        throw new HttpError(400, `priority must be one of ${TASK_PRIORITIES.join(', ')}`);
+      }
+      return taskTracker().updateTask(id, changes);
+    }],
+    ['POST', /^\/api\/tasks\/([^/]+)\/comments$/, async ([id], __, body) => {
+      if (!nonEmpty(body.body)) throw new HttpError(400, 'body is required');
+      const author = optionalString(body, 'author') ?? 'web';
+      return [201, await taskTracker().commentTask(id, author, body.body)];
+    }],
+
+    ['GET', /^\/api\/routines$/, () => config.routines.map((r) => ({
+      name: r.name,
+      enabled: r.enabled,
+      schedule: r.schedule,
+      mode: r.mode,
+      project: r.project,
+      choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
+      running: isLockHeld(lockFile(r.name)),
+      last: store.listRuns({ kind: 'routine', name: r.name, limit: 1 })[0] ?? null,
+    }))],
+    ['POST', /^\/api\/routines\/([^/]+)\/run$/, ([name]) => {
+      routine(name);
+      if (isLockHeld(lockFile(name))) throw new HttpError(409, `routine ${name} is already running`);
+      const pid = ctx.spawnRoutine(config, name);
+      return [202, { started: true, routine: name, pid }];
+    }],
+
+    ['GET', /^\/api\/runs$/, (_, query) => {
+      const kind = query.get('kind');
+      if (kind !== null && kind !== 'agent' && kind !== 'routine') throw new HttpError(400, 'kind must be agent or routine');
+      return store.listRuns({ kind, name: query.get('name'), limit: limitOf(query) });
+    }],
+    ['GET', /^\/api\/reports$/, (_, query) => store.listReports({ source: query.get('source'), limit: limitOf(query) })],
+    ['GET', /^\/api\/reports\/([0-9]+)$/, ([id]) => {
+      const report = store.getReport(Number(id));
+      if (!report) throw new HttpError(404, `report not found: ${id}`);
+      return report;
+    }],
+
+    ['GET', /^\/api\/memory$/, (_, query) => {
+      const scope = query.get('scope');
+      if (scope !== null && !isValidScope(scope)) throw new HttpError(400, `invalid scope: ${scope}`);
+      const scopes = scope === null ? null : [scope];
+      const q = query.get('q');
+      const limit = limitOf(query);
+      return q && q.trim() ? store.searchMemory(q, { scopes, limit }) : store.listMemory({ scopes, limit });
+    }],
+    ['POST', /^\/api\/memory$/, (_, __, body) => {
+      const scope = body.scope ?? 'global';
+      if (!isValidScope(scope)) throw new HttpError(400, `invalid scope: ${scope}`);
+      if (!nonEmpty(body.text)) throw new HttpError(400, 'text is required');
+      return [201, store.addMemory({ scope, text: body.text.trim(), author: optionalString(body, 'author') ?? 'web' })];
+    }],
+    ['DELETE', /^\/api\/memory\/([0-9]+)$/, ([id]) => {
+      if (!store.removeMemory(Number(id))) throw new HttpError(404, `memory note not found: ${id}`);
+      return { id: Number(id), removed: true };
+    }],
+  ];
+}
+
+function authorized(req, ctx) {
+  const header = req.headers.authorization ?? '';
+  if (header.startsWith('Bearer ') && sameSecret(header.slice(7).trim(), ctx.token)) return true;
+  return sameSecret(cookieValue(req.headers.cookie, COOKIE_NAME), ctx.token);
+}
+
+function serveStatic(req, res, url, ctx) {
+  const entry = STATIC_FILES[url.pathname];
+  if (!entry) return sendJson(res, 404, { error: 'not found' });
+  if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
+  const [file, type] = entry;
+  if (url.pathname === '/' && sameSecret(url.searchParams.get('token'), ctx.token)) {
+    return send(res, 303, '', {
+      Location: '/',
+      'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(ctx.token)}; HttpOnly; SameSite=Strict; Path=/`,
+    });
+  }
+  const body = fs.readFileSync(path.join(WEB_DIR, file));
+  return send(res, 200, req.method === 'HEAD' ? '' : body, { 'Content-Type': type });
+}
+
+async function handle(req, res, ctx) {
+  if ((req.headers.host ?? '').toLowerCase() !== ctx.expectedHost) {
+    return sendJson(res, 403, { error: 'invalid Host header' });
+  }
+  if (req.headers.origin !== undefined && req.headers.origin !== ctx.origin) {
+    return sendJson(res, 403, { error: 'cross-origin requests are not allowed' });
+  }
+  const url = new URL(req.url, ctx.origin);
+  if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url, ctx);
+  if (!authorized(req, ctx)) return sendJson(res, 401, { error: 'missing or invalid token' });
+
+  const candidates = ctx.routes.filter(([, pattern]) => pattern.test(url.pathname));
+  if (!candidates.length) return sendJson(res, 404, { error: 'not found' });
+  const route = candidates.find(([method]) => method === req.method);
+  if (!route) return sendJson(res, 405, { error: 'method not allowed' });
+  const body = req.method === 'GET' ? {} : await readJson(req);
+  const params = route[1].exec(url.pathname).slice(1).map(decodeURIComponent);
+  const result = await route[2](params, url.searchParams, body);
+  const [status, value] = Array.isArray(result) && typeof result[0] === 'number' ? result : [200, result];
+  return sendJson(res, status, value);
+}
+
+function errorResponse(res, err, stderr) {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  if (err instanceof HttpError) {
+    sendJson(res, err.status, { error: err.message });
+    return;
+  }
+  if (err instanceof UnsupportedError) {
+    sendJson(res, 501, { error: err.message });
+    return;
+  }
+  if (err instanceof TrackerError) {
+    sendJson(res, /not found/.test(err.message) ? 404 : 502, { error: err.message });
+    return;
+  }
+  stderr.write(`foreman serve: ${err.stack ?? err}\n`);
+  sendJson(res, 500, { error: 'internal error' });
+}
+
+/**
+ * Start the server. Resolves with {server, url (with the token), origin, port, token, close()}.
+ * The token is `token`, else $FOREMAN_TOKEN, else a random one.
+ */
+export async function startServer(config, {
+  host = DEFAULT_HOST,
+  port = DEFAULT_PORT,
+  token = null,
+  env = process.env,
+  store = undefined,
+  tracker = undefined,
+  spawnRoutine = spawnRoutineProcess,
+  stderr = process.stderr,
+} = {}) {
+  const secret = token || env.FOREMAN_TOKEN || generateToken();
+  const db = store ?? openStore(config.root);
+  let activeTracker = tracker ?? null;
+  const ctx = {
+    config,
+    store: db,
+    token: secret,
+    spawnRoutine,
+    tracker: () => {
+      activeTracker ??= makeTracker(config.tracker, config.root, { store: db });
+      return activeTracker;
+    },
+  };
+  ctx.routes = makeRoutes(ctx);
+  const server = http.createServer((req, res) => {
+    handle(req, res, ctx).catch((err) => errorResponse(res, err, stderr));
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, resolve);
+    });
+  } catch (err) {
+    if (!store) db.close();
+    throw err;
+  }
+  const actualPort = server.address().port;
+  ctx.expectedHost = `${hostLiteral(host)}:${actualPort}`.toLowerCase();
+  ctx.origin = `http://${hostLiteral(host)}:${actualPort}`;
+  return {
+    server,
+    port: actualPort,
+    token: secret,
+    origin: ctx.origin,
+    url: `${ctx.origin}/?token=${encodeURIComponent(secret)}`,
+    close: () => new Promise((resolve) => {
+      server.close(() => {
+        if (!store) db.close();
+        resolve();
+      });
+      server.closeAllConnections();
+    }),
+  };
+}

@@ -1,0 +1,307 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import { main } from '../src/cli.js';
+import { loadConfig } from '../src/config.js';
+import {
+  COOKIE_NAME, exposureWarning, generateToken, isLoopback, routineRunCommand, startServer,
+} from '../src/server.js';
+import { openStore } from '../src/store.js';
+import { BIN_PATH } from '../src/units.js';
+import { ROUTINE, makeRoutineWorkspace, sink } from './helpers.js';
+
+const TOKEN = 'test-token-123';
+
+/** A real server on 127.0.0.1 and an ephemeral port, closed when the test ends. */
+async function serve(t, { config = {}, ...options } = {}) {
+  const ws = makeRoutineWorkspace([ROUTINE], config);
+  const cfg = loadConfig(ws.configPath);
+  const spawned = [];
+  const srv = await startServer(cfg, {
+    port: 0, token: TOKEN, stderr: sink(), spawnRoutine: (c, name) => { spawned.push(name); return 4242; }, ...options,
+  });
+  t.after(() => srv.close());
+  return { ...ws, config: cfg, srv, spawned };
+}
+
+/** Send a request with full control of the headers. auth: 'bearer' (default), 'cookie' or 'none'. */
+function request(srv, method, pathname, { headers = {}, body, auth = 'bearer', contentType = 'application/json' } = {}) {
+  return new Promise((resolve, reject) => {
+    const h = { Host: `127.0.0.1:${srv.port}`, ...headers };
+    if (auth === 'bearer') h.Authorization = `Bearer ${srv.token}`;
+    if (auth === 'cookie') h.Cookie = `${COOKIE_NAME}=${srv.token}`;
+    let payload;
+    if (body !== undefined) {
+      payload = typeof body === 'string' ? body : JSON.stringify(body);
+      if (contentType) h['Content-Type'] = contentType;
+      // Node's client sends no length or chunking for DELETE bodies; browsers send Content-Length.
+      h['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = http.request({ host: '127.0.0.1', port: srv.port, method, path: pathname, headers: h }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { text += chunk; });
+      res.on('end', () => {
+        let json = null;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          // not JSON
+        }
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+test('the page and its assets are served with strict security headers', async (t) => {
+  const { srv } = await serve(t);
+  const page = await request(srv, 'GET', '/', { auth: 'none' });
+  assert.equal(page.status, 200);
+  assert.match(page.headers['content-type'], /text\/html/);
+  assert.match(page.text, /<nav aria-label="Sections">/);
+  assert.match(page.headers['content-security-policy'], /default-src 'self'/);
+  assert.match(page.headers['content-security-policy'], /frame-ancestors 'none'/);
+  assert.equal(page.headers['x-content-type-options'], 'nosniff');
+  assert.equal(page.headers['x-frame-options'], 'DENY');
+  assert.equal(page.headers['referrer-policy'], 'no-referrer');
+  assert.equal((await request(srv, 'GET', '/app.js', { auth: 'none' })).headers['content-type'], 'text/javascript; charset=utf-8');
+  assert.equal((await request(srv, 'GET', '/app.css', { auth: 'none' })).headers['content-type'], 'text/css; charset=utf-8');
+  assert.equal((await request(srv, 'GET', '/../package.json', { auth: 'none' })).status, 404);
+  assert.equal((await request(srv, 'POST', '/', { auth: 'none', body: {} })).status, 405);
+});
+
+test('the API refuses a missing or wrong token and accepts it by cookie or Bearer header', async (t) => {
+  const { srv } = await serve(t);
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none' })).status, 401);
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Cookie: `${COOKIE_NAME}=wrong` } })).status, 401);
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Authorization: 'Bearer wrong' } })).status, 401);
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Authorization: `Basic ${TOKEN}` } })).status, 401);
+  const missing = await request(srv, 'POST', '/api/memory', { auth: 'none', body: { text: 'x' } });
+  assert.equal(missing.status, 401);
+  assert.deepEqual(missing.json, { error: 'missing or invalid token' });
+  const byCookie = await request(srv, 'GET', '/api/status', { auth: 'cookie' });
+  assert.equal(byCookie.status, 200);
+  assert.deepEqual(byCookie.json, { tracker: 'local', routines: 1, fullTextSearch: true });
+  assert.equal((await request(srv, 'GET', '/api/status')).status, 200);
+});
+
+test('opening the printed URL sets an HttpOnly SameSite=Strict cookie and drops the token from the address', async (t) => {
+  const { srv } = await serve(t);
+  assert.equal(srv.url, `http://127.0.0.1:${srv.port}/?token=${TOKEN}`);
+  const signIn = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none' });
+  assert.equal(signIn.status, 303);
+  assert.equal(signIn.headers.location, '/');
+  const [cookie] = signIn.headers['set-cookie'];
+  assert.match(cookie, new RegExp(`^${COOKIE_NAME}=${TOKEN}; `));
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /SameSite=Strict/);
+  assert.match(cookie, /Path=\//);
+  const wrong = await request(srv, 'GET', '/?token=wrong', { auth: 'none' });
+  assert.equal(wrong.status, 200);
+  assert.equal(wrong.headers['set-cookie'], undefined);
+});
+
+test('a Host header other than the configured host and port is refused', async (t) => {
+  const { srv } = await serve(t);
+  for (const host of ['evil.example', `evil.example:${srv.port}`, `localhost:${srv.port}`, '127.0.0.1:1', '127.0.0.1']) {
+    const res = await request(srv, 'GET', '/api/status', { headers: { Host: host } });
+    assert.equal(res.status, 403, host);
+    assert.deepEqual(res.json, { error: 'invalid Host header' });
+  }
+  assert.equal((await request(srv, 'GET', '/', { auth: 'none', headers: { Host: 'evil.example' } })).status, 403);
+  assert.equal((await request(srv, 'GET', '/api/status', { headers: { Host: `127.0.0.1:${srv.port}` } })).status, 200);
+});
+
+test('a request from another origin is refused', async (t) => {
+  const { srv } = await serve(t);
+  const foreign = await request(srv, 'POST', '/api/memory', { body: { text: 'x' }, headers: { Origin: 'http://evil.example' } });
+  assert.equal(foreign.status, 403);
+  assert.deepEqual(foreign.json, { error: 'cross-origin requests are not allowed' });
+  const same = await request(srv, 'POST', '/api/memory', { body: { text: 'x' }, headers: { Origin: srv.origin } });
+  assert.equal(same.status, 201);
+});
+
+test('writes need Content-Type application/json and a JSON object body', async (t) => {
+  const { srv } = await serve(t);
+  for (const contentType of [null, 'text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data']) {
+    const res = await request(srv, 'POST', '/api/memory', { body: '{"text":"x"}', contentType });
+    assert.equal(res.status, 415, String(contentType));
+    assert.deepEqual(res.json, { error: 'writes must send Content-Type: application/json' });
+  }
+  assert.equal((await request(srv, 'POST', '/api/memory', { body: '{"text":', contentType: 'application/json' })).status, 400);
+  assert.equal((await request(srv, 'POST', '/api/memory', { body: '[1]' })).status, 400);
+  assert.equal((await request(srv, 'POST', '/api/memory', { body: { text: 'x'.repeat(1_100_000) } })).status, 413);
+  assert.equal((await request(srv, 'POST', '/api/memory', { body: { text: 'ok' }, contentType: 'application/json; charset=utf-8' })).status, 201);
+  assert.equal((await request(srv, 'DELETE', '/api/memory/1')).status, 415, 'DELETE is a write too');
+});
+
+test('tasks can be created, listed, read, edited and commented through the API', async (t) => {
+  const { srv } = await serve(t);
+  const created = await request(srv, 'POST', '/api/tasks', { body: { project: 'web', title: 'Fix footer', priority: 'high', notes: 'n' } });
+  assert.equal(created.status, 201);
+  const { id } = created.json;
+  const list = await request(srv, 'GET', '/api/tasks?status=all&project=web');
+  assert.deepEqual(list.json.map((task) => [task.id, task.title, task.priority, task.status]), [[id, 'Fix footer', 'high', 'open']]);
+  const edited = await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { status: 'in_progress', assignee: 'ana' } });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.json.status, 'in_progress');
+  assert.equal(edited.json.assignee, 'ana');
+  const comment = await request(srv, 'POST', `/api/tasks/${id}/comments`, { body: { body: 'On it' } });
+  assert.equal(comment.status, 201);
+  assert.equal(comment.json.author, 'web');
+  const shown = await request(srv, 'GET', `/api/tasks/${id}`);
+  assert.deepEqual(shown.json.comments.map((c) => [c.author, c.body]), [['web', 'On it']]);
+  await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { status: 'done' } });
+  assert.deepEqual((await request(srv, 'GET', '/api/tasks')).json, []);
+});
+
+test('task validation errors are 400 and missing tasks 404', async (t) => {
+  const { srv } = await serve(t);
+  assert.equal((await request(srv, 'POST', '/api/tasks', { body: { project: 'web' } })).status, 400);
+  assert.equal((await request(srv, 'POST', '/api/tasks', { body: { project: 'web', title: 'x', priority: 'urgent' } })).status, 400);
+  assert.equal((await request(srv, 'GET', '/api/tasks?status=later')).status, 400);
+  const { id } = (await request(srv, 'POST', '/api/tasks', { body: { project: 'web', title: 'x' } })).json;
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { body: {} })).status, 400);
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { status: 'all' } })).status, 400);
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { title: ' ' } })).status, 400);
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { notes: 3 } })).status, 400);
+  assert.equal((await request(srv, 'POST', `/api/tasks/${id}/comments`, { body: { body: '' } })).status, 400);
+  assert.equal((await request(srv, 'GET', '/api/tasks/missing')).status, 404);
+  assert.equal((await request(srv, 'PATCH', '/api/tasks/missing', { body: { title: 'y' } })).status, 404);
+  assert.equal((await request(srv, 'POST', '/api/tasks/missing/comments', { body: { body: 'y' } })).status, 404);
+});
+
+test('with the file tracker the task endpoints answer 501', async (t) => {
+  const { srv } = await serve(t, { config: { tracker: { type: 'file', dir: 'reports' } } });
+  const res = await request(srv, 'GET', '/api/tasks');
+  assert.equal(res.status, 501);
+  assert.match(res.json.error, /file tracker does not support task management/);
+});
+
+test('routines show their last run and run now starts a separate process unless the lock is held', async (t) => {
+  const { srv, root, config, spawned } = await serve(t);
+  const store = openStore(root);
+  const runId = store.startRun({ kind: 'routine', name: 'audit' });
+  store.finishRun(runId, { status: 'issues', summary: 'Two problems' });
+  store.close();
+  const [routine] = (await request(srv, 'GET', '/api/routines')).json;
+  assert.equal(routine.name, 'audit');
+  assert.equal(routine.choice, 'claude:sonnet');
+  assert.equal(routine.running, false);
+  assert.equal(routine.last.status, 'issues');
+  assert.equal(routine.last.summary, 'Two problems');
+
+  const started = await request(srv, 'POST', '/api/routines/audit/run', { body: {} });
+  assert.equal(started.status, 202);
+  assert.deepEqual(started.json, { started: true, routine: 'audit', pid: 4242 });
+  assert.deepEqual(spawned, ['audit']);
+
+  const lockFile = path.join(config.logsDir, 'routines', 'audit.lock');
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  fs.writeFileSync(lockFile, `${process.pid}\n`);
+  assert.equal((await request(srv, 'GET', '/api/routines')).json[0].running, true);
+  const busy = await request(srv, 'POST', '/api/routines/audit/run', { body: {} });
+  assert.equal(busy.status, 409);
+  assert.deepEqual(spawned, ['audit']);
+  assert.equal((await request(srv, 'POST', '/api/routines/ghost/run', { body: {} })).status, 404);
+});
+
+test('run now launches foreman routines run with the same config', async (t) => {
+  const { config } = await serve(t);
+  assert.deepEqual(routineRunCommand(config, 'audit'),
+    [process.execPath, BIN_PATH, '--config', config.path, 'routines', 'run', 'audit']);
+});
+
+test('runs and reports with their findings come from the history', async (t) => {
+  const { srv, root } = await serve(t);
+  const store = openStore(root);
+  const agentRun = store.startRun({ kind: 'agent', name: 'dev' });
+  store.finishRun(agentRun, { status: 'ok', tool: 'claude', model: 'sonnet', exitCode: 0 });
+  const routineRun = store.startRun({ kind: 'routine', name: 'audit' });
+  const reportId = store.recordReport({
+    runId: routineRun, project: 'p', source: 'audit', title: 'audit report', status: 'issues', summary: 's', body: 'b',
+    findings: [{ severity: 'high', title: 'Broken', evidence: 'e', proposal: 'p', task: 'abc' }],
+  });
+  store.close();
+  assert.deepEqual((await request(srv, 'GET', '/api/runs')).json.map((r) => r.kind), ['routine', 'agent']);
+  assert.deepEqual((await request(srv, 'GET', '/api/runs?kind=agent')).json.map((r) => r.tool), ['claude']);
+  assert.equal((await request(srv, 'GET', '/api/runs?limit=1')).json.length, 1);
+  assert.equal((await request(srv, 'GET', '/api/runs?kind=other')).status, 400);
+  assert.equal((await request(srv, 'GET', '/api/runs?limit=0')).status, 400);
+  assert.deepEqual((await request(srv, 'GET', '/api/reports?source=audit')).json.map((r) => r.id), [reportId]);
+  const report = (await request(srv, 'GET', `/api/reports/${reportId}`)).json;
+  assert.deepEqual(report.findings.map((f) => [f.title, f.task_id]), [['Broken', 'abc']]);
+  assert.equal((await request(srv, 'GET', '/api/reports/999')).status, 404);
+});
+
+test('memory can be listed, searched, added and deleted through the API', async (t) => {
+  const { srv } = await serve(t);
+  const added = await request(srv, 'POST', '/api/memory', { body: { scope: 'routine:audit', text: 'The API is rate limited' } });
+  assert.equal(added.status, 201);
+  assert.equal(added.json.author, 'web');
+  await request(srv, 'POST', '/api/memory', { body: { text: 'Deploy on Tuesdays' } });
+  assert.equal((await request(srv, 'GET', '/api/memory')).json.length, 2);
+  assert.deepEqual((await request(srv, 'GET', '/api/memory?scope=global')).json.map((n) => n.text), ['Deploy on Tuesdays']);
+  assert.deepEqual((await request(srv, 'GET', '/api/memory?q=rate%20limited')).json.map((n) => n.id), [added.json.id]);
+  assert.equal((await request(srv, 'GET', '/api/memory?scope=team:x')).status, 400);
+  assert.equal((await request(srv, 'POST', '/api/memory', { body: { scope: 'team:x', text: 'x' } })).status, 400);
+  assert.equal((await request(srv, 'POST', '/api/memory', { body: { text: ' ' } })).status, 400);
+  assert.equal((await request(srv, 'DELETE', `/api/memory/${added.json.id}`, { body: {} })).status, 200);
+  assert.equal((await request(srv, 'DELETE', `/api/memory/${added.json.id}`, { body: {} })).status, 404);
+});
+
+test('unknown API paths are 404 and wrong methods 405', async (t) => {
+  const { srv } = await serve(t);
+  assert.equal((await request(srv, 'GET', '/api/nope')).status, 404);
+  assert.equal((await request(srv, 'PUT', '/api/memory', { body: {} })).status, 405);
+  assert.equal((await request(srv, 'GET', '/api/routines/audit/run')).status, 405);
+});
+
+test('the token comes from FOREMAN_TOKEN or is generated at random', async (t) => {
+  const fromEnv = await serve(t, { token: null, env: { FOREMAN_TOKEN: 'from-env' } });
+  assert.equal(fromEnv.srv.token, 'from-env');
+  const generated = await serve(t, { token: null, env: {} });
+  assert.match(generated.srv.token, /^[A-Za-z0-9_-]{32}$/);
+  assert.notEqual(generateToken(), generateToken());
+  assert.ok(generated.srv.url.endsWith(`?token=${generated.srv.token}`));
+});
+
+test('listening beyond loopback prints a warning', () => {
+  for (const host of ['127.0.0.1', '127.0.0.2', 'localhost', '::1']) {
+    assert.equal(isLoopback(host), true, host);
+    assert.equal(exposureWarning(host), null, host);
+  }
+  for (const host of ['0.0.0.0', '::', '192.168.1.10', 'example.local']) {
+    assert.equal(isLoopback(host), false, host);
+    assert.match(exposureWarning(host), new RegExp(`listens on ${host.replace(/\./g, '\\.')} and is reachable from the network`));
+  }
+});
+
+test('foreman serve prints the URL with the token and stops cleanly', async () => {
+  const { root } = makeRoutineWorkspace();
+  const stdout = sink();
+  const stderr = sink();
+  const code = await main(['serve', '--port', '0'], {
+    cwd: root, env: { FOREMAN_TOKEN: 'cli-token' }, stdout, stderr, untilStopped: () => Promise.resolve(),
+  });
+  assert.equal(code, 0);
+  assert.match(stdout.text(), /^foreman serve: open http:\/\/127\.0\.0\.1:\d+\/\?token=cli-token\n/);
+  assert.equal(stderr.text(), '');
+});
+
+test('foreman serve rejects a bad port or host', async () => {
+  const { root } = makeRoutineWorkspace();
+  for (const argv of [['serve', '--port', 'abc'], ['serve', '--port', '70000'], ['serve', '--host', ' '], ['serve', 'extra']]) {
+    const stderr = sink();
+    const code = await main(argv, { cwd: root, env: {}, stdout: sink(), stderr });
+    assert.equal(code, 2, argv.join(' '));
+    assert.match(stderr.text(), /Run foreman --help for usage/);
+  }
+});

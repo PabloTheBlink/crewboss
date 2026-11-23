@@ -14,6 +14,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Schema migration 2: `task_comments` table and the PID of each run.
 - Memory: notes scoped to `global`, `persona:<name>`, `project:<id>` or `routine:<name>` (schema migration 3), managed with `foreman memory add|list|search|rm` (with `--scope` and `--json`) or saved by a routine through an optional `memory` list in its JSON report. Prompts get the newest notes of their scopes in a `# Memory` section capped by the new `memory_max_bytes` setting (8 KB by default). Search uses FTS5 when SQLite has it and falls back to `LIKE` otherwise (Node 22.13 ships SQLite without FTS5).
 
+- `foreman serve [--port 4317] [--host 127.0.0.1]`: web UI (task board, routines with "run now", run history, reports with findings, memory) and a JSON API under `/api`, with `node:http` and static files, no build and no dependencies. The token is always required (`FOREMAN_TOKEN` or a random one printed in the URL, kept in an `HttpOnly`, `SameSite=Strict` cookie), the `Host` header must match the configured host and port, foreign origins are refused, writes need JSON, and a non-loopback `--host` prints a warning.
+
 ### Fixed
 
 - Runs left `running` by a process that died are marked as errors ("process gone") the next time the store is opened.

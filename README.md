@@ -114,6 +114,16 @@ An agent prompt gets the newest `global` and `persona:<name>` notes in a `# Memo
 
 Search uses SQLite FTS5 when the Node.js build includes it (Node 22.13 does not; Node 22.23 and 24 do); otherwise it matches every word with `LIKE`.
 
+## Web UI
+
+```bash
+foreman serve [--port 4317] [--host 127.0.0.1]
+```
+
+It prints a URL with an access token; open it to sign in (the token is kept in an `HttpOnly`, `SameSite=Strict` cookie). The UI has a task board (create, edit, comment), the routines with their last run and a **Run now** button, the run history, the reports with their findings, and the memory (list, search, add, delete). Everything goes through a JSON API under `/api` on the same SQLite store; scripts can call it with `Authorization: Bearer <token>`.
+
+The token is `$FOREMAN_TOKEN` if set, otherwise a new random one on each start. The server only answers requests whose `Host` is exactly the configured host and port, refuses other origins, and only accepts writes with `Content-Type: application/json`. It listens on 127.0.0.1 by default; with another `--host` it warns that it is reachable from the network. **Run now** starts `foreman routines run <name>` as a separate process and refuses to start a routine whose lock is held.
+
 ## Where things are stored
 
 With the file tracker, tasks land in `reports/tasks.json` and each report in `reports/deps-audit/<YYYYmmdd-HHMM>.md` and `.json`. Without a `tracker` entry, tasks go to the local store instead. Either way, every agent and routine run, and every routine report with its findings, is kept in the local history at `.foreman/foreman.db` (SQLite). Run logs go to `logs/foreman/agents/<persona>/` and `logs/foreman/routines/<routine>/`. Add `.foreman/`, `logs/` and `reports/` to your `.gitignore`.
