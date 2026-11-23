@@ -63,6 +63,53 @@ export function exposureWarning(host) {
     + 'anyone with the token can read and change tasks and memory and run routines';
 }
 
+/** 0.0.0.0 and :: listen on every interface: no Host can be derived from them. */
+export function isWildcard(host) {
+  return host === '0.0.0.0' || host === '::' || host === '[::]';
+}
+
+/**
+ * Validate a public URL (the address people open): http or https origin, with no
+ * path, query, fragment or credentials. Returns the URL object or throws Error.
+ */
+export function parsePublicUrl(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`invalid public URL: ${value}`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`the public URL must be http or https: ${value}`);
+  if (url.username || url.password || url.search || url.hash || (url.pathname && url.pathname !== '/')) {
+    throw new Error(`the public URL must be an origin like https://foreman.example.com, without path, query or credentials: ${value}`);
+  }
+  return url;
+}
+
+/**
+ * The Host headers (lowercase) and origins the server accepts, and the origin to print.
+ * With a public URL, only its host and origin. On loopback, the listening address plus
+ * localhost (and 127.0.0.1 and [::1] when listening on "localhost"). Otherwise the
+ * listening address only.
+ */
+export function allowedAddresses({ host, port, publicUrl = null }) {
+  if (publicUrl) {
+    const url = typeof publicUrl === 'string' ? parsePublicUrl(publicUrl) : publicUrl;
+    return { hosts: [url.host.toLowerCase()], origins: [url.origin], origin: url.origin };
+  }
+  if (isWildcard(host)) {
+    throw new Error(`listening on ${host} needs a public URL (the address people will open)`);
+  }
+  const own = `${hostLiteral(host)}:${port}`.toLowerCase();
+  const hosts = [own];
+  if (isLoopback(host)) {
+    hosts.push(`localhost:${port}`);
+    if (host === 'localhost') hosts.push(`127.0.0.1:${port}`, `[::1]:${port}`);
+  }
+  const unique = [...new Set(hosts)];
+  return { hosts: unique, origins: unique.map((h) => `http://${h}`), origin: `http://${own}` };
+}
+
 export function generateToken() {
   return crypto.randomBytes(24).toString('base64url');
 }
@@ -283,9 +330,10 @@ function serveStatic(req, res, url, ctx) {
   if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
   const [file, type] = entry;
   if (url.pathname === '/' && sameSecret(url.searchParams.get('token'), ctx.token)) {
+    const secure = ctx.origin.startsWith('https:') ? '; Secure' : '';
     return send(res, 303, '', {
       Location: '/',
-      'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(ctx.token)}; HttpOnly; SameSite=Strict; Path=/`,
+      'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(ctx.token)}; HttpOnly; SameSite=Strict; Path=/${secure}`,
     });
   }
   const body = fs.readFileSync(path.join(WEB_DIR, file));
@@ -293,13 +341,13 @@ function serveStatic(req, res, url, ctx) {
 }
 
 async function handle(req, res, ctx) {
-  if ((req.headers.host ?? '').toLowerCase() !== ctx.expectedHost) {
+  if (!ctx.allowedHosts.has((req.headers.host ?? '').toLowerCase())) {
     return sendJson(res, 403, { error: 'invalid Host header' });
   }
-  if (req.headers.origin !== undefined && req.headers.origin !== ctx.origin) {
+  if (req.headers.origin !== undefined && !ctx.allowedOrigins.has(req.headers.origin)) {
     return sendJson(res, 403, { error: 'cross-origin requests are not allowed' });
   }
-  const url = new URL(req.url, ctx.origin);
+  const url = new URL(req.url, 'http://foreman.invalid');
   if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url, ctx);
   if (!authorized(req, ctx)) return sendJson(res, 401, { error: 'missing or invalid token' });
 
@@ -337,11 +385,13 @@ function errorResponse(res, err, stderr) {
 
 /**
  * Start the server. Resolves with {server, url (with the token), origin, port, token, close()}.
- * The token is `token`, else $FOREMAN_TOKEN, else a random one.
+ * The token is `token`, else $FOREMAN_TOKEN, else a random one. `publicUrl` (required with
+ * 0.0.0.0 or ::) is the address people open: its Host and Origin become the only valid ones.
  */
 export async function startServer(config, {
   host = DEFAULT_HOST,
   port = DEFAULT_PORT,
+  publicUrl = null,
   token = null,
   env = process.env,
   store = undefined,
@@ -350,6 +400,10 @@ export async function startServer(config, {
   stderr = process.stderr,
 } = {}) {
   const secret = token || env.FOREMAN_TOKEN || generateToken();
+  const publicOrigin = publicUrl ? parsePublicUrl(publicUrl) : null;
+  if (!publicOrigin && isWildcard(host)) {
+    throw new Error(`listening on ${host} needs a public URL (the address people will open)`);
+  }
   const db = store ?? openStore(config.root);
   let activeTracker = tracker ?? null;
   const ctx = {
@@ -376,8 +430,10 @@ export async function startServer(config, {
     throw err;
   }
   const actualPort = server.address().port;
-  ctx.expectedHost = `${hostLiteral(host)}:${actualPort}`.toLowerCase();
-  ctx.origin = `http://${hostLiteral(host)}:${actualPort}`;
+  const addresses = allowedAddresses({ host, port: actualPort, publicUrl: publicOrigin });
+  ctx.allowedHosts = new Set(addresses.hosts);
+  ctx.allowedOrigins = new Set(addresses.origins);
+  ctx.origin = addresses.origin;
   return {
     server,
     port: actualPort,

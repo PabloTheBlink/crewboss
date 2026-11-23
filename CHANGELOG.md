@@ -4,28 +4,34 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-11-23
+
+foreman now works on its own, without connecting anything: tasks, run history, memory and a web UI live in a local SQLite database. External trackers keep working as before.
+
+### Upgrade notes
+
+- Node.js 22.13 or later is required (it was 20).
+- The default tracker is now `local`. If you relied on the old default, add `"tracker": {"type": "file", "dir": "reports"}` to `foreman.json`.
+- Add `.foreman/` to your workspace `.gitignore`: it holds the database.
+
 ### Added
 
-- Local store in SQLite (`node:sqlite`) at `<root>/.foreman/foreman.db`, with append-only schema migrations tracked in `meta.schema_version`; a database newer than the installed foreman is refused.
-- `local` tracker: tasks kept in the local store.
-- Run history: every `foreman agent` and `foreman routines run` (including dry runs and skipped runs) is recorded with candidate, status, exit code, duration and log folder; every routine report is stored with its findings and their task ids, even when publishing to an external tracker fails.
+- **Local store** in SQLite (`node:sqlite`, no dependencies) at `<root>/.foreman/foreman.db`. Schema changes are append-only migrations recorded in `meta.schema_version`; a database written by a newer foreman is refused. Three migrations in this release: tasks, runs, reports and findings (1); task comments and the PID of each run (2); memory (3).
+- **`local` tracker** (the new default): tasks kept in the local store.
+- **Run history**: every `foreman agent` and `foreman routines run`, including dry runs and skipped runs, is recorded with candidate, status, exit code, duration and log folder. Every routine report is stored with its findings and their task ids, even when publishing to an external tracker fails.
+- **Task CLI**: `foreman task list|show|add|update|done|comment`, all with `--json`, on the `local` tracker or on a `command` plugin through three new optional operations, `list_tasks`, `update_task` and `comment_task`. A plugin answering `{"error": "unsupported"}` gives a warning and exit code 2.
+- **Memory**: notes scoped to `global`, `persona:<name>`, `project:<id>` or `routine:<name>`, managed with `foreman memory add|list|search|rm` (with `--scope` and `--json`). A routine can save notes for itself or its project with an optional `memory` list in its JSON report (only printed on `--dry-run`). Agent and routine prompts get the newest notes of their scopes in a `# Memory` section capped by the new `memory_max_bytes` setting (8 KB by default; 0 turns it off). Search uses SQLite FTS5 when available and falls back to matching every word with `LIKE` (Node 22.13 ships SQLite without FTS5).
+- **Web UI**: `foreman serve [--port 4317] [--host 127.0.0.1] [--public-url URL]` with a task board (create, edit, comment), routines with their last run and a "run now" button, the run history, reports with their findings, and memory (list, search, add, delete). It is a JSON API under `/api` plus static HTML, CSS and JavaScript served by `node:http`, with no build step. "Run now" starts `foreman routines run` as a separate process and answers 409 while the routine lock is held.
+- **Web security**: a token is always required (`FOREMAN_TOKEN` or a random one printed in the URL, then kept in an `HttpOnly`, `SameSite=Strict` cookie, `Secure` behind https; scripts can send it as a Bearer header). Only the expected `Host` headers are accepted (against DNS rebinding): on loopback, the listening address and `localhost`; with `--public-url`, only that address. Foreign origins are refused, writes must be JSON with its `Content-Type`, and strict security headers are sent. `--public-url` is required with `--host 0.0.0.0` or `::`, and any non-loopback host prints a warning.
 
-- `foreman task list|show|add|update|done|comment` (with `--json`) on the `local` tracker (SQLite, with task comments) or a `command` plugin through the new optional operations `list_tasks`, `update_task` and `comment_task`; a plugin answering `{"error": "unsupported"}` gives a warning and exit code 2.
-- Schema migration 2: `task_comments` table and the PID of each run.
-- Memory: notes scoped to `global`, `persona:<name>`, `project:<id>` or `routine:<name>` (schema migration 3), managed with `foreman memory add|list|search|rm` (with `--scope` and `--json`) or saved by a routine through an optional `memory` list in its JSON report. Prompts get the newest notes of their scopes in a `# Memory` section capped by the new `memory_max_bytes` setting (8 KB by default). Search uses FTS5 when SQLite has it and falls back to `LIKE` otherwise (Node 22.13 ships SQLite without FTS5).
+### Changed
 
-- `foreman serve [--port 4317] [--host 127.0.0.1]`: web UI (task board, routines with "run now", run history, reports with findings, memory) and a JSON API under `/api`, with `node:http` and static files, no build and no dependencies. The token is always required (`FOREMAN_TOKEN` or a random one printed in the URL, kept in an `HttpOnly`, `SameSite=Strict` cookie), the `Host` header must match the configured host and port, foreign origins are refused, writes need JSON, and a non-loopback `--host` prints a warning.
+- Usage errors print only the error and "Run foreman --help for usage." instead of the whole help.
 
 ### Fixed
 
 - Runs left `running` by a process that died are marked as errors ("process gone") the next time the store is opened.
 - The `ExperimentalWarning` printed by `node:sqlite` on Node 22 and 24 is silenced; other warnings still show.
-
-### Changed
-
-- The default tracker is now `local` (it was `file`). Set `"tracker": {"type": "file"}` to keep the previous behavior.
-- Requires Node.js 22.13 or later (was 20).
-- Usage errors print only the error and "Run foreman --help for usage." instead of the whole help.
 
 ## [0.1.0] — 2026-11-23
 

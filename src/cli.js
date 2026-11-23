@@ -8,7 +8,7 @@ import { UnsupportedError } from './errors.js';
 import { isValidScope, MEMORY_ACTIONS, runMemoryCommand } from './memory.js';
 import { listRoutines, runRoutine } from './routines.js';
 import {
-  DEFAULT_HOST, DEFAULT_PORT, exposureWarning, startServer,
+  DEFAULT_HOST, DEFAULT_PORT, exposureWarning, isWildcard, parsePublicUrl, startServer,
 } from './server.js';
 import {
   LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
@@ -33,7 +33,8 @@ commands:
   memory list [--scope S] [--limit N] [--json]
   memory search "<query>" [--scope S] [--limit N] [--json]
   memory rm <id> [--json]
-  serve [--port 4317] [--host 127.0.0.1]
+  serve [--port 4317] [--host 127.0.0.1] [--public-url URL]
+        (--public-url is required with --host 0.0.0.0 or ::)
 
 Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>.
 The config is read from --config, then $FOREMAN_CONFIG, then ./foreman.json.
@@ -167,7 +168,9 @@ function parseMemory(rest) {
 function parseServe(rest) {
   const { values, positionals } = parseArgs({
     args: rest,
-    options: { port: { type: 'string' }, host: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+    options: {
+      port: { type: 'string' }, host: { type: 'string' }, 'public-url': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+    },
     allowPositionals: true,
     strict: true,
   });
@@ -177,7 +180,18 @@ function parseServe(rest) {
   if (!/^[0-9]+$/.test(port) || Number(port) > 65535) throw new UsageError('--port must be a number between 0 and 65535');
   const host = values.host ?? DEFAULT_HOST;
   if (!host.trim() || /[\s/]/.test(host)) throw new UsageError('--host must be a host name or address');
-  return { port: Number(port), host };
+  const publicUrl = values['public-url'] ?? null;
+  if (publicUrl !== null) {
+    try {
+      parsePublicUrl(publicUrl);
+    } catch (err) {
+      throw new UsageError(`--public-url: ${err.message}`);
+    }
+  } else if (isWildcard(host)) {
+    throw new UsageError(`--host ${host} listens on every interface; add --public-url with the address people will open, `
+      + `e.g. --public-url http://192.168.1.10:${port}`);
+  }
+  return { port: Number(port), host, publicUrl };
 }
 
 /** Resolve on SIGINT or SIGTERM. */
@@ -263,7 +277,9 @@ export async function main(argv, {
     if (parsed.command === 'serve') {
       const warning = exposureWarning(parsed.host);
       if (warning) stderr.write(`foreman: ${warning}\n`);
-      const server = await startServer(config, { host: parsed.host, port: parsed.port, env, stderr, ...deps.serve });
+      const server = await startServer(config, {
+        host: parsed.host, port: parsed.port, publicUrl: parsed.publicUrl, env, stderr, ...deps.serve,
+      });
       stdout.write(`foreman serve: open ${server.url}\n`);
       stdout.write('Press Ctrl+C to stop.\n');
       await (deps.untilStopped ?? untilStopped)();

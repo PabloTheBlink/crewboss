@@ -7,7 +7,8 @@ import { test } from 'node:test';
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import {
-  COOKIE_NAME, exposureWarning, generateToken, isLoopback, routineRunCommand, startServer,
+  COOKIE_NAME, allowedAddresses, exposureWarning, generateToken, isLoopback, isWildcard, parsePublicUrl,
+  routineRunCommand, startServer,
 } from '../src/server.js';
 import { openStore } from '../src/store.js';
 import { BIN_PATH } from '../src/units.js';
@@ -28,9 +29,11 @@ async function serve(t, { config = {}, ...options } = {}) {
 }
 
 /** Send a request with full control of the headers. auth: 'bearer' (default), 'cookie' or 'none'. */
-function request(srv, method, pathname, { headers = {}, body, auth = 'bearer', contentType = 'application/json' } = {}) {
+function request(srv, method, pathname, {
+  headers = {}, body, auth = 'bearer', contentType = 'application/json', connect = '127.0.0.1',
+} = {}) {
   return new Promise((resolve, reject) => {
-    const h = { Host: `127.0.0.1:${srv.port}`, ...headers };
+    const h = { Host: `${connect.includes(':') ? `[${connect}]` : connect}:${srv.port}`, ...headers };
     if (auth === 'bearer') h.Authorization = `Bearer ${srv.token}`;
     if (auth === 'cookie') h.Cookie = `${COOKIE_NAME}=${srv.token}`;
     let payload;
@@ -40,7 +43,7 @@ function request(srv, method, pathname, { headers = {}, body, auth = 'bearer', c
       // Node's client sends no length or chunking for DELETE bodies; browsers send Content-Length.
       h['Content-Length'] = Buffer.byteLength(payload);
     }
-    const req = http.request({ host: '127.0.0.1', port: srv.port, method, path: pathname, headers: h }, (res) => {
+    const req = http.request({ host: connect, port: srv.port, method, path: pathname, headers: h }, (res) => {
       let text = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => { text += chunk; });
@@ -110,7 +113,7 @@ test('opening the printed URL sets an HttpOnly SameSite=Strict cookie and drops 
 
 test('a Host header other than the configured host and port is refused', async (t) => {
   const { srv } = await serve(t);
-  for (const host of ['evil.example', `evil.example:${srv.port}`, `localhost:${srv.port}`, '127.0.0.1:1', '127.0.0.1']) {
+  for (const host of ['evil.example', `evil.example:${srv.port}`, `[::1]:${srv.port}`, '127.0.0.1:1', '127.0.0.1', 'localhost']) {
     const res = await request(srv, 'GET', '/api/status', { headers: { Host: host } });
     assert.equal(res.status, 403, host);
     assert.deepEqual(res.json, { error: 'invalid Host header' });
@@ -294,6 +297,101 @@ test('foreman serve prints the URL with the token and stops cleanly', async () =
   assert.equal(code, 0);
   assert.match(stdout.text(), /^foreman serve: open http:\/\/127\.0\.0\.1:\d+\/\?token=cli-token\n/);
   assert.equal(stderr.text(), '');
+});
+
+test('on loopback, 127.0.0.1 and localhost are both valid Hosts and Origins', async (t) => {
+  const { srv } = await serve(t);
+  assert.equal((await request(srv, 'GET', '/api/status', { headers: { Host: `localhost:${srv.port}` } })).status, 200);
+  assert.equal((await request(srv, 'GET', '/api/status', { headers: { Host: `LOCALHOST:${srv.port}` } })).status, 200);
+  for (const origin of [`http://localhost:${srv.port}`, `http://127.0.0.1:${srv.port}`]) {
+    assert.equal((await request(srv, 'POST', '/api/memory', { body: { text: 'x' }, headers: { Origin: origin } })).status, 201, origin);
+  }
+  for (const origin of [`http://localhost:${srv.port + 1}`, `https://localhost:${srv.port}`, 'http://evil.example']) {
+    assert.equal((await request(srv, 'POST', '/api/memory', { body: { text: 'x' }, headers: { Origin: origin } })).status, 403, origin);
+  }
+  assert.equal((await request(srv, 'GET', '/api/status', { headers: { Host: `evil.example:${srv.port}` } })).status, 403);
+});
+
+test('listening on ::1 accepts [::1] and localhost as Host', async (t) => {
+  let ctx;
+  try {
+    ctx = await serve(t, { host: '::1' });
+  } catch (err) {
+    t.skip(`IPv6 loopback not available: ${err.code ?? err.message}`);
+    return;
+  }
+  const { srv } = ctx;
+  assert.equal(srv.url, `http://[::1]:${srv.port}/?token=${TOKEN}`);
+  assert.equal((await request(srv, 'GET', '/api/status', { connect: '::1' })).status, 200);
+  assert.equal((await request(srv, 'GET', '/api/status', { connect: '::1', headers: { Host: `localhost:${srv.port}` } })).status, 200);
+  assert.equal((await request(srv, 'POST', '/api/memory', { connect: '::1', body: { text: 'x' }, headers: { Origin: `http://[::1]:${srv.port}` } })).status, 201);
+  assert.equal((await request(srv, 'GET', '/api/status', { connect: '::1', headers: { Host: `127.0.0.1:${srv.port}` } })).status, 403);
+  assert.equal((await request(srv, 'GET', '/api/status', { connect: '::1', headers: { Host: `evil.example:${srv.port}` } })).status, 403);
+});
+
+test('with a public URL, only its Host and Origin are valid and it is the printed URL', async (t) => {
+  const { srv } = await serve(t, { publicUrl: 'http://192.168.1.10:4317' });
+  assert.equal(srv.url, `http://192.168.1.10:4317/?token=${TOKEN}`);
+  assert.equal(srv.origin, 'http://192.168.1.10:4317');
+  const host = { Host: '192.168.1.10:4317' };
+  assert.equal((await request(srv, 'GET', '/api/status', { headers: host })).status, 200);
+  assert.equal((await request(srv, 'POST', '/api/memory', { body: { text: 'x' }, headers: { ...host, Origin: 'http://192.168.1.10:4317' } })).status, 201);
+  assert.equal((await request(srv, 'POST', '/api/memory', { body: { text: 'x' }, headers: { ...host, Origin: `http://127.0.0.1:${srv.port}` } })).status, 403);
+  for (const other of [`127.0.0.1:${srv.port}`, `localhost:${srv.port}`, '192.168.1.10', 'evil.example:4317']) {
+    assert.equal((await request(srv, 'GET', '/api/status', { headers: { Host: other } })).status, 403, other);
+  }
+});
+
+test('an https public URL makes the session cookie Secure', async (t) => {
+  const { srv } = await serve(t, { publicUrl: 'https://foreman.example.com' });
+  assert.equal(srv.url, `https://foreman.example.com/?token=${TOKEN}`);
+  const signIn = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none', headers: { Host: 'foreman.example.com' } });
+  assert.equal(signIn.status, 303);
+  assert.match(signIn.headers['set-cookie'][0], /HttpOnly; SameSite=Strict; Path=\/; Secure$/);
+  const plain = await serve(t);
+  const local = await request(plain.srv, 'GET', `/?token=${TOKEN}`, { auth: 'none' });
+  assert.ok(!local.headers['set-cookie'][0].includes('Secure'));
+});
+
+test('a wildcard host needs a public URL and then accepts only that address', async () => {
+  const { configPath } = makeRoutineWorkspace();
+  const config = loadConfig(configPath);
+  for (const host of ['0.0.0.0', '::']) {
+    assert.equal(isWildcard(host), true);
+    await assert.rejects(startServer(config, { host, port: 0, token: TOKEN }), /listening on .* needs a public URL/);
+    assert.throws(() => allowedAddresses({ host, port: 4317 }), /needs a public URL/);
+    assert.deepEqual(allowedAddresses({ host, port: 4317, publicUrl: 'http://192.168.1.10:4317' }),
+      { hosts: ['192.168.1.10:4317'], origins: ['http://192.168.1.10:4317'], origin: 'http://192.168.1.10:4317' });
+  }
+  assert.equal(isWildcard('127.0.0.1'), false);
+  assert.deepEqual(allowedAddresses({ host: '192.168.1.10', port: 4317 }).hosts, ['192.168.1.10:4317']);
+  assert.deepEqual(allowedAddresses({ host: 'localhost', port: 4317 }).hosts, ['localhost:4317', '127.0.0.1:4317', '[::1]:4317']);
+});
+
+test('public URLs must be plain http or https origins', () => {
+  assert.equal(parsePublicUrl('https://foreman.example.com').origin, 'https://foreman.example.com');
+  assert.equal(parsePublicUrl('http://192.168.1.10:4317/').host, '192.168.1.10:4317');
+  for (const bad of ['nonsense', 'ftp://host', 'http://host/path', 'http://host/?q=1', 'http://host/#x', 'http://user:pass@host']) {
+    assert.throws(() => parsePublicUrl(bad), Error, bad);
+  }
+});
+
+test('foreman serve requires --public-url with a wildcard host and prints it when given', async () => {
+  const { root } = makeRoutineWorkspace();
+  for (const argv of [['serve', '--host', '0.0.0.0'], ['serve', '--host', '::'], ['serve', '--public-url', 'ftp://x'], ['serve', '--public-url', 'http://x/path']]) {
+    const stderr = sink();
+    assert.equal(await main(argv, { cwd: root, env: {}, stdout: sink(), stderr }), 2, argv.join(' '));
+    assert.match(stderr.text(), /Run foreman --help for usage/);
+  }
+  const wildcard = sink();
+  await main(['serve', '--host', '0.0.0.0'], { cwd: root, env: {}, stdout: sink(), stderr: wildcard });
+  assert.match(wildcard.text(), /--host 0\.0\.0\.0 listens on every interface; add --public-url/);
+  const stdout = sink();
+  const code = await main(['serve', '--port', '0', '--public-url', 'https://foreman.example.com'], {
+    cwd: root, env: { FOREMAN_TOKEN: 'cli-token' }, stdout, stderr: sink(), untilStopped: () => Promise.resolve(),
+  });
+  assert.equal(code, 0);
+  assert.match(stdout.text(), /^foreman serve: open https:\/\/foreman\.example\.com\/\?token=cli-token\n/);
 });
 
 test('foreman serve rejects a bad port or host', async () => {

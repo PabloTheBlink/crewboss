@@ -1,12 +1,17 @@
 # foreman
 
-Run AI coding agents (Claude Code, Codex, agy, opencode) from the command line with personas, model tiers and fallback, and schedule routines that audit something and publish a report with findings to a task tracker.
+foreman runs AI coding agents from the command line (Claude Code, Codex, agy and opencode) and keeps track of what they did.
 
-- **Agents:** `foreman agent <persona> "<task>"` builds the prompt from a persona file, picks the cheapest usable model of a tier, falls back to the next one if it fails at startup, and keeps the prompt, log and answer of every run.
-- **Routines:** scheduled jobs (systemd user timers) that collect data, ask an agent for a report, turn high and medium findings into deduplicated tasks, and publish exactly one report per run.
-- **Pluggable:** the task tracker and the quota check are executables that speak JSON, written in any language. A built-in file tracker works out of the box.
+- **Agents:** describe a "persona" once in a Markdown file, then hand it tasks with `foreman agent dev "fix the failing test"`. foreman builds the prompt, picks the cheapest model that is available, retries with the next one if it fails to start, and keeps the prompt, the log and the answer of every run.
+- **Routines:** scheduled jobs (for example "audit outdated dependencies every Monday") that collect data, ask an agent for a report, turn important findings into tasks without duplicates, and keep every report.
+- **Everything included:** tasks, run history, a memory of notes that is added to prompts, and a web UI, all stored in a local SQLite file. No server, account or database to set up.
+- **Pluggable:** to send tasks to your own task manager, or to skip models that ran out of quota, write a small program in any language that speaks JSON.
 
-Requires Node.js 22.13 or later (it uses the built-in `node:sqlite`). No dependencies.
+## Requirements
+
+- **Node.js 22.13 or later.** Check with `node --version`.
+- **At least one agent CLI**, installed and signed in: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), Codex (`codex`), agy (`agy`) or opencode (`opencode`). foreman runs them for you; it does not replace them.
+- **Linux with systemd**, only if you want foreman to schedule routines for you (`foreman routines install`). On other systems you can run routines by hand or from cron or launchd.
 
 ## Install
 
@@ -15,25 +20,114 @@ npm install -g @pablotheblink/foreman
 foreman --help
 ```
 
-## Quick start
+## First steps
 
-Create a workspace with a config, a persona and a routine prompt:
+These steps take about five minutes and use Claude Code. Replace the models with the ones your CLI offers.
+
+### 1. Create a workspace
+
+A workspace is a folder with a `foreman.json` file. foreman reads it from the current folder (or from `--config PATH`, or from `$FOREMAN_CONFIG`), and every relative path in it is relative to that folder. Use the root of the repository you want agents to work on.
 
 ```bash
-mkdir -p demo/agents/routines && cd demo
+cd ~/my-project
 ```
 
-`foreman.json`:
+Create `foreman.json` with the models foreman may use, from cheapest to most expensive, in three sizes:
 
 ```json
 {
-  "preamble": "Work only inside this repository.",
   "tiers": {
     "small":  [{"tool": "claude", "model": "haiku"}],
     "medium": [{"tool": "claude", "model": "sonnet"}],
     "large":  [{"tool": "claude", "model": "opus", "paid": true}]
-  },
-  "tracker": {"type": "file", "dir": "reports"},
+  }
+}
+```
+
+Candidates marked `"paid": true` are only used when you pass `--allow-paid`.
+
+### 2. Create a persona
+
+A persona is who the agent is and how it works. Create `agents/dev.md`:
+
+```markdown
+---
+name: dev
+size: medium
+dir: .
+---
+You are a careful developer. Make small, focused changes, run the existing tests,
+and list the tests you ran in your final answer. Do not commit.
+```
+
+`size` picks the tier and `dir` is the folder the agent works in, relative to the workspace.
+
+### 3. Run an agent
+
+First see what foreman would do, without launching anything:
+
+```bash
+foreman agent dev "Add a section about running the tests to the README" --dry-run
+```
+
+It prints the chosen model and the path of the full prompt. Then run it for real:
+
+```bash
+foreman agent dev "Add a section about running the tests to the README"
+```
+
+The agent works in **write mode**: it can edit files in its `dir`. When it finishes, foreman prints the path of its answer. Everything about the run is in `logs/foreman/agents/dev/<date>/`: `prompt.txt`, `agent.log`, `answer.md` and `choice.json`.
+
+### 4. Look at the results
+
+```bash
+foreman serve
+```
+
+Open the link it prints (it contains an access token) to see the run history, tasks, reports and memory in your browser. Stop it with Ctrl+C.
+
+### 5. Keep foreman's files out of git
+
+foreman writes its database, logs and (with the file tracker) reports inside the workspace. Add them to `.gitignore`:
+
+```
+.foreman/
+logs/
+reports/
+```
+
+## Agents
+
+```bash
+foreman agent <persona> "<task>" [--size small|medium|large] [--model tool:model[@effort]]
+              [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
+```
+
+- `--size` overrides the persona's tier; `--dir` its working folder.
+- `--model claude:opus` (or `codex:gpt-5@high`) forces one candidate: no tier, no fallback.
+- `--attachment FILE` gives the agent a file to read (its path is added to the prompt).
+
+How the model is chosen: foreman walks the tier in order, skips paid candidates (unless `--allow-paid`) and those your quota plugin rejects, and launches the first one left. If it fails at startup (it exits with an error within 60 seconds, or its log mentions 429, quota, `model_not_found` or "Free usage limit"), the next candidate of the same tier is tried. It never moves to another tier.
+
+The prompt is: your `preamble` (if any), the persona, its skill files, the relevant memory notes, and the task.
+
+**Persona files** (`<personas_dir>/<name>.md`, `agents/` by default) start with front matter:
+
+| Key | Meaning |
+|---|---|
+| `name` | Lowercase name (letters, digits, `-` and `_`); use the file name. |
+| `size` | `small`, `medium` or `large`. |
+| `dir` | Working folder, relative to the workspace (default `.`). |
+| `skills` | Optional list of Markdown files (relative to the workspace) added to the prompt. |
+| `allowed_tools` | Optional list of Claude Code tools to allow without asking, e.g. `[Read, Edit, "Bash(npm test:*)"]`. |
+
+## Routines
+
+A routine asks an agent to review something on a schedule and report back. Add it to `foreman.json`:
+
+```json
+{
+  "tiers": { "small": [{"tool": "claude", "model": "haiku"}], "medium": [], "large": [] },
   "routines": [
     {
       "name": "deps-audit",
@@ -43,53 +137,54 @@ mkdir -p demo/agents/routines && cd demo
       "prompt": "agents/routines/deps-audit.md",
       "collect": "npm outdated --json || true",
       "timeout_minutes": 20,
-      "project": "demo",
+      "project": "my-project",
       "assignee": "me"
     }
   ]
 }
 ```
 
-`agents/dev.md` (a persona: front matter plus instructions):
-
-```markdown
----
-name: dev
-size: medium
-dir: .
----
-You are a careful developer. Make small, focused changes and list the tests you ran.
-```
-
-`agents/routines/deps-audit.md` (the routine prompt; the answer must end with a fenced JSON report):
+Then write the prompt, `agents/routines/deps-audit.md`. The agent's answer must end with a JSON block in this exact shape:
 
 ````markdown
 Review the outdated dependencies in the collected data. Write a short Markdown summary,
 then end with:
 
 ```json
-{"status": "ok" | "issues", "summary": "...",
- "findings": [{"severity": "high|medium|low", "title": "...", "evidence": "...", "proposal": "..."}]}
+{"status": "ok or issues",
+ "summary": "one line",
+ "findings": [{"severity": "high, medium or low", "title": "...", "evidence": "...", "proposal": "..."}],
+ "memory": [{"scope": "routine:deps-audit", "text": "something worth remembering next time"}]}
 ```
 ````
 
-Try it:
+`memory` is optional, and may only use `routine:<name>` or `project:<project>` scopes.
 
 ```bash
-foreman agent dev "Add a README section about testing" --dry-run   # shows the model and prompt, launches nothing
-foreman agent dev "Add a README section about testing"             # runs claude in write mode
-foreman routines list
-foreman routines run deps-audit --dry-run   # runs in read mode, prints the report, writes nothing to the tracker
-foreman routines run deps-audit             # publishes the report
-foreman routines install                    # one systemd user timer per enabled routine
+foreman routines list                       # every routine with its last run
+foreman routines run deps-audit --dry-run   # runs collector and agent (read mode), prints the report, publishes nothing
+foreman routines run deps-audit             # runs it and publishes the report
+foreman routines install                    # creates a systemd user timer per enabled routine
+foreman routines uninstall                  # removes them
 ```
+
+What a run does:
+
+1. Takes a lock, so the same routine never runs twice at once.
+2. Picks a model like `foreman agent` does, but never a paid one. A routine may set `tool` and `model` instead of `size`.
+3. Runs `collect` (if set) in the workspace and gives its output to the agent; output above about 60 KB is passed as a file.
+4. Builds the prompt: preamble, routine prompt, the project's open tasks (so the agent does not report them again), memory notes, collected data, and an instruction: read-only, or, with `"mode": "write"`, allowed to fix things (`write_instructions` is added). `--dry-run` always uses read mode.
+5. Turns `high` and `medium` findings into tasks for the routine's `project` and `assignee`, unless an open task with the same title and assignee already exists.
+6. Publishes **exactly one report** per run, also when something fails (`error`, with the end of the logs) or nothing could run (`skipped`).
+
+Logs of each run are in `logs/foreman/routines/<name>/<date>/`. `routines install` writes `~/.config/systemd/user/foreman-<name>.service` and `.timer`, with `schedule` as `OnCalendar`.
 
 ## Tasks
 
-People and agents can work with the tasks of the configured tracker (`local` or a `command` plugin):
+Tasks are kept by the configured tracker: the local database by default.
 
 ```bash
-foreman task list [--project P] [--status open|in_progress|done|all] [--assignee A]   # default: tasks not done
+foreman task list [--project P] [--status open|in_progress|done|all] [--assignee A]   # default: not done
 foreman task show <id>
 foreman task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A]
 foreman task update <id> [--title T] [--notes N] [--status open|in_progress|done] [--priority P] [--assignee A]
@@ -97,86 +192,147 @@ foreman task done <id>
 foreman task comment <id> "<text>" [--author A]   # author defaults to $USER
 ```
 
-Every command accepts `--json`. Exit codes: 0 ok, 1 error, 2 usage error or an operation the tracker plugin does not support.
+Agents can use these commands too: add `--json` for machine-readable output.
 
 ## Memory
 
-Notes that foreman adds to prompts. Each note has a scope: `global`, `persona:<name>`, `project:<id>` or `routine:<name>`.
+Short notes that foreman adds to prompts, so agents remember things between runs. Each note has a scope:
+
+| Scope | Added to |
+|---|---|
+| `global` | every prompt |
+| `persona:<name>` | that persona's agent runs |
+| `routine:<name>` | that routine's runs |
+| `project:<id>` | routines of that project |
 
 ```bash
-foreman memory add "Integration tests need the VPN" [--scope persona:dev] [--author A]   # scope defaults to global
+foreman memory add "Integration tests need the VPN" --scope persona:dev   # scope defaults to global
 foreman memory list [--scope S] [--limit N]
-foreman memory search "vpn tests" [--scope S] [--limit N]
+foreman memory search "vpn tests" [--scope S]
 foreman memory rm <id>
 ```
 
-An agent prompt gets the newest `global` and `persona:<name>` notes in a `# Memory` section before the task; a routine prompt gets `global`, `routine:<name>` and `project:<id>` notes. The section is capped at `memory_max_bytes` (8 KB by default, 0 turns it off) and left out when there are no notes. A routine can also save notes by adding `"memory": [{"scope": "routine:<name>" | "project:<id>", "text": "..."}]` to its JSON report; on `--dry-run` they are only printed.
-
-Search uses SQLite FTS5 when the Node.js build includes it (Node 22.13 does not; Node 22.23 and 24 do); otherwise it matches every word with `LIKE`.
+The newest notes go first, up to `memory_max_bytes` per prompt (8 KB by default; 0 turns memory off). Search is full-text when your Node.js includes SQLite FTS5 (Node 22.23 and 24 do, 22.13 does not); otherwise it matches every word.
 
 ## Web UI
 
 ```bash
-foreman serve [--port 4317] [--host 127.0.0.1]
+foreman serve [--port 4317] [--host 127.0.0.1] [--public-url URL]
 ```
 
-It prints a URL with an access token; open it to sign in (the token is kept in an `HttpOnly`, `SameSite=Strict` cookie). The UI has a task board (create, edit, comment), the routines with their last run and a **Run now** button, the run history, the reports with their findings, and the memory (list, search, add, delete). Everything goes through a JSON API under `/api` on the same SQLite store; scripts can call it with `Authorization: Bearer <token>`.
+It prints a link with an access token. Open it once: the token is stored in a cookie and removed from the address. The UI shows a task board (create, edit, comment), routines with their last run and a **Run now** button, the run history, reports with their findings, and the memory (list, search, add, delete).
 
-The token is `$FOREMAN_TOKEN` if set, otherwise a new random one on each start. The server only answers requests whose `Host` is exactly the configured host and port, refuses other origins, and only accepts writes with `Content-Type: application/json`. It listens on 127.0.0.1 by default; with another `--host` it warns that it is reachable from the network. **Run now** starts `foreman routines run <name>` as a separate process and refuses to start a routine whose lock is held.
+Security:
 
-## Where things are stored
+- The token is `$FOREMAN_TOKEN` if set, otherwise a new random one every time the server starts. Every API request needs it (scripts can send `Authorization: Bearer <token>`).
+- By default it listens on 127.0.0.1 and accepts `127.0.0.1:<port>` and `localhost:<port>` as addresses. Requests with another `Host` or `Origin` are refused, which protects against other websites in your browser.
+- To reach it from other devices, listen on all interfaces and say which address people will open:
 
-With the file tracker, tasks land in `reports/tasks.json` and each report in `reports/deps-audit/<YYYYmmdd-HHMM>.md` and `.json`. Without a `tracker` entry, tasks go to the local store instead. Either way, every agent and routine run, and every routine report with its findings, is kept in the local history at `.foreman/foreman.db` (SQLite). Run logs go to `logs/foreman/agents/<persona>/` and `logs/foreman/routines/<routine>/`. Add `.foreman/`, `logs/` and `reports/` to your `.gitignore`.
+  ```bash
+  foreman serve --host 0.0.0.0 --public-url http://192.168.1.10:4317
+  ```
 
-## Configuration
+  `--public-url` is required with `--host 0.0.0.0` or `::`, and then only that address is accepted. Behind a reverse proxy with HTTPS, use its address (`--public-url https://foreman.example.com`). foreman warns whenever it listens beyond your own machine: anyone with the token can change tasks and run routines.
 
-The config is read from `--config`, then `$FOREMAN_CONFIG`, then `./foreman.json`. Relative paths resolve against the config file's folder.
+**Run now** starts `foreman routines run <name>` in the background and refuses while the routine is already running.
+
+## Configuration reference
+
+`foreman.json`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `tiers` | required | `small`, `medium` and `large`, each a list of `{tool, model, effort?, paid?}` from cheapest to most expensive. Tools: `claude`, `codex`, `agy`, `opencode`. |
-| `personas_dir` | `agents` | Where `<persona>.md` files live. |
-| `logs_dir` | `logs/foreman` | Run logs. |
-| `preamble` | `""` | Text prepended to every prompt. |
-| `write_instructions` | `""` | Added to routines that run in `write` mode. |
-| `tracker` | `{"type": "local"}` | Where tasks go: `local` (the SQLite store), `{"type": "file", "dir": "reports"}` or `{"type": "command", "command": [...], "options": {...}}`. |
+| `tiers` | required | `small`, `medium` and `large`: lists of candidates `{tool, model, effort?, paid?}` from cheapest to most expensive. `tool` is `claude`, `codex`, `agy` or `opencode`. |
+| `personas_dir` | `agents` | Folder of persona files. |
+| `logs_dir` | `logs/foreman` | Folder of run logs. |
+| `preamble` | `""` | Text added at the start of every prompt (rules of your workspace). |
+| `write_instructions` | `""` | Added to routines that run in write mode. |
+| `tracker` | `{"type": "local"}` | Where tasks go: `local` (the database), `{"type": "file", "dir": "reports"}` (JSON and Markdown files) or a `command` plugin (see below). |
 | `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
-| `unit_prefix` | `foreman-` | Prefix of the systemd units. |
-| `memory_max_bytes` | `8192` | Size cap of the `# Memory` section of each prompt; 0 turns it off. |
-| `routines` | `[]` | See below. |
+| `memory_max_bytes` | `8192` | Size limit of the memory section of each prompt; 0 turns it off. |
+| `unit_prefix` | `foreman-` | Prefix of the systemd unit names. |
+| `routines` | `[]` | List of routines. |
 
-A routine has `name`, `enabled`, `schedule` (systemd `OnCalendar`), `prompt`, `timeout_minutes`, `project`, `assignee`, and either `size` or `tool` + `model` (+ `effort`). Optional: `mode` (`read` or `write`), `collect` (shell command run in the root), `collect_timeout_minutes`, `allowed_tools` (claude only) and `options` (free-form, for your collectors).
+Routine keys:
 
-Paid candidates are only used by `foreman agent --allow-paid`; routines never use them. `--model tool:model[@effort]` forces a candidate and disables fallback.
+| Key | Meaning |
+|---|---|
+| `name` | Lowercase name. |
+| `enabled` | `true` or `false`. |
+| `schedule` | systemd `OnCalendar` expression, e.g. `Mon *-*-* 09:00:00` or `hourly`. |
+| `size`, or `tool` + `model` (+ `effort`) | Which models may run it. |
+| `prompt` | Markdown file inside the workspace. |
+| `timeout_minutes` | 1 to 1440. |
+| `project`, `assignee` | Where new tasks go and who gets them (any text your tracker understands). |
+| `mode` | `read` (default) or `write`. |
+| `collect`, `collect_timeout_minutes` | Shell command whose output the agent receives, and its time limit (default 10, less than `timeout_minutes`). |
+| `allowed_tools` | Claude Code tools allowed in write mode. |
+| `options` | Free-form object for your own collectors; foreman ignores it. |
 
 ## Plugins
 
-Plugins are executables run without a shell in the config folder. foreman writes one JSON object to stdin and reads one from stdout. A non-zero exit, a timeout (`timeout_seconds`, default 60) or invalid JSON is an error that includes the tail of stderr.
+Plugins let foreman talk to your own systems. A plugin is any executable: foreman runs it (without a shell, in the workspace), writes one JSON object to its stdin and reads one JSON object from its stdout. A non-zero exit, a timeout (`timeout_seconds`, 60 by default) or invalid JSON counts as an error, reported with the end of its stderr.
 
-**Tracker** (`"tracker": {"type": "command", "command": ["python3", "tools/my_tracker.py"]}`), one process per operation:
+### Tracker
+
+```json
+"tracker": {"type": "command", "command": ["python3", "tools/my_tracker.py"], "options": {"url": "https://tasks.example.com"}}
+```
+
+foreman runs the command once per operation:
 
 ```
-stdin:  {"op": "<operation>", "options": {...}, "args": {...}}
-stdout: {"result": ...}  or  {"error": "message"}
+stdin:  {"op": "<operation>", "options": {...your options...}, "args": {...}}
+stdout: {"result": ...}   or   {"error": "message"}
 ```
 
 | `op` | `args` | `result` |
 |---|---|---|
-| `open_tasks` | `{project}` | `[{"id", "title", "assignee"}]`, open tasks only |
-| `create_task` | `{project, title, notes, priority, assignee}` | the task id |
+| `open_tasks` | `{project}` | open tasks: `[{"id", "title", "assignee"}]` |
+| `create_task` | `{project, title, notes, priority, assignee}` | the new task's id |
 | `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
-| `list_tasks` (optional) | `{project?, status?, assignee?, ids?}`; no `status` means not done, `"all"` means every task | `[{"id", "title", "project", "notes", "status", "priority", "assignee", "comments"?}]` |
+| `list_tasks` (optional) | `{project?, status?, assignee?, ids?}`; no `status` means not done, `"all"` means all | `[{"id", "title", "project", "notes", "status", "priority", "assignee", "comments"?}]` |
 | `update_task` (optional) | `{id, changes: {title?, notes?, status?, priority?, assignee?}}` | the updated task |
-| `comment_task` (optional) | `{id, author, body}` | the comment or `null` |
+| `comment_task` (optional) | `{id, author, body}` | the comment, or `null` |
 
-Routines only send `priority` `high` or `medium`; `foreman task add` may also send `low`. Statuses are `open`, `in_progress` and `done`. The optional operations are only used by `foreman task` (`show` calls `list_tasks` with `{"ids": [id], "status": "all"}`; `done` calls `update_task` with `{"status": "done"}`). A plugin that does not implement one answers `{"error": "unsupported"}`: foreman prints a warning and exits with 2.
+Routines need the first three. The optional ones are used by `foreman task` and the web UI; answer `{"error": "unsupported"}` for any you do not implement. Statuses are `open`, `in_progress` and `done`; priorities `high`, `medium` and `low`.
 
-**Quota** (`"quota": {"command": [...]}`): stdin `{"candidate": {"tool", "model", "effort"?, "paid"}}`, stdout `{"skip": null}` or `{"skip": "reason"}`.
+Reports and run history are always kept in the local database too, whatever the tracker.
+
+### Quota
+
+```json
+"quota": {"command": ["tools/check_quota.sh"]}
+```
+
+stdin `{"candidate": {"tool", "model", "effort"?, "paid"}}`, stdout `{"skip": null}` to allow it or `{"skip": "reason"}` to skip it. If the plugin fails, the candidate is skipped.
+
+## Files foreman writes
+
+| Path | What |
+|---|---|
+| `.foreman/foreman.db` | SQLite database: tasks (local tracker), run history, reports, memory. |
+| `logs/foreman/agents/<persona>/<date>/` | `prompt.txt`, `agent.log`, `answer.md`, `choice.json` of each agent run. |
+| `logs/foreman/routines/<routine>/<date>/` | `prompt.txt`, `agent.log`, `answer.md`, `collect.txt`, `status.json` of each routine run. |
+| `reports/` | Tasks and reports, only with the `file` tracker. |
+
+## Troubleshooting
+
+- **Exit codes:** 0 success, 1 error, 2 wrong usage (or a tracker operation the plugin does not support). `foreman --help` lists every command.
+- **"Required binary 'claude' not found in PATH":** install the agent CLI, or make sure it is in the `PATH` of the shell (or of the systemd service, which copies the `PATH` you had when you ran `routines install`).
+- **The web UI says "Not signed in":** open the full link printed by `foreman serve`; the token changes on every start unless you set `FOREMAN_TOKEN`.
+- **"database schema version N is newer than this foreman supports":** the workspace was used by a newer foreman. Upgrade with `npm install -g @pablotheblink/foreman`.
 
 ## Development
 
 ```bash
+git clone https://github.com/PabloTheBlink/foreman.git
+cd foreman
 npm test
 ```
 
-Tests use `node:test` and never call a real CLI or the network.
+No dependencies to install. Tests use `node:test`; they never run a real agent CLI and only use the network on 127.0.0.1 (to test the web server).
+
+## License
+
+MIT

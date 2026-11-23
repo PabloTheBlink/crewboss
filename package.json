@@ -1,6 +1,6 @@
 {
   "name": "@pablotheblink/foreman",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Run AI coding agents (Claude Code, Codex, agy, opencode) with personas, model tiers and fallback, and schedule routines that report findings to a task tracker",
   "keywords": [
     "ai",
