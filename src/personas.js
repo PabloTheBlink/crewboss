@@ -5,6 +5,8 @@ import path from 'node:path';
 import { NAME_RE, TIER_SIZES } from './config.js';
 import { isFile } from './fsutil.js';
 
+export const PERSONA_MODES = ['read', 'write'];
+
 function unquote(value) {
   if (value.length >= 2 && value[0] === value.at(-1) && (value[0] === '"' || value[0] === "'")) {
     return value.slice(1, -1);
@@ -81,12 +83,22 @@ export function loadPersona(name, personasDir, root) {
   const dir = metadata.dir ?? '.';
   if (typeof dir !== 'string' || !dir.trim()) throw new Error(`persona '${name}' invalid dir: ${JSON.stringify(dir)}`);
 
-  const allowedTools = metadata.allowed_tools ?? [];
-  if (!Array.isArray(allowedTools) || !allowedTools.every((t) => typeof t === 'string' && t.trim())) {
-    throw new Error(`persona '${name}' allowed_tools must be a list of names`);
+  const mode = metadata.mode ?? 'write';
+  if (!PERSONA_MODES.includes(mode)) {
+    throw new Error(`persona '${name}' front matter invalid mode: ${JSON.stringify(mode)} (expected read or write)`);
   }
 
-  return { name: personaName, size: metadata.size, skills, dir, allowedTools, body };
+  const toolList = (key) => {
+    const list = metadata[key] ?? [];
+    if (!Array.isArray(list) || !list.every((t) => typeof t === 'string' && t.trim())) {
+      throw new Error(`persona '${name}' ${key} must be a list of names`);
+    }
+    return list;
+  };
+  const allowedTools = toolList('allowed_tools');
+  const disallowedTools = toolList('disallowed_tools');
+
+  return { name: personaName, size: metadata.size, mode, skills, dir, allowedTools, disallowedTools, body };
 }
 
 /** Prompt = preamble + persona body + each skill file + memory section (if any) + the task. */

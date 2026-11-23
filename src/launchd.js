@@ -121,6 +121,33 @@ export function onCalendarToLaunchd(schedule) {
   return entries;
 }
 
+/**
+ * The next local time (a Date, after `from` and at least one minute later) when launchd would start
+ * a routine with this schedule, or null if none within a year. Throws like onCalendarToLaunchd.
+ */
+export function nextRunAt(schedule, from = new Date()) {
+  const entries = onCalendarToLaunchd(schedule);
+  const start = new Date(from);
+  start.setSeconds(0, 0);
+  start.setMinutes(start.getMinutes() + 1);
+  for (let offset = 0; offset <= 366; offset += 1) {
+    const day = new Date(start.getFullYear(), start.getMonth(), start.getDate() + offset);
+    let best = null;
+    for (const entry of entries) {
+      if (entry.Month !== undefined && entry.Month !== day.getMonth() + 1) continue;
+      if (entry.Day !== undefined && entry.Day !== day.getDate()) continue;
+      if (entry.Weekday !== undefined && entry.Weekday !== day.getDay()) continue;
+      const hours = entry.Hour === undefined ? [...Array(24).keys()] : [entry.Hour];
+      for (const hour of hours) {
+        const at = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, entry.Minute ?? 0);
+        if (at >= start && (best === null || at < best)) best = at;
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
 const xml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
 /** The plist of one routine. */

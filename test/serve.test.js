@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -8,7 +9,7 @@ import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import {
   COOKIE_NAME, allowedAddresses, exposureWarning, generateToken, isLoopback, isWildcard, parsePublicUrl,
-  routineRunCommand, startServer,
+  routineRunCommand, startServer, taskFromPrompt,
 } from '../src/server.js';
 import { openStore } from '../src/store.js';
 import { BIN_PATH } from '../src/units.js';
@@ -68,7 +69,7 @@ test('the page and its assets are served with strict security headers', async (t
   const page = await request(srv, 'GET', '/', { auth: 'none' });
   assert.equal(page.status, 200);
   assert.match(page.headers['content-type'], /text\/html/);
-  assert.match(page.text, /<nav aria-label="Sections">/);
+  assert.match(page.text, /<script type="module" src="\/app.js">/);
   assert.match(page.headers['content-security-policy'], /default-src 'self'/);
   assert.match(page.headers['content-security-policy'], /frame-ancestors 'none'/);
   assert.equal(page.headers['x-content-type-options'], 'nosniff');
@@ -76,6 +77,8 @@ test('the page and its assets are served with strict security headers', async (t
   assert.equal(page.headers['referrer-policy'], 'no-referrer');
   assert.equal((await request(srv, 'GET', '/app.js', { auth: 'none' })).headers['content-type'], 'text/javascript; charset=utf-8');
   assert.equal((await request(srv, 'GET', '/app.css', { auth: 'none' })).headers['content-type'], 'text/css; charset=utf-8');
+  assert.equal((await request(srv, 'GET', '/office.js', { auth: 'none' })).headers['content-type'], 'text/javascript; charset=utf-8');
+  assert.match(page.headers['content-security-policy'], /script-src 'self' https:\/\/cdn\.jsdelivr\.net\/npm\/three@0\.160\.0\/;/);
   assert.equal((await request(srv, 'GET', '/../package.json', { auth: 'none' })).status, 404);
   assert.equal((await request(srv, 'POST', '/', { auth: 'none', body: {} })).status, 405);
 });
@@ -256,6 +259,77 @@ test('run now launches foreman routines run with the same config', async (t) => 
   const { config } = await serve(t);
   assert.deepEqual(routineRunCommand(config, 'audit'),
     [process.execPath, BIN_PATH, '--config', config.path, 'routines', 'run', 'audit']);
+});
+
+test('agent runs show their repository and task, and their detail the answer, prompt and log', async (t) => {
+  const { srv, root, config } = await serve(t);
+  const store = openStore(root);
+  const logDir = path.join(config.logsDir, 'agents', 'dev', '20260101-0000');
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(path.join(logDir, 'prompt.txt'), 'Rules\n\n# Task\n\nFix the login page\n');
+  fs.writeFileSync(path.join(logDir, 'answer.md'), 'Done: fixed it.\n');
+  fs.writeFileSync(path.join(logDir, 'agent.log'), `${'x'.repeat(30000)}END`);
+  const runId = store.startRun({ kind: 'agent', name: 'dev', logDir, workDir: path.join(root, 'repos', 'shop') });
+  const outside = store.startRun({ kind: 'agent', name: 'dev', logDir: root });
+  store.close();
+  const [other, run] = (await request(srv, 'GET', '/api/runs?kind=agent')).json;
+  assert.equal(other.id, outside);
+  assert.equal(other.repo, null);
+  assert.equal(run.repo, 'shop');
+  assert.equal(run.task, 'Fix the login page');
+  assert.equal(run.status, 'running');
+  const detail = (await request(srv, 'GET', `/api/runs/${runId}`)).json;
+  assert.equal(detail.answer, 'Done: fixed it.\n');
+  assert.equal(detail.answer_path, path.join(fs.realpathSync(logDir), 'answer.md'));
+  assert.match(detail.prompt, /^Rules/);
+  assert.equal(detail.log_tail.length, 20000);
+  assert.match(detail.log_tail, /END$/);
+  // A log_dir outside the logs directory is never read.
+  const refused = (await request(srv, 'GET', `/api/runs/${outside}`)).json;
+  assert.equal(refused.answer, null);
+  assert.equal(refused.prompt, null);
+});
+
+test('run files are read only as regular files inside the real logs directory', async (t) => {
+  const { srv, root, config } = await serve(t);
+  const secretDir = path.join(root, 'secret');
+  fs.mkdirSync(secretDir);
+  fs.writeFileSync(path.join(secretDir, 'answer.md'), 'secret');
+  fs.writeFileSync(path.join(secretDir, 'prompt.txt'), 'secret');
+  const agents = path.join(config.logsDir, 'agents', 'dev');
+  fs.mkdirSync(agents, { recursive: true });
+  // A run directory that is a symlink to a folder outside the logs directory.
+  const linkedDir = path.join(agents, 'linked');
+  fs.symlinkSync(secretDir, linkedDir);
+  // A real run directory whose files are a symlink and a FIFO.
+  const trickyDir = path.join(agents, 'tricky');
+  fs.mkdirSync(trickyDir);
+  fs.symlinkSync(path.join(secretDir, 'answer.md'), path.join(trickyDir, 'answer.md'));
+  execFileSync('mkfifo', [path.join(trickyDir, 'agent.log')]);
+  const store = openStore(root);
+  const linked = store.startRun({ kind: 'agent', name: 'dev', logDir: linkedDir });
+  const tricky = store.startRun({ kind: 'agent', name: 'dev', logDir: trickyDir });
+  store.close();
+  const viaLink = (await request(srv, 'GET', `/api/runs/${linked}`)).json;
+  assert.equal(viaLink.answer, null);
+  assert.equal(viaLink.prompt, null);
+  assert.equal(viaLink.task, '');
+  const viaFiles = (await request(srv, 'GET', `/api/runs/${tricky}`)).json;
+  assert.equal(viaFiles.answer, null);
+  assert.equal(viaFiles.answer_path, null);
+  assert.equal(viaFiles.log_tail, null);
+  assert.equal((await request(srv, 'GET', '/api/runs/999')).status, 404);
+});
+
+test('taskFromPrompt takes the text after the last # Task heading, without the attachment', () => {
+  assert.equal(taskFromPrompt('a\n# Task\n\nDo it\n\n# Attachment\n\nRead x\n'), 'Do it');
+  assert.equal(taskFromPrompt('no heading'), '');
+});
+
+test('routines show their next run', async (t) => {
+  const { srv } = await serve(t);
+  const [routine] = (await request(srv, 'GET', '/api/routines')).json;
+  assert.ok(new Date(routine.next_run) > new Date());
 });
 
 test('runs and reports with their findings come from the history', async (t) => {

@@ -90,12 +90,13 @@ test('the prompt has preamble, routine prompt, open tasks, collected data and th
 });
 
 test('write mode adds write_instructions and launches in write mode with allowed_tools', async () => {
-  const ctx = setup({ ...ROUTINE, mode: 'write', allowed_tools: ['Edit'] }, { write_instructions: 'Fix what you are sure of.' });
+  const ctx = setup({ ...ROUTINE, mode: 'write', allowed_tools: ['Edit'], disallowed_tools: ['Write'] }, { write_instructions: 'Fix what you are sure of.' });
   const launch = fakeLaunch({ answer: OK });
   await run(ctx, { launch });
   const [call] = launch.calls;
   assert.equal(call.opts.mode, 'write');
   assert.deepEqual(call.opts.allowedTools, ['Edit']);
+  assert.deepEqual(call.opts.disallowedTools, ['Write']);
   assert.match(call.prompt, /Fix what you are sure of\.\n\nReturn the Markdown report/);
   assert.ok(!call.prompt.includes('Do not edit files'));
 });

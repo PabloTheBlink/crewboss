@@ -17,6 +17,8 @@ test('loadPersona parses a valid persona', () => {
   assert.deepEqual(persona.skills, ['agents/skills/dummy.md']);
   assert.equal(persona.dir, '.');
   assert.deepEqual(persona.allowedTools, []);
+  assert.deepEqual(persona.disallowedTools, []);
+  assert.equal(persona.mode, 'write');
   assert.equal(persona.body, 'Executing dev soul.');
 });
 
@@ -79,4 +81,16 @@ test('buildPrompt puts preamble, body, skills and task in order', () => {
 test('buildPrompt without preamble starts with the persona body', () => {
   const { root } = makeWorkspace();
   assert.ok(buildPrompt(load(root, 'dev'), 'Task', root).startsWith('Executing dev soul.'));
+});
+
+test('loadPersona reads mode and disallowed_tools and rejects invalid values', () => {
+  const { root } = makeWorkspace();
+  writePersona(root, 'reader', DEV_PERSONA.replace('name: dev', 'name: reader\nmode: read\ndisallowed_tools: [Edit, Write]'));
+  const persona = load(root, 'reader');
+  assert.equal(persona.mode, 'read');
+  assert.deepEqual(persona.disallowedTools, ['Edit', 'Write']);
+  writePersona(root, 'badmode', DEV_PERSONA.replace('name: dev', 'name: badmode\nmode: plan'));
+  assert.throws(() => load(root, 'badmode'), /invalid mode/);
+  writePersona(root, 'badlist', DEV_PERSONA.replace('name: dev', 'name: badlist\ndisallowed_tools: Edit'));
+  assert.throws(() => load(root, 'badlist'), /disallowed_tools must be a list/);
 });

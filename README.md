@@ -70,13 +70,13 @@ First see what foreman would do, without launching anything:
 foreman agent dev "Add a section about running the tests to the README" --dry-run
 ```
 
-It prints the chosen model and the path of the full prompt. Then run it for real:
+It prints the chosen model, the mode, the path of the full prompt and the command it would run. Then run it for real:
 
 ```bash
 foreman agent dev "Add a section about running the tests to the README"
 ```
 
-The agent works in **write mode**: it can edit files in its `dir`. When it finishes, foreman prints the path of its answer. Everything about the run is in `logs/foreman/agents/dev/<date>/`: `prompt.txt`, `agent.log`, `answer.md` and `choice.json`.
+The agent works in **write mode** (unless the persona says `mode: read`): it can edit files in its `dir`. When it finishes, foreman prints the path of its answer. Everything about the run is in `logs/foreman/agents/dev/<date>/`: `prompt.txt`, `agent.log`, `answer.md` and `choice.json`.
 
 ### 4. Look at the results
 
@@ -99,11 +99,11 @@ reports/
 ## Agents
 
 ```bash
-foreman agent <persona> "<task>" [--size small|medium|large] [--model tool:model[@effort]]
-              [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
+foreman agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
+              [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
 ```
 
-- `--size` overrides the persona's tier; `--dir` its working folder.
+- `--size` overrides the persona's tier; `--mode` its mode; `--dir` its working folder.
 - `--model claude:opus` (or `codex:gpt-5@high`) forces one candidate: no tier, no fallback.
 - `--attachment FILE` gives the agent a file to read (its path is added to the prompt).
 
@@ -119,7 +119,36 @@ The prompt is: your `preamble` (if any), the persona, its skill files, the relev
 | `size` | `small`, `medium` or `large`. |
 | `dir` | Working folder, relative to the workspace (default `.`). |
 | `skills` | Optional list of Markdown files (relative to the workspace) added to the prompt. |
-| `allowed_tools` | Optional list of Claude Code tools to allow without asking, e.g. `[Read, Edit, "Bash(npm test:*)"]`. |
+| `mode` | `write` (default: the agent may edit files) or `read` (Claude Code runs in plan mode and does not edit). |
+| `allowed_tools` | Optional list of Claude Code tools to allow without asking, e.g. `[Read, Edit, "Bash(npm test:*)"]`. Passed as `--allowedTools` in both modes. |
+| `disallowed_tools` | Optional list of Claude Code tools the agent may never use, e.g. `[Edit, Write, NotebookEdit]`. Passed as `--disallowedTools` in both modes. |
+
+`allowed_tools` and `disallowed_tools` only apply to `claude`; the other CLIs ignore them and note it in `agent.log`.
+
+A read-only reviewer (`agents/reviewer.md`): it reads and answers, never edits.
+
+```markdown
+---
+name: reviewer
+size: medium
+mode: read
+allowed_tools: [Read, Grep, Glob]
+---
+You review code. Report problems with file and line; do not change anything.
+```
+
+An agent that runs commands but does not edit files (`agents/tester.md`): write mode, so it can run the allowed commands without asking, with the editing tools taken away.
+
+```markdown
+---
+name: tester
+size: small
+mode: write
+allowed_tools: ["Bash(npm test:*)", "Bash(git status:*)", Read, Grep]
+disallowed_tools: [Edit, Write, NotebookEdit]
+---
+You run the test suite and explain each failure. Never modify files.
+```
 
 ## Routines
 
@@ -227,7 +256,7 @@ The newest notes go first, up to `memory_max_bytes` per prompt (8 KB by default;
 foreman serve [--port 4317] [--host 127.0.0.1] [--public-url URL]
 ```
 
-It prints a link with an access token. Open it once: the token is stored in a cookie for 30 days and removed from the address. The UI shows a task board (create, edit, comment), routines with their last run and a **Run now** button, the run history, reports with their findings, and the memory (list, search, add, delete).
+It prints a link with an access token. Open it once: the token is stored in a cookie for 30 days and removed from the address. The page is a 3D office (Three.js 0.160.0, loaded by the browser from cdn.jsdelivr.net): one zone with desks per project or repository, agent and routine runs as people at the desks (working, done, issues or error), tasks as post-its on a whiteboard, routines on a wall calendar under a clock, reports in a filing cabinet, the run history in a server rack and the memory on a bookshelf. Clicking an object, or the menu in the corner, opens a side panel with everything: the task board (create, edit, mark done, comment), routines with their next and last run and a **Run now** button, the run history with each run's task, prompt, `answer.md` and the end of `agent.log`, reports with their findings, and the memory (list, search, add, delete). It refreshes every 5 seconds. Without WebGL, or if the 3D library cannot load, the same panels are shown as a plain page.
 
 Security:
 
@@ -274,7 +303,8 @@ Routine keys:
 | `project`, `assignee` | Where new tasks go and who gets them (any text your tracker understands). |
 | `mode` | `read` (default) or `write`. |
 | `collect`, `collect_timeout_minutes` | Shell command whose output the agent receives, and its time limit (default 10, less than `timeout_minutes`). |
-| `allowed_tools` | Claude Code tools allowed in write mode. |
+| `allowed_tools` | Claude Code tools allowed without asking (`--allowedTools`, both modes). |
+| `disallowed_tools` | Claude Code tools the agent may never use (`--disallowedTools`, both modes). |
 | `options` | Free-form object for your own collectors; foreman ignores it. |
 
 ## Plugins

@@ -309,6 +309,7 @@ async function runWithHistory(config, routine, history, {
           mode,
           attachment,
           allowedTools: routine.allowed_tools,
+          disallowedTools: routine.disallowed_tools,
           timeoutSeconds: routine.timeout_minutes * 60,
           checkStartup: true,
           launcher: launch,

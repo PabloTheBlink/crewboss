@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
-import { manageLaunchd, onCalendarToLaunchd, renderPlist } from '../src/launchd.js';
+import { manageLaunchd, nextRunAt, onCalendarToLaunchd, renderPlist } from '../src/launchd.js';
 import { schedulerFor } from '../src/schedule.js';
 import { ROUTINE, makeRoutineWorkspace, sink, tmpDir } from './helpers.js';
 
@@ -141,4 +141,16 @@ test('routines install on macOS goes through launchd from the CLI', async () => 
   const stderr = sink();
   assert.equal(await main(['routines', 'install'], { cwd: root, env: {}, stdout: sink(), stderr, platform: 'win32' }), 1);
   assert.match(stderr.text(), /not supported on win32/);
+});
+
+test('nextRunAt gives the next local time launchd would start the routine', () => {
+  const from = new Date(2026, 10, 23, 14, 5); // Monday
+  assert.deepEqual(nextRunAt('Mon..Fri 08:00', from), new Date(2026, 10, 24, 8, 0));
+  assert.deepEqual(nextRunAt('hourly', from), new Date(2026, 10, 23, 15, 0));
+  assert.deepEqual(nextRunAt('*-*-01 06:00', from), new Date(2026, 11, 1, 6, 0));
+  assert.deepEqual(nextRunAt('*-*-* 00/4:00:00', from), new Date(2026, 10, 23, 16, 0));
+  assert.deepEqual(nextRunAt('Sat,Sun 10:30', from), new Date(2026, 10, 28, 10, 30));
+  assert.deepEqual(nextRunAt('Mon 14:05', from), new Date(2026, 10, 30, 14, 5));
+  assert.equal(nextRunAt('*-02-30 00:00', from), null);
+  assert.throws(() => nextRunAt('every minute', from));
 });

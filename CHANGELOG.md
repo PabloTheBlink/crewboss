@@ -7,6 +7,16 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - Optional `root` key in `foreman.json`: the workspace root, relative to the config file's folder or absolute. Personas, logs, routine prompts, persona skills, the `.foreman/` store, the `file` tracker, the working directory of collectors and plugins and the systemd/launchd units resolve against it. Without it nothing changes. A missing root or one that is not a folder is a config error; `foreman serve` keeps its previous config if a reload changes the root.
+- `foreman serve` shows a 3D office (Three.js from jsDelivr) as its home page, with every feature of the former tabs in side panels, and a plain fallback without WebGL.
+- API: `GET /api/runs/<id>` (task, prompt, `answer.md` and the end of `agent.log`), `repo` and `task` in `/api/runs`, `next_run` in `/api/routines`. Agent runs record their working directory (migration 4, `runs.work_dir`).
+- Persona `mode: read|write` (default `write`) and `foreman agent --mode read|write` to override it.
+- `disallowed_tools` for personas and routines, passed to Claude Code as `--disallowedTools`.
+- `foreman agent --dry-run` prints the mode and the command it would launch.
+
+### Changed
+
+- `allowed_tools` is now passed to Claude Code in read mode too, not only in write mode.
+- Runners other than `claude` note in `agent.log` that they ignored `allowed_tools` / `disallowed_tools`.
 
 ## [0.2.0] — 2026-11-23
 

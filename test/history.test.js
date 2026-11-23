@@ -36,6 +36,7 @@ test('an agent run is recorded with candidate, exit code, duration and log dir',
     assert.equal(run.dry_run, 0);
     assert.ok(run.duration_ms >= 0);
     assert.ok(run.log_dir.startsWith(path.join(config.logsDir, 'agents', 'dev')));
+    assert.ok(path.isAbsolute(run.work_dir));
   });
 });
 

@@ -47,40 +47,6 @@ a { color: var(--accent); }
   outline-offset: 2px;
 }
 
-.skip-link {
-  position: absolute;
-  left: 8px;
-  top: -48px;
-  padding: 8px 12px;
-  background: var(--accent);
-  color: var(--accent-text);
-  border-radius: var(--radius);
-  z-index: 10;
-}
-.skip-link:focus { top: 8px; }
-
-.top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 16px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-}
-.brand { font-weight: 700; }
-.top nav { display: flex; flex-wrap: wrap; gap: 4px; }
-.top nav a {
-  padding: 6px 10px;
-  border-radius: var(--radius);
-  color: var(--text);
-  text-decoration: none;
-}
-.top nav a[aria-current="page"] {
-  background: var(--accent);
-  color: var(--accent-text);
-}
-
 main {
   max-width: 1200px;
   margin: 0 auto;
@@ -219,16 +185,6 @@ pre.body {
   font-size: 0.875rem;
 }
 
-dialog {
-  width: min(720px, calc(100vw - 24px));
-  max-height: calc(100vh - 24px);
-  padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg);
-  color: var(--text);
-}
-dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 .dialog-head { display: flex; justify-content: space-between; gap: 8px; align-items: start; margin-bottom: 12px; }
 
 .toast {
@@ -259,4 +215,57 @@ dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 
 @media (prefers-reduced-motion: reduce) {
   .toast { transition: none; }
+}
+
+/* Menu of panels: in the office HUD and on the plain page. */
+.menu { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 16px; }
+.actions.start { justify-content: flex-start; margin-bottom: 12px; }
+.stack { display: grid; gap: 12px; }
+.card .head-line { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; }
+.notice { padding: 24px; }
+
+/* Office: the 3D view fills the window, with the HUD and the side panel over the canvas. */
+body.office-mode main { max-width: none; padding: 0; }
+.office {
+  position: relative;
+  height: 100vh;
+  min-height: 360px;
+  overflow: hidden;
+  background: #1b2230;
+}
+.office canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+.office .hud {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  max-width: min(380px, calc(100% - 24px));
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  background: rgb(13 17 23 / 0.78);
+  color: #e6edf3;
+  font-size: 0.875rem;
+}
+.office .hud h1 { font-size: 1rem; margin: 0 0 4px; }
+.office .hud .menu { margin: 8px 0 0; }
+.office .hud .menu button { min-height: 32px; padding: 4px 10px; background: #161b22; border-color: #3d444d; color: #e6edf3; }
+.office .hud .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; }
+.office .hud .hint { color: #9da7b3; margin-top: 4px; }
+.office .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
+.office .panel-side {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(480px, 100%);
+  overflow: auto;
+  padding: 16px;
+  background: var(--surface);
+  color: var(--text);
+  border-left: 1px solid var(--border);
+  box-shadow: -8px 0 24px rgb(0 0 0 / 0.25);
+}
+.office .panel-side[hidden] { display: none; }
+.office .panel-side pre.body { max-height: 60vh; }
+@media (max-width: 640px) {
+  .office .hud .legend, .office .hud .hint { display: none; }
 }

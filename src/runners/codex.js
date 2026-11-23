@@ -3,6 +3,8 @@ import path from 'node:path';
 
 /** Codex writes the answer itself with -o; stdout and stderr go to agent.log. */
 export const ANSWER_ON_STDOUT = false;
+/** allowed_tools / disallowed_tools are not mapped: the launcher notes it in agent.log. */
+export const SUPPORTS_TOOL_LISTS = false;
 export const SUPPORTS_ATTACHMENT = false;
 
 export function buildCommand(candidate, prompt, { runDir, workDir, mode } = {}) {

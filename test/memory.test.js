@@ -26,7 +26,7 @@ function withStore(root, options, fn) {
 
 test('migration 3 adds the memory table and an FTS5 index when SQLite has FTS5', () => {
   withStore(tmpDir(), {}, (s) => {
-    assert.equal(s.version, 3);
+    assert.ok(s.version >= 3);
     assert.equal(s.fts, true);
     assert.ok(objects(s.db, 'table').includes('memory'));
     assert.ok(objects(s.db, 'table').includes('memory_fts'));

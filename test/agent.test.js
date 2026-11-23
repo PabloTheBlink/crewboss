@@ -85,6 +85,34 @@ test('persona allowed_tools are passed to the launcher', async () => {
   const launch = fakeLaunch();
   await runAgent(config, 'tooled', 'Task', { launch, stdout, stderr });
   assert.deepEqual(launch.calls[0].opts.allowedTools, ['Read', 'Edit']);
+  assert.deepEqual(launch.calls[0].opts.disallowedTools, []);
+});
+
+test('persona mode and disallowed_tools reach the launcher; --mode overrides the persona', async () => {
+  const { root, config, stdout, stderr } = setup();
+  fs.writeFileSync(path.join(root, 'agents/auditor.md'),
+    '---\nname: auditor\nsize: small\nmode: read\nallowed_tools: [Read, Grep]\ndisallowed_tools: [Bash]\n---\nBody\n');
+  const launch = fakeLaunch();
+  await runAgent(config, 'auditor', 'Task', { launch, stdout, stderr });
+  assert.equal(launch.calls[0].opts.mode, 'read');
+  assert.deepEqual(launch.calls[0].opts.allowedTools, ['Read', 'Grep']);
+  assert.deepEqual(launch.calls[0].opts.disallowedTools, ['Bash']);
+  assert.equal(readJson(path.join(launch.calls[0].runDir, 'choice.json')).mode, 'read');
+
+  await runAgent(config, 'auditor', 'Task', { mode: 'write', launch, stdout, stderr });
+  assert.equal(launch.calls[1].opts.mode, 'write');
+  await runAgent(config, 'dev', 'Task', { mode: 'read', launch, stdout, stderr });
+  assert.equal(launch.calls[2].opts.mode, 'read');
+  await assert.rejects(runAgent(config, 'dev', 'Task', { mode: 'yolo', launch, stdout, stderr }), /invalid mode/);
+});
+
+test('dry run prints the command it would launch', async () => {
+  const { root, config, stdout, stderr } = setup();
+  fs.writeFileSync(path.join(root, 'agents/runner.md'),
+    '---\nname: runner\nsize: medium\ndisallowed_tools: [Edit, Write]\n---\nBody\n');
+  assert.equal(await runAgent(config, 'runner', 'Task', { dryRun: true, stdout, stderr }), 0);
+  assert.match(stdout.text(), /Choice: claude:sonnet \(tier: medium\)\nMode: write\n/);
+  assert.match(stdout.text(), /Command: claude -p '<prompt>' --model sonnet --output-format text --permission-mode acceptEdits --disallowedTools Edit,Write\n/);
 });
 
 test('an attachment is forwarded and named in the prompt for claude', async () => {

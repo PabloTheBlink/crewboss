@@ -6,7 +6,7 @@ import { formatCandidateLabel, parseModelArg, selectCandidates } from './candida
 import { TIER_SIZES } from './config.js';
 import { isDir, isFile, writeJson } from './fsutil.js';
 import { agentScopes, memorySection } from './memory.js';
-import { buildPrompt, loadPersona } from './personas.js';
+import { buildPrompt, loadPersona, PERSONA_MODES } from './personas.js';
 import { makeQuotaChecker } from './quota.js';
 import { newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
@@ -17,16 +17,21 @@ function printSkipped(stderr, header, skipped) {
   for (const item of skipped) stderr.write(`  - ${formatCandidateLabel(item.candidate)}: ${item.reason}\n`);
 }
 
+/** Quote an argument for display only (the command is never run through a shell). */
+const shellQuote = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`);
+
 const reasonsOf = (skipped) => skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ');
 
 /**
- * Load the persona, choose candidates (paid filter, quota), launch in write mode with
+ * Load the persona, choose candidates (paid filter, quota), launch in the persona's mode
+ * (write by default; `mode` overrides it) with
  * fallback within the tier, and write prompt.txt, agent.log, answer.md and choice.json.
  * A forced --model is never retried. Every invocation is recorded in the local history.
  * Resolves with the exit code.
  */
 export async function runAgent(config, personaName, task, {
   size = null,
+  mode = null,
   model = null,
   dir = null,
   allowPaid = false,
@@ -42,6 +47,8 @@ export async function runAgent(config, personaName, task, {
   const persona = loadPersona(personaName, config.personasDir, config.root);
   const workDir = path.resolve(config.root, dir || persona.dir);
   if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
+  const runMode = mode || persona.mode;
+  if (!PERSONA_MODES.includes(runMode)) throw new Error(`invalid mode: '${runMode}'`);
   const tier = size || persona.size;
   if (!TIER_SIZES.includes(tier)) throw new Error(`invalid size: '${tier}'`);
   if (attachment && !isFile(attachment)) throw new Error(`attachment not found: ${attachment}`);
@@ -54,36 +61,40 @@ export async function runAgent(config, personaName, task, {
       allowPaid, forced, quota: check, warn: (message) => stderr.write(`${message}\n`),
     });
     if (!usable.length) {
-      const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun });
+      const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, workDir });
       history.finishRun(runId, { status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${reasonsOf(skipped)}` });
       printSkipped(stderr, `No usable agent candidate in tier '${tier}':`, skipped);
       return 1;
     }
 
     const runDir = newRunDir(path.join(config.logsDir, 'agents', persona.name));
-    const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir });
+    const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir, workDir });
     const memory = memorySection(history, agentScopes(persona.name), config.memoryMaxBytes);
     let prompt = buildPrompt(persona, task, config.root, config.preamble, memory);
     if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
     const promptPath = path.join(runDir, 'prompt.txt');
     fs.writeFileSync(promptPath, prompt, 'utf8');
     const choiceFile = path.join(runDir, 'choice.json');
-    const base = { tier, forced: forced !== null };
+    const base = { tier, mode: runMode, forced: forced !== null };
+    const toolLists = { allowedTools: persona.allowedTools, disallowedTools: persona.disallowedTools };
 
     if (dryRun) {
       writeJson(choiceFile, { ...base, chosen: usable[0], skipped, dry_run: true });
       history.finishRun(runId, { status: 'ok', tool: usable[0].tool, model: usable[0].model, exitCode: 0, summary: 'dry run' });
+      const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, mode: runMode, attachment, ...toolLists });
       stdout.write(`Choice: ${formatCandidateLabel(usable[0])} (tier: ${tier})\n`);
+      stdout.write(`Mode: ${runMode}\n`);
       stdout.write(`Prompt: ${promptPath}\n`);
+      stdout.write(`Command: ${command.map(shellQuote).join(' ')}\n`);
       return 0;
     }
 
     let result;
     try {
       result = await runners.launchWithFallback(usable, prompt, runDir, workDir, {
-        mode: 'write',
+        mode: runMode,
         attachment,
-        allowedTools: persona.allowedTools,
+        ...toolLists,
         checkStartup: !forced,
         launcher: launch,
         clock,

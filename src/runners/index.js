@@ -24,9 +24,24 @@ export function getRunner(tool) {
   return runner;
 }
 
-export function buildCommand(candidate, prompt, { runDir, workDir, mode = 'write', attachment = null, allowedTools = [] } = {}) {
+export function buildCommand(candidate, prompt, {
+  runDir, workDir, mode = 'write', attachment = null, allowedTools = [], disallowedTools = [],
+} = {}) {
   if (!MODES.has(mode)) throw new Error(`invalid mode '${mode}'`);
-  return getRunner(candidate.tool).buildCommand(candidate, prompt, { runDir, workDir, mode, attachment, allowedTools });
+  return getRunner(candidate.tool).buildCommand(candidate, prompt, {
+    runDir, workDir, mode, attachment, allowedTools, disallowedTools,
+  });
+}
+
+/** Notes for agent.log: the runner's own warnings plus tool lists it cannot honour. */
+export function launchWarnings(candidate, { allowedTools = [], disallowedTools = [] } = {}) {
+  const runner = getRunner(candidate.tool);
+  const notes = [...runner.warnings(candidate)];
+  if (!runner.SUPPORTS_TOOL_LISTS) {
+    if (allowedTools.length) notes.push(`warning: allowed_tools is not supported by ${candidate.tool} and was ignored`);
+    if (disallowedTools.length) notes.push(`warning: disallowed_tools is not supported by ${candidate.tool} and was ignored`);
+  }
+  return notes;
 }
 
 /**
@@ -37,6 +52,7 @@ export async function launch(candidate, prompt, runDir, workDir, {
   mode = 'write',
   attachment = null,
   allowedTools = [],
+  disallowedTools = [],
   timeoutSeconds = null,
   spawn = nodeSpawn,
   which = findBinary,
@@ -47,14 +63,14 @@ export async function launch(candidate, prompt, runDir, workDir, {
   if (!binary) {
     throw new Error(`Required binary '${candidate.tool}' not found in PATH: ${process.env.PATH ?? ''}`);
   }
-  const cmd = buildCommand(candidate, prompt, { runDir, workDir, mode, attachment, allowedTools });
+  const cmd = buildCommand(candidate, prompt, { runDir, workDir, mode, attachment, allowedTools, disallowedTools });
   cmd[0] = binary;
 
   const answerPath = path.join(runDir, 'answer.md');
   const logFd = fs.openSync(path.join(runDir, 'agent.log'), 'a');
   let answerFd = null;
   try {
-    for (const note of runner.warnings(candidate)) fs.writeSync(logFd, `${note}\n`);
+    for (const note of launchWarnings(candidate, { allowedTools, disallowedTools })) fs.writeSync(logFd, `${note}\n`);
     let stdio;
     if (runner.ANSWER_ON_STDOUT) {
       answerFd = fs.openSync(answerPath, 'w');
@@ -115,6 +131,7 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
   mode = 'write',
   attachment = null,
   allowedTools = [],
+  disallowedTools = [],
   timeoutSeconds = null,
   checkStartup = true,
   launcher = launch,
@@ -133,7 +150,9 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     let proc = null;
     let error = null;
     try {
-      proc = await launcher(candidate, prompt, runDir, workDir, { mode, attachment, allowedTools, timeoutSeconds });
+      proc = await launcher(candidate, prompt, runDir, workDir, {
+        mode, attachment, allowedTools, disallowedTools, timeoutSeconds,
+      });
     } catch (err) {
       error = err;
       fs.appendFileSync(logPath, `\nLaunch exception: ${err.message}\n`, 'utf8');

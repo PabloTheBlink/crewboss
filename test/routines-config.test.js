@@ -69,6 +69,12 @@ test('allowed_tools and options are accepted for routines', () => {
   assert.throws(() => load([{ ...ROUTINE, options: [] }]), /options must be an object/);
 });
 
+test('disallowed_tools is accepted for routines and defaults to an empty list', () => {
+  assert.deepEqual(load([ROUTINE])[0].disallowed_tools, []);
+  assert.deepEqual(load([{ ...ROUTINE, disallowed_tools: ['Edit', 'Write'] }])[0].disallowed_tools, ['Edit', 'Write']);
+  assert.throws(() => load([{ ...ROUTINE, disallowed_tools: 'Edit' }]), /disallowed_tools must be a list of names/);
+});
+
 test('loadRoutines requires a list', () => {
   assert.throws(() => loadRoutines({}, tmpDir()), /routines must be a list/);
 });

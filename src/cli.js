@@ -6,6 +6,7 @@ import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
 import { isValidScope, MEMORY_ACTIONS, runMemoryCommand } from './memory.js';
+import { PERSONA_MODES } from './personas.js';
 import { listRoutines, runRoutine } from './routines.js';
 import {
   DEFAULT_HOST, DEFAULT_PORT, exposureWarning, isWildcard, parsePublicUrl, startServer,
@@ -18,8 +19,8 @@ import { manageSchedules } from './schedule.js';
 export const USAGE = `usage: foreman [--config PATH] <command> ...
 
 commands:
-  agent <persona> "<task>" [--size small|medium|large] [--model tool:model[@effort]]
-        [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
+  agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
+        [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
@@ -42,6 +43,7 @@ The config is read from --config, then $FOREMAN_CONFIG, then ./foreman.json.
 
 const AGENT_OPTIONS = {
   size: { type: 'string' },
+  mode: { type: 'string' },
   model: { type: 'string' },
   dir: { type: 'string' },
   'allow-paid': { type: 'boolean' },
@@ -77,6 +79,9 @@ function parseAgent(rest) {
   if (positionals.length !== 2) throw new UsageError('agent needs <persona> and "<task>"');
   if (values.size && !TIER_SIZES.includes(values.size)) {
     throw new UsageError(`--size must be one of ${TIER_SIZES.join(', ')}`);
+  }
+  if (values.mode && !PERSONA_MODES.includes(values.mode)) {
+    throw new UsageError(`--mode must be one of ${PERSONA_MODES.join(', ')}`);
   }
   return { persona: positionals[0], task: positionals[1], values };
 }
@@ -301,6 +306,7 @@ export async function main(argv, {
     const { values } = parsed;
     return await runAgent(config, parsed.persona, parsed.task, {
       size: values.size,
+      mode: values.mode,
       model: values.model,
       dir: values.dir,
       allowPaid: values['allow-paid'] ?? false,

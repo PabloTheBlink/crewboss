@@ -1,12 +1,16 @@
-// foreman web UI. Plain ES module, no build. Data is inserted with textContent only.
-
+/**
+ * foreman web UI. The page is a 3D office (office.js); every feature lives in panels that this
+ * file builds: tasks, routines, runs, reports and memory. The office shows them in a side panel
+ * when you click its objects or the menu. Without WebGL (or if Three.js cannot load) the same
+ * panels are shown as a plain page, so foreman is never unusable.
+ */
 const main = document.getElementById('main');
-const dialog = document.getElementById('dialog');
-const dialogBody = document.getElementById('dialog-body');
 const statusBox = document.getElementById('status');
 
-const VIEWS = { tasks: renderTasks, routines: renderRoutines, runs: renderRuns, reports: renderReports, memory: renderMemory };
 const STATUS_LABELS = { open: 'Open', in_progress: 'In progress', done: 'Done' };
+const PRIORITIES = ['high', 'medium', 'low'];
+/** The menu: panels reachable from the office HUD and the plain page. */
+const MENU = [['tasks', 'Tasks'], ['newTask', 'New task'], ['routines', 'Routines'], ['runs', 'Runs'], ['reports', 'Reports'], ['memory', 'Memory']];
 let uid = 0;
 
 class Unauthorized extends Error {}
@@ -77,12 +81,13 @@ function formatDuration(ms) {
   return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
 }
 
-function page(title, ...content) {
-  main.replaceChildren(el('h1', { text: title }), ...content);
-}
+let stopOffice = null;
 
 function showError(err) {
   if (err instanceof Unauthorized) {
+    if (stopOffice) stopOffice();
+    stopOffice = null;
+    document.body.classList.remove('office-mode');
     main.replaceChildren(el('div', { class: 'notice' },
       el('h1', { text: 'Not signed in' }),
       el('p', { text: 'Open the link printed by "foreman serve" in your terminal. It contains the access token.' })));
@@ -91,43 +96,141 @@ function showError(err) {
   toast(err.message, { error: true });
 }
 
-function openDialog(title, ...content) {
-  dialogBody.replaceChildren(
-    el('div', { class: 'dialog-head' },
-      el('h2', { id: 'dialog-title', text: title }),
-      el('button', { type: 'button', onclick: () => dialog.close(), text: 'Close' })),
-    ...content,
-  );
-  if (!dialog.open) dialog.showModal();
+// ---- Panel host ---------------------------------------------------------------------------
+// The office sets a host that shows panels beside the scene; the plain page shows them inline.
+
+let host = null;
+let current = null; // [name, ...args] of the panel on screen
+const changeListeners = new Set();
+
+/** Tell the office (or anyone listening) that data changed, so it polls now. */
+function changed() {
+  for (const fn of changeListeners) fn();
 }
 
-// Tasks
+function show(title, ...content) {
+  document.title = `${title} · foreman`;
+  host.show(el('div', { class: 'dialog-head' },
+    el('h2', { id: 'panel-title', text: title }),
+    el('div', { class: 'actions' },
+      el('button', { type: 'button', onclick: () => current && render(...current), text: 'Refresh' }),
+      host.closable ? el('button', { type: 'button', onclick: closePanel, text: 'Close' }) : null)),
+  ...content);
+}
 
-async function renderTasks() {
-  const params = new URLSearchParams(location.hash.split('?')[1] ?? '');
-  const project = params.get('project') ?? '';
-  const tasks = await api('GET', `/tasks?status=all${project ? `&project=${encodeURIComponent(project)}` : ''}`);
+// Each panel has an address in the hash, so links and the Back button work:
+// #tasks?project=P&status=S, #newTask?project=P, #task/ID, #routines, #runs?kind=K, #run/ID,
+// #reports, #report/ID, #memory?q=Q&scope=S. No hash: no panel (the plain page shows tasks).
+const QUERY_ARGS = { tasks: ['project', 'status'], newTask: ['project'], runs: ['kind'], memory: ['q', 'scope'] };
+const ID_PANELS = ['task', 'run', 'report'];
+const ARG_DEFAULTS = { status: 'all' };
+
+function toHash(name, args) {
+  if (ID_PANELS.includes(name)) return `#${name}/${encodeURIComponent(args[0])}`;
+  const query = new URLSearchParams();
+  (QUERY_ARGS[name] ?? []).forEach((key, i) => {
+    if (args[i] && args[i] !== ARG_DEFAULTS[key]) query.set(key, args[i]);
+  });
+  return `#${name}${query.toString() ? `?${query}` : ''}`;
+}
+
+/** [name, ...args] from a hash, or null when it names no panel. */
+function fromHash(hash) {
+  const text = hash.replace(/^#/, '');
+  const [path, search = ''] = text.split('?');
+  const slash = path.indexOf('/');
+  if (slash > 0) {
+    const name = path.slice(0, slash);
+    if (!ID_PANELS.includes(name)) return null;
+    try {
+      return [name, decodeURIComponent(path.slice(slash + 1))];
+    } catch {
+      return null;
+    }
+  }
+  if (!PANELS[path]) return null;
+  const query = new URLSearchParams(search);
+  return [path, ...(QUERY_ARGS[path] ?? []).map((key) => query.get(key) ?? ARG_DEFAULTS[key] ?? '')];
+}
+
+function closePanel() {
+  current = null;
+  renderSeq += 1;
+  document.title = 'foreman';
+  if (location.hash) history.pushState(null, '', location.pathname);
+  host.close();
+}
+
+let renderSeq = 0;
+
+/** Draw a panel; a response that arrives after a newer panel was asked for is dropped. */
+async function render(name, ...args) {
+  const panel = PANELS[name];
+  if (!panel || !host) return;
+  current = [name, ...args];
+  renderSeq += 1;
+  const seq = renderSeq;
+  try {
+    const [title, ...content] = await panel(...args);
+    if (seq === renderSeq) show(title, ...content);
+  } catch (err) {
+    if (seq === renderSeq) showError(err);
+  }
+}
+
+/** Open a panel by name (tasks, newTask, task, routines, runs, run, reports, report, memory) and put it in the hash. */
+async function open(name, ...args) {
+  if (!PANELS[name]) return;
+  const hash = toHash(name, args);
+  if (location.hash !== hash) history.pushState(null, '', hash);
+  await render(name, ...args);
+}
+
+/** Show the panel named by the hash (Back/Forward, links, first load). */
+function route() {
+  if (!host) return;
+  const target = fromHash(location.hash);
+  if (target) render(...target);
+  else if (host.closable) {
+    current = null;
+    renderSeq += 1;
+    document.title = 'foreman';
+    host.close();
+  } else render('tasks');
+}
+window.addEventListener('popstate', route);
+
+// ---- Tasks --------------------------------------------------------------------------------
+
+async function showTasks(project = '', status = 'all') {
+  const query = new URLSearchParams({ status });
+  if (project) query.set('project', project);
+  const tasks = await api('GET', `/tasks?${query}`);
 
   const filter = el('input', { type: 'search', value: project, placeholder: 'All projects' });
+  const statusSelect = el('select', {}, options(['all', ...Object.keys(STATUS_LABELS)], status, { all: 'All', ...STATUS_LABELS }));
   const filterForm = el('form', { class: 'toolbar', onsubmit: (e) => {
     e.preventDefault();
-    location.hash = filter.value.trim() ? `#tasks?project=${encodeURIComponent(filter.value.trim())}` : '#tasks';
-  } }, field('Project', filter, { grow: true }), el('button', { type: 'submit', text: 'Filter' }));
+    open('tasks', filter.value.trim(), statusSelect.value);
+  } }, field('Project', filter, { grow: true }), field('Status', statusSelect), el('button', { type: 'submit', text: 'Filter' }));
 
-  const board = el('div', { class: 'board' }, Object.keys(STATUS_LABELS).map((status) => {
-    const items = tasks.filter((t) => t.status === status);
-    return el('section', { class: 'column', 'aria-labelledby': `col-${status}` },
-      el('h2', { id: `col-${status}` }, STATUS_LABELS[status], el('span', { class: 'muted', text: String(items.length) })),
+  const columns = Object.keys(STATUS_LABELS).filter((s) => status === 'all' || s === status).map((s) => {
+    const items = tasks.filter((t) => t.status === s);
+    return el('section', { class: 'column', 'aria-labelledby': `col-${s}` },
+      el('h3', { id: `col-${s}` }, STATUS_LABELS[s], ' ', el('span', { class: 'muted', text: String(items.length) })),
       items.length
         ? el('ul', { class: 'cards' }, items.map((task) => el('li', {}, taskCard(task))))
         : el('p', { class: 'muted', text: 'No tasks.' }));
-  }));
+  });
 
-  page('Tasks', newTaskPanel(project), filterForm, board);
+  return ['Tasks',
+    el('div', { class: 'actions start' }, el('button', { type: 'button', class: 'primary', onclick: () => open('newTask', project), text: 'New task' })),
+    filterForm,
+    el('div', { class: 'stack' }, columns)];
 }
 
 function taskCard(task) {
-  return el('button', { type: 'button', class: 'card', onclick: () => showTask(task.id) },
+  return el('button', { type: 'button', class: 'card', onclick: () => open('task', task.id) },
     el('span', { class: 'title', text: task.title }),
     el('span', { class: 'meta' },
       el('span', { text: task.project }),
@@ -135,11 +238,11 @@ function taskCard(task) {
       el('span', { text: task.assignee || 'unassigned' })));
 }
 
-function newTaskPanel(project) {
+async function showNewTask(project = '') {
   const inputs = {
     project: el('input', { required: true, value: project, autocomplete: 'off' }),
     title: el('input', { required: true, autocomplete: 'off' }),
-    priority: el('select', {}, options(['high', 'medium', 'low'], 'medium')),
+    priority: el('select', {}, options(PRIORITIES, 'medium')),
     assignee: el('input', { autocomplete: 'off' }),
     notes: el('textarea'),
   };
@@ -151,73 +254,77 @@ function newTaskPanel(project) {
         assignee: inputs.assignee.value, notes: inputs.notes.value,
       });
       toast(`Task ${id} created`);
-      await renderTasks();
+      changed();
+      await open('task', id);
     } catch (err) { showError(err); }
   } },
   el('div', { class: 'row' }, field('Project', inputs.project), field('Title', inputs.title)),
   el('div', { class: 'row' }, field('Priority', inputs.priority), field('Assignee', inputs.assignee)),
   field('Notes', inputs.notes),
   el('div', { class: 'actions' }, el('button', { type: 'submit', class: 'primary', text: 'Create task' })));
-  return el('details', { class: 'panel' }, el('summary', { text: 'New task' }), form);
+  return ['New task', form];
 }
 
 async function showTask(id) {
-  try {
-    const task = await api('GET', `/tasks/${encodeURIComponent(id)}`);
-    const inputs = {
-      title: el('input', { required: true, value: task.title }),
-      status: el('select', {}, options(Object.keys(STATUS_LABELS), task.status, STATUS_LABELS)),
-      priority: el('select', {}, options(['high', 'medium', 'low'], task.priority)),
-      assignee: el('input', { value: task.assignee }),
-      notes: el('textarea', { text: task.notes }),
-    };
-    const edit = el('form', { class: 'form', onsubmit: async (e) => {
-      e.preventDefault();
-      try {
-        await api('PATCH', `/tasks/${encodeURIComponent(id)}`, Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, v.value])));
-        toast('Task saved');
-        dialog.close();
-        await renderTasks();
-      } catch (err) { showError(err); }
-    } },
-    field('Title', inputs.title),
-    el('div', { class: 'row' }, field('Status', inputs.status), field('Priority', inputs.priority), field('Assignee', inputs.assignee)),
-    field('Notes', inputs.notes),
-    el('div', { class: 'actions' }, el('button', { type: 'submit', class: 'primary', text: 'Save' })));
+  const task = await api('GET', `/tasks/${encodeURIComponent(id)}`);
+  const save = async (changes, message) => {
+    try {
+      await api('PATCH', `/tasks/${encodeURIComponent(id)}`, changes);
+      toast(message);
+      changed();
+      await open('task', id);
+    } catch (err) { showError(err); }
+  };
+  const inputs = {
+    title: el('input', { required: true, value: task.title }),
+    status: el('select', {}, options(Object.keys(STATUS_LABELS), task.status, STATUS_LABELS)),
+    priority: el('select', {}, options(PRIORITIES, task.priority)),
+    assignee: el('input', { value: task.assignee }),
+    notes: el('textarea', { text: task.notes }),
+  };
+  const edit = el('form', { class: 'form', onsubmit: (e) => {
+    e.preventDefault();
+    save(Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, v.value])), 'Task saved');
+  } },
+  field('Title', inputs.title),
+  el('div', { class: 'row' }, field('Status', inputs.status), field('Priority', inputs.priority), field('Assignee', inputs.assignee)),
+  field('Notes', inputs.notes),
+  el('div', { class: 'actions' },
+    task.status !== 'done' ? el('button', { type: 'button', onclick: () => save({ status: 'done' }, 'Task done'), text: 'Mark done' }) : null,
+    el('button', { type: 'submit', class: 'primary', text: 'Save' })));
 
-    const comment = el('textarea', { required: true });
-    const commentForm = el('form', { class: 'form', onsubmit: async (e) => {
-      e.preventDefault();
-      try {
-        await api('POST', `/tasks/${encodeURIComponent(id)}/comments`, { body: comment.value });
-        toast('Comment added');
-        await showTask(id);
-      } catch (err) { showError(err); }
-    } }, field('New comment', comment), el('div', { class: 'actions' }, el('button', { type: 'submit', text: 'Comment' })));
+  const comment = el('textarea', { required: true });
+  const commentForm = el('form', { class: 'form', onsubmit: async (e) => {
+    e.preventDefault();
+    try {
+      await api('POST', `/tasks/${encodeURIComponent(id)}/comments`, { body: comment.value });
+      toast('Comment added');
+      await open('task', id);
+    } catch (err) { showError(err); }
+  } }, field('New comment', comment), el('div', { class: 'actions' }, el('button', { type: 'submit', text: 'Comment' })));
 
-    const comments = task.comments ?? [];
-    openDialog(`${task.id} · ${task.title}`,
-      el('p', { class: 'meta' }, el('span', { text: `Project ${task.project}` }), el('span', { text: `Created ${formatTime(task.created_at)}` })),
-      edit,
-      el('h3', { text: 'Comments' }),
-      comments.length
-        ? el('ul', { class: 'comments' }, comments.map((c) => el('li', {},
-          el('div', { class: 'meta' }, el('strong', { text: c.author || 'anonymous' }), el('span', { text: formatTime(c.created_at) })),
-          el('p', { text: c.body }))))
-        : el('p', { class: 'muted', text: 'No comments yet.' }),
-      commentForm);
-  } catch (err) { showError(err); }
+  const comments = task.comments ?? [];
+  return [`${task.id} · ${task.title}`,
+    el('p', { class: 'meta' }, badge(task.status), el('span', { text: `Project ${task.project}` }), el('span', { text: `Created ${formatTime(task.created_at)}` })),
+    edit,
+    el('h3', { text: 'Comments' }),
+    comments.length
+      ? el('ul', { class: 'comments' }, comments.map((c) => el('li', {},
+        el('div', { class: 'meta' }, el('strong', { text: c.author || 'anonymous' }), el('span', { text: formatTime(c.created_at) })),
+        el('p', { text: c.body }))))
+      : el('p', { class: 'muted', text: 'No comments yet.' }),
+    commentForm,
+    el('p', {}, el('button', { type: 'button', onclick: () => open('tasks', task.project), text: `All tasks of ${task.project}` }))];
 }
 
-// Routines
+// ---- Routines -----------------------------------------------------------------------------
 
-async function renderRoutines() {
+async function showRoutines() {
   const routines = await api('GET', '/routines');
   if (!routines.length) {
-    page('Routines', el('p', { class: 'muted', text: 'No routines in the configuration.' }));
-    return;
+    return ['Routines', el('p', { class: 'muted', text: 'No routines in the configuration.' })];
   }
-  page('Routines', el('ul', { class: 'list' }, routines.map((r) => {
+  return ['Routines', el('ul', { class: 'list' }, routines.map((r) => {
     const button = el('button', { type: 'button', class: 'primary', disabled: r.running, text: r.running ? 'Running…' : 'Run now' });
     button.addEventListener('click', async () => {
       button.disabled = true;
@@ -225,7 +332,10 @@ async function renderRoutines() {
       try {
         await api('POST', `/routines/${encodeURIComponent(r.name)}/run`);
         toast(`${r.name} started`);
-        setTimeout(() => { if (location.hash.startsWith('#routines')) renderRoutines().catch(showError); }, 1500);
+        setTimeout(() => {
+          changed();
+          if (current?.[0] === 'routines') open('routines');
+        }, 1500);
       } catch (err) {
         showError(err);
         button.disabled = false;
@@ -234,83 +344,106 @@ async function renderRoutines() {
     });
     const last = r.last;
     return el('li', { class: 'item' },
-      el('div', { class: 'head' }, el('h2', { text: r.name }), button),
+      el('div', { class: 'head' }, el('strong', { text: r.name }), button),
       el('div', { class: 'meta' },
         el('span', { text: r.enabled ? 'enabled' : 'disabled' }),
         el('span', { text: r.schedule }),
+        el('span', { text: `next run ${r.next_run ? formatTime(r.next_run) : '—'}` }),
         el('span', { text: r.choice }),
         el('span', { text: `${r.mode} mode` }),
         el('span', { text: `project ${r.project}` })),
       last
         ? el('div', { class: 'meta' }, el('span', { text: 'Last run:' }), badge(last.status), el('span', { text: formatTime(last.started_at) }),
-          el('span', { text: formatDuration(last.duration_ms) }), last.summary ? el('span', { text: last.summary }) : null)
+          el('span', { text: formatDuration(last.duration_ms) }), last.summary ? el('span', { text: last.summary }) : null,
+          el('button', { type: 'button', onclick: () => open('run', last.id), text: 'Details' }))
         : el('p', { class: 'muted', text: 'Never run.' }));
-  })));
+  }))];
 }
 
-// Runs
+// ---- Runs ---------------------------------------------------------------------------------
 
-async function renderRuns() {
-  const params = new URLSearchParams(location.hash.split('?')[1] ?? '');
-  const kind = params.get('kind') ?? '';
+async function showRuns(kind = '') {
   const runs = await api('GET', `/runs?limit=100${kind ? `&kind=${kind}` : ''}`);
-  const select = el('select', { onchange: () => { location.hash = select.value ? `#runs?kind=${select.value}` : '#runs'; } },
+  const select = el('select', { onchange: () => open('runs', select.value) },
     options(['', 'agent', 'routine'], kind, { '': 'All', agent: 'Agents', routine: 'Routines' }));
-  page('Runs', el('div', { class: 'toolbar' }, field('Kind', select)),
+  return ['Runs', el('div', { class: 'toolbar' }, field('Kind', select)),
     runs.length
-      ? el('ul', { class: 'list' }, runs.map((run) => el('li', { class: 'item' },
-        el('div', { class: 'head' }, el('h2', { text: `${run.kind} · ${run.name}` }), badge(run.status)),
-        el('div', { class: 'meta' },
-          el('span', { text: formatTime(run.started_at) }),
-          el('span', { text: formatDuration(run.duration_ms) }),
-          run.tool ? el('span', { text: `${run.tool}:${run.model}` }) : null,
-          run.exit_code !== null ? el('span', { text: `exit ${run.exit_code}` }) : null,
-          run.dry_run ? el('span', { text: 'dry run' }) : null),
-        run.summary ? el('p', { text: run.summary }) : null,
-        run.log_dir ? el('p', { class: 'muted', text: run.log_dir }) : null)))
-      : el('p', { class: 'muted', text: 'No runs yet.' }));
+      ? el('ul', { class: 'list' }, runs.map((run) => el('li', {},
+        el('button', { type: 'button', class: 'card', onclick: () => open('run', run.id) },
+          el('span', { class: 'head-line' }, el('span', { class: 'title', text: `${run.kind} · ${run.name}${run.repo ? ` · ${run.repo}` : ''}` }), badge(run.status)),
+          el('span', { class: 'meta' },
+            el('span', { text: formatTime(run.started_at) }),
+            el('span', { text: formatDuration(run.duration_ms) }),
+            run.tool ? el('span', { text: `${run.tool}:${run.model}` }) : null,
+            run.exit_code !== null ? el('span', { text: `exit ${run.exit_code}` }) : null,
+            run.dry_run ? el('span', { text: 'dry run' }) : null),
+          run.task ? el('span', { text: run.task }) : null,
+          run.summary ? el('span', { class: 'muted', text: run.summary }) : null))))
+      : el('p', { class: 'muted', text: 'No runs yet.' })];
 }
 
-// Reports
+async function showRun(id) {
+  const run = await api('GET', `/runs/${encodeURIComponent(id)}`);
+  const pre = (text) => el('pre', { class: 'body', text });
+  return [`${run.kind} · ${run.name}${run.repo ? ` · ${run.repo}` : ''}`,
+    el('p', { class: 'meta' },
+      badge(run.status),
+      run.tool ? el('span', { text: `${run.tool}:${run.model}` }) : null,
+      el('span', { text: `started ${formatTime(run.started_at)}` }),
+      el('span', { text: formatDuration(run.duration_ms) }),
+      run.exit_code !== null ? el('span', { text: `exit ${run.exit_code}` }) : null,
+      run.dry_run ? el('span', { text: 'dry run' }) : null),
+    run.summary ? el('p', { text: run.summary }) : null,
+    run.task ? el('h3', { text: 'Task' }) : null,
+    run.task ? pre(run.task) : null,
+    el('h3', { text: 'Answer' }),
+    run.answer !== null
+      ? pre(run.answer + (run.answer_truncated ? '\n\n[… truncated]' : ''))
+      : el('p', { class: 'muted', text: run.status === 'running' ? 'Still working: no answer.md yet.' : 'No answer.md.' }),
+    run.prompt !== null ? el('details', {}, el('summary', { text: 'Full prompt' }), pre(run.prompt)) : null,
+    run.log_tail !== null ? el('details', {}, el('summary', { text: 'agent.log (end)' }), pre(run.log_tail)) : null,
+    run.answer_path ? el('p', { class: 'muted', text: run.answer_path }) : null,
+    run.work_dir ? el('p', { class: 'muted', text: `Directory: ${run.work_dir}` }) : null,
+    run.log_dir ? el('p', { class: 'muted', text: `Logs: ${run.log_dir}` }) : null];
+}
 
-async function renderReports() {
+// ---- Reports ------------------------------------------------------------------------------
+
+async function showReports() {
   const reports = await api('GET', '/reports?limit=100');
-  page('Reports', reports.length
+  return ['Reports', reports.length
     ? el('ul', { class: 'list' }, reports.map((report) => el('li', {},
-      el('button', { type: 'button', class: 'card', onclick: () => showReport(report.id) },
+      el('button', { type: 'button', class: 'card', onclick: () => open('report', report.id) },
         el('span', { class: 'title', text: report.title }),
         el('span', { class: 'meta' }, badge(report.status),
           report.tasks_total ? el('span', { class: report.tasks_done === report.tasks_total ? 'badge done' : 'badge open', text: `${report.tasks_done}/${report.tasks_total} tasks done` }) : null,
           el('span', { text: report.summary }))))))
-    : el('p', { class: 'muted', text: 'No reports yet.' }));
+    : el('p', { class: 'muted', text: 'No reports yet.' })];
 }
 
 async function showReport(id) {
-  try {
-    const report = await api('GET', `/reports/${id}`);
-    openDialog(report.title,
-      el('p', { class: 'meta' }, badge(report.status), el('span', { text: `project ${report.project}` }), el('span', { text: formatTime(report.created_at) })),
-      el('p', { text: report.summary }),
-      el('h3', { text: `Findings (${report.findings.length})` }),
-      report.findings.length
-        ? el('ul', { class: 'list' }, report.findings.map((f) => el('li', { class: 'item' },
-          el('div', { class: 'head' }, el('strong', { text: f.title }), badge(f.severity)),
-          el('p', {}, el('strong', { text: 'Evidence: ' }), f.evidence),
-          el('p', {}, el('strong', { text: 'Proposal: ' }), f.proposal),
-          f.task_id
-            ? el('p', { class: 'meta' }, el('span', { text: `Task ${f.task_id}` }), f.task_status ? badge(f.task_status) : el('span', { text: 'status unknown' }))
-            : null)))
-        : el('p', { class: 'muted', text: 'No findings.' }),
-      report.body ? el('details', {}, el('summary', { text: 'Full report' }), el('pre', { class: 'body', text: report.body })) : null);
-  } catch (err) { showError(err); }
+  const report = await api('GET', `/reports/${encodeURIComponent(id)}`);
+  return [report.title,
+    el('p', { class: 'meta' }, badge(report.status), el('span', { text: `project ${report.project}` }), el('span', { text: formatTime(report.created_at) })),
+    el('p', { text: report.summary }),
+    el('h3', { text: `Findings (${report.findings.length})` }),
+    report.findings.length
+      ? el('ul', { class: 'list' }, report.findings.map((f) => el('li', { class: 'item' },
+        el('div', { class: 'head' }, el('strong', { text: f.title }), badge(f.severity)),
+        el('p', {}, el('strong', { text: 'Evidence: ' }), f.evidence),
+        el('p', {}, el('strong', { text: 'Proposal: ' }), f.proposal),
+        f.task_id
+          ? el('p', { class: 'meta' },
+            el('button', { type: 'button', onclick: () => open('task', f.task_id), text: `Task ${f.task_id}` }),
+            f.task_status ? badge(f.task_status) : el('span', { text: 'status unknown' }))
+          : null)))
+      : el('p', { class: 'muted', text: 'No findings.' }),
+    report.body ? el('details', {}, el('summary', { text: 'Full report' }), el('pre', { class: 'body', text: report.body })) : null];
 }
 
-// Memory
+// ---- Memory -------------------------------------------------------------------------------
 
-async function renderMemory() {
-  const params = new URLSearchParams(location.hash.split('?')[1] ?? '');
-  const q = params.get('q') ?? '';
-  const scope = params.get('scope') ?? '';
+async function showMemory(q = '', scope = '') {
   const query = new URLSearchParams({ limit: '200' });
   if (q) query.set('q', q);
   if (scope) query.set('scope', scope);
@@ -320,10 +453,7 @@ async function renderMemory() {
   const scopeFilter = el('input', { value: scope, placeholder: 'any', autocomplete: 'off' });
   const searchForm = el('form', { class: 'toolbar', role: 'search', onsubmit: (e) => {
     e.preventDefault();
-    const next = new URLSearchParams();
-    if (search.value.trim()) next.set('q', search.value.trim());
-    if (scopeFilter.value.trim()) next.set('scope', scopeFilter.value.trim());
-    location.hash = `#memory${next.toString() ? `?${next}` : ''}`;
+    open('memory', search.value.trim(), scopeFilter.value.trim());
   } }, field('Search', search, { grow: true }), field('Scope', scopeFilter), el('button', { type: 'submit', text: 'Search' }));
 
   const newScope = el('input', { value: scope || 'global', required: true, autocomplete: 'off' });
@@ -333,14 +463,14 @@ async function renderMemory() {
     try {
       await api('POST', '/memory', { scope: newScope.value.trim(), text: newText.value });
       toast('Note added');
-      await renderMemory();
+      await open('memory', q, scope);
     } catch (err) { showError(err); }
   } },
   field('Scope (global, persona:<name>, project:<id>, routine:<name>)', newScope),
   field('Text', newText),
   el('div', { class: 'actions' }, el('button', { type: 'submit', class: 'primary', text: 'Add note' })));
 
-  page('Memory',
+  return ['Memory',
     el('details', { class: 'panel' }, el('summary', { text: 'New note' }), addForm),
     searchForm,
     notes.length
@@ -352,31 +482,88 @@ async function renderMemory() {
             try {
               await api('DELETE', `/memory/${note.id}`);
               toast('Note deleted');
-              await renderMemory();
+              await open('memory', q, scope);
             } catch (err) { showError(err); }
           } })),
         el('p', { text: note.text }),
         el('div', { class: 'meta' }, el('span', { text: note.author || 'anonymous' }), el('span', { text: formatTime(note.created_at) })))))
-      : el('p', { class: 'muted', text: q ? 'No notes match.' : 'No notes yet.' }));
+      : el('p', { class: 'muted', text: q ? 'No notes match.' : 'No notes yet.' })];
 }
 
-// Router
+const PANELS = {
+  tasks: showTasks, newTask: showNewTask, task: showTask, routines: showRoutines, runs: showRuns,
+  run: showRun, reports: showReports, report: showReport, memory: showMemory,
+};
 
-async function route() {
-  const name = (location.hash.slice(1).split('?')[0]) || 'tasks';
-  const view = VIEWS[name] ?? renderTasks;
-  for (const link of document.querySelectorAll('.top nav a')) {
-    if (link.getAttribute('href') === `#${name}`) link.setAttribute('aria-current', 'page');
-    else link.removeAttribute('aria-current');
-  }
+function menu() {
+  return el('nav', { class: 'menu', 'aria-label': 'Sections' },
+    MENU.map(([name, label]) => el('button', { type: 'button', onclick: () => open(name), text: label })));
+}
+
+// ---- Start --------------------------------------------------------------------------------
+
+/** The plain page: the menu and the panels inline. Used when the 3D office cannot run. */
+function startPlain(reason) {
+  if (stopOffice) stopOffice();
+  stopOffice = null;
+  document.body.classList.remove('office-mode');
+  const section = el('section', { class: 'plain-panel', 'aria-labelledby': 'panel-title' });
+  main.replaceChildren(
+    el('h1', { text: 'foreman' }),
+    reason ? el('p', { class: 'muted', text: reason }) : null,
+    menu(),
+    section);
+  host = {
+    closable: false,
+    show: (...content) => section.replaceChildren(...content),
+    close: () => render('tasks'),
+  };
+  route();
+}
+
+/** Resolve with the promise, or reject after `ms` (a CDN that never answers must not block the page). */
+function withTimeout(promise, ms, what) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} timed out`)), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+const OFFICE_TIMEOUT_MS = 10_000;
+
+async function start() {
   try {
-    await view();
-    document.title = `${name[0].toUpperCase()}${name.slice(1)} · foreman`;
-    main.focus({ preventScroll: true });
+    await api('GET', '/status');
   } catch (err) {
-    showError(err);
+    if (err instanceof Unauthorized) {
+      showError(err);
+      return;
+    }
   }
+  let result;
+  try {
+    const office = await withTimeout(import('/office.js'), OFFICE_TIMEOUT_MS, 'loading the office');
+    result = await office.mountOffice(main, {
+      api, el, toast, showError, Unauthorized, menu, open, closePanel, withTimeout,
+      loadTimeoutMs: OFFICE_TIMEOUT_MS,
+      setHost: (h) => { host = h; },
+      onChange: (fn) => {
+        changeListeners.add(fn);
+        return () => changeListeners.delete(fn);
+      },
+      fallback: (reason) => startPlain(`${reason} This is the plain view with the same data.`),
+    });
+  } catch (err) {
+    result = { ok: false, reason: `The 3D office could not load (${err.message}).` };
+  }
+  if (!result.ok) {
+    startPlain(`${result.reason} This is the plain view with the same data.`);
+    return;
+  }
+  stopOffice = result.stop;
+  document.body.classList.add('office-mode');
+  route();
 }
 
-window.addEventListener('hashchange', route);
-route();
+start();

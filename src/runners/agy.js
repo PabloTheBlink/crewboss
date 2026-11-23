@@ -1,6 +1,8 @@
 /** Runner for the `agy` CLI. The working directory is the process cwd. */
 
 export const ANSWER_ON_STDOUT = true;
+/** allowed_tools / disallowed_tools are not mapped: the launcher notes it in agent.log. */
+export const SUPPORTS_TOOL_LISTS = false;
 export const SUPPORTS_ATTACHMENT = false;
 
 export function buildCommand(candidate, prompt, { mode } = {}) {

@@ -33,9 +33,10 @@ test('agent options reach the launcher', async () => {
   const { root } = makeWorkspace();
   fs.writeFileSync(path.join(root, 'ctx.md'), 'context');
   const launch = fakeLaunch();
-  const { code } = await run(['agent', 'dev', 'Task', '--size', 'large', '--allow-paid', '--attachment', 'ctx.md'], { cwd: root, launch });
+  const { code } = await run(['agent', 'dev', 'Task', '--size', 'large', '--mode', 'read', '--allow-paid', '--attachment', 'ctx.md'], { cwd: root, launch });
   assert.equal(code, 0);
   assert.equal(launch.calls[0].candidate.model, 'opus');
+  assert.equal(launch.calls[0].opts.mode, 'read');
   assert.equal(launch.calls[0].opts.attachment, path.join(root, 'ctx.md'));
 });
 
@@ -49,7 +50,7 @@ test('runtime errors print "foreman: error:" and exit 1', async () => {
 
 test('usage errors exit 2', async () => {
   const { root } = makeWorkspace();
-  for (const argv of [[], ['nope'], ['agent', 'dev'], ['agent', 'dev', 'Task', '--size', 'huge'], ['agent', 'dev', 'Task', '--bogus'], ['--config']]) {
+  for (const argv of [[], ['nope'], ['agent', 'dev'], ['agent', 'dev', 'Task', '--size', 'huge'], ['agent', 'dev', 'Task', '--mode', 'plan'], ['agent', 'dev', 'Task', '--bogus'], ['--config']]) {
     const { code, err } = await run(argv, { cwd: root });
     assert.equal(code, 2, argv.join(' '));
     assert.match(err, /^foreman: error: .+\nRun foreman --help for usage\.\n$/);

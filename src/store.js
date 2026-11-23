@@ -110,6 +110,11 @@ export const MIGRATIONS = [
       CREATE INDEX memory_scope_created ON memory (scope, created_at);
     `,
   },
+  {
+    // The working directory of agent runs, so the web UI can tell which repository they work on.
+    version: 4,
+    sql: 'ALTER TABLE runs ADD COLUMN work_dir TEXT;',
+  },
 ];
 
 const MEMORY_TRIGGERS = {
@@ -386,9 +391,9 @@ export class Store {
 
   // History of runs and reports.
 
-  startRun({ kind, name, dryRun = false, logDir = null }) {
-    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid)
-      VALUES (?, ?, ?, ?, ?, ?)`).run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, this.pid);
+  startRun({ kind, name, dryRun = false, logDir = null, workDir = null }) {
+    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, this.pid, workDir);
     const id = Number(lastInsertRowid);
     this.runStarts.set(id, Date.now());
     return id;
@@ -406,6 +411,11 @@ export class Store {
   listRuns({ kind = null, name = null, limit = 50 } = {}) {
     return this.db.prepare(`SELECT * FROM runs WHERE (? IS NULL OR kind = ?) AND (? IS NULL OR name = ?)
       ORDER BY id DESC LIMIT ?`).all(kind, kind, name, name, limit).map((row) => ({ ...row }));
+  }
+
+  getRun(id) {
+    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
+    return row ? { ...row } : null;
   }
 
   /** Store a report and its findings (with their task ids) in one transaction. */

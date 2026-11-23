@@ -23,8 +23,26 @@ test('claude write mode accepts edits and adds allowedTools', () => {
   assert.deepEqual(cmd.slice(-2), ['--allowedTools', 'Read,Bash(git log:*)']);
 });
 
-test('claude read mode ignores allowedTools', () => {
-  assert.ok(!buildCommand(candidate, 'Audit', { mode: 'read', allowedTools: ['Edit'] }).includes('--allowedTools'));
+test('claude passes allowedTools and disallowedTools in both modes', () => {
+  const read = buildCommand(candidate, 'Audit', { mode: 'read', allowedTools: ['Read', 'Grep'], disallowedTools: ['Bash'] });
+  assert.deepEqual(read.slice(-4), ['--allowedTools', 'Read,Grep', '--disallowedTools', 'Bash']);
+  assert.ok(read.includes('plan'));
+  const write = buildCommand(candidate, 'Run', { mode: 'write', disallowedTools: ['Edit', 'Write', 'NotebookEdit'] });
+  assert.deepEqual(write.slice(-3), ['acceptEdits', '--disallowedTools', 'Edit,Write,NotebookEdit']);
+  assert.ok(!write.includes('--allowedTools'));
+});
+
+test('runners without tool lists ignore them and note it in agent.log', async () => {
+  const runDir = tmpDir();
+  const opts = { allowedTools: ['Read'], disallowedTools: ['Edit'] };
+  const cmd = buildCommand({ tool: 'codex', model: 'm' }, 'P', { mode: 'read', runDir, workDir: runDir, ...opts });
+  assert.ok(!cmd.some((arg) => /allowed|Edit/.test(arg)));
+  await launch({ tool: 'opencode', model: 'm' }, 'P', runDir, tmpDir(), {
+    mode: 'read', ...opts, spawn: fakeSpawn({ stdout: 'ok' }), which: () => '/bin/opencode',
+  });
+  const log = fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8');
+  assert.match(log, /allowed_tools is not supported by opencode and was ignored/);
+  assert.match(log, /disallowed_tools is not supported by opencode and was ignored/);
 });
 
 test('buildCommand rejects unknown modes and tools', () => {

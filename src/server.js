@@ -5,7 +5,9 @@
  * - every API request needs the token (cookie set from the printed URL, or a Bearer header);
  * - the Host header must be exactly the configured host and port (DNS rebinding);
  * - a foreign Origin is refused, and writes must send JSON with its Content-Type;
- * - strict security headers (CSP 'self', no framing, no sniffing, no referrer).
+ * - strict security headers (CSP 'self', no framing, no sniffing, no referrer); the only
+ *   outside source allowed is the pinned Three.js release on jsDelivr (THREE_SCRIPT_SOURCE),
+ *   for the 3D office view.
  */
 import { spawn as nodeSpawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -16,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 
 import { loadConfig } from './config.js';
 import { TrackerError, UnsupportedError } from './errors.js';
+import { nextRunAt } from './launchd.js';
 import { isLockHeld } from './lock.js';
 import { isValidScope } from './memory.js';
 import { openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
@@ -32,9 +35,16 @@ const STATIC_FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/app.css': ['app.css', 'text/css; charset=utf-8'],
+  '/office.js': ['office.js', 'text/javascript; charset=utf-8'],
 };
+/**
+ * The only outside script source: the pinned Three.js release on jsDelivr. Both modules the office
+ * loads (three@0.160.0/+esm and its OrbitControls.js/+esm, whose `three` import jsDelivr rewrites to
+ * /npm/three@0.160.0/+esm) are under this path. It must match THREE_URL in web/office.js.
+ */
+export const THREE_SCRIPT_SOURCE = 'https://cdn.jsdelivr.net/npm/three@0.160.0/';
 const SECURITY_HEADERS = {
-  'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'Content-Security-Policy': `default-src 'self'; script-src 'self' ${THREE_SCRIPT_SOURCE}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -44,6 +54,10 @@ const MAX_BODY_BYTES = 1_000_000;
 const MAX_LIMIT = 500;
 const LIST_STATUSES = [...TASK_STATUSES, 'all'];
 const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee'];
+/** Largest answer.md the API returns; longer answers are cut and flagged. */
+const MAX_ANSWER_BYTES = 200_000;
+const TASK_SUMMARY_CHARS = 300;
+const MAX_LOG_TAIL_BYTES = 20_000;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -206,6 +220,45 @@ function optionalString(body, key) {
   return body[key];
 }
 
+/** Read a UTF-8 file, at most `max` bytes (the first ones, or the last with `tail`); null if missing. */
+function readCapped(file, max, { tail = false } = {}) {
+  // No symlinks (O_NOFOLLOW), no blocking on a FIFO (O_NONBLOCK), and only regular files.
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd;
+  try {
+    fd = fs.openSync(file, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return null;
+    const { size } = stat;
+    const buffer = Buffer.alloc(Math.min(size, max));
+    fs.readSync(fd, buffer, 0, buffer.length, tail ? size - buffer.length : 0);
+    return { text: buffer.toString('utf8'), truncated: size > max };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The task of an agent run: what follows the last `# Task` heading of its prompt.txt. */
+export function taskFromPrompt(prompt) {
+  const marker = prompt.lastIndexOf('\n# Task\n');
+  const rest = marker >= 0 ? prompt.slice(marker + 8) : '';
+  return rest.split('\n# Attachment\n')[0].trim();
+}
+
+/** The next run of a routine as an ISO string, or null (disabled or a schedule launchd cannot use). */
+function nextRunOf(routine, now = new Date()) {
+  if (!routine.enabled) return null;
+  try {
+    return nextRunAt(routine.schedule, now)?.toISOString() ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Build the request handler. ctx: {config, store, tracker(), token, expectedHost, origin, spawnRoutine}. */
 function makeRoutes(ctx) {
   const { store } = ctx;
@@ -225,6 +278,44 @@ function makeRoutes(ctx) {
   };
 
   const lockFile = (name) => path.join(ctx.config.logsDir, 'routines', `${name}.lock`);
+
+  /** A run's log file, only if its log_dir is inside the configured logs directory. */
+  const runFile = (run, name) => {
+    if (!run.log_dir) return null;
+    let dir;
+    let logs;
+    try {
+      // Real paths, so a symlinked run directory cannot point outside the logs directory.
+      dir = fs.realpathSync(run.log_dir);
+      logs = fs.realpathSync(ctx.config.logsDir);
+    } catch {
+      return null;
+    }
+    if (!dir.startsWith(`${logs}${path.sep}`)) return null;
+    return path.join(dir, name);
+  };
+
+  /** The task of an agent run, from its prompt.txt; cached, since prompts never change. */
+  const taskCache = new Map();
+  const taskOf = (run) => {
+    if (run.kind !== 'agent') return '';
+    if (taskCache.has(run.id)) return taskCache.get(run.id);
+    const file = runFile(run, 'prompt.txt');
+    const prompt = file ? readCapped(file, MAX_ANSWER_BYTES) : null;
+    const task = prompt ? taskFromPrompt(prompt.text) : '';
+    if (prompt) taskCache.set(run.id, task);
+    return task;
+  };
+
+  /** A run as the API shows it: the stored row plus its repository (the last part of work_dir) and task. */
+  const runView = (run, { fullTask = false } = {}) => {
+    const task = taskOf(run);
+    return {
+      ...run,
+      repo: run.work_dir ? path.basename(run.work_dir) : null,
+      task: fullTask || task.length <= TASK_SUMMARY_CHARS ? task : `${task.slice(0, TASK_SUMMARY_CHARS)}…`,
+    };
+  };
 
   /**
    * Current status of the given task ids in the tracker, as a Map id → status. Trackers
@@ -308,6 +399,7 @@ function makeRoutes(ctx) {
       choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
       running: isLockHeld(lockFile(r.name)),
       last: store.listRuns({ kind: 'routine', name: r.name, limit: 1 })[0] ?? null,
+      next_run: nextRunOf(r),
     }))],
     ['POST', /^\/api\/routines\/([^/]+)\/run$/, ([name]) => {
       routine(name);
@@ -319,7 +411,26 @@ function makeRoutes(ctx) {
     ['GET', /^\/api\/runs$/, (_, query) => {
       const kind = query.get('kind');
       if (kind !== null && kind !== 'agent' && kind !== 'routine') throw new HttpError(400, 'kind must be agent or routine');
-      return store.listRuns({ kind, name: query.get('name'), limit: limitOf(query) });
+      return store.listRuns({ kind, name: query.get('name'), limit: limitOf(query) }).map((run) => runView(run));
+    }],
+    ['GET', /^\/api\/runs\/([0-9]+)$/, ([id]) => {
+      const run = store.getRun(Number(id));
+      if (!run) throw new HttpError(404, `run not found: ${id}`);
+      const read = (name, max, options) => {
+        const file = runFile(run, name);
+        return file ? readCapped(file, max, options) : null;
+      };
+      const answer = read('answer.md', MAX_ANSWER_BYTES);
+      const prompt = read('prompt.txt', MAX_ANSWER_BYTES);
+      const log = read('agent.log', MAX_LOG_TAIL_BYTES, { tail: true });
+      return {
+        ...runView(run, { fullTask: true }),
+        answer_path: answer ? runFile(run, 'answer.md') : null,
+        answer: answer?.text ?? null,
+        answer_truncated: answer?.truncated ?? false,
+        prompt: prompt?.text ?? null,
+        log_tail: log?.text ?? null,
+      };
     }],
     ['GET', /^\/api\/reports$/, async (_, query) => {
       const reports = store.listReports({ source: query.get('source'), limit: limitOf(query) })
