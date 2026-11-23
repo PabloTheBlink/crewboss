@@ -200,51 +200,80 @@ export function layoutZones(zones, { maxRowWidth = 44, gap = 1.5, rowGap = 1.5, 
 /**
  * Camera that frames a box on the floor ({minX, maxX, minZ, maxZ, height}) seen from the front and
  * above. `fov` is the vertical field of view in degrees. Returns {target, position, distance}.
+ * The camera looks along a fixed direction (`elevation`); it is as close as it can be with every
+ * corner of the box (grown by `margin`) inside the free part of the view, which is centred on the
+ * overlays' free area (`insetLeft`/`insetRight` are the fractions covered on each side) and on the
+ * box as it appears on screen, so the room fills what is left of the window.
  */
 export function frameBox(box, {
-  fov = 45, aspect = 1.6, elevation = 0.66, margin = 1.5, insetLeft = 0, insetRight = 0, pad = 0.04,
+  fov = 45, aspect = 1.6, elevation = 0.66, margin = 0.3, insetLeft = 0, insetRight = 0, pad = 0.03,
 } = {}) {
   const height = box.height ?? 3;
   const tanV = Math.tan((fov * Math.PI) / 360);
   const tanH = tanV * Math.max(0.2, aspect);
   const cx = (box.minX + box.maxX) / 2;
-  const target = { x: cx, y: Math.min(1.2, height / 3), z: (box.minZ + box.maxZ) / 2 };
+  const cz = (box.minZ + box.maxZ) / 2;
+  const cy = Math.min(1.2, height / 3);
   // Free part of the view in normalised coordinates (-1 left edge, 1 right edge), without the overlays.
   const xMin = -1 + 2 * insetLeft + pad;
   const xMax = Math.max(xMin + 0.1, 1 - 2 * insetRight - pad);
-  const limitY = 1 - pad;
-  // Overlays on one side push the free area to the other: the view moves so the target is centred there.
-  const shiftOf = (distance) => (insetLeft - insetRight) * distance * tanH;
+  const yMin = -1 + pad;
+  const yMax = 1 - pad;
   const sin = Math.sin(elevation);
   const cos = Math.cos(elevation);
   const corners = [];
   for (const x of [box.minX - margin, box.maxX + margin]) {
     for (const z of [box.minZ - margin, box.maxZ + margin]) {
-      for (const y of [0, height]) corners.push([x - cx, y - target.y, z - target.z]);
+      for (const y of [0, height]) corners.push([x, y, z]);
     }
   }
-  // The camera sits at target + distance * (0, sin, cos) and looks at the target.
-  const fits = (distance) => corners.every(([x, y, z]) => {
-    const depth = distance - (y * sin + z * cos); // along the view direction
-    if (depth < 0.1) return false;
-    const up = y * cos - z * sin;
-    const across = (x + shiftOf(distance)) / depth / tanH;
-    return across >= xMin && across <= xMax && Math.abs(up) / depth / tanV <= limitY;
-  });
+  // The camera sits at target + distance * (0, sin, cos), looks along (0, -sin, -cos), and its up is (0, cos, -sin).
+  // Where the corners fall on screen for a camera at `p`; null if one is behind it.
+  const project = (p) => {
+    const out = { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity, depth: 0 };
+    for (const [x, y, z] of corners) {
+      const dx = x - p.x;
+      const dy = y - p.y;
+      const dz = z - p.z;
+      const along = dy * -sin + dz * -cos; // along the view direction
+      if (along < 0.1) return null;
+      const up = dy * cos - dz * sin;
+      out.x0 = Math.min(out.x0, dx / along / tanH);
+      out.x1 = Math.max(out.x1, dx / along / tanH);
+      out.y0 = Math.min(out.y0, up / along / tanV);
+      out.y1 = Math.max(out.y1, up / along / tanV);
+      out.depth += along / corners.length;
+    }
+    return out;
+  };
+  // For a distance, slide the camera sideways and up/down (keeping its direction) until the corners
+  // are centred in the free area; returns the camera position if they fit, else null.
+  const place = (distance) => {
+    const p = { x: cx, y: cy + distance * sin, z: cz + distance * cos };
+    for (let i = 0; i < 12; i += 1) {
+      const view = project(p);
+      if (!view) return null;
+      const dx = ((view.x0 + view.x1) / 2 - (xMin + xMax) / 2) * view.depth * tanH;
+      const du = ((view.y0 + view.y1) / 2 - (yMin + yMax) / 2) * view.depth * tanV;
+      p.x += dx;
+      // Moving the camera up (its up vector) is moving it by (0, cos, -sin).
+      p.y += du * cos;
+      p.z -= du * sin;
+    }
+    const view = project(p);
+    return view && view.x1 - view.x0 <= xMax - xMin && view.y1 - view.y0 <= yMax - yMin ? p : null;
+  };
   let lo = 0.5;
   let hi = 2000;
   for (let i = 0; i < 50; i += 1) {
     const mid = (lo + hi) / 2;
-    if (fits(mid)) hi = mid;
+    if (place(mid)) hi = mid;
     else lo = mid;
   }
-  const distance = hi;
-  target.x = cx - shiftOf(distance);
-  return {
-    target,
-    distance,
-    position: { x: target.x, y: target.y + distance * sin, z: target.z + distance * cos },
-  };
+  const position = place(hi) ?? { x: cx, y: cy + hi * sin, z: cz + hi * cos };
+  // The target is where the camera looks at ground level of the box centre, `hi` away along the view.
+  const target = { x: position.x, y: position.y - hi * sin, z: position.z - hi * cos };
+  return { target, distance: hi, position };
 }
 
 /**
@@ -322,8 +351,8 @@ export function bubbleLift({ anchorY, x, w, h, sign, base = 8, min = -24, gap = 
   return Math.max(min, Math.min(base, anchorY - h - sign.y1 - gap));
 }
 
-/** Smallest room: the wall furniture (calendar, whiteboard, cabinet, rack) needs about this width. */
-export const ROOM_MIN_W = 36;
+/** Smallest room: the wall furniture (calendar, whiteboard, cabinet, rack) and the executive office in the back corner need about this width. */
+export const ROOM_MIN_W = 44;
 export const ROOM_MIN_D = 16;
 
 /**
@@ -345,9 +374,14 @@ export const BOARD_TOP = 5.6;
  * Where the things on the back wall go for a room `w` wide, left to right: calendar, whiteboard,
  * filing cabinet and server rack, as one group centred on the wall. The whiteboard takes what is
  * left (up to `maxBoard`); `perRow` is how many post-its (step 1.1) fit in each of its 3 columns
- * (at most 6, so a column holds at most 18).
+ * (at most 6, so a column holds at most 18). `reserveRight` is the width of the back-right corner kept
+ * free (the executive office): the group is laid out for the rest and sits against the left side.
  */
-export function wallLayout(w, { calendarW = 9, cabinetW = 1.4, rackW = 1.6, gap = 1.2, margin = 0.8, maxBoard = 19 } = {}) {
+export function wallLayout(w, {
+  calendarW = 9, cabinetW = 1.4, rackW = 1.6, gap = 1.2, margin = 0.8, maxBoard = 19, reserveRight = 0,
+} = {}) {
+  const shift = -reserveRight / 2;
+  w -= reserveRight;
   const fixed = margin * 2 + calendarW + cabinetW + rackW + gap * 3;
   const boardW = Math.max(8, Math.min(maxBoard, w - fixed));
   const total = fixed + boardW;
@@ -362,10 +396,10 @@ export function wallLayout(w, { calendarW = 9, cabinetW = 1.4, rackW = 1.6, gap 
   const colW = boardW / 3;
   const boardH = boardW / BOARD_ASPECT;
   return {
-    calendar: { x: calendarX, w: calendarW },
-    board: { x: boardX, w: boardW, h: boardH, y: BOARD_TOP - boardH / 2 },
-    cabinet: { x: cabinetX },
-    rack: { x: rackX },
+    calendar: { x: calendarX + shift, w: calendarW },
+    board: { x: boardX + shift, w: boardW, h: boardH, y: BOARD_TOP - boardH / 2 },
+    cabinet: { x: cabinetX + shift },
+    rack: { x: rackX + shift },
     perRow: Math.max(1, Math.min(6, Math.floor((colW - 0.5) / 1.1))),
   };
 }
@@ -392,14 +426,18 @@ export function fitFontSize(measure, text, maxWidth, startPx, minPx) {
 
 // ---- The CEOs: main Claude Code sessions with a presence (GET /api/presence) -------------------
 
-/** The glass executive office, built outside the right wall at the back; its size in metres. */
+/**
+ * The executive office: a glass-walled corner of the room (back right), on its own rug, with a big
+ * desk. Its size in metres. The zones start in front of it (ZONES_START_Z) so nothing overlaps.
+ */
 export const SUITE_W = 8;
-export const SUITE_D = 7.5;
+export const SUITE_D = 7;
+export const ZONES_START_Z = SUITE_D + 1.5;
 /** How many CEOs the office draws (slots at the big desk); the rest are only counted. */
 export const MAX_CEOS = 3;
 /** Offsets along the desk (z, from the middle of the suite) of each slot: the first CEO sits in the middle. */
 export const CEO_SLOT_Z = [0, 1.7, -1.7];
-/** Suite-local x of the big desk's centre; a seated CEO sits east of it and faces the office (west). */
+/** Suite-local x (from its west glass) of the big desk's centre; a seated CEO sits east of it and faces the office (west). */
 export const CEO_DESK_X = SUITE_W - 1.9;
 export const CEO_JACKETS = ['#1f2937', '#2b3a4d', '#3b2f2f', '#1e3a5f', '#2f3b34', '#43404f'];
 export const CEO_TIES = ['#b91c1c', '#1d4ed8', '#7c3aed', '#047857', '#b45309'];
@@ -426,6 +464,7 @@ export function selectCeos(presences, { max = MAX_CEOS } = {}) {
     const count = Number.isFinite(entry.agent_count) ? entry.agent_count : agentIds.length;
     seen.set(session, {
       session,
+      label: ceoLabelOf(entry),
       state: entry.state === 'busy' ? 'busy' : 'idle',
       cwd: typeof entry.cwd === 'string' ? entry.cwd : '',
       startedAt: entry.started_at ?? null,
@@ -467,27 +506,33 @@ export function ceoLook(session) {
 }
 
 /**
- * The box "Whole office" frames for a room: floor and walls, plus the executive office beyond the
- * right wall when `suite` is true. Its minX, minZ, maxZ and height never depend on the suite, so
- * the zones are laid out exactly as without it.
+ * The box "Whole office" frames for a room: floor and walls (the executive office is inside the room).
+ * The zones' minX, minZ, maxZ and height never depend on it.
  */
-export function wholeBox(room, { suite = true, wallH = 8 } = {}) {
-  return { minX: -room.w / 2 - 0.4, maxX: room.w / 2 + 0.4 + (suite ? SUITE_W : 0), minZ: -0.4, maxZ: room.d, height: wallH };
+export function wholeBox(room, { wallH = 8 } = {}) {
+  return { minX: -room.w / 2 - 0.4, maxX: room.w / 2 + 0.4, minZ: -0.4, maxZ: room.d, height: wallH };
 }
 
-/** z of the windows of one side wall (-1 left, 1 right) of a room `d` deep; the right wall leaves the suite's glass free. */
-export function windowZs(side, d, { suiteD = SUITE_D } = {}) {
+/** z of the windows of one side wall (-1 left, 1 right) of a room `d` deep (the right ones are behind the executive office at the back). */
+export function windowZs(side, d) {
   const zs = [];
-  for (let z = side < 0 ? 12 : 6; z < d - 2; z += 8) {
-    if (side > 0 && z < suiteD + 1.5) continue;
-    zs.push(z);
-  }
+  for (let z = side < 0 ? 12 : 6; z < d - 2; z += 8) zs.push(z);
   return zs;
 }
 
-/** The HUD line of a CEO: "CEO · workspace-fd · busy · directing 2 agents". */
+/** The name a CEO is shown with: its label, never the socket path of its session. */
+export function ceoLabelOf(entry) {
+  const label = typeof entry?.label === 'string' ? entry.label.trim() : '';
+  if (label) return label;
+  const session = typeof entry?.session === 'string' ? entry.session.trim() : '';
+  if (!session.startsWith('uds:')) return session;
+  const id = session.slice(4).split('/').pop().replace(/\.[^.]*$/, '');
+  return id ? `session·${id.slice(-6)}` : 'session';
+}
+
+/** The HUD line of a CEO: "CEO · Workspace·61164 · busy · directing 2 agents". */
 export function ceoHudLine(ceo) {
-  return `CEO · ${ceo.session} · ${ceo.state} · ${ceo.text}`;
+  return `CEO · ${ceo.label ?? ceo.session} · ${ceo.state} · ${ceo.text}`;
 }
 
 /** Run ids of the agents of the CEO named `session` (an empty Set for an unknown one or null). */

@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ACCESSORIES, BOARD_ASPECT, BOARD_TOP, ROOM_MIN_D, ROOM_MIN_W, appearanceOf, assignSeats, bubbleLift, classifyRun,
+  ACCESSORIES, BOARD_ASPECT, BOARD_TOP, ROOM_MIN_D, ROOM_MIN_W, ZONES_START_Z, appearanceOf, assignSeats, bubbleLift, classifyRun,
   fitFontSize, fitPill, formatAgo, formatElapsed, frameBox, initialView, layoutLabels, layoutZones, numberRuns,
   planZones, presentChildren, roomSize, selectPeople, viewInsets, wallLayout, zoneNameOf,
-  CEO_DESK_X, CEO_JACKETS, CEO_SLOT_Z, MAX_CEOS, SUITE_D, SUITE_W, ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement,
-  directingText, selectCeos, wholeBox, windowZs,
+  CEO_DESK_X, CEO_JACKETS, CEO_SLOT_Z, MAX_CEOS, SUITE_D, SUITE_W, ceoAgentSet, ceoLook, ceoPlacement,
+  ceoHudLine, ceoLabelOf, directingText, selectCeos, wholeBox, windowZs,
 } from '../src/web/logic.js';
 
 const NOW = Date.parse('2026-11-23T12:00:00.000Z');
@@ -205,9 +205,9 @@ test('roomSize fits the room to the zones, with a reasonable minimum', () => {
   assert.deepEqual(roomSize({ width: 0, depth: 4 }), { w: ROOM_MIN_W, d: ROOM_MIN_D });
   const two = roomSize(layoutZones([{ key: 'a', width: 10, depth: 8 }, { key: 'b', width: 10, depth: 8 }]));
   assert.deepEqual(two, { w: ROOM_MIN_W, d: ROOM_MIN_D }, 'two zones fit the minimum room');
-  const six = roomSize(layoutZones(Array.from({ length: 6 }, (_, i) => ({ key: `z${i}`, width: 10, depth: 8 }))));
+  const six = roomSize(layoutZones(Array.from({ length: 6 }, (_, i) => ({ key: `z${i}`, width: 20, depth: 8 }))));
   assert.ok(six.w > ROOM_MIN_W && six.d > ROOM_MIN_D, 'more zones, bigger room');
-  assert.equal(six.w, 33 + 8, 'three zones per row (four do not fit 44) plus the side margins');
+  assert.equal(six.w, 42 + 8, 'two zones per row (three do not fit 44) plus the side margins');
   assert.deepEqual(roomSize(undefined), { w: ROOM_MIN_W, d: ROOM_MIN_D });
 });
 
@@ -224,7 +224,7 @@ test('wallLayout: back-wall furniture side by side, inside the wall, whiteboard 
     for (let i = 1; i < spans.length; i += 1) assert.ok(spans[i][0] > spans[i - 1][1], `no overlap at w=${w}`);
     assert.ok(l.perRow >= 4 && l.perRow <= 6, `post-its per row at w=${w}`);
   }
-  assert.ok(Math.abs(wallLayout(ROOM_MIN_W).board.w - (ROOM_MIN_W - 17.2)) < 1e-9, 'the board takes what is left');
+  assert.ok(Math.abs(wallLayout(30).board.w - (30 - 17.2)) < 1e-9, 'the board takes what is left');
   assert.equal(wallLayout(80).board.w, 19);
   assert.equal(wallLayout(80).perRow, 5);
 });
@@ -260,11 +260,11 @@ test('fitFontSize shrinks until the text fits, and reports when even the minimum
 test('frameBox centres the box, looks from the front and above, and backs off for wider boxes', () => {
   const small = { minX: -5, maxX: 5, minZ: 4, maxZ: 12, height: 3.4 };
   const f = frameBox(small, { fov: 45, aspect: 1.6 });
-  assert.equal(f.target.x, 0);
-  assert.equal(f.target.z, 8);
+  assert.ok(Math.abs(f.target.x) < 1e-9, 'a symmetric box is centred sideways');
+  assert.ok(f.target.z > 4 && f.target.z < 12, 'the target is over the box');
   assert.ok(f.position.z > f.target.z, 'in front');
   assert.ok(f.position.y > f.target.y, 'above');
-  assert.equal(f.position.x, 0);
+  assert.ok(Math.abs(f.position.x) < 1e-9);
 
   const wide = frameBox({ ...small, minX: -20, maxX: 20 }, { fov: 45, aspect: 1.6 });
   assert.ok(wide.distance > f.distance);
@@ -294,36 +294,53 @@ function project(f, [x, y, z], { fov, aspect }) {
   };
 }
 
-test('frameBox on the whole room (36 x 16, walls 8 high): floor and walls fit with room to spare, even with the HUD on the left', () => {
-  const room = { minX: -18.4, maxX: 18.4, minZ: -0.4, maxZ: 16, height: 8 };
+test('frameBox on the whole room (44 x 16, walls 8 high): the room fills the free part of the view, even with the HUD on the left', () => {
+  const room = { minX: -22.4, maxX: 22.4, minZ: -0.4, maxZ: 16, height: 8 };
   const view = { fov: 45, aspect: 1.8 };
   const corners = [];
-  for (const x of [-18.4, 18.4]) for (const z of [-0.4, 16]) for (const y of [0, 8]) corners.push([x, y, z]);
+  for (const x of [-22.4, 22.4]) for (const z of [-0.4, 16]) for (const y of [0, 8]) corners.push([x, y, z]);
+  const extent = (f) => {
+    const ps = corners.map((c) => project(f, c, view));
+    const xs = ps.map((p) => p.x);
+    const ys = ps.map((p) => p.y);
+    return { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+  };
 
-  const plain = frameBox(room, { ...view, margin: 0.6 });
+  const plain = frameBox(room, view);
   assert.ok(plain.position.z > plain.target.z && plain.position.y > plain.target.y);
-  for (const c of corners) {
-    const p = project(plain, c, view);
-    assert.ok(Math.abs(p.x) <= 0.96 + 1e-6 && Math.abs(p.y) <= 0.96 + 1e-6, `corner ${c} inside the view: ${JSON.stringify(p)}`);
-  }
-  // Not too far either: some corner is close to the edge of the view.
-  const reach = Math.max(...corners.flatMap((c) => { const p = project(plain, c, view); return [Math.abs(p.x), Math.abs(p.y)]; }));
-  assert.ok(reach > 0.8, `snug fit (${reach})`);
-  assert.ok(plain.distance > 35 && plain.distance < 60, `distance ${plain.distance}`);
+  const e = extent(plain);
+  for (const v of [e.x0, e.x1, e.y0, e.y1]) assert.ok(Math.abs(v) <= 0.97 + 1e-6, `every corner inside the view: ${JSON.stringify(e)}`);
+  const fill = Math.max((e.x1 - e.x0) / 2, (e.y1 - e.y0) / 2);
+  assert.ok(fill > 0.93, `the room fills the view along its limiting axis (${fill.toFixed(3)})`);
+  assert.ok(Math.abs((e.x0 + e.x1) / 2) < 0.02 && Math.abs((e.y0 + e.y1) / 2) < 0.02, 'and it is centred');
 
-  // With a 300 px HUD on a 1400 px wide view the room fits in the free 78 % and is centred there.
+  // With a 300 px HUD on a 1400 px wide view the room fills the free 78 % and is centred there.
   const insets = viewInsets([{ x0: 6, x1: 306 }], 1400);
   assert.ok(Math.abs(insets.left - 306 / 1400) < 1e-12 && insets.right === 0);
-  const withHud = frameBox(room, { ...view, margin: 0.6, insetLeft: insets.left });
-  assert.ok(withHud.distance > plain.distance, 'backs off to leave the HUD clear');
+  const withHud = frameBox(room, { ...view, insetLeft: insets.left });
+  const h = extent(withHud);
+  const freeMin = -1 + 2 * insets.left;
+  assert.ok(h.x0 >= freeMin - 1e-6 && h.x1 <= 1 + 1e-6, `clear of the HUD: ${JSON.stringify(h)}`);
+  assert.ok(Math.abs(h.y0) <= 1 && Math.abs(h.y1) <= 1);
+  const freeFill = Math.max((h.x1 - h.x0) / (1 - freeMin), (h.y1 - h.y0) / 2);
+  assert.ok(freeFill > 0.93, `it fills what the HUD leaves (${freeFill.toFixed(3)})`);
+  assert.ok(Math.abs((h.x0 + h.x1) / 2 - (freeMin + 1) / 2) < 0.03, 'centred in the free part');
   assert.ok(withHud.target.x < 0, 'the view moves left so the room appears to the right of the HUD');
-  for (const c of corners) {
-    const p = project(withHud, c, view);
-    assert.ok(p.x >= -1 + 2 * insets.left - 1e-6 && p.x <= 1 + 1e-6, `corner ${c} clear of the HUD: x=${p.x}`);
-    assert.ok(Math.abs(p.y) <= 1);
-  }
   // A tall narrow window needs more distance than a wide one.
-  assert.ok(frameBox(room, { fov: 45, aspect: 0.7, margin: 0.6 }).distance > plain.distance);
+  assert.ok(frameBox(room, { fov: 45, aspect: 0.7 }).distance > plain.distance);
+});
+
+test('frameBox: the whole room takes most of the window (at least 75 % of its height or width) on typical screens', () => {
+  const room = { minX: -22.4, maxX: 22.4, minZ: -0.4, maxZ: 22, height: 8 };
+  for (const aspect of [1.3, 1.78, 2.2]) {
+    const view = { fov: 45, aspect };
+    const f = frameBox(room, view);
+    const ps = [];
+    for (const x of [room.minX, room.maxX]) for (const z of [room.minZ, room.maxZ]) for (const y of [0, 8]) ps.push(project(f, [x, y, z], view));
+    const w = Math.max(...ps.map((p) => p.x)) - Math.min(...ps.map((p) => p.x));
+    const hh = Math.max(...ps.map((p) => p.y)) - Math.min(...ps.map((p) => p.y));
+    assert.ok(Math.max(w, hh) / 2 >= 0.75, `aspect ${aspect}: ${w.toFixed(2)} x ${hh.toFixed(2)} of 2`);
+  }
 });
 
 test('viewInsets: overlays in the left half cover the left, the rest the right; each side is capped', () => {
@@ -497,26 +514,41 @@ test('ceoLook: a suit nobody else wears, and the same look every time for the sa
   assert.ok(jackets.size > 1, 'different sessions do not all look the same');
 });
 
-test('wholeBox: the suite widens "Whole office" to the right only; the room and the zones are untouched', () => {
-  const room = { w: 40, d: 24 };
-  const plain = wholeBox(room, { suite: false });
-  const full = wholeBox(room);
-  assert.deepEqual(plain, { minX: -20.4, maxX: 20.4, minZ: -0.4, maxZ: 24, height: 8 });
-  assert.equal(full.maxX, plain.maxX + SUITE_W);
-  for (const key of ['minX', 'minZ', 'maxZ', 'height']) assert.equal(full[key], plain[key]);
-  const f = frameBox(full, { fov: 45, aspect: 16 / 9, margin: 0.6 });
+test('wholeBox: floor and walls only, because the executive office is inside the room; the zones start in front of it', () => {
+  const room = { w: 44, d: 24 };
+  assert.deepEqual(wholeBox(room), { minX: -22.4, maxX: 22.4, minZ: -0.4, maxZ: 24, height: 8 });
+  const f = frameBox(wholeBox(room), { fov: 45, aspect: 16 / 9 });
   assert.ok(Number.isFinite(f.position.x) && Number.isFinite(f.position.y) && Number.isFinite(f.position.z));
-  // The room size depends only on the zones, never on the suite.
-  const zones = [{ key: 'a', width: 10, depth: 8 }, { key: 'b', width: 10, depth: 8 }];
-  assert.deepEqual(roomSize(layoutZones(zones)), roomSize(layoutZones(zones)));
+  // The corner of the suite (x from w/2 - SUITE_W, z up to SUITE_D) is free of zones, which start after it.
+  assert.ok(ZONES_START_Z > SUITE_D);
+  const placed = layoutZones([{ key: 'a', width: 10, depth: 8 }, { key: 'b', width: 10, depth: 8 }], { startZ: ZONES_START_Z });
+  for (const { z } of placed.positions.values()) assert.ok(z >= SUITE_D);
+  // The room grows to fit them; the minimum already leaves room for the suite beside the wall furniture.
+  assert.ok(ROOM_MIN_W >= SUITE_W + 36);
+  assert.ok(roomSize(placed).d >= ZONES_START_Z + 8);
 });
 
-test('windowZs: the right wall leaves the suite glass free; the left wall and deeper windows are as before', () => {
+test('wallLayout with reserveRight: the wall furniture keeps out of the back-right corner of the executive office', () => {
+  for (const w of [ROOM_MIN_W, 52, 80]) {
+    const l = wallLayout(w, { reserveRight: SUITE_W });
+    const spans = [
+      [l.calendar.x - l.calendar.w / 2, l.calendar.x + l.calendar.w / 2],
+      [l.board.x - l.board.w / 2, l.board.x + l.board.w / 2],
+      [l.cabinet.x - 0.7, l.cabinet.x + 0.7],
+      [l.rack.x - 0.8, l.rack.x + 0.8],
+    ];
+    assert.ok(spans[0][0] >= -w / 2 && spans[3][1] <= w / 2 - SUITE_W, `left of the suite at w=${w}`);
+    for (let i = 1; i < spans.length; i += 1) assert.ok(spans[i][0] > spans[i - 1][1], `no overlap at w=${w}`);
+  }
+  assert.ok(Math.abs(wallLayout(ROOM_MIN_W, { reserveRight: SUITE_W }).board.w - 18.8) < 1e-9, 'the minimum room keeps a nearly full whiteboard');
+  assert.equal(wallLayout(ROOM_MIN_W, { reserveRight: SUITE_W }).perRow, 5);
+  assert.deepEqual(wallLayout(50), wallLayout(50, { reserveRight: 0 }));
+});
+
+test('windowZs: both walls have windows (the suite is inside the room, behind the right wall)', () => {
   assert.deepEqual(windowZs(-1, 30), [12, 20]);
-  assert.deepEqual(windowZs(1, 30), [14, 22]); // no window at z = 6: that is the executive office
-  assert.deepEqual(windowZs(1, 16), []);
-  assert.deepEqual(windowZs(1, 30, { suiteD: 0 }), [6, 14, 22]);
-  for (const z of windowZs(1, 60)) assert.ok(z - 1.2 > SUITE_D);
+  assert.deepEqual(windowZs(1, 30), [6, 14, 22]);
+  assert.deepEqual(windowZs(1, 16), [6]);
 });
 
 test('ceoHudLine and ceoAgentSet', () => {
@@ -527,4 +559,17 @@ test('ceoHudLine and ceoAgentSet', () => {
   assert.equal(ceoAgentSet(ceos, 'idle-one').size, 0);
   assert.equal(ceoAgentSet(ceos, 'nobody').size, 0);
   assert.equal(ceoAgentSet(ceos, null).size, 0);
+});
+
+test('ceoLabelOf and selectCeos: the label is what is shown; a socket address never is', () => {
+  assert.equal(ceoLabelOf({ session: 'uds:/tmp/cc-socks/61164.sock', label: 'Workspace·61164' }), 'Workspace·61164');
+  assert.equal(ceoLabelOf({ session: 'uds:/tmp/cc-socks/61164.sock' }), 'session·61164');
+  assert.equal(ceoLabelOf({ session: 'workspace-fd' }), 'workspace-fd');
+  assert.equal(ceoLabelOf({ session: 'uds:', label: '  ' }), 'session');
+  const { ceos } = selectCeos([{ session: 'uds:/tmp/cc-socks/61164.sock', label: 'Workspace·61164', state: 'busy', agent_count: 2 }]);
+  assert.equal(ceos[0].label, 'Workspace·61164');
+  assert.equal(ceos[0].session, 'uds:/tmp/cc-socks/61164.sock', 'the session stays as the key');
+  const line = ceoHudLine(ceos[0]);
+  assert.equal(line, 'CEO · Workspace·61164 · busy · directing 2 agents');
+  assert.ok(!line.includes('/tmp'));
 });

@@ -148,6 +148,13 @@ export const MIGRATIONS = [
       ALTER TABLE runs ADD COLUMN notify TEXT;
     `,
   },
+  {
+    // Display name of a presence (the session itself can be a socket address such as uds:/tmp/cc-socks/1.sock).
+    version: 7,
+    sql: `
+      ALTER TABLE presence ADD COLUMN label TEXT NOT NULL DEFAULT '';
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -492,22 +499,22 @@ export class Store {
     return this.db.prepare(`SELECT * FROM (${sql} ORDER BY id DESC LIMIT ?) ORDER BY id`).all(...params, limit).map((row) => ({ ...row }));
   }
 
-  // Presence of the main sessions. Needs migration 6.
+  // Presence of the main sessions. Needs migrations 6 and 7 (label).
 
   /**
    * Record that `session` is `state` now. `startedAt` is kept while the session stays present;
    * if the previous row had `expired` (a function of the row), it starts over.
    */
-  setPresence(session, { state, cwd = '', expired = () => false }) {
+  setPresence(session, { state, cwd = '', label = '', expired = () => false }) {
     if (!PRESENCE_STATES.includes(state)) throw new StoreError(`invalid presence state: ${state}`);
     const now = isoNow();
     inTransaction(this.db, () => {
       const old = this.db.prepare('SELECT * FROM presence WHERE session = ?').get(session);
       const keep = old && !expired({ ...old });
-      this.db.prepare(`INSERT INTO presence (session, state, cwd, updated_at, started_at) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (session) DO UPDATE SET state = excluded.state, cwd = excluded.cwd, updated_at = excluded.updated_at,
-        started_at = excluded.started_at`)
-        .run(session, state, cwd || (keep ? old.cwd : ''), now, keep ? old.started_at : now);
+      this.db.prepare(`INSERT INTO presence (session, state, cwd, label, updated_at, started_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (session) DO UPDATE SET state = excluded.state, cwd = excluded.cwd, label = excluded.label,
+        updated_at = excluded.updated_at, started_at = excluded.started_at`)
+        .run(session, state, cwd || (keep ? old.cwd : ''), label || (keep ? old.label : ''), now, keep ? old.started_at : now);
     });
   }
 

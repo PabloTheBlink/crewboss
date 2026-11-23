@@ -41,6 +41,7 @@ export async function runAgent(config, personaName, task, {
   dryRun = false,
   attachment = null,
   notify = process.env[NOTIFY_ENV] || null,
+  notifySource = null,
   launch = runners.launch,
   quota = undefined,
   clock = undefined,
@@ -103,6 +104,7 @@ export async function runAgent(config, personaName, task, {
       const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, mode: runMode, attachment, ...toolLists });
       stdout.write(`Choice: ${formatCandidateLabel(usable[0])} (tier: ${tier})\n`);
       stdout.write(`Mode: ${runMode}\n`);
+      if (notify) stdout.write(`Notify: ${notify}${notifySource ? ` (from ${notifySource})` : ''}\n`);
       stdout.write(`Prompt: ${promptPath}\n`);
       stdout.write(`Command: ${command.map(shellQuote).join(' ')}\n`);
       return 0;

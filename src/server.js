@@ -21,7 +21,7 @@ import { TrackerError, UnsupportedError } from './errors.js';
 import { nextRunAt } from './launchd.js';
 import { isLockHeld } from './lock.js';
 import { isValidScope } from './memory.js';
-import { livePresence } from './presence.js';
+import { livePresence, presenceLabel } from './presence.js';
 import { EVENT_DIRECTIONS, openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
@@ -476,6 +476,7 @@ function makeRoutes(ctx) {
         const agents = running.filter((run) => run.notify === row.session);
         return {
           ...row,
+          label: presenceLabel(row),
           agent_count: agents.length,
           agents: agents.map((run) => runView(run)),
           events: eventViews(store.listEvents({ notify: row.session, direction: 'out', limit: PRESENCE_EVENTS_SHOWN })),

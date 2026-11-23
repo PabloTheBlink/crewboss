@@ -8,6 +8,7 @@ import { findBinary } from '../fsutil.js';
 import { formatCandidateLabel } from '../label.js';
 import { waitForExit } from '../process.js';
 import { isoNow } from '../rundir.js';
+import { withoutSessionCredentials } from '../session.js';
 import * as agy from './agy.js';
 import * as claude from './claude.js';
 import * as codex from './codex.js';
@@ -87,7 +88,7 @@ export async function launch(candidate, prompt, runDir, workDir, {
     }
     const start = performance.now();
     const child = spawn(cmd[0], cmd.slice(1), {
-      cwd: workDir, stdio, env: { ...process.env, ...env }, detached: timeoutSeconds != null,
+      cwd: workDir, stdio, env: withoutSessionCredentials({ ...process.env, ...env }), detached: timeoutSeconds != null,
     });
     const returncode = await waitForExit(child, { timeoutSeconds, kill });
     const duration = (performance.now() - start) / 1000;

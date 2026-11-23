@@ -11,7 +11,7 @@
  * The pure decisions (who is drawn, numbering, desks, layout, labels, framing) are in logic.js.
  */
 import {
-  BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, assignSeats, appearanceOf,
+  BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, ZONES_START_Z, assignSeats, appearanceOf,
   bubbleLift, ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, fitFontSize, fitPill, formatElapsed, frameBox, hashOf,
   initialView, layoutLabels, layoutZones, parseTime, planZones, presentChildren, roomSize, selectCeos, selectPeople,
   viewInsets, wallLayout, wholeBox, windowZs, zoneNameOf,
@@ -250,7 +250,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   controls.screenSpacePanning = false;
   controls.addEventListener('change', () => {
     const t = controls.target;
-    t.x = Math.max(-room.w / 2, Math.min(room.w / 2 + SUITE_W, t.x));
+    t.x = Math.max(-room.w / 2, Math.min(room.w / 2, t.x));
     t.z = Math.max(0, Math.min(room.d, t.z));
     t.y = Math.max(0, Math.min(6, t.y));
   });
@@ -557,7 +557,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     lampShade: keep(new THREE.MeshBasicMaterial({ color: '#ffd89a', side: THREE.DoubleSide })),
     bulb: keep(new THREE.MeshBasicMaterial({ color: '#fff3d1' })),
     glass: keep(new THREE.MeshBasicMaterial({ map: skyTexture() })),
-    suiteFloor: std('#4d5868', { roughness: 0.85 }),
+    suiteFloor: std('#3d4655', { roughness: 0.9 }),
+    suiteRug: std('#6b1f2e', { roughness: 0.95 }),
+    suiteRugEdge: std('#c9a24b', { roughness: 0.6 }),
     glassPane: keep(new THREE.MeshStandardMaterial({
       color: '#bfe3f5', transparent: true, opacity: 0.16, roughness: 0.08, metalness: 0.1, depthWrite: false, side: THREE.DoubleSide,
     })),
@@ -734,9 +736,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   let shelf = null; // the bookshelf on the left wall, moved with it
   let wallReady = false; // the things on the back wall exist (they are placed by placeWall)
 
-  // The executive office: a glass room outside the right wall at the back, where the CEOs (main
-  // sessions with a presence) sit or stand. Local coordinates: x east from the inner face of the right
-  // wall, z from the back wall; layoutRoom keeps it at x = room.w / 2.
+  // The executive office: the back-right corner of the room, closed off by low glass partitions
+  // (west and front; the back and right walls are the room's), with its own rug and a big desk, where
+  // the CEOs (main sessions with a presence) sit or stand. Local coordinates: x east from the west
+  // glass, z from the back wall; layoutRoom keeps it against the right wall (x = room.w / 2 - SUITE_W).
+  const SUITE_GLASS_H = 2.6;
   const suite = new THREE.Group();
   const suiteScreens = []; // per slot: the monitor screen
   const suiteChairs = []; // per slot: the chair
@@ -754,20 +758,28 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const floorPlane = mesh(geo.plane, mat.suiteFloor, { shadow: false });
     floorPlane.rotation.x = -Math.PI / 2;
     floorPlane.scale.set(SUITE_W, SUITE_D, 1);
-    floorPlane.position.set(SUITE_W / 2, 0.004, SUITE_D / 2);
+    floorPlane.position.set(SUITE_W / 2, 0.012, SUITE_D / 2);
     suite.add(floorPlane);
-    part(mat.wall, SUITE_W, WALL_H, 0.4, 0.4 + SUITE_W / 2, WALL_H / 2, -0.2); // back wall
-    part(mat.wall, 0.4, WALL_H, SUITE_D + 0.4, SUITE_W + 0.2, WALL_H / 2, SUITE_D / 2 - 0.2); // outer wall
-    // Glass towards the office (x = 0..0.4, above a knee wall) and towards the front (z = SUITE_D).
-    part(mat.wall, 0.4, 0.9, SUITE_D, 0.2, 0.45, SUITE_D / 2);
-    part(mat.glassPane, 0.05, WALL_H - 0.9, SUITE_D, 0.2, 0.9 + (WALL_H - 0.9) / 2, SUITE_D / 2, { ghost: true });
-    part(mat.glassPane, SUITE_W + 0.4, WALL_H - 0.1, 0.05, (SUITE_W + 0.4) / 2, WALL_H / 2, SUITE_D, { ghost: true });
-    for (const z of [0, SUITE_D / 2, SUITE_D]) part(mat.windowFrame, 0.12, WALL_H, 0.12, 0.2, WALL_H / 2, z);
-    part(mat.windowFrame, 0.12, WALL_H, 0.12, SUITE_W / 2, WALL_H / 2, SUITE_D);
-    part(mat.windowFrame, 0.12, WALL_H, 0.12, SUITE_W + 0.2, WALL_H / 2, SUITE_D);
-    part(mat.windowFrame, 0.14, 0.14, SUITE_D, 0.2, WALL_H - 0.07, SUITE_D / 2);
-    part(mat.windowFrame, SUITE_W + 0.4, 0.14, 0.14, (SUITE_W + 0.4) / 2, WALL_H - 0.07, SUITE_D);
-    part(mat.windowFrame, SUITE_W + 0.4, 0.14, 0.14, (SUITE_W + 0.4) / 2, 0.07, SUITE_D);
+    // Their own rug: deep red with a gold border, so the corner reads as the direction's at a glance.
+    const rugEdge = mesh(geo.plane, mat.suiteRugEdge, { shadow: false });
+    rugEdge.rotation.x = -Math.PI / 2;
+    rugEdge.scale.set(SUITE_W - 1.0, SUITE_D - 1.0, 1);
+    rugEdge.position.set(SUITE_W / 2, 0.018, SUITE_D / 2);
+    suite.add(rugEdge);
+    const rug = mesh(geo.plane, mat.suiteRug, { shadow: false });
+    rug.rotation.x = -Math.PI / 2;
+    rug.scale.set(SUITE_W - 1.3, SUITE_D - 1.3, 1);
+    rug.position.set(SUITE_W / 2, 0.024, SUITE_D / 2);
+    suite.add(rug);
+    // Glass partitions above a knee wall: towards the office (x = 0) and towards the front (z = SUITE_D).
+    part(mat.wall, 0.12, 0.7, SUITE_D, 0, 0.35, SUITE_D / 2);
+    part(mat.wall, SUITE_W, 0.7, 0.12, SUITE_W / 2, 0.35, SUITE_D);
+    part(mat.glassPane, 0.05, SUITE_GLASS_H - 0.7, SUITE_D, 0, 0.7 + (SUITE_GLASS_H - 0.7) / 2, SUITE_D / 2, { ghost: true });
+    part(mat.glassPane, SUITE_W, SUITE_GLASS_H - 0.7, 0.05, SUITE_W / 2, 0.7 + (SUITE_GLASS_H - 0.7) / 2, SUITE_D, { ghost: true });
+    for (const z of [0, SUITE_D / 2, SUITE_D]) part(mat.windowFrame, 0.12, SUITE_GLASS_H, 0.12, 0, SUITE_GLASS_H / 2, z);
+    for (const x of [SUITE_W / 3, (2 * SUITE_W) / 3, SUITE_W]) part(mat.windowFrame, 0.12, SUITE_GLASS_H, 0.12, x, SUITE_GLASS_H / 2, SUITE_D);
+    part(mat.windowFrame, 0.14, 0.12, SUITE_D, 0, SUITE_GLASS_H - 0.06, SUITE_D / 2);
+    part(mat.windowFrame, SUITE_W, 0.12, 0.14, SUITE_W / 2, SUITE_GLASS_H - 0.06, SUITE_D);
     // The big desk, along z, with a monitor and a chair for each of the MAX_CEOS slots.
     part(mat.deskTop, 1.4, 0.07, 5.6, CEO_DESK_X, 0.76, SUITE_D / 2, { shadow: true });
     for (const [x, z] of [[-0.6, -2.6], [0.6, -2.6], [-0.6, 2.6], [0.6, 2.6]]) {
@@ -860,10 +872,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       wall.scale.set(0.4, WALL_H, d + 0.4);
       wall.position.set(side * (w / 2 + 0.2), WALL_H / 2, d / 2 - 0.2);
     }
-    // The right wall starts where the executive office's glass ends.
-    rightWall.scale.set(0.4, WALL_H, d - SUITE_D);
-    rightWall.position.set(w / 2 + 0.2, WALL_H / 2, (SUITE_D + d) / 2);
-    suite.position.set(w / 2, 0, 0);
+    suite.position.set(w / 2 - SUITE_W, 0, 0);
     skirtBack.scale.set(w, 0.28, 0.06);
     skirtBack.position.set(0, 0.14, BACK_Z + 0.03);
     for (const [skirt, side] of [[skirtLeft, -1], [skirtRight, 1]]) {
@@ -877,7 +886,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     if (wallReady) placeWall(w);
     sun.position.set(-w / 2 + 4, 26, d * 0.6);
     sun.target.position.set(0, 0, d * 0.45);
-    Object.assign(sun.shadow.camera, { left: -w * 0.7, right: w / 2 + SUITE_W + 2, top: d * 0.8, bottom: -d * 0.8, near: 1, far: 90 });
+    Object.assign(sun.shadow.camera, { left: -w * 0.7, right: w / 2 + 2, top: d * 0.8, bottom: -d * 0.8, near: 1, far: 90 });
     sun.shadow.camera.updateProjectionMatrix();
   }
   layoutRoom(ROOM_MIN_W, ROOM_MIN_D);
@@ -1005,7 +1014,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   /** Place the wall furniture for a room `w` wide (wallLayout) and remember the board size. */
   let postitsPerRow = 6;
   function placeWall(w) {
-    const l = wallLayout(w);
+    const l = wallLayout(w, { reserveRight: SUITE_W });
     BOARD.x = l.board.x;
     BOARD.w = l.board.w;
     BOARD.h = l.board.h;
@@ -1431,7 +1440,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   let ceoHidden = 0;
   let highlighted = null; // session whose agents are marked
   const suitePlate = addLabel('plate', 44, 30, 70);
-  suitePlate.sprite.position.set(SUITE_W / 2, 3.6, SUITE_D / 2);
+  suitePlate.sprite.position.set(SUITE_W / 2, 3.4, SUITE_D / 2);
   suite.add(suitePlate.sprite);
   suitePlate.setPlate('Direction', 'nobody in');
 
@@ -1478,7 +1487,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }
 
   function refreshCeoText(f) {
-    f.label.setBubble(`CEO · ${f.c.session}`, `${f.c.state} · ${f.c.text}`, f.c.state === 'busy' ? '#f59e0b' : '#9ca3af');
+    f.label.setBubble(`CEO · ${f.c.label}`, `${f.c.state} · ${f.c.text}`, f.c.state === 'busy' ? '#f59e0b' : '#9ca3af');
   }
 
   /** Draw one CEO per live presence (at most MAX_CEOS); the slot of each stays while it stays. */
@@ -1684,7 +1693,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     measureBlockers();
     const inset = viewInsets(blockers, renderer.domElement.clientWidth);
     const f = frameBox(box, {
-      fov: camera.fov, aspect: camera.aspect, insetLeft: inset.left, insetRight: inset.right, margin: kind === 'all' ? 0.6 : 1.5,
+      fov: camera.fov, aspect: camera.aspect, insetLeft: inset.left, insetRight: inset.right, margin: kind === 'all' ? 0.2 : 1.5,
     });
     flyTo(f.position, f.target, instant);
   }
@@ -1769,7 +1778,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     }
 
     // Layout: zones in rows, the room grows to fit them.
-    const placed = layoutZones(kept.map((z) => ({ key: z.key, width: ZONE_W, depth: zones.get(z.key).depth })));
+    const placed = layoutZones(kept.map((z) => ({ key: z.key, width: ZONE_W, depth: zones.get(z.key).depth })), { startZ: ZONES_START_Z });
     for (const z of kept) {
       const zone = zones.get(z.key);
       const at = placed.positions.get(z.key);
@@ -1801,7 +1810,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     };
     const busy = kept.filter((z) => z.people.length);
     frames.busy = busy.length ? boxOf(busy) : null;
-    // The whole room: floor and the three walls (8 high, 0.4 thick), and the executive office beside it.
+    // The whole room: floor and the three walls (8 high, 0.4 thick); the executive office is inside it.
     frames.all = wholeBox(room, { wallH: WALL_H });
     // At load: the zones with people, or the whole room if nobody works. Later, only while nobody has
     // moved the camera and what it shows (the view or its box) changes.
@@ -1976,7 +1985,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const entry = ceoPresence.get(f.c.session);
     const agents = (entry?.agents ?? []).slice(0, 5);
     tip.replaceChildren(...presentChildren([
-      el('div', { class: 'tip-title', text: `CEO · ${f.c.session}` }),
+      el('div', { class: 'tip-title', text: `CEO · ${f.c.label}` }),
       el('div', { text: `${f.c.state === 'busy' ? 'busy' : 'idle'} · ${f.c.text}` }),
       ...agents.map((run) => el('div', { class: 'tip-muted', text: `${run.name}${run.repo ? `@${run.repo}` : ''}` })),
       (entry?.agents?.length ?? 0) > agents.length ? el('div', { class: 'tip-muted', text: `+${entry.agents.length - agents.length} more` }) : null,

@@ -164,7 +164,7 @@ Agents are not black boxes: they can tell whoever launched them that they are st
 
 foreman also records `started` (persona, repository and task) when a run begins and `finished` (status, exit code, duration, path of `answer.md`) when it ends, for agents and routines alike, so you hear about every run even if the agent never calls `notify`. A dry run of an agent launches nothing and records nothing.
 
-Every prompt gets a `# Communication` section (in the language of your `preamble`) that tells the agent to use `foreman notify --kind blocked|question` when it is blocked or has a doubt that changes the result, to run `foreman inbox` between important steps and always before finishing (and treat what arrives as your instructions), and not to report routine progress. With `--notify <session>` (or `$FOREMAN_NOTIFY`) and `claude`, the section also says the agent may write live to that Claude Code session with `SendMessage`, and `SendMessage` and `ListAgents` are added to `--allowedTools`.
+Every prompt gets a `# Communication` section (in the language of your `preamble`) that tells the agent to use `foreman notify --kind blocked|question` when it is blocked or has a doubt that changes the result, to run `foreman inbox` between important steps and always before finishing (and treat what arrives as your instructions), and not to report routine progress. With `--notify <session>` (or `$FOREMAN_NOTIFY`, or, from a Claude Code session, its `uds:<socket>` address; see "The CEO in the office") and `claude`, the section also says the agent may write live to that Claude Code session with `SendMessage`, and `SendMessage` and `ListAgents` are added to `--allowedTools`.
 
 Permissions: for `claude`, foreman always adds `Bash(foreman notify:*)` and `Bash(foreman inbox:*)` to `--allowedTools`; a persona or routine that lists either in `disallowed_tools` is a configuration error (a bare `Bash` there only produces a note in `agent.log`). The other tools have no such list: `codex` in its sandbox, and the read-only modes of `agy` and `opencode`, may refuse to run the commands (they write the foreman store), and foreman notes it in `agent.log`; the prompt asks the agent to say so in its answer if they fail. `foreman` must be on the agent's `PATH`.
 
@@ -184,39 +184,45 @@ The web UI shows the same thing: a run's panel lists its events in both directio
 
 ## The CEO in the office
 
-The 3D office draws the **CEO**: every main Claude Code session that is directing agents in your workspace, and only while it really exists. With nobody present the glass executive office (outside the right wall, at the back) is empty. A session is present when Claude Code hooks tell foreman so:
+The 3D office draws the **CEO**: every main Claude Code session that is directing agents in your workspace, and only while it really exists. With nobody present the executive office (a glass-walled corner at the back right of the room, with its own red rug and a big desk) is empty. A session is present when Claude Code hooks tell foreman so:
 
 ```bash
-foreman presence busy|idle|gone --session <name> [--cwd <dir>]
+foreman presence busy|idle|gone [--session <name>] [--label <text>] [--cwd <dir>]
 ```
 
-- `busy` (a prompt was submitted): the CEO sits at the big desk, typing, and looks out over the office. `idle` (Claude stopped): the CEO stands by the window, still. `gone` (the session ended) removes the presence.
+- `busy` (a prompt was submitted): the CEO sits at the big desk, typing, and looks out over the office. `idle` (Claude stopped): the CEO stands by the glass, still. `gone` (the session ended) removes the presence.
 - A presence that sends nothing for 15 minutes (idle) or 60 minutes (busy) is considered gone, so a session that dies without `SessionEnd` disappears by itself.
-- `presence` is made to hang from hooks: it is fast, silent and **always exits 0**. Errors only go to `<logs_dir>/presence.log` (or `presence.log` in the system temp folder if the config cannot be read). It reads nothing from stdin when you give `--session`; without it, it reads the JSON Claude Code sends to hooks (`session_id`, `cwd`, `hook_event_name`) and names the session `claude-` plus the first 8 characters of `session_id` (for example `claude-3f2a9c1d`).
+- `presence` is made to hang from hooks: it is fast, silent and **always exits 0**. Errors only go to `<logs_dir>/presence.log` (or `presence.log` in the system temp folder if the config cannot be read).
 - Inside a foreman agent (`FOREMAN_RUN_ID` is set) it does nothing: agents are Claude sessions too, but they are not CEOs.
-- The agents a CEO directs are the running agents launched with `--notify <session>` (or `FOREMAN_NOTIFY`), so use the same name for both: the one in `--session` and the one `ListAgents` shows for your session (for example `workspace-fd`). foreman stores it in `runs.notify`.
 
-The CEO's label says `directing N agents`. Hover a CEO to ring its agents on the floor (and see them listed); click it for a panel with its agents and their latest events. The HUD lists one line per live CEO above "Working now" (click to fly to it). `GET /api/presence` gives the same data: `[{session, state, cwd, started_at, updated_at, agent_count, agents, events}]`.
+**Identity, with nothing to configure.** Every Claude Code session has `CLAUDE_CODE_MESSAGING_SOCKET` in its environment (for example `/tmp/cc-socks/61164.sock`), inherited by its hooks and by the commands it runs. With the prefix `uds:`, that address (`uds:/tmp/cc-socks/61164.sock`) is the one `SendMessage` accepts as a destination, and foreman uses it as the name of the session:
 
-To switch it on, add the hooks to the `.claude/settings.json` of your workspace (foreman never edits it for you). With a fixed `--session` name:
+- `presence` names the session `--session`, else `uds:<$CLAUDE_CODE_MESSAGING_SOCKET>`, else (no socket) `claude-<first 8 characters of session_id>` read from the hook JSON on stdin (stdin is only read in that last case).
+- `foreman agent` reports to `--notify`, else `$FOREMAN_NOTIFY`, else `uds:<$CLAUDE_CODE_MESSAGING_SOCKET>`. So the agents a session launches are linked to its CEO without a flag, and a `claude` agent can write back with `SendMessage` (`to: "uds:/tmp/cc-socks/61164.sock"`). Inside an agent (`FOREMAN_RUN_ID` set) the socket is never used as the default: it would not be the launcher's. `agent --dry-run` prints `Notify: <session> (from <where>)`.
+- foreman removes `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` from the environment of every agent and routine process, whatever the runner: an agent's own Claude session creates its own.
+- The agents a CEO directs are the running agents whose `--notify` equals its session (stored in `runs.notify`), so with the socket both sides agree by themselves. If you pass `--session` by hand, give `foreman agent --notify` the same name.
+
+**Name shown.** The office, the HUD and the API show a `label`, never the socket path: `--label <text>` if given, else the name of the folder of the session's `cwd` plus a short suffix of its identity (`Workspace·61164`). A session you named yourself with `--session` shows that name. The label is stored in `presence.label` (migration 7).
+
+The CEO's label says `directing N agents`. Hover a CEO to ring its agents on the floor (and see them listed); click it for a panel with its agents and their latest events. The HUD lists one line per live CEO above "Working now" (click to fly to it). `GET /api/presence` gives the same data: `[{session, label, state, cwd, started_at, updated_at, agent_count, agents, events}]`.
+
+To switch it on, add the hooks to the `.claude/settings.json` of your workspace (foreman never edits it for you). No `--session`: each session gets its own CEO, identified by itself:
 
 ```json
 {
   "hooks": {
     "UserPromptSubmit": [
-      { "hooks": [{ "type": "command", "command": "foreman --config /path/to/foreman.json presence busy --session workspace-fd" }] }
+      { "hooks": [{ "type": "command", "command": "foreman --config /path/to/foreman.json presence busy" }] }
     ],
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "foreman --config /path/to/foreman.json presence idle --session workspace-fd" }] }
+      { "hooks": [{ "type": "command", "command": "foreman --config /path/to/foreman.json presence idle" }] }
     ],
     "SessionEnd": [
-      { "hooks": [{ "type": "command", "command": "foreman --config /path/to/foreman.json presence gone --session workspace-fd" }] }
+      { "hooks": [{ "type": "command", "command": "foreman --config /path/to/foreman.json presence gone" }] }
     ]
   }
 }
 ```
-
-Without `--session` (drop it from the three commands) every session gets its own CEO named `claude-<8 characters>`, which is then the name to pass to `foreman agent --notify`.
 
 ## Routines
 

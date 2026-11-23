@@ -468,9 +468,9 @@ async function showRun(id) {
 async function showCeo(session) {
   const presence = await api('GET', '/presence');
   const ceo = presence.find((entry) => entry.session === session);
-  if (!ceo) return [`CEO · ${session}`, el('p', { class: 'muted', text: 'This session is not present any more (it ended, or sent nothing for a while).' })];
+  if (!ceo) return ['CEO', el('p', { class: 'muted', text: 'This session is not present any more (it ended, or sent nothing for a while).' })];
   const agents = ceo.agents ?? [];
-  return [`CEO · ${ceo.session}`,
+  return [`CEO · ${ceo.label || 'session'}`,
     el('p', { class: 'meta' },
       el('span', { class: `badge ${ceo.state === 'busy' ? 'running' : 'skipped'}`, text: ceo.state }),
       el('span', { text: `${agents.length} agent${agents.length === 1 ? '' : 's'} running` }),

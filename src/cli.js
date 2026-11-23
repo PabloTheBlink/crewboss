@@ -6,11 +6,12 @@ import { parseArgs } from 'node:util';
 import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
-import { EVENTS_ACTIONS, NOTIFY_ENV, resolveRunId, runEventsCommand } from './events.js';
+import { EVENTS_ACTIONS, resolveRunId, runEventsCommand } from './events.js';
 import { isValidScope, MEMORY_ACTIONS, runMemoryCommand } from './memory.js';
 import { PERSONA_MODES } from './personas.js';
 import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from './presence.js';
 import { listRoutines, runRoutine } from './routines.js';
+import { resolveNotify } from './session.js';
 import {
   DEFAULT_HOST, DEFAULT_PORT, exposureWarning, isWildcard, parsePublicUrl, startServer,
 } from './server.js';
@@ -26,11 +27,12 @@ commands:
   agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
         [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
         [--notify SESSION]
+        (--notify defaults to $FOREMAN_NOTIFY, else uds:$CLAUDE_CODE_MESSAGING_SOCKET, unless run inside an agent)
   notify [--kind blocked|question|note] [--run ID] [--json] "<message>"      (for agents: tell whoever launched you)
   inbox [--run ID] [--json]                                                  (for agents: read their messages)
   events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]     (for the launcher: watch the agents)
   say <run id> "<message>" [--json]                                          (for the launcher: answer an agent)
-  presence busy|idle|gone --session NAME [--cwd DIR]                         (for Claude Code hooks: show the main session as CEO)
+  presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for Claude Code hooks: show the main session as CEO)
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
@@ -48,8 +50,9 @@ commands:
         (--public-url is required with --host 0.0.0.0 or ::)
 
 Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>.
-presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); without --session it reads the
-hook JSON on stdin and names the session claude-<first 8 characters of session_id>; with $FOREMAN_RUN_ID it does nothing.
+presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
+uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
+the label shown in the office is --label, else <cwd folder>·<short id>; with $FOREMAN_RUN_ID it does nothing.
 notify and inbox use $FOREMAN_RUN_ID and $FOREMAN_CONFIG, which foreman sets for the agents it launches.
 The config is read from --config, then $FOREMAN_CONFIG, then ./foreman.json.
 `;
@@ -223,13 +226,13 @@ function parseEvents(action, rest) {
 function parsePresence(rest) {
   try {
     const { values, positionals } = parseArgs({
-      args: rest, options: { session: { type: 'string' }, cwd: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+      args: rest, options: { session: { type: 'string' }, label: { type: 'string' }, cwd: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
       allowPositionals: true, strict: true,
     });
     if (values.help) return { help: true };
     const [action, ...extra] = positionals;
     if (!PRESENCE_ACTIONS.includes(action) || extra.length) throw new Error(`presence needs one of: ${PRESENCE_ACTIONS.join(', ')}`);
-    return { presenceArgs: { action, session: values.session, cwd: values.cwd } };
+    return { presenceArgs: { action, session: values.session, label: values.label, cwd: values.cwd } };
   } catch (err) {
     return { presenceInvalid: err.message };
   }
@@ -396,6 +399,8 @@ export async function main(argv, {
       });
     }
     const { values } = parsed;
+    const resolved = resolveNotify(values.notify, env);
+    const notifyOf = { notify: resolved.notify, notifySource: resolved.source };
     return await runAgent(config, parsed.persona, parsed.task, {
       size: values.size,
       mode: values.mode,
@@ -404,7 +409,7 @@ export async function main(argv, {
       allowPaid: values['allow-paid'] ?? false,
       dryRun: values['dry-run'] ?? false,
       attachment: values.attachment ? path.resolve(cwd, values.attachment) : null,
-      notify: values.notify ?? env[NOTIFY_ENV] ?? null,
+      ...notifyOf,
       launch: deps.launch,
       stdout,
       stderr,

@@ -13,6 +13,7 @@ import path from 'node:path';
 
 import { findConfig, loadConfig } from './config.js';
 import { RUN_ID_ENV } from './events.js';
+import { sessionFromEnv, UDS_PREFIX } from './session.js';
 import { isoNow } from './rundir.js';
 import { openStore, PRESENCE_STATES } from './store.js';
 
@@ -40,8 +41,34 @@ export function livePresence(store, now = Date.now()) {
   return store.listPresence().filter((row) => isPresent(row, now));
 }
 
+/** The short, stable part of an identity: `uds:/tmp/cc-socks/61164.sock` -> `61164`, `claude-3f2a9c1d` -> `3f2a`. */
+export function identitySuffix(session) {
+  const text = String(session ?? '');
+  if (text.startsWith(UDS_PREFIX)) {
+    const base = path.basename(text.slice(UDS_PREFIX.length)).replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9]/g, '');
+    return base.slice(-6);
+  }
+  const id = text.replace(/^claude-/, '').replace(/[^A-Za-z0-9]/g, '');
+  return id.slice(0, 4);
+}
+
 /**
- * The name of a session when `--session` is not given: `claude-` plus the first 8 characters of the
+ * The name shown for a presence: `label` if given; else, for an identity foreman derived (a socket
+ * address or `claude-<id>`), the name of the folder of `cwd` plus the short suffix of the identity
+ * (`Workspace·61164`); a session the user named with `--session` shows that name. Never the socket path.
+ */
+export function presenceLabel({ session, cwd = '', label = '' }) {
+  const given = String(label ?? '').trim();
+  if (given) return given;
+  const derived = String(session).startsWith(UDS_PREFIX) || /^claude-/.test(String(session));
+  if (!derived) return String(session);
+  const folder = path.basename(String(cwd ?? '').replace(/[\\/]+$/, ''));
+  const suffix = identitySuffix(session);
+  return [folder, suffix].filter(Boolean).join('·') || 'session';
+}
+
+/**
+ * The name of a session when neither `--session` nor the messaging socket is available: `claude-` plus the first 8 characters of the
  * `session_id` that Claude Code sends to hooks on stdin (for example `claude-3f2a9c1d`). The main
  * session can pass a friendlier name with `--session` (the one `ListAgents` shows, e.g. `workspace-fd`),
  * which is also the one to give `foreman agent --notify`.
@@ -92,7 +119,8 @@ export function logPresenceError(file, message) {
 
 /**
  * Run `foreman presence <action>`. Resolves with 0 always, writing nothing to stdout or stderr.
- * `args`: {action, session?, cwd?}. Stdin is read (for the hook JSON) only without `--session`.
+ * `args`: {action, session?, cwd?, label?}. The session is `--session`, else `uds:<$CLAUDE_CODE_MESSAGING_SOCKET>`,
+ * else read from the hook JSON on stdin (the only case where stdin is read).
  */
 export async function runPresenceCommand(args, {
   configPath = null, env = process.env, cwd = process.cwd(), stdin = process.stdin, store = undefined, now = Date.now,
@@ -105,6 +133,7 @@ export async function runPresenceCommand(args, {
     logFile = path.join(config.logsDir, LOG_NAME);
     let session = args.session ?? null;
     let dir = args.cwd ?? null;
+    session ??= sessionFromEnv(env);
     if (!session) {
       const input = parseHookInput(await readStdin(stdin));
       session ??= sessionFromHook(input);
@@ -116,7 +145,11 @@ export async function runPresenceCommand(args, {
     if (args.action === 'gone') {
       db.removePresence(session);
     } else {
-      db.setPresence(session, { state: args.action, cwd: dir ?? cwd, expired: (row) => !isPresent(row, now()) });
+      const where = dir ?? cwd;
+      db.setPresence(session, {
+        state: args.action, cwd: where, label: presenceLabel({ session, cwd: where, label: args.label }),
+        expired: (row) => !isPresent(row, now()),
+      });
     }
   } catch (err) {
     logPresenceError(logFile, `presence ${args.action}: ${err.message}`);
