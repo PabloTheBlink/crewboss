@@ -17,3 +17,10 @@ export function buildCommand(candidate, prompt, { runDir, workDir, mode } = {}) 
 export function warnings() {
   return [];
 }
+
+/** The sandbox keeps the agent from writing the store (outside its working directory), or from running anything at all. */
+export function communicationNote(mode) {
+  return mode === 'write'
+    ? 'note: the codex workspace-write sandbox may block `foreman notify` / `foreman inbox` (they write the foreman store, outside the working directory); if they fail, say so in the answer'
+    : 'note: the codex read-only sandbox blocks `foreman notify` / `foreman inbox` (they write the foreman store); the agent cannot talk to whoever launched it';
+}

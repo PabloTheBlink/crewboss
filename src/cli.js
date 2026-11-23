@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
+import { EVENTS_ACTIONS, NOTIFY_ENV, resolveRunId, runEventsCommand } from './events.js';
 import { isValidScope, MEMORY_ACTIONS, runMemoryCommand } from './memory.js';
 import { PERSONA_MODES } from './personas.js';
 import { listRoutines, runRoutine } from './routines.js';
@@ -15,12 +16,18 @@ import {
   LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
 } from './tasks.js';
 import { manageSchedules } from './schedule.js';
+import { NOTIFY_KINDS } from './store.js';
 
 export const USAGE = `usage: foreman [--config PATH] <command> ...
 
 commands:
   agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
         [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
+        [--notify SESSION]
+  notify [--kind blocked|question|note] [--run ID] [--json] "<message>"      (for agents: tell whoever launched you)
+  inbox [--run ID] [--json]                                                  (for agents: read their messages)
+  events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]     (for the launcher: watch the agents)
+  say <run id> "<message>" [--json]                                          (for the launcher: answer an agent)
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
@@ -38,6 +45,7 @@ commands:
         (--public-url is required with --host 0.0.0.0 or ::)
 
 Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>.
+notify and inbox use $FOREMAN_RUN_ID and $FOREMAN_CONFIG, which foreman sets for the agents it launches.
 The config is read from --config, then $FOREMAN_CONFIG, then ./foreman.json.
 `;
 
@@ -49,6 +57,7 @@ const AGENT_OPTIONS = {
   'allow-paid': { type: 'boolean' },
   'dry-run': { type: 'boolean' },
   attachment: { type: 'string' },
+  notify: { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 };
 const ROUTINE_ACTIONS = ['list', 'run', 'install', 'uninstall'];
@@ -170,6 +179,41 @@ function parseMemory(rest) {
   return { action, memoryArgs };
 }
 
+const EVENTS_SPECS = {
+  notify: { positionals: ['message'], options: ['kind', 'run'], flags: ['json'] },
+  inbox: { positionals: [], options: ['run'], flags: ['json'] },
+  events: { positionals: [], options: ['since', 'run', 'limit'], flags: ['follow', 'all', 'json'] },
+  say: { positionals: ['run', 'message'], options: [], flags: ['json'] },
+};
+
+/** notify, inbox, events and say: the channel between an agent and whoever launched it. */
+function parseEvents(action, rest) {
+  const spec = EVENTS_SPECS[action];
+  const options = { help: { type: 'boolean', short: 'h' } };
+  for (const name of spec.options) options[name] = { type: 'string' };
+  for (const name of spec.flags) options[name] = { type: 'boolean' };
+  const { values, positionals } = parseArgs({ args: rest, options, allowPositionals: true, strict: true });
+  if (values.help) return { help: true };
+  if (positionals.length !== spec.positionals.length) {
+    throw new UsageError(`${action} needs ${spec.positionals.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
+  }
+  const eventsArgs = { ...values };
+  spec.positionals.forEach((name, i) => { eventsArgs[name] = positionals[i]; });
+  if (eventsArgs.message !== undefined && !eventsArgs.message.trim()) throw new UsageError('message must not be empty');
+  if (eventsArgs.kind !== undefined && !NOTIFY_KINDS.includes(eventsArgs.kind)) {
+    throw new UsageError(`--kind must be one of ${NOTIFY_KINDS.join(', ')}`);
+  }
+  for (const name of ['run', 'since']) {
+    const pattern = name === 'since' ? /^[0-9]+$/ : /^[1-9][0-9]*$/;
+    if (eventsArgs[name] !== undefined && !pattern.test(eventsArgs[name])) {
+      throw new UsageError(`${name === 'run' ? '--run' : '--since'} must be ${name === 'run' ? 'a positive' : 'a non-negative'} integer`);
+    }
+  }
+  if (action === 'say' && !/^[1-9][0-9]*$/.test(eventsArgs.run)) throw new UsageError('say needs a numeric <run id>');
+  if (eventsArgs.limit !== undefined && !/^[1-9][0-9]*$/.test(eventsArgs.limit)) throw new UsageError('--limit must be a positive integer');
+  return { eventsAction: action, eventsArgs };
+}
+
 function parseServe(rest) {
   const { values, positionals } = parseArgs({
     args: rest,
@@ -216,6 +260,7 @@ function parseCommand(argv) {
   if (global.command === 'task') return { ...global, ...parseTask(global.rest) };
   if (global.command === 'memory') return { ...global, ...parseMemory(global.rest) };
   if (global.command === 'serve') return { ...global, ...parseServe(global.rest) };
+  if (EVENTS_ACTIONS.includes(global.command)) return { ...global, ...parseEvents(global.command, global.rest) };
   throw new UsageError(`unknown command '${global.command}'`);
 }
 
@@ -279,7 +324,18 @@ export async function main(argv, {
   }
 
   try {
+    // Before the config: an agent without a run should be told that, not about a missing config.
+    if (parsed.command === 'notify' || parsed.command === 'inbox') resolveRunId(parsed.eventsArgs.run, env);
     const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }));
+    if (EVENTS_ACTIONS.includes(parsed.command)) {
+      const follow = parsed.command === 'events' && parsed.eventsArgs.follow;
+      return await runEventsCommand(config, parsed.command, parsed.eventsArgs, {
+        store: deps.store,
+        stdout,
+        env,
+        ...(follow ? { stopped: (deps.untilStopped ?? untilStopped)(), pollMs: deps.pollMs } : {}),
+      });
+    }
     if (parsed.command === 'routines') {
       return await runRoutinesCommand(config, parsed, { ...deps, stdout, stderr });
     }
@@ -312,6 +368,7 @@ export async function main(argv, {
       allowPaid: values['allow-paid'] ?? false,
       dryRun: values['dry-run'] ?? false,
       attachment: values.attachment ? path.resolve(cwd, values.attachment) : null,
+      notify: values.notify ?? env[NOTIFY_ENV] ?? null,
       launch: deps.launch,
       stdout,
       stderr,

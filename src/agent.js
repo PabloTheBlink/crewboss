@@ -4,6 +4,9 @@ import path from 'node:path';
 
 import { formatCandidateLabel, parseModelArg, selectCandidates } from './candidates.js';
 import { TIER_SIZES } from './config.js';
+import {
+  assertCommunicationAllowed, communicationSection, NOTIFY_ENV, recordFinished, recordStarted, runEnv,
+} from './events.js';
 import { isDir, isFile, writeJson } from './fsutil.js';
 import { agentScopes, memorySection } from './memory.js';
 import { buildPrompt, loadPersona, PERSONA_MODES } from './personas.js';
@@ -37,6 +40,7 @@ export async function runAgent(config, personaName, task, {
   allowPaid = false,
   dryRun = false,
   attachment = null,
+  notify = process.env[NOTIFY_ENV] || null,
   launch = runners.launch,
   quota = undefined,
   clock = undefined,
@@ -63,6 +67,7 @@ export async function runAgent(config, personaName, task, {
     if (!usable.length) {
       const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, workDir });
       history.finishRun(runId, { status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${reasonsOf(skipped)}` });
+      recordFinished(history, runId);
       printSkipped(stderr, `No usable agent candidate in tier '${tier}':`, skipped);
       return 1;
     }
@@ -70,13 +75,27 @@ export async function runAgent(config, personaName, task, {
     const runDir = newRunDir(path.join(config.logsDir, 'agents', persona.name));
     const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir, workDir });
     const memory = memorySection(history, agentScopes(persona.name), config.memoryMaxBytes);
-    let prompt = buildPrompt(persona, task, config.root, config.preamble, memory);
+    const communication = communicationSection(config.preamble, { notify, claude: usable[0].tool === 'claude' });
+    let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication);
     if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
     const promptPath = path.join(runDir, 'prompt.txt');
     fs.writeFileSync(promptPath, prompt, 'utf8');
     const choiceFile = path.join(runDir, 'choice.json');
     const base = { tier, mode: runMode, forced: forced !== null };
-    const toolLists = { allowedTools: persona.allowedTools, disallowedTools: persona.disallowedTools };
+    const toolLists = { allowedTools: persona.allowedTools, disallowedTools: persona.disallowedTools, notify };
+    if (usable.some((c) => c.tool === 'claude')) {
+      try {
+        assertCommunicationAllowed(persona.disallowedTools, `persona '${persona.name}' disallowed_tools`);
+      } catch (err) {
+        history.finishRun(runId, { status: 'error', exitCode: 1, summary: err.message });
+        throw err;
+      }
+    }
+    /** Close the run in the history and tell the channel (not for dry runs, which launch nothing). */
+    const finish = (fields, answerPath = null) => {
+      history.finishRun(runId, fields);
+      recordFinished(history, runId, { answerPath });
+    };
 
     if (dryRun) {
       writeJson(choiceFile, { ...base, chosen: usable[0], skipped, dry_run: true });
@@ -89,12 +108,14 @@ export async function runAgent(config, personaName, task, {
       return 0;
     }
 
+    recordStarted(history, runId, task);
     let result;
     try {
       result = await runners.launchWithFallback(usable, prompt, runDir, workDir, {
         mode: runMode,
         attachment,
         ...toolLists,
+        env: runEnv(runId, config),
         checkStartup: !forced,
         launcher: launch,
         clock,
@@ -102,14 +123,14 @@ export async function runAgent(config, personaName, task, {
         stderr,
       });
     } catch (err) {
-      history.finishRun(runId, { status: 'error', exitCode: 1, summary: err.message });
+      finish({ status: 'error', exitCode: 1, summary: err.message });
       throw err;
     }
     const allSkipped = [...skipped, ...result.skipped];
 
     if (!result.chosen) {
       writeJson(choiceFile, { ...base, chosen: null, skipped: allSkipped, exit_code: 1 });
-      history.finishRun(runId, { status: 'error', exitCode: 1, summary: `No usable agent candidate left: ${reasonsOf(allSkipped)}` });
+      finish({ status: 'error', exitCode: 1, summary: `No usable agent candidate left: ${reasonsOf(allSkipped)}` });
       printSkipped(stderr, `No usable agent candidate left in tier '${tier}':`, allSkipped);
       return 1;
     }
@@ -130,13 +151,13 @@ export async function runAgent(config, personaName, task, {
       end_time: result.endTime,
       exit_code: exitCode,
     });
-    history.finishRun(runId, {
+    finish({
       status: exitCode === 0 ? 'ok' : 'error',
       tool: result.chosen.tool,
       model: result.chosen.model,
       exitCode,
       summary: summary || (exitCode === 0 ? '' : `agent exited ${exitCode}`),
-    });
+    }, path.join(runDir, 'answer.md'));
     stdout.write(`Answer: ${path.join(runDir, 'answer.md')}\n`);
     return exitCode;
   } finally {

@@ -1,0 +1,622 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import { runAgent } from '../src/agent.js';
+import { main } from '../src/cli.js';
+import { loadConfig } from '../src/config.js';
+import { ConfigError } from '../src/errors.js';
+import {
+  claudeAllowedTools, communicationSection, detectLanguage, formatEventLine, runEventsCommand,
+} from '../src/events.js';
+import { runRoutine } from '../src/routines.js';
+import { buildCommand, launch } from '../src/runners/index.js';
+import { startServer } from '../src/server.js';
+import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
+import { BIN_PATH } from '../src/units.js';
+import {
+  ROUTINE, answerWith, fakeLaunch, fakeSpawn, fakeTracker, makeRoutineWorkspace, makeWorkspace, sink, tmpDir,
+} from './helpers.js';
+
+const COMM = ['Bash(foreman notify:*)', 'Bash(foreman inbox:*)'];
+
+/** A workspace with a running agent run in repos/shop; `cli(...)` runs foreman with an agent's environment. */
+function setup(config = {}) {
+  const ws = makeWorkspace(config);
+  const cfg = loadConfig(ws.configPath);
+  const store = openStore(ws.root);
+  const runId = store.startRun({ kind: 'agent', name: 'dev', workDir: path.join(ws.root, 'repos', 'shop') });
+  const cli = async (argv, { env = {}, cwd = tmpDir() } = {}) => {
+    const stdout = sink();
+    const stderr = sink();
+    const code = await main(argv, { env, cwd, stdout, stderr });
+    return { code, out: stdout.text(), err: stderr.text() };
+  };
+  const agentEnv = { FOREMAN_RUN_ID: String(runId), FOREMAN_CONFIG: ws.configPath };
+  return { ...ws, config: cfg, store, runId, cli, agentEnv };
+}
+
+const events = (store, filter) => store.listEvents(filter);
+
+/** An agent workspace plus its loaded config. */
+function agentWorkspace(config = {}) {
+  const ws = makeWorkspace(config);
+  return { ...ws, config: loadConfig(ws.configPath) };
+}
+
+// ---- Migration ------------------------------------------------------------------------
+
+test('migration 5 adds run_events and upgrades a version 4 database without touching its runs', () => {
+  const root = tmpDir();
+  const v4 = new Store(storePath(root), { migrations: MIGRATIONS.slice(0, 4) });
+  v4.startRun({ kind: 'agent', name: 'dev' });
+  assert.equal(v4.version, 4);
+  v4.close();
+  const store = openStore(root);
+  assert.equal(store.version, 5);
+  assert.equal(MIGRATIONS.at(-1).version, 5);
+  assert.equal(store.listRuns().length, 1);
+  const columns = store.db.prepare('PRAGMA table_info(run_events)').all().map((c) => c.name);
+  assert.deepEqual(columns, ['id', 'run_id', 'at', 'direction', 'kind', 'message', 'read_at']);
+  const [run] = store.listRuns();
+  const event = store.addEvent(run.id, { direction: 'in', kind: 'reply', message: 'hi' });
+  assert.equal(event.read_at, null);
+  assert.throws(() => store.addEvent(run.id, { direction: 'sideways', kind: 'note', message: 'x' }), /invalid event direction/);
+  assert.throws(() => store.addEvent(run.id, { direction: 'out', kind: 'shout', message: 'x' }), /invalid event kind/);
+  assert.throws(() => store.addEvent(9999, { direction: 'out', kind: 'note', message: 'x' }), /cannot add event/);
+  store.close();
+});
+
+// ---- notify / inbox -------------------------------------------------------------------
+
+test('notify writes an out event of the run in FOREMAN_RUN_ID, finding the config only through FOREMAN_CONFIG', async () => {
+  const { cli, agentEnv, store, runId } = setup();
+  const sent = await cli(['notify', '--kind', 'blocked', 'permission denied on deploy.sh'], { env: agentEnv });
+  assert.equal(sent.code, 0, sent.err);
+  assert.match(sent.out, /^sent \(event #\d+\)\n$/);
+  await cli(['notify', 'plain note'], { env: agentEnv });
+  const list = events(store, { runId });
+  assert.deepEqual(list.map((e) => [e.direction, e.kind, e.message]), [
+    ['out', 'blocked', 'permission denied on deploy.sh'],
+    ['out', 'note', 'plain note'],
+  ]);
+  store.close();
+});
+
+test('notify and inbox fail with a clear message and code 1 without FOREMAN_RUN_ID or --run', async () => {
+  const { cli, configPath, store, runId } = setup();
+  for (const argv of [['notify', 'hi'], ['inbox']]) {
+    const result = await cli(argv, { env: { FOREMAN_CONFIG: configPath } });
+    assert.equal(result.code, 1);
+    assert.match(result.err, /FOREMAN_RUN_ID is not set.*--run <id>/);
+  }
+  // Even with no config at all the message is about the run, not the config.
+  const noConfig = await cli(['inbox'], { env: {} });
+  assert.equal(noConfig.code, 1);
+  assert.match(noConfig.err, /FOREMAN_RUN_ID is not set/);
+  // --run works instead of the variable.
+  const viaFlag = await cli(['notify', '--run', String(runId), 'hello'], { env: { FOREMAN_CONFIG: configPath } });
+  assert.equal(viaFlag.code, 0, viaFlag.err);
+  assert.equal(events(store, { runId }).at(-1).message, 'hello');
+  // Bad ids and unknown runs.
+  assert.match((await cli(['inbox', '--run', 'abc'], { env: { FOREMAN_CONFIG: configPath } })).err, /--run must be a positive integer/);
+  const unknown = await cli(['inbox', '--run', '999'], { env: { FOREMAN_CONFIG: configPath } });
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.err, /run not found: 999/);
+  store.close();
+});
+
+test('notify rejects kinds an agent cannot send and empty messages', async () => {
+  const { cli, agentEnv, store } = setup();
+  assert.equal((await cli(['notify', '--kind', 'finished', 'x'], { env: agentEnv })).code, 2);
+  assert.equal((await cli(['notify', '--kind', 'reply', 'x'], { env: agentEnv })).code, 2);
+  assert.equal((await cli(['notify', '  '], { env: agentEnv })).code, 2);
+  assert.equal(events(store, {}).length, 0);
+  store.close();
+});
+
+test('inbox prints unread in messages once, marks them read, and prints nothing when empty', async () => {
+  const { cli, agentEnv, store, runId } = setup();
+  const other = store.startRun({ kind: 'agent', name: 'dev' });
+  const empty = await cli(['inbox'], { env: agentEnv });
+  assert.deepEqual([empty.code, empty.out, empty.err], [0, '', '']);
+
+  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'use the staging DB' });
+  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'and skip the e2e' });
+  store.addEvent(other, { direction: 'in', kind: 'reply', message: 'for the other run' });
+  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'my own note' });
+
+  const first = await cli(['inbox'], { env: agentEnv });
+  assert.equal(first.code, 0);
+  assert.match(first.out, /^\[#\d+ \d\d:\d\d:\d\d\] use the staging DB\n\[#\d+ \d\d:\d\d:\d\d\] and skip the e2e\n$/);
+  assert.ok(!first.out.includes('other run') && !first.out.includes('my own note'));
+  const second = await cli(['inbox'], { env: agentEnv });
+  assert.equal(second.out, '', 'read messages are not repeated');
+
+  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'one more' });
+  const json = await cli(['inbox', '--json'], { env: agentEnv });
+  const parsed = JSON.parse(json.out);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].message, 'one more');
+  assert.ok(parsed[0].read_at);
+  assert.equal((await cli(['inbox', '--json'], { env: agentEnv })).out.trim(), '[]');
+  // The other run's message is still unread.
+  assert.equal(JSON.parse((await cli(['inbox', '--json', '--run', String(other)], { env: agentEnv })).out).length, 1);
+  store.close();
+});
+
+// ---- say ------------------------------------------------------------------------------
+
+test('say sends a reply to a running run, which the agent then reads with inbox', async () => {
+  const { cli, agentEnv, store, runId } = setup();
+  const said = await cli(['say', String(runId), 'go ahead with option B'], { env: { FOREMAN_CONFIG: agentEnv.FOREMAN_CONFIG } });
+  assert.equal(said.code, 0, said.err);
+  assert.match(said.out, new RegExp(`^sent to run ${runId} \\(event #\\d+\\)\\n$`));
+  const [event] = events(store, { runId });
+  assert.deepEqual([event.direction, event.kind, event.read_at], ['in', 'reply', null]);
+  assert.match((await cli(['inbox'], { env: agentEnv })).out, /go ahead with option B/);
+  store.close();
+});
+
+test('say fails for a run that does not exist or has finished', async () => {
+  const { cli, agentEnv, store, runId } = setup();
+  const env = { FOREMAN_CONFIG: agentEnv.FOREMAN_CONFIG };
+  const missing = await cli(['say', '4242', 'hi'], { env });
+  assert.equal(missing.code, 1);
+  assert.match(missing.err, /run not found: 4242/);
+  store.finishRun(runId, { status: 'ok', exitCode: 0 });
+  const done = await cli(['say', String(runId), 'hi'], { env });
+  assert.equal(done.code, 1);
+  assert.match(done.err, /already finished \(ok\)/);
+  assert.equal(events(store, { direction: 'in' }).length, 0);
+  assert.equal((await cli(['say', 'x', 'hi'], { env })).code, 2);
+  store.close();
+});
+
+// ---- events ---------------------------------------------------------------------------
+
+test('events lists out events as one short line each, with --since, --run, --all and --json', async () => {
+  const { cli, agentEnv, store, runId } = setup();
+  const second = store.startRun({ kind: 'agent', name: 'reviewer', workDir: '/work/api' });
+  const a = store.addEvent(runId, { direction: 'out', kind: 'blocked', message: 'cannot write\nto /etc' });
+  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'use /tmp' });
+  const b = store.addEvent(second, { direction: 'out', kind: 'question', message: 'which branch?' });
+  const env = { FOREMAN_CONFIG: agentEnv.FOREMAN_CONFIG };
+
+  const all = await cli(['events'], { env });
+  assert.equal(all.code, 0, all.err);
+  const lines = all.out.trimEnd().split('\n');
+  assert.equal(lines.length, 2, 'only agent to launcher events by default');
+  assert.match(lines[0], new RegExp(`^#${a.id} \\d\\d:\\d\\d:\\d\\d run ${runId} dev@shop blocked: cannot write to /etc$`));
+  assert.match(lines[1], new RegExp(`^#${b.id} \\d\\d:\\d\\d:\\d\\d run ${second} reviewer@api question: which branch\\?$`));
+
+  assert.equal((await cli(['events', '--since', String(a.id)], { env })).out.trimEnd().split('\n').length, 1);
+  assert.equal((await cli(['events', '--run', String(second)], { env })).out.trimEnd().split('\n').length, 1);
+  assert.equal((await cli(['events', '--all'], { env })).out.trimEnd().split('\n').length, 3);
+  assert.equal((await cli(['events', '--run', String(second), '--since', String(b.id)], { env })).out, '');
+
+  const json = (await cli(['events', '--json', '--all'], { env })).out.trimEnd().split('\n').map((l) => JSON.parse(l));
+  assert.equal(json.length, 3);
+  assert.deepEqual(json[0], { ...a, run_name: 'dev', repo: 'shop' });
+  assert.equal(json[2].repo, 'api');
+  assert.equal((await cli(['events', '--limit', '1'], { env })).out.trimEnd().split('\n').length, 1);
+  assert.equal((await cli(['events', '--since', 'x'], { env })).code, 2);
+  store.close();
+});
+
+test('events --follow starts from now, prints new events as they arrive and stops on its signal', async () => {
+  const { config, store, runId } = setup();
+  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'old news' });
+  const stdout = sink();
+  let stop;
+  const stopped = new Promise((resolve) => { stop = resolve; });
+  const running = runEventsCommand(config, 'events', { follow: true }, { stdout, stopped, pollMs: 5 });
+  store.addEvent(runId, { direction: 'out', kind: 'question', message: 'new news' });
+  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'not for the watcher' });
+  await new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (stdout.text()) { clearInterval(timer); resolve(); }
+    }, 5);
+  });
+  stop();
+  assert.equal(await running, 0);
+  assert.match(stdout.text(), /question: new news\n$/);
+  assert.ok(!stdout.text().includes('old news') && !stdout.text().includes('not for the watcher'));
+  store.close();
+});
+
+/** Resolve with the first stdout line of a child process, or reject after `ms`. */
+const firstLine = (child, ms = 15000) => new Promise((resolve, reject) => {
+  let text = '';
+  const timer = setTimeout(() => reject(new Error(`no output in ${ms} ms: ${text}`)), ms);
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    text += chunk;
+    if (text.includes('\n')) { clearTimeout(timer); resolve(text); }
+  });
+});
+const exited = (child) => new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
+
+test('events --follow in a real process prints a new event and exits 0 on SIGTERM and on SIGINT', async () => {
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    const { configPath, store, runId } = setup();
+    const child = spawn(process.execPath, [BIN_PATH, '--config', configPath, 'events', '--follow', '--since', String(store.lastEventId())], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const done = exited(child);
+    store.addEvent(runId, { direction: 'out', kind: 'blocked', message: `stuck ${signal}` });
+    const line = await firstLine(child);
+    assert.match(line, new RegExp(`dev@shop blocked: stuck ${signal}\\n$`));
+    child.kill(signal);
+    assert.deepEqual(await done, { code: 0, signal: null });
+    store.close();
+  }
+});
+
+test('events --follow exits quietly with 0 when its stdout is closed (EPIPE)', async () => {
+  const { configPath, store, runId } = setup();
+  const child = spawn(process.execPath, [BIN_PATH, '--config', configPath, 'events', '--follow', '--since', '0'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const done = exited(child);
+  child.stdout.destroy();
+  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'into the void' });
+  const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
+  const result = await done;
+  clearTimeout(timer);
+  assert.deepEqual(result, { code: 0, signal: null });
+  assert.ok(!/EPIPE/.test(stderr), stderr);
+  store.close();
+});
+
+test('formatEventLine drops the label a started message already carries', () => {
+  const run = { id: 3, name: 'dev', work_dir: '/w/shop' };
+  const line = formatEventLine({ id: 9, run_id: 3, kind: 'started', at: '2026-11-23T10:01:02+01:00', message: 'dev@shop: fix it' }, run);
+  assert.equal(line, '#9 10:01:02 run 3 dev@shop started: fix it');
+});
+
+// ---- Automatic events and the agent's environment ---------------------------------------
+
+test('an agent run records started and finished, and puts its identity in the agent environment', async () => {
+  const { config, root, configPath } = agentWorkspace();
+  const launcher = fakeLaunch({ answer: 'Done.' });
+  fs.mkdirSync(path.join(root, 'repos/shop'), { recursive: true });
+  const code = await runAgent(config, 'dev', 'Fix the\nlogin page', { dir: 'repos/shop', launch: launcher, stdout: sink(), stderr: sink() });
+  assert.equal(code, 0);
+  const store = openStore(root);
+  const [run] = store.listRuns();
+  const list = events(store, { runId: run.id });
+  assert.deepEqual(list.map((e) => [e.direction, e.kind]), [['out', 'started'], ['out', 'finished']]);
+  assert.equal(list[0].message, 'dev@shop: Fix the login page');
+  assert.match(list[1].message, /^ok, exit 0, \d+s, answer: .*answer\.md$/);
+  assert.deepEqual(launcher.calls[0].opts.env, { FOREMAN_RUN_ID: String(run.id), FOREMAN_CONFIG: path.resolve(configPath) });
+  store.close();
+});
+
+test('finished is recorded when the runner fails, throws or no candidate is left', async () => {
+  const cases = [
+    ['runner exits 3', { launch: fakeLaunch({ returncode: 3, duration: 100 }) }, /^error, exit 3, /],
+    ['launch throws', { launch: fakeLaunch({ error: new Error('boom'), duration: 100 }) }, /^error, exit 1, /],
+  ];
+  for (const [name, options, expected] of cases) {
+    const { config, root } = agentWorkspace();
+    await runAgent(config, 'dev', 'Task', { ...options, stdout: sink(), stderr: sink() }).catch(() => {});
+    const store = openStore(root);
+    assert.deepEqual(events(store, {}).map((e) => e.kind), ['started', 'finished'], name);
+    assert.match(events(store, {}).at(-1).message, expected, name);
+    store.close();
+  }
+  // Every candidate paid: nothing starts, the run is skipped and only `finished` is told.
+  const { config, root } = agentWorkspace();
+  const paidOnly = { ...config, tiers: { ...config.tiers, medium: [{ tool: 'claude', model: 'opus', paid: true }] } };
+  assert.equal(await runAgent(paidOnly, 'dev', 'Task', { launch: fakeLaunch(), stdout: sink(), stderr: sink() }), 1);
+  const store = openStore(root);
+  assert.deepEqual(events(store, {}).map((e) => e.kind), ['finished']);
+  assert.match(events(store, {})[0].message, /^skipped, exit 1/);
+  store.close();
+});
+
+test('a dry run launches nothing and records no events', async () => {
+  const { config, root } = agentWorkspace();
+  await runAgent(config, 'dev', 'Task', { dryRun: true, stdout: sink(), stderr: sink() });
+  const store = openStore(root);
+  assert.equal(events(store, {}).length, 0);
+  store.close();
+});
+
+test('a routine records started and finished and runs its agent with the run identity', async () => {
+  const ws = makeRoutineWorkspace([ROUTINE]);
+  const config = loadConfig(ws.configPath);
+  const launcher = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'fine', findings: [] }) });
+  const code = await runRoutine(config, config.routines[0], {
+    tracker: fakeTracker(), launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
+  });
+  assert.equal(code, 0);
+  const store = openStore(ws.root);
+  const [run] = store.listRuns({ kind: 'routine' });
+  const list = events(store, { runId: run.id });
+  assert.deepEqual(list.map((e) => e.kind), ['started', 'finished']);
+  assert.match(list[0].message, /^audit: read mode, project project-20$/);
+  assert.match(list[1].message, /^ok, exit 0, .*answer\.md$/);
+  assert.equal(launcher.calls[0].opts.env.FOREMAN_RUN_ID, String(run.id));
+  assert.match(launcher.calls[0].prompt, /# Communication/);
+  store.close();
+});
+
+test('every runner passes the run identity to the agent process', async () => {
+  for (const tool of ['claude', 'codex', 'agy', 'opencode']) {
+    const spawnFn = fakeSpawn({ stdout: 'ok' });
+    await launch({ tool, model: 'm' }, 'Prompt', tmpDir(), tmpDir(), {
+      env: { FOREMAN_RUN_ID: '12', FOREMAN_CONFIG: '/ws/foreman.json' }, spawn: spawnFn, which: () => `/bin/${tool}`,
+    });
+    const { env } = spawnFn.calls[0].opts;
+    assert.equal(env.FOREMAN_RUN_ID, '12', tool);
+    assert.equal(env.FOREMAN_CONFIG, '/ws/foreman.json', tool);
+    assert.equal(env.PATH, process.env.PATH, `${tool} keeps the rest of the environment`);
+  }
+});
+
+// ---- Prompt section ---------------------------------------------------------------------
+
+test('every runner gets the Communication section in its prompt', async () => {
+  for (const model of ['claude:haiku', 'codex:gpt-sol', 'agy:flash', 'opencode:beam']) {
+    const { config } = agentWorkspace();
+    const launcher = fakeLaunch();
+    await runAgent(config, 'dev', 'Do it', { model, launch: launcher, stdout: sink(), stderr: sink() });
+    const { prompt } = launcher.calls[0];
+    assert.match(prompt, /\n# Communication\n/, model);
+    assert.match(prompt, /foreman notify --kind blocked/, model);
+    assert.match(prompt, /foreman notify --kind question/, model);
+    assert.match(prompt, /`foreman inbox`/, model);
+    assert.match(prompt, /always before you call the work finished/, model);
+    assert.match(prompt, /Do not send routine progress/, model);
+    assert.ok(!prompt.includes('SendMessage'), `${model}: no live session without --notify`);
+    assert.ok(prompt.indexOf('# Communication') < prompt.lastIndexOf('# Task'), model);
+  }
+});
+
+test('the section follows the language of the preamble', async () => {
+  const { config } = agentWorkspace({ preamble: 'Eres un desarrollador del equipo. Responde siempre en español.' });
+  const launcher = fakeLaunch();
+  await runAgent(config, 'dev', 'Hazlo', { launch: launcher, stdout: sink(), stderr: sink() });
+  assert.match(launcher.calls[0].prompt, /\n# Comunicación\n/);
+  assert.match(launcher.calls[0].prompt, /foreman inbox` imprime los mensajes/);
+  assert.equal(detectLanguage(''), 'en');
+  assert.equal(detectLanguage('You are a careful developer.'), 'en');
+  assert.equal(detectLanguage('Trabaja en la rama de cada repo'), 'es');
+});
+
+test('--notify (or FOREMAN_NOTIFY) adds SendMessage to the prompt and allowed tools of claude only', async () => {
+  const { config, configPath } = agentWorkspace();
+
+  const withSession = fakeLaunch();
+  await runAgent(config, 'dev', 'Do it', { model: 'claude:haiku', notify: 'workspace-fd', launch: withSession, stdout: sink(), stderr: sink() });
+  assert.match(withSession.calls[0].prompt, /SendMessage.*"workspace-fd"/);
+  assert.equal(withSession.calls[0].opts.notify, 'workspace-fd');
+
+  const other = fakeLaunch();
+  await runAgent(config, 'dev', 'Do it', { model: 'codex:gpt-sol', notify: 'workspace-fd', launch: other, stdout: sink(), stderr: sink() });
+  assert.ok(!other.calls[0].prompt.includes('SendMessage'));
+
+  // Through the CLI: the flag, and the environment variable.
+  for (const [argv, env] of [[['--notify', 'sess-a'], {}], [[], { FOREMAN_NOTIFY: 'sess-a' }]]) {
+    const launcher = fakeLaunch();
+    const code = await main(['--config', configPath, 'agent', 'dev', 'Do it', '--model', 'claude:haiku', ...argv], {
+      env, launch: launcher, stdout: sink(), stderr: sink(),
+    });
+    assert.equal(code, 0);
+    assert.equal(launcher.calls[0].opts.notify, 'sess-a');
+    assert.match(launcher.calls[0].prompt, /"sess-a"/);
+  }
+});
+
+// ---- Permissions ------------------------------------------------------------------------
+
+test('claude always gets the two channel commands in --allowedTools, without duplicates', () => {
+  const claude = { tool: 'claude', model: 'sonnet' };
+  const allowed = (opts) => {
+    const cmd = buildCommand(claude, 'P', { mode: 'write', ...opts });
+    return cmd[cmd.indexOf('--allowedTools') + 1].split(',');
+  };
+  assert.deepEqual(allowed({}), COMM);
+  assert.deepEqual(allowed({ allowedTools: ['Read', COMM[0]] }), ['Read', ...COMM]);
+  assert.deepEqual(allowed({ notify: 'sess' }), [...COMM, 'SendMessage', 'ListAgents']);
+  assert.deepEqual(allowed({ allowedTools: ['SendMessage'], notify: 'sess' }), ['SendMessage', ...COMM, 'ListAgents']);
+  assert.ok(!allowed({}).includes('SendMessage'));
+  assert.deepEqual(claudeAllowedTools(['A'], {}), ['A', ...COMM]);
+  // The other runners take no tool lists at all.
+  for (const tool of ['codex', 'agy', 'opencode']) {
+    const cmd = buildCommand({ tool, model: 'm' }, 'P', { mode: 'write', runDir: '/r', workDir: '/w', notify: 'sess' });
+    assert.ok(!cmd.some((arg) => /allowedTools|foreman notify/.test(arg)), tool);
+  }
+});
+
+test('a persona that forbids notify or inbox is a clear configuration error for claude', async () => {
+  for (const forbidden of COMM) {
+    const { config, root } = agentWorkspace();
+    fs.writeFileSync(path.join(root, 'agents/strict.md'), `---\nname: strict\nsize: medium\ndisallowed_tools: ["${forbidden}"]\n---\nBody\n`);
+    const launcher = fakeLaunch();
+    await assert.rejects(runAgent(config, 'strict', 'Task', { launch: launcher, stdout: sink(), stderr: sink() }),
+      (err) => err instanceof ConfigError && err.message.includes(forbidden) && /persona 'strict' disallowed_tools forbids/.test(err.message));
+    assert.equal(launcher.calls.length, 0);
+    await assert.rejects(runAgent(config, 'strict', 'Task', { dryRun: true, stdout: sink(), stderr: sink() }), /forbids/);
+    // A runner without tool lists is not affected.
+    assert.equal(await runAgent(config, 'strict', 'Task', { model: 'codex:gpt-sol', launch: fakeLaunch(), stdout: sink(), stderr: sink() }), 0);
+  }
+  assert.throws(() => buildCommand({ tool: 'claude', model: 'm' }, 'P', { mode: 'read', disallowedTools: [COMM[1]] }), /forbids Bash\(foreman inbox:\*\)/);
+});
+
+test('a routine that forbids the commands reports an error instead of launching', async () => {
+  const routine = { ...ROUTINE, disallowed_tools: [COMM[0]] };
+  const ws = makeRoutineWorkspace([routine]);
+  const config = loadConfig(ws.configPath);
+  const launcher = fakeLaunch();
+  const tracker = fakeTracker();
+  const code = await runRoutine(config, config.routines[0], {
+    tracker, launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
+  });
+  assert.equal(code, 1);
+  assert.equal(launcher.calls.length, 0);
+  assert.match(tracker.reports()[0].summary, /forbids Bash\(foreman notify:\*\)/);
+});
+
+test('runners that cannot run the commands say so in agent.log', async () => {
+  const noteFor = async (tool, mode) => {
+    const runDir = tmpDir();
+    await launch({ tool, model: 'm' }, 'P', runDir, tmpDir(), { mode, spawn: fakeSpawn({ stdout: 'ok' }), which: () => `/bin/${tool}` });
+    return fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8');
+  };
+  assert.match(await noteFor('codex', 'read'), /codex read-only sandbox blocks `foreman notify`/);
+  assert.match(await noteFor('codex', 'write'), /workspace-write sandbox may block/);
+  assert.match(await noteFor('agy', 'read'), /agy read-mode sandbox may block/);
+  assert.match(await noteFor('opencode', 'read'), /opencode plan agent may deny/);
+  assert.ok(!/foreman notify/.test(await noteFor('agy', 'write')));
+  assert.ok(!/foreman notify/.test(await noteFor('opencode', 'write')));
+  assert.ok(!/foreman notify/.test(await noteFor('claude', 'read')));
+
+  const runDir = tmpDir();
+  await launch({ tool: 'claude', model: 'm' }, 'P', runDir, tmpDir(), {
+    mode: 'write', disallowedTools: ['Bash'], spawn: fakeSpawn({ stdout: 'ok' }), which: () => '/bin/claude',
+  });
+  assert.match(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), /forbids Bash, so this agent cannot run `foreman notify`/);
+});
+
+test('communicationSection names the live session only for claude', () => {
+  assert.ok(communicationSection('', { notify: 's', claude: true }).includes('"s"'));
+  assert.ok(!communicationSection('', { notify: 's', claude: false }).includes('SendMessage'));
+  assert.ok(!communicationSection('', { claude: true }).includes('SendMessage'));
+});
+
+// ---- Web API ----------------------------------------------------------------------------
+
+const TOKEN = 'events-token';
+
+function request(srv, method, pathname, { headers = {}, body, auth = true, contentType = 'application/json' } = {}) {
+  return new Promise((resolve, reject) => {
+    const h = { Host: `127.0.0.1:${srv.port}`, ...headers };
+    if (auth) h.Authorization = `Bearer ${srv.token}`;
+    let payload;
+    if (body !== undefined) {
+      payload = typeof body === 'string' ? body : JSON.stringify(body);
+      if (contentType) h['Content-Type'] = contentType;
+      h['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = http.request({ host: '127.0.0.1', port: srv.port, method, path: pathname, headers: h }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { text += chunk; });
+      res.on('end', () => {
+        let json = null;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          // not JSON
+        }
+        resolve({ status: res.statusCode, json });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+async function serve(t) {
+  const ws = makeRoutineWorkspace([ROUTINE]);
+  const config = loadConfig(ws.configPath);
+  const srv = await startServer(config, { port: 0, token: TOKEN, stderr: sink(), spawnRoutine: () => 1 });
+  t.after(() => srv.close());
+  const store = openStore(ws.root);
+  t.after(() => store.close());
+  const logDir = path.join(config.logsDir, 'agents', 'dev', '20260101-0000');
+  fs.mkdirSync(logDir, { recursive: true });
+  const runId = store.startRun({ kind: 'agent', name: 'dev', logDir, workDir: path.join(ws.root, 'repos', 'shop') });
+  return { ...ws, srv, store, runId };
+}
+
+test('GET /api/events lists events with run name and repo, filtered by since, run and direction', async (t) => {
+  const { srv, store, runId } = await serve(t);
+  const other = store.startRun({ kind: 'agent', name: 'reviewer' });
+  const first = store.addEvent(runId, { direction: 'out', kind: 'question', message: 'which DB?' });
+  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'staging' });
+  store.addEvent(other, { direction: 'out', kind: 'note', message: '<img src=x onerror=alert(1)>' });
+
+  const all = (await request(srv, 'GET', '/api/events')).json;
+  assert.equal(all.length, 3);
+  assert.deepEqual([all[0].run_name, all[0].repo, all[0].kind], ['dev', 'shop', 'question']);
+  assert.equal(all[2].repo, null);
+  assert.equal(all[2].message, '<img src=x onerror=alert(1)>', 'text is returned verbatim; the UI inserts it as text');
+  assert.equal((await request(srv, 'GET', `/api/events?since=${first.id}`)).json.length, 2);
+  assert.equal((await request(srv, 'GET', `/api/events?run=${other}`)).json.length, 1);
+  assert.equal((await request(srv, 'GET', '/api/events?direction=in')).json.length, 1);
+  assert.equal((await request(srv, 'GET', '/api/events?limit=1')).json.length, 1);
+  for (const bad of ['since=x', 'run=0', 'direction=up', 'limit=0']) {
+    assert.equal((await request(srv, 'GET', `/api/events?${bad}`)).status, 400, bad);
+  }
+  assert.equal((await request(srv, 'GET', '/api/events', { auth: false })).status, 401);
+});
+
+test('GET /api/runs/<id> includes the events of the run, both directions', async (t) => {
+  const { srv, store, runId } = await serve(t);
+  store.addEvent(runId, { direction: 'out', kind: 'started', message: 'dev@shop: task' });
+  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'hello' });
+  const detail = (await request(srv, 'GET', `/api/runs/${runId}`)).json;
+  assert.deepEqual(detail.events.map((e) => [e.direction, e.kind, e.message]), [['out', 'started', 'dev@shop: task'], ['in', 'reply', 'hello']]);
+});
+
+test('POST /api/runs/<id>/messages sends a reply that the agent reads with inbox', async (t) => {
+  const { srv, store, runId, configPath } = await serve(t);
+  const sent = await request(srv, 'POST', `/api/runs/${runId}/messages`, { body: { message: '  use staging  ' } });
+  assert.equal(sent.status, 201);
+  assert.deepEqual([sent.json.direction, sent.json.kind, sent.json.message, sent.json.run_name], ['in', 'reply', 'use staging', 'dev']);
+  const out = sink();
+  assert.equal(await main(['inbox'], { env: { FOREMAN_RUN_ID: String(runId), FOREMAN_CONFIG: configPath }, stdout: out, stderr: sink() }), 0);
+  assert.match(out.text(), /use staging/);
+  assert.notEqual(store.listEvents({ direction: 'in' })[0].read_at, null);
+});
+
+test('POST /api/runs/<id>/messages validates the run and the message', async (t) => {
+  const { srv, store, runId } = await serve(t);
+  const post = (id, body) => request(srv, 'POST', `/api/runs/${id}/messages`, { body });
+  assert.equal((await post(9999, { message: 'x' })).status, 404);
+  assert.equal((await post(runId, {})).status, 400);
+  assert.equal((await post(runId, { message: '   ' })).status, 400);
+  assert.equal((await post(runId, { message: 5 })).status, 400);
+  assert.equal((await post(runId, { message: 'x'.repeat(10001) })).status, 400);
+  store.finishRun(runId, { status: 'ok', exitCode: 0 });
+  const done = await post(runId, { message: 'too late' });
+  assert.equal(done.status, 409);
+  assert.match(done.json.error, /already finished/);
+  assert.equal(store.listEvents({ direction: 'in' }).length, 0);
+});
+
+test('the new write endpoint has the same access control as the rest of the API', async (t) => {
+  const { srv, store, runId } = await serve(t);
+  const url = `/api/runs/${runId}/messages`;
+  const body = { message: 'hi' };
+  assert.equal((await request(srv, 'POST', url, { body, auth: false })).status, 401, 'no token');
+  assert.equal((await request(srv, 'POST', url, { body, headers: { Authorization: 'Bearer nope' }, auth: false })).status, 401, 'wrong token');
+  assert.equal((await request(srv, 'POST', url, { body, headers: { Origin: 'http://evil.example' } })).status, 403, 'foreign Origin (CSRF)');
+  assert.equal((await request(srv, 'POST', url, { body, headers: { Host: 'evil.example' } })).status, 403, 'foreign Host (DNS rebinding)');
+  assert.equal((await request(srv, 'POST', url, { body: 'message=hi', contentType: 'application/x-www-form-urlencoded' })).status, 415, 'form post');
+  assert.equal((await request(srv, 'POST', url, { body: 'message=hi', contentType: 'text/plain' })).status, 415, 'text/plain');
+  assert.equal((await request(srv, 'POST', url, { body: '[1]' })).status, 400, 'not an object');
+  assert.equal((await request(srv, 'PUT', url, { body })).status, 405);
+  assert.equal(store.listEvents({ direction: 'in' }).length, 0, 'nothing got through');
+  // A same-origin request still works.
+  assert.equal((await request(srv, 'POST', url, { body, headers: { Origin: `http://127.0.0.1:${srv.port}` } })).status, 201);
+  assert.equal((await request(srv, 'GET', '/api/events', { headers: { Origin: 'http://evil.example' } })).status, 403);
+});
+
+test('the web panel inserts events as text only', () => {
+  const source = fs.readFileSync(new URL('../src/web/app.js', import.meta.url), 'utf8');
+  const block = source.slice(source.indexOf('function eventItem'), source.indexOf('async function showRun(id)'));
+  assert.ok(block.includes('text: event.message'));
+  assert.ok(!/innerHTML|insertAdjacentHTML|outerHTML/.test(block));
+  assert.ok(block.includes('`/runs/${run.id}/messages`'));
+});

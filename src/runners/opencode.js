@@ -18,3 +18,10 @@ export function warnings(candidate) {
     ? [`warning: effort '${candidate.effort}' is not supported by opencode and was ignored`]
     : [];
 }
+
+/** `--auto` approves commands in write mode; the read-only plan agent may ask for permission and be denied. */
+export function communicationNote(mode) {
+  return mode === 'write'
+    ? null
+    : 'note: the opencode plan agent may deny `foreman notify` / `foreman inbox`; if they fail, say so in the answer';
+}

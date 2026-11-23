@@ -383,6 +383,59 @@ async function showRuns(kind = '') {
       : el('p', { class: 'muted', text: 'No runs yet.' })];
 }
 
+const EVENT_POLL_MS = 3000;
+
+/** One event of a run: agent to you (`out`) or you to agent (`in`). Text only. */
+function eventItem(event) {
+  return el('li', { class: `event ${event.direction}` },
+    el('span', { class: 'meta' },
+      el('span', { text: event.direction === 'out' ? 'agent' : 'you' }),
+      el('span', { class: `badge ${event.kind}`, text: event.kind }),
+      el('span', { text: new Date(event.at).toLocaleTimeString() }),
+      event.direction === 'in' ? el('span', { class: 'muted', text: event.read_at ? 'read' : 'not read yet' }) : null),
+    el('span', { class: 'event-message', text: event.message }));
+}
+
+/**
+ * The events of a run (both directions) and, while it runs, a field to write to the agent
+ * (which reads it with `foreman inbox`). The list refreshes every few seconds while it is on screen.
+ */
+function eventsBlock(run) {
+  const list = el('ul', { class: 'list events' });
+  const empty = el('p', { class: 'muted', text: 'No events yet.' });
+  let last = 0;
+  const add = (events) => {
+    for (const event of events) {
+      list.append(eventItem(event));
+      last = Math.max(last, event.id);
+    }
+    empty.hidden = last > 0;
+  };
+  add(run.events ?? []);
+  const poll = setInterval(async () => {
+    if (!list.isConnected) { clearInterval(poll); return; }
+    try { add(await api('GET', `/events?run=${run.id}&since=${last}&limit=200`)); } catch { /* try again on the next tick */ }
+  }, EVENT_POLL_MS);
+  const input = el('textarea', { rows: 3, maxlength: 10000, placeholder: 'Message for the agent' });
+  const send = el('button', { type: 'button', text: 'Send', onclick: async () => {
+    const message = input.value.trim();
+    if (!message) return;
+    send.disabled = true;
+    try {
+      add([await api('POST', `/runs/${run.id}/messages`, { message })]);
+      input.value = '';
+    } catch (err) {
+      toast(err.message, { error: true });
+    } finally {
+      send.disabled = false;
+    }
+  } });
+  return el('div', {}, el('h3', { text: 'Events' }), empty, list,
+    run.status === 'running'
+      ? el('div', { class: 'toolbar' }, field('Message', input, { grow: true }), send)
+      : el('p', { class: 'muted', text: 'The run finished: messages are no longer read.' }));
+}
+
 async function showRun(id) {
   const run = await api('GET', `/runs/${encodeURIComponent(id)}`);
   const pre = (text) => el('pre', { class: 'body', text });
@@ -397,6 +450,7 @@ async function showRun(id) {
     run.summary ? el('p', { text: run.summary }) : null,
     run.task ? el('h3', { text: 'Task' }) : null,
     run.task ? pre(run.task) : null,
+    eventsBlock(run),
     el('h3', { text: 'Answer' }),
     run.answer !== null
       ? pre(run.answer + (run.answer_truncated ? '\n\n[… truncated]' : ''))

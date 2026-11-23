@@ -17,3 +17,10 @@ export function buildCommand(candidate, prompt, { mode } = {}) {
 export function warnings() {
   return [];
 }
+
+/** Write mode skips permissions, so the commands run; the read-mode sandbox may block them. */
+export function communicationNote(mode) {
+  return mode === 'write'
+    ? null
+    : 'note: the agy read-mode sandbox may block `foreman notify` / `foreman inbox`; if they fail, say so in the answer';
+}

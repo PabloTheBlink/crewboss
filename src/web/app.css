@@ -292,3 +292,10 @@ body.office-mode main { max-width: none; padding: 0; }
 @media (max-width: 640px) {
   .office .hud .legend, .office .hud .hint { display: none; }
 }
+
+/* Events of a run, in both directions. */
+.events { margin: 0 0 12px; }
+.event { padding: 6px 8px; border-left: 3px solid var(--muted); margin-bottom: 4px; }
+.event.in { border-left-color: #4a7fd1; }
+.event-message { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+textarea { width: 100%; font: inherit; box-sizing: border-box; }

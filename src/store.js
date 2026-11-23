@@ -115,7 +115,29 @@ export const MIGRATIONS = [
     version: 4,
     sql: 'ALTER TABLE runs ADD COLUMN work_dir TEXT;',
   },
+  {
+    // The channel between a run's agent and whoever launched it. `out` goes agent -> launcher,
+    // `in` goes launcher -> agent (read_at is set when the agent reads it with `foreman inbox`).
+    version: 5,
+    sql: `
+      CREATE TABLE run_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+        at TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('out', 'in')),
+        kind TEXT NOT NULL CHECK (kind IN ('started', 'finished', 'blocked', 'question', 'note', 'reply')),
+        message TEXT NOT NULL,
+        read_at TEXT
+      );
+      CREATE INDEX run_events_run ON run_events (run_id, id);
+    `,
+  },
 ];
+
+export const EVENT_DIRECTIONS = ['out', 'in'];
+export const EVENT_KINDS = ['started', 'finished', 'blocked', 'question', 'note', 'reply'];
+/** Kinds an agent can send with `foreman notify` (started and finished are foreman's own). */
+export const NOTIFY_KINDS = ['blocked', 'question', 'note'];
 
 const MEMORY_TRIGGERS = {
   memory_ai: `CREATE TRIGGER IF NOT EXISTS memory_ai AFTER INSERT ON memory BEGIN
@@ -416,6 +438,53 @@ export class Store {
   getRun(id) {
     const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
     return row ? { ...row } : null;
+  }
+
+  // Events between a run's agent and whoever launched it.
+
+  /** Add an event to a run. Returns it. Needs migration 5. */
+  addEvent(runId, { direction, kind, message }) {
+    if (!EVENT_DIRECTIONS.includes(direction)) throw new StoreError(`invalid event direction: ${direction}`);
+    if (!EVENT_KINDS.includes(kind)) throw new StoreError(`invalid event kind: ${kind}`);
+    const at = isoNow();
+    try {
+      const { lastInsertRowid } = this.db.prepare('INSERT INTO run_events (run_id, at, direction, kind, message) VALUES (?, ?, ?, ?, ?)')
+        .run(runId, at, direction, kind, message);
+      return { id: Number(lastInsertRowid), run_id: runId, at, direction, kind, message, read_at: null };
+    } catch (err) {
+      throw new StoreError(`cannot add event: ${err.message}`);
+    }
+  }
+
+  /**
+   * Events with id > `since`, oldest first, optionally of one run and/or one direction.
+   * With `limit`, the newest `limit` events (still oldest first).
+   */
+  listEvents({ since = 0, runId = null, direction = null, limit = null } = {}) {
+    const where = ['id > ?'];
+    const params = [since];
+    if (runId !== null) { where.push('run_id = ?'); params.push(runId); }
+    if (direction !== null) { where.push('direction = ?'); params.push(direction); }
+    const sql = `SELECT * FROM run_events WHERE ${where.join(' AND ')}`;
+    if (limit === null) return this.db.prepare(`${sql} ORDER BY id`).all(...params).map((row) => ({ ...row }));
+    return this.db.prepare(`SELECT * FROM (${sql} ORDER BY id DESC LIMIT ?) ORDER BY id`).all(...params, limit).map((row) => ({ ...row }));
+  }
+
+  /** Id of the newest event (0 when there are none). */
+  lastEventId() {
+    return Number(this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM run_events').get().id);
+  }
+
+  /** Unread `in` events of a run, oldest first, marking them as read (atomically). */
+  takeInbox(runId) {
+    return inTransaction(this.db, () => {
+      const rows = this.db.prepare("SELECT * FROM run_events WHERE run_id = ? AND direction = 'in' AND read_at IS NULL ORDER BY id")
+        .all(runId).map((row) => ({ ...row }));
+      const readAt = isoNow();
+      const mark = this.db.prepare('UPDATE run_events SET read_at = ? WHERE id = ?');
+      for (const row of rows) mark.run(readAt, row.id);
+      return rows.map((row) => ({ ...row, read_at: readAt }));
+    });
   }
 
   /** Store a report and its findings (with their task ids) in one transaction. */

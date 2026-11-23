@@ -62,7 +62,9 @@ test('codex launch sends stdout and stderr to agent.log and leaves answer.md to 
   assert.equal(opts.stdio[1], opts.stdio[2]);
   assert.ok(args.includes(path.join(runDir, 'answer.md')));
   assert.ok(!fs.existsSync(path.join(runDir, 'answer.md')));
-  assert.equal(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), 'progresswarn');
+  const log = fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8');
+  assert.ok(log.endsWith('progresswarn'));
+  assert.match(log, /^note: the codex workspace-write sandbox may block `foreman notify`/);
 });
 
 test('agy and opencode launches close stdin and capture stdout as the answer', async () => {

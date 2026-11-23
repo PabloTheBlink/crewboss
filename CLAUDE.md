@@ -43,7 +43,13 @@ foreman [--config PATH] memory list [--scope S] [--limit N] [--json]
 foreman [--config PATH] memory search "<query>" [--scope S] [--limit N] [--json]
 foreman [--config PATH] memory rm <id> [--json]
 foreman [--config PATH] serve [--port 4317] [--host 127.0.0.1] [--public-url URL]
+foreman [--config PATH] notify [--kind blocked|question|note] [--run ID] [--json] "<message>"
+foreman [--config PATH] inbox [--run ID] [--json]
+foreman [--config PATH] events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]
+foreman [--config PATH] say <run id> "<message>" [--json]
 ```
+
+(`agent` también acepta `--notify <sesión>`, o `FOREMAN_NOTIFY`; ver «Canal agente ↔ lanzador».)
 
 La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por último en `./foreman.json`. La **raíz** del workspace usuario es la clave opcional `root` (relativa a la carpeta del fichero de configuración, o absoluta; debe existir y ser una carpeta, si no es un `ConfigError` con el valor y la ruta resuelta) o, sin ella, la carpeta del fichero de configuración. Todas las rutas relativas se resuelven contra la raíz (`resolveRoot` en `src/config.js`, que deja el resultado en `config.root`), y es también el `cwd` de colectores y plugins, el `WorkingDirectory` de las unidades de systemd y launchd y la base de `agent --dir`. Los logs, el almacén `.foreman/` y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
 
@@ -158,6 +164,19 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 ## Agentes
 
 `foreman agent` lanza en el `mode` de la persona (`write` por defecto), que `--mode` sobrescribe; `--dry-run` imprime el modo y el comando que lanzaría. Logs en `<logs_dir>/agents/<persona>/<YYYYmmdd-HHMM>[-n]/`: `prompt.txt`, `agent.log`, `answer.md` y `choice.json` (nivel, candidato elegido, si fue forzado, descartados con motivo, inicio, fin y código de salida; en `--dry-run`, `dry_run: true` y no se lanza nada).
+
+## Canal agente ↔ lanzador
+
+Común a todos los runners (`src/events.js`). Son comandos de terminal más dos variables de entorno, no una función de ningún CLI.
+
+- **Store:** migración 5, tabla `run_events` (`id` autoincremental, `run_id` con `ON DELETE CASCADE`, `at`, `direction` `out` agente→lanzador | `in` lanzador→agente, `kind` `started|finished|blocked|question|note|reply`, `message`, `read_at` solo para `in`). Métodos de `Store`: `addEvent`, `listEvents({since, runId, direction, limit})`, `lastEventId`, `takeInbox(runId)` (devuelve los `in` sin leer y los marca leídos en una transacción).
+- **Identidad:** `launch()` y `launchWithFallback()` aceptan `env` y lo mezclan con `process.env` en el `spawn` del hijo; `agent` y las rutinas pasan `runEnv(runId, config)` = `FOREMAN_RUN_ID` y `FOREMAN_CONFIG` (ruta absoluta). `notify` e `inbox` encuentran la config solo por `FOREMAN_CONFIG` (`findConfig`) y el run por `FOREMAN_RUN_ID` o `--run`; sin ninguno fallan con código 1 y un mensaje claro, **antes** de buscar la config.
+- **Eventos automáticos:** `started` (`persona@repo: tarea en una línea`, o `rutina: modo, proyecto`) al lanzar y `finished` (estado, código, duración, ruta de `answer.md`) al acabar, también con fallo del runner, excepción de lanzamiento, sin candidatos o `skipped` por candado (en estos dos últimos, solo `finished`). No hay eventos en el `--dry-run` de un agente. Nunca hacen fallar el run (`recordStarted` y `recordFinished` tragan sus errores).
+- **Comandos:** `notify --kind blocked|question|note` (por defecto `note`; `started`, `finished` y `reply` no los manda el agente); `inbox` imprime `[#id hh:mm:ss] mensaje` por cada mensaje sin leer, nada si no hay, y `--json` un array; `say <run> <mensaje>` falla si el run no existe o no está `running`; `events` lista solo los `out` (`--all` también los `in`), línea `#<id> <hh:mm:ss> run <id> <persona>@<repo> <kind>: <mensaje>` con el mensaje en una línea, `--json` un objeto por línea con `run_name` y `repo`; sin `--follow` imprime los últimos `--limit` (100) tras `--since`; con `--follow` sondea cada ~1 s (`FOLLOW_POLL_MS`), empieza desde el último evento si no hay `--since`, y termina con código 0 en SIGINT/SIGTERM y en EPIPE (`bin/foreman.js`).
+- **Prompt:** `communicationSection(preamble, {notify, claude})` añade siempre `# Comunicación` o `# Communication` (idioma por `detectLanguage` del preamble; inglés por defecto) justo antes de `# Task` en agentes y tras la memoria en rutinas. Con `--notify` y primer candidato `claude`, añade el párrafo de `SendMessage` y `ListAgents`.
+- **Permisos:** `runners/claude.js` añade siempre `Bash(foreman notify:*)` y `Bash(foreman inbox:*)` a `--allowedTools` (sin duplicar; con `notify`, también `SendMessage,ListAgents`). Si `disallowed_tools` los contiene, `ConfigError` (`assertCommunicationAllowed`, antes de lanzar y también en `--dry-run`; en una rutina sale como informe de error); un `Bash` a secas solo deja una nota en `agent.log`. Los demás runners exportan `communicationNote(mode)`: `codex` (el store queda fuera del directorio de trabajo de su sandbox, y en lectura no se puede escribir), `agy` y `opencode` en modo lectura dejan una nota en `agent.log`. `foreman` debe estar en el `PATH` del agente.
+- **Web:** `GET /api/events?since=&run=&direction=&limit=` (con `run_name` y `repo`), `POST /api/runs/<id>/messages` `{message}` (404 si no existe, 409 si no está `running`, hasta 10 000 caracteres; mismo token, `Host`, `Origin` y `Content-Type` que el resto) y `events` en `GET /api/runs/<id>`. El panel de un run los muestra y sondea cada 3 s mientras está en pantalla; todo con `textContent`.
+- **Receta para la sesión principal:** lanzar `foreman --config <config> events --follow` con la herramienta Monitor (cada línea nueva = un aviso) y contestar con `foreman --config <config> say <run id> "<mensaje>"`; el agente lo lee en su siguiente `foreman inbox`.
 
 ## Personas
 

@@ -4,6 +4,9 @@ import path from 'node:path';
 
 import { formatCandidateLabel, selectCandidates } from './candidates.js';
 import { collectData } from './collect.js';
+import {
+  assertCommunicationAllowed, communicationSection, recordFinished, recordStarted, runEnv,
+} from './events.js';
 import { findBinary, writeJson } from './fsutil.js';
 import { acquireLock } from './lock.js';
 import { memorySection, routineReportScopes, routineScopes } from './memory.js';
@@ -147,12 +150,15 @@ export function reportBody(markdown, collected, notify) {
   return body;
 }
 
-/** Prompt = preamble + routine prompt + open tasks + memory + collected data + mode instruction. */
-export function buildRoutinePrompt(config, routine, { openTasks = [], collected = '', collectPath = null, memory = '' } = {}) {
+/** Prompt = preamble + routine prompt + open tasks + memory + communication + collected data + mode instruction. */
+export function buildRoutinePrompt(config, routine, {
+  openTasks = [], collected = '', collectPath = null, memory = '', communication = '',
+} = {}) {
   let prompt = config.preamble.trim() ? `${config.preamble.trim()}\n\n` : '';
   prompt += fs.readFileSync(path.resolve(config.root, routine.prompt), 'utf8');
   prompt += formatOpenTasks(openTasks);
   if (memory.trim()) prompt += `\n\n${memory.trim()}\n`;
+  if (communication.trim()) prompt += `\n\n${communication.trim()}\n`;
   let attachment = null;
   if (collected) {
     if (Buffer.byteLength(collected, 'utf8') < INLINE_COLLECT_BYTES) {
@@ -271,12 +277,14 @@ async function runWithHistory(config, routine, history, {
     const report = { status: 'skipped', summary: LOCK_HELD, findings: [] };
     const published = await publish(report, LOCK_HELD, 'skipped', runId);
     history.finishRun(runId, { status: 'skipped', summary: LOCK_HELD });
+    recordFinished(history, runId);
     return published ? 0 : 1;
   }
 
   try {
     const runDir = newRunDir(path.join(base, name));
     const runId = history.startRun({ kind: 'routine', name, dryRun, logDir: runDir });
+    recordStarted(history, runId, `${mode} mode${dryRun ? ' (dry run)' : ''}, project ${routine.project}`);
     let chosen = null;
     let agentExit = null;
     const agentLog = path.join(runDir, 'agent.log');
@@ -300,9 +308,15 @@ async function runWithHistory(config, routine, history, {
           collected = await collect(routine.collect, timeout, { cwd: config.root });
           fs.writeFileSync(collectPath, collected, 'utf8');
         }
+        if (candidates.some((c) => c.tool === 'claude')) {
+          assertCommunicationAllowed(routine.disallowed_tools ?? [], `routine '${name}' disallowed_tools`);
+        }
         const openTasks = await activeTracker.openTasks(routine.project);
         const memory = memorySection(history, routineScopes(routine), config.memoryMaxBytes);
-        const { prompt, attachment } = buildRoutinePrompt(config, { ...routine, mode }, { openTasks, collected, collectPath, memory });
+        const communication = communicationSection(config.preamble, { claude: candidates[0]?.tool === 'claude' });
+        const { prompt, attachment } = buildRoutinePrompt(config, { ...routine, mode }, {
+          openTasks, collected, collectPath, memory, communication,
+        });
         fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt, 'utf8');
 
         const result = await runners.launchWithFallback(candidates, prompt, runDir, config.root, {
@@ -310,6 +324,7 @@ async function runWithHistory(config, routine, history, {
           attachment,
           allowedTools: routine.allowed_tools,
           disallowedTools: routine.disallowed_tools,
+          env: runEnv(runId, config),
           timeoutSeconds: routine.timeout_minutes * 60,
           checkStartup: true,
           launcher: launch,
@@ -355,6 +370,7 @@ async function runWithHistory(config, routine, history, {
       else history.addMemory({ scope: note.scope, text: note.text, author: `routine:${name}` });
     }
     history.finishRun(runId, { status, summary, tool: chosen?.tool ?? null, model: chosen?.model ?? null, exitCode: agentExit });
+    recordFinished(history, runId, { answerPath: fs.existsSync(answerPath) ? answerPath : null });
     if (!published) return 1;
     print(`${name}: ${status}: ${summary} (${runDir})`);
     return OK_STATUSES.has(status) ? 0 : 1;

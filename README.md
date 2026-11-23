@@ -101,6 +101,7 @@ reports/
 ```bash
 foreman agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
               [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
+              [--notify SESSION]
 ```
 
 - `--size` overrides the persona's tier; `--mode` its mode; `--dir` its working folder.
@@ -109,7 +110,7 @@ foreman agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
 
 How the model is chosen: foreman walks the tier in order, skips paid candidates (unless `--allow-paid`) and those your quota plugin rejects, and launches the first one left. If it fails at startup (it exits with an error within 60 seconds, or its log mentions 429, quota, `model_not_found` or "Free usage limit"), the next candidate of the same tier is tried. It never moves to another tier.
 
-The prompt is: your `preamble` (if any), the persona, its skill files, the relevant memory notes, and the task.
+The prompt is: your `preamble` (if any), the persona, its skill files, the relevant memory notes, the [communication](#talking-to-your-agents) section, and the task.
 
 **Persona files** (`<personas_dir>/<name>.md`, `agents/` by default) start with front matter:
 
@@ -149,6 +150,37 @@ disallowed_tools: [Edit, Write, NotebookEdit]
 ---
 You run the test suite and explain each failure. Never modify files.
 ```
+
+## Talking to your agents
+
+Agents are not black boxes: they can tell whoever launched them that they are stuck or have a question, and you can answer while they work. It is the same with every tool (`claude`, `codex`, `opencode`, `agy`) because it is plain terminal commands plus two environment variables foreman sets for the agent's process, `FOREMAN_RUN_ID` and `FOREMAN_CONFIG` (so the commands find their run and the config from inside any repository).
+
+| Command | Who | What |
+|---|---|---|
+| `foreman notify [--kind blocked\|question\|note] "<message>"` | the agent | Tells you something. Fails with a clear message (exit 1) if there is no `FOREMAN_RUN_ID` and no `--run <id>`. |
+| `foreman inbox [--json]` | the agent | Prints the messages you sent that it has not read yet and marks them read; prints nothing if there are none. |
+| `foreman events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]` | you | Lists what the agents sent, one line per event: `#<id> <hh:mm:ss> run <id> <persona>@<repo> <kind>: <message>`. With `--follow` it keeps listening (polling every second, starting from now unless you pass `--since`) and stops cleanly on Ctrl+C, SIGTERM or a closed pipe. `--all` also shows your own messages; `--json` prints one JSON object per line. |
+| `foreman say <run id> "<message>"` | you | Sends a message to a running run (an error if it does not exist or has finished). |
+
+foreman also records `started` (persona, repository and task) when a run begins and `finished` (status, exit code, duration, path of `answer.md`) when it ends, for agents and routines alike, so you hear about every run even if the agent never calls `notify`. A dry run of an agent launches nothing and records nothing.
+
+Every prompt gets a `# Communication` section (in the language of your `preamble`) that tells the agent to use `foreman notify --kind blocked|question` when it is blocked or has a doubt that changes the result, to run `foreman inbox` between important steps and always before finishing (and treat what arrives as your instructions), and not to report routine progress. With `--notify <session>` (or `$FOREMAN_NOTIFY`) and `claude`, the section also says the agent may write live to that Claude Code session with `SendMessage`, and `SendMessage` and `ListAgents` are added to `--allowedTools`.
+
+Permissions: for `claude`, foreman always adds `Bash(foreman notify:*)` and `Bash(foreman inbox:*)` to `--allowedTools`; a persona or routine that lists either in `disallowed_tools` is a configuration error (a bare `Bash` there only produces a note in `agent.log`). The other tools have no such list: `codex` in its sandbox, and the read-only modes of `agy` and `opencode`, may refuse to run the commands (they write the foreman store), and foreman notes it in `agent.log`; the prompt asks the agent to say so in its answer if they fail. `foreman` must be on the agent's `PATH`.
+
+**Recipe for a Claude Code session that launches agents.** Start the watcher once with the Monitor tool, so every new line is a notification:
+
+```bash
+foreman --config <your foreman.json> events --follow
+```
+
+Launch agents as usual (add `--notify <this session's name>` if you want them to be able to message you directly). When a line says an agent is blocked or has a question, answer it, and the agent picks the answer up at its next `foreman inbox`:
+
+```bash
+foreman --config <your foreman.json> say <run id> "use the staging database"
+```
+
+The web UI shows the same thing: a run's panel lists its events in both directions and has a field to message the agent while it runs.
 
 ## Routines
 
@@ -256,7 +288,7 @@ The newest notes go first, up to `memory_max_bytes` per prompt (8 KB by default;
 foreman serve [--port 4317] [--host 127.0.0.1] [--public-url URL]
 ```
 
-It prints a link with an access token. Open it once: the token is stored in a cookie for 30 days and removed from the address. The page is a 3D office (Three.js 0.160.0, loaded by the browser from cdn.jsdelivr.net): one zone with desks per project or repository, agent and routine runs as people at the desks (working, done, issues or error), tasks as post-its on a whiteboard, routines on a wall calendar under a clock, reports in a filing cabinet, the run history in a server rack and the memory on a bookshelf. Clicking an object, or the menu in the corner, opens a side panel with everything: the task board (create, edit, mark done, comment), routines with their next and last run and a **Run now** button, the run history with each run's task, prompt, `answer.md` and the end of `agent.log`, reports with their findings, and the memory (list, search, add, delete). It refreshes every 5 seconds. Without WebGL, or if the 3D library cannot load, the same panels are shown as a plain page.
+It prints a link with an access token. Open it once: the token is stored in a cookie for 30 days and removed from the address. The page is a 3D office (Three.js 0.160.0, loaded by the browser from cdn.jsdelivr.net): one zone with desks per project or repository, agent and routine runs as people at the desks (working, done, issues or error), tasks as post-its on a whiteboard, routines on a wall calendar under a clock, reports in a filing cabinet, the run history in a server rack and the memory on a bookshelf. Clicking an object, or the menu in the corner, opens a side panel with everything: the task board (create, edit, mark done, comment), routines with their next and last run and a **Run now** button, the run history with each run's task, prompt, `answer.md`, the end of `agent.log` and its events (with a field to message the agent while it runs), reports with their findings, and the memory (list, search, add, delete). It refreshes every 5 seconds. Without WebGL, or if the 3D library cannot load, the same panels are shown as a plain page.
 
 Security:
 
@@ -349,7 +381,7 @@ stdin `{"candidate": {"tool", "model", "effort"?, "paid"}}`, stdout `{"skip": nu
 
 | Path | What |
 |---|---|
-| `.foreman/foreman.db` | SQLite database: tasks (local tracker), run history, reports, memory. |
+| `.foreman/foreman.db` | SQLite database: tasks (local tracker), run history, run events, reports, memory. |
 | `logs/foreman/agents/<persona>/<date>/` | `prompt.txt`, `agent.log`, `answer.md`, `choice.json` of each agent run. |
 | `logs/foreman/routines/<routine>/<date>/` | `prompt.txt`, `agent.log`, `answer.md`, `collect.txt`, `status.json` of each routine run. |
 | `reports/` | Tasks and reports, only with the `file` tracker. |

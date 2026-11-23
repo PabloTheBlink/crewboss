@@ -136,7 +136,7 @@ test('an agent prompt gets global and persona notes before the task, and nothing
   const launch = fakeLaunch();
   await runAgent(config, 'dev', 'Do it', { launch, stdout: sink(), stderr: sink() });
   const { prompt } = launch.calls[0];
-  assert.match(prompt, /# Memory\n\n- \[persona:dev\] Dev habit\n- \[global\] Global rule\n\n# Task\n\nDo it/);
+  assert.match(prompt, /# Memory\n\n- \[persona:dev\] Dev habit\n- \[global\] Global rule\n\n# Communication\n[\s\S]*\n# Task\n\nDo it/);
   assert.ok(!prompt.includes('Other habit'));
   assert.ok(!prompt.includes('Routine fact'));
 });

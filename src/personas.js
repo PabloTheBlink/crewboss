@@ -101,12 +101,13 @@ export function loadPersona(name, personasDir, root) {
   return { name: personaName, size: metadata.size, mode, skills, dir, allowedTools, disallowedTools, body };
 }
 
-/** Prompt = preamble + persona body + each skill file + memory section (if any) + the task. */
-export function buildPrompt(persona, task, root, preamble = '', memory = '') {
+/** Prompt = preamble + persona body + each skill file + memory section (if any) + communication section (if any) + the task. */
+export function buildPrompt(persona, task, root, preamble = '', memory = '', communication = '') {
   const parts = preamble.trim() ? [preamble.trim()] : [];
   parts.push(persona.body);
   for (const skill of persona.skills) parts.push(fs.readFileSync(path.resolve(root, skill), 'utf8'));
   if (memory.trim()) parts.push(memory.trim());
+  if (communication.trim()) parts.push(communication.trim());
   parts.push(`# Task\n\n${task}`);
   return `${parts.join('\n\n')}\n`;
 }

@@ -21,7 +21,7 @@ import { TrackerError, UnsupportedError } from './errors.js';
 import { nextRunAt } from './launchd.js';
 import { isLockHeld } from './lock.js';
 import { isValidScope } from './memory.js';
-import { openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
+import { EVENT_DIRECTIONS, openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
 
@@ -60,6 +60,9 @@ const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee'];
 const MAX_ANSWER_BYTES = 200_000;
 const TASK_SUMMARY_CHARS = 300;
 const MAX_LOG_TAIL_BYTES = 20_000;
+/** Longest message the web UI can send to an agent. */
+const MAX_MESSAGE_CHARS = 10_000;
+const RUN_EVENTS_SHOWN = 200;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -319,6 +322,16 @@ function makeRoutes(ctx) {
     };
   };
 
+  /** Events with the name and repository of their run, as the API shows them. */
+  const eventViews = (events) => {
+    const runs = new Map();
+    return events.map((event) => {
+      if (!runs.has(event.run_id)) runs.set(event.run_id, store.getRun(event.run_id));
+      const run = runs.get(event.run_id);
+      return { ...event, run_name: run?.name ?? null, repo: run?.work_dir ? path.basename(run.work_dir) : null };
+    });
+  };
+
   /**
    * Current status of the given task ids in the tracker, as a Map id → status. Trackers
    * that cannot list tasks, or fail, give an empty Map: reports still show, without status.
@@ -432,7 +445,27 @@ function makeRoutes(ctx) {
         answer_truncated: answer?.truncated ?? false,
         prompt: prompt?.text ?? null,
         log_tail: log?.text ?? null,
+        events: eventViews(store.listEvents({ runId: run.id, limit: RUN_EVENTS_SHOWN })),
       };
+    }],
+    ['POST', /^\/api\/runs\/([0-9]+)\/messages$/, ([id], __, body) => {
+      const run = store.getRun(Number(id));
+      if (!run) throw new HttpError(404, `run not found: ${id}`);
+      if (typeof body.message !== 'string' || !body.message.trim()) throw new HttpError(400, 'message is required');
+      if (body.message.length > MAX_MESSAGE_CHARS) throw new HttpError(400, `message is longer than ${MAX_MESSAGE_CHARS} characters`);
+      if (run.status !== 'running') throw new HttpError(409, `run ${id} already finished (${run.status}); nobody will read it`);
+      return [201, eventViews([store.addEvent(run.id, { direction: 'in', kind: 'reply', message: body.message.trim() })])[0]];
+    }],
+    ['GET', /^\/api\/events$/, (_, query) => {
+      const direction = query.get('direction');
+      if (direction !== null && !EVENT_DIRECTIONS.includes(direction)) throw new HttpError(400, `direction must be one of ${EVENT_DIRECTIONS.join(', ')}`);
+      const since = query.get('since');
+      if (since !== null && !/^[0-9]+$/.test(since)) throw new HttpError(400, 'since must be a non-negative integer');
+      const run = query.get('run');
+      if (run !== null && !/^[1-9][0-9]*$/.test(run)) throw new HttpError(400, 'run must be a positive integer');
+      return eventViews(store.listEvents({
+        since: since === null ? 0 : Number(since), runId: run === null ? null : Number(run), direction, limit: limitOf(query, 100),
+      }));
     }],
     ['GET', /^\/api\/reports$/, async (_, query) => {
       const reports = store.listReports({ source: query.get('source'), limit: limitOf(query) })

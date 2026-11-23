@@ -3,6 +3,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { communicationNotes } from '../events.js';
 import { findBinary } from '../fsutil.js';
 import { formatCandidateLabel } from '../label.js';
 import { waitForExit } from '../process.js';
@@ -25,18 +26,21 @@ export function getRunner(tool) {
 }
 
 export function buildCommand(candidate, prompt, {
-  runDir, workDir, mode = 'write', attachment = null, allowedTools = [], disallowedTools = [],
+  runDir, workDir, mode = 'write', attachment = null, allowedTools = [], disallowedTools = [], notify = null,
 } = {}) {
   if (!MODES.has(mode)) throw new Error(`invalid mode '${mode}'`);
   return getRunner(candidate.tool).buildCommand(candidate, prompt, {
-    runDir, workDir, mode, attachment, allowedTools, disallowedTools,
+    runDir, workDir, mode, attachment, allowedTools, disallowedTools, notify,
   });
 }
 
 /** Notes for agent.log: the runner's own warnings plus tool lists it cannot honour. */
-export function launchWarnings(candidate, { allowedTools = [], disallowedTools = [] } = {}) {
+export function launchWarnings(candidate, { mode = 'write', allowedTools = [], disallowedTools = [] } = {}) {
   const runner = getRunner(candidate.tool);
   const notes = [...runner.warnings(candidate)];
+  const channel = runner.communicationNote(mode);
+  if (channel) notes.push(channel);
+  if (candidate.tool === 'claude') notes.push(...communicationNotes(disallowedTools));
   if (!runner.SUPPORTS_TOOL_LISTS) {
     if (allowedTools.length) notes.push(`warning: allowed_tools is not supported by ${candidate.tool} and was ignored`);
     if (disallowedTools.length) notes.push(`warning: disallowed_tools is not supported by ${candidate.tool} and was ignored`);
@@ -46,13 +50,16 @@ export function launchWarnings(candidate, { allowedTools = [], disallowedTools =
 
 /**
  * Run the candidate's CLI with stdin closed. agent.log gets stdout and stderr;
- * answer.md gets the answer. Resolves with {returncode, duration} (seconds).
+ * answer.md gets the answer. `env` is added to the child's environment (foreman puts
+ * FOREMAN_RUN_ID and FOREMAN_CONFIG there for every runner). Resolves with {returncode, duration} (seconds).
  */
 export async function launch(candidate, prompt, runDir, workDir, {
   mode = 'write',
   attachment = null,
   allowedTools = [],
   disallowedTools = [],
+  notify = null,
+  env = {},
   timeoutSeconds = null,
   spawn = nodeSpawn,
   which = findBinary,
@@ -63,14 +70,14 @@ export async function launch(candidate, prompt, runDir, workDir, {
   if (!binary) {
     throw new Error(`Required binary '${candidate.tool}' not found in PATH: ${process.env.PATH ?? ''}`);
   }
-  const cmd = buildCommand(candidate, prompt, { runDir, workDir, mode, attachment, allowedTools, disallowedTools });
+  const cmd = buildCommand(candidate, prompt, { runDir, workDir, mode, attachment, allowedTools, disallowedTools, notify });
   cmd[0] = binary;
 
   const answerPath = path.join(runDir, 'answer.md');
   const logFd = fs.openSync(path.join(runDir, 'agent.log'), 'a');
   let answerFd = null;
   try {
-    for (const note of launchWarnings(candidate, { allowedTools, disallowedTools })) fs.writeSync(logFd, `${note}\n`);
+    for (const note of launchWarnings(candidate, { mode, allowedTools, disallowedTools })) fs.writeSync(logFd, `${note}\n`);
     let stdio;
     if (runner.ANSWER_ON_STDOUT) {
       answerFd = fs.openSync(answerPath, 'w');
@@ -79,7 +86,9 @@ export async function launch(candidate, prompt, runDir, workDir, {
       stdio = ['ignore', logFd, logFd];
     }
     const start = performance.now();
-    const child = spawn(cmd[0], cmd.slice(1), { cwd: workDir, stdio, detached: timeoutSeconds != null });
+    const child = spawn(cmd[0], cmd.slice(1), {
+      cwd: workDir, stdio, env: { ...process.env, ...env }, detached: timeoutSeconds != null,
+    });
     const returncode = await waitForExit(child, { timeoutSeconds, kill });
     const duration = (performance.now() - start) / 1000;
     if (answerFd !== null) {
@@ -132,6 +141,8 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
   attachment = null,
   allowedTools = [],
   disallowedTools = [],
+  notify = null,
+  env = {},
   timeoutSeconds = null,
   checkStartup = true,
   launcher = launch,
@@ -151,7 +162,7 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     let error = null;
     try {
       proc = await launcher(candidate, prompt, runDir, workDir, {
-        mode, attachment, allowedTools, disallowedTools, timeoutSeconds,
+        mode, attachment, allowedTools, disallowedTools, notify, env, timeoutSeconds,
       });
     } catch (err) {
       error = err;

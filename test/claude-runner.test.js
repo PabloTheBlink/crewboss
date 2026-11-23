@@ -8,28 +8,29 @@ import { buildCommand, launch } from '../src/runners/index.js';
 import { fakeSpawn, tmpDir } from './helpers.js';
 
 const candidate = { tool: 'claude', model: 'sonnet', paid: false };
+/** The commands agents always get to talk to whoever launched them. */
+const COMM = 'Bash(foreman notify:*),Bash(foreman inbox:*)';
 
 test('claude read mode uses plan permission mode', () => {
   assert.deepEqual(buildCommand(candidate, 'Audit', { mode: 'read' }), [
-    'claude', '-p', 'Audit', '--model', 'sonnet', '--output-format', 'text', '--permission-mode', 'plan',
+    'claude', '-p', 'Audit', '--model', 'sonnet', '--output-format', 'text', '--permission-mode', 'plan', '--allowedTools', COMM,
   ]);
 });
 
 test('claude write mode accepts edits and adds allowedTools', () => {
   assert.deepEqual(buildCommand(candidate, 'Fix', { mode: 'write' }), [
-    'claude', '-p', 'Fix', '--model', 'sonnet', '--output-format', 'text', '--permission-mode', 'acceptEdits',
+    'claude', '-p', 'Fix', '--model', 'sonnet', '--output-format', 'text', '--permission-mode', 'acceptEdits', '--allowedTools', COMM,
   ]);
   const cmd = buildCommand(candidate, 'Fix', { mode: 'write', allowedTools: ['Read', 'Bash(git log:*)'] });
-  assert.deepEqual(cmd.slice(-2), ['--allowedTools', 'Read,Bash(git log:*)']);
+  assert.deepEqual(cmd.slice(-2), ['--allowedTools', `Read,Bash(git log:*),${COMM}`]);
 });
 
 test('claude passes allowedTools and disallowedTools in both modes', () => {
   const read = buildCommand(candidate, 'Audit', { mode: 'read', allowedTools: ['Read', 'Grep'], disallowedTools: ['Bash'] });
-  assert.deepEqual(read.slice(-4), ['--allowedTools', 'Read,Grep', '--disallowedTools', 'Bash']);
+  assert.deepEqual(read.slice(-4), ['--allowedTools', `Read,Grep,${COMM}`, '--disallowedTools', 'Bash']);
   assert.ok(read.includes('plan'));
   const write = buildCommand(candidate, 'Run', { mode: 'write', disallowedTools: ['Edit', 'Write', 'NotebookEdit'] });
-  assert.deepEqual(write.slice(-3), ['acceptEdits', '--disallowedTools', 'Edit,Write,NotebookEdit']);
-  assert.ok(!write.includes('--allowedTools'));
+  assert.deepEqual(write.slice(-4), ['--allowedTools', COMM, '--disallowedTools', 'Edit,Write,NotebookEdit']);
 });
 
 test('runners without tool lists ignore them and note it in agent.log', async () => {
