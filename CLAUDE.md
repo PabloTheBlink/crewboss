@@ -10,7 +10,7 @@ Se distribuye por npm para que cualquiera lo instale: paquete **`@pablotheblink/
 
 ## Estado
 
-Pasos 1–3 y 5 del «Orden de trabajo» hechos; el 4 (tracker del trabajo, iERP) está aplazado y documentado fuera de este repo. `reference/` contiene la versión original en Python, acoplada a Devetty (`agent.py`, `routines.py`, sus tests, configs y docs). **Léela entera antes de empezar:** el comportamiento ya está resuelto y probado allí, y hay que portarlo a Node, no reinventarlo. Cuando esté todo portado, borra `reference/`.
+Pasos 1–3 y 5 del «Orden de trabajo» hechos; el 4 (tracker del trabajo, iERP) está aplazado y documentado fuera de este repo. La versión original en Python ya está portada y retirada del repo: el comportamiento de referencia es el de `src/` y sus tests en `test/`. Los cambios publicados están en `CHANGELOG.md`.
 
 ## Reglas
 
@@ -75,7 +75,7 @@ La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por ú
 - Una rutina indica `size` (elige de `tiers`) **o** `tool` + `model` (+ `effort`), nunca ambos. `mode` vale `read` (por defecto) o `write`. Opcionales: `allowed_tools` (lista) y `options` (objeto libre que foreman ignora, para que lo lean los colectores). Cualquier otra clave es un error.
 - El `prompt` de una rutina debe ser un fichero existente dentro de la raíz.
 - `project` y `assignee` son cadenas opacas no vacías: solo las interpreta el tracker.
-- Valida la configuración al cargarla, con errores claros y rechazando claves desconocidas (ver `load_config` y `load_tiers` en la referencia).
+- Valida la configuración al cargarla, con errores claros y rechazando claves desconocidas (ver `loadConfig`, `loadTiers` y `loadRoutines` en `src/config.js`).
 
 ## Plugins (contratos)
 
@@ -109,7 +109,7 @@ Si devuelve un motivo, se salta ese candidato. Si el plugin falla, también se s
 
 ## Runners
 
-Un runner por CLI: construye el comando según el modo `read` o `write`, y el lanzador recoge `answer.md` y `agent.log` igual que `launch()` en la referencia.
+Un runner por CLI: construye el comando según el modo `read` o `write`, y el lanzador recoge `answer.md` y `agent.log` con `launch()` de `src/runners/index.js`.
 
 - **stdin cerrado siempre** (`stdio: ['ignore', …]`) en todos los CLIs: si no, Codex se queda colgado.
 - Si hay timeout, se lanza con `detached: true` y se mata el grupo entero con `process.kill(-pid, 'SIGKILL')`.
@@ -117,20 +117,20 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 | Tool | read | write |
 |---|---|---|
 | `claude` | `claude -p <prompt> --model M --output-format text --permission-mode plan` | igual, con `--permission-mode acceptEdits`; si la rutina o la persona definen `allowed_tools`, se añade `--allowedTools a,b` |
-| `codex`, `agy`, `opencode` | copiar exactamente `build_command()` de `reference/agent.py` | ídem |
+| `codex`, `agy`, `opencode` | ver `src/runners/<tool>.js` (comandos copiados tal cual del original) | ídem |
 
 - En `claude`, `effort` no aplica: si llega, se ignora y se avisa en `agent.log`. La respuesta es stdout, que va a `answer.md` (y se copia también a `agent.log`).
 - Con `--attachment` se añade siempre al prompt `Read the attached context file: <ruta>`; `opencode` además lo recibe con `-f`. `allowed_tools` solo lo aplica `claude`; `effort` lo ignoran `claude` y `opencode` (avisando en `agent.log`).
-- Se conserva el **fallback**, en `agent` y en las rutinas: si un candidato falla al arrancar (`is_startup_failure`: en menos de 60 s, salida distinta de 0 o 429, quota, model_not_found… en su parte de `agent.log`), se prueba el siguiente del nivel. Una excepción al lanzar (binario ausente, timeout) cuenta como salida 1 con su duración real, así que un timeout tras una ejecución larga no se reintenta. Con `--model` no hay reintentos.
+- Se conserva el **fallback**, en `agent` y en las rutinas: si un candidato falla al arrancar (`isStartupFailure`: en menos de 60 s, salida distinta de 0 o 429, quota, model_not_found… en su parte de `agent.log`), se prueba el siguiente del nivel. Una excepción al lanzar (binario ausente, timeout) cuenta como salida 1 con su duración real, así que un timeout tras una ejecución larga no se reintenta. Con `--model` no hay reintentos.
 - Los candidatos con `paid: true` se excluyen salvo `--allow-paid`. Las rutinas nunca usan candidatos de pago.
 
-## Comportamiento de rutinas (portar de `reference/routines.py`)
+## Comportamiento de rutinas
 
 1. Candado por rutina en `<logs_dir>/routines/<rutina>.lock`, creado con `open(…, 'wx')` y el PID dentro. Si existe y ese PID ya no vive (`process.kill(pid, 0)` da `ESRCH`), se borra y se reintenta una vez. Si está ocupado, se publica un informe `skipped`. Se borra al terminar, también en error.
 2. Selección de candidatos (nivel o tool fijo + plugin de cupo). Si no queda ninguno, informe `skipped`.
 3. `collect` opcional, ejecutado con shell en la raíz, `stdin` cerrado, `detached: true` y timeout que mata el grupo con `process.kill(-pid, 'SIGKILL')`. La salida va a `collect.txt`; si supera unos 60 KB, se pasa como fichero adjunto o por ruta.
 4. Prompt = preamble + fichero de la rutina + tareas abiertas del proyecto (`open_tasks`) + datos recogidos + instrucción de modo (`write_instructions` en write).
-5. La respuesta debe terminar en un bloque JSON `{status, summary, findings:[{severity, title, evidence, proposal}], notify?}`. El agente solo puede devolver `status` `ok` o `issues`; `error` y `skipped` los pone foreman. Se valida como hace `parse_report`.
+5. La respuesta debe terminar en un bloque JSON `{status, summary, findings:[{severity, title, evidence, proposal}], notify?}`. El agente solo puede devolver `status` `ok` o `issues`; `error` y `skipped` los pone foreman. Se valida con `parseReport` (`src/routines.js`).
 6. Los hallazgos `high` y `medium` se convierten en tareas, deduplicadas contra las abiertas por (título, asignado). Cada finding guarda el id de su tarea, existente o nueva.
 7. **Exactamente un informe por ejecución**, también en error y skipped: el error lleva el final de `agent.log`, `answer.md` y `collect.txt`. Los datos recogidos van en un `<details>` de hasta unos 50 KB. `notify` se queda como línea en el cuerpo y no envía nada.
 8. Logs en `<logs_dir>/routines/<rutina>/<YYYYmmdd-HHMM>[-n]/`: `prompt.txt`, `agent.log`, `answer.md`, `collect.txt` y `status.json`.
@@ -143,13 +143,13 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 
 ## Personas
 
-Formato de `reference/dani.md`: front matter con `name`, `size`, `skills` (rutas de ficheros relativas a la raíz que se añaden al prompt), `dir` y, opcionalmente, `allowed_tools`, seguido del cuerpo con las instrucciones. `build_prompt` usa `preamble` de la configuración en lugar del texto fijo `ROLE` del original: prompt = preamble + cuerpo + skills + `# Task`.
+Ficheros Markdown con front matter: `name`, `size`, `skills` (rutas de ficheros relativas a la raíz que se añaden al prompt), `dir` y, opcionalmente, `allowed_tools`, seguido del cuerpo con las instrucciones. `buildPrompt` usa `preamble` de la configuración en lugar del texto fijo `ROLE` del original: prompt = preamble + cuerpo + skills + `# Task`.
 
 ## Orden de trabajo
 
 1. Núcleo: configuración, personas, runner `claude`, tracker `file`, comando `agent` y tests.
-2. Rutinas: `run`, `list`, `install`, `uninstall` y tests, portados de `reference/test_routines.py`.
-3. Runners `codex`, `agy` y `opencode`, plugins ejecutables (tracker `command` y cupo) y fallback, con los tests de `reference/test_agent.py`.
+2. Rutinas: `run`, `list`, `install`, `uninstall` y tests.
+3. Runners `codex`, `agy` y `opencode`, plugins ejecutables (tracker `command` y cupo) y fallback, con sus tests.
 4. Tracker del trabajo: como plugin `command` en el workspace del trabajo. Si es un gestor común con API pública (Jira, Linear, GitHub Issues…), puede entrar como tracker integrado, configurable por URL y token desde variables de entorno.
 5. README breve con un ejemplo de punta a punta usando el tracker `file`, y `package.json` listo para `npm publish` (sin publicar).
 

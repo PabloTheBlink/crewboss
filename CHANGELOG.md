@@ -2,13 +2,11 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] — 0.1.0 (not published yet)
+## [Unreleased]
 
-### Pending before publishing
+## [0.1.0] — 2026-11-23
 
-- **License:** `package.json` has no `license` field yet. Choose one (e.g. MIT) and add a `LICENSE` file.
-- **`reference/`:** the original Python implementation is fully ported; delete the folder.
-- **Publish:** run `npm publish` from the repository root with an npm session (the package is scoped and already set to public access; `prepublishOnly` runs the test suite).
+First release of `@pablotheblink/foreman`, under the MIT license. The original Python implementation it was ported from has been removed from the repository.
 
 ### Postponed
 
