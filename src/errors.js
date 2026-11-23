@@ -14,6 +14,14 @@ export class TrackerError extends Error {
   }
 }
 
+/** The tracker does not implement an operation (a plugin answered {"error": "unsupported"}). */
+export class UnsupportedError extends TrackerError {
+  constructor(message) {
+    super(message);
+    this.name = 'UnsupportedError';
+  }
+}
+
 /** The local store (SQLite) could not be opened, migrated or written. */
 export class StoreError extends Error {
   constructor(message) {

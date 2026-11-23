@@ -31,6 +31,12 @@ foreman [--config PATH] agent <persona> "<task>" [--size small|medium|large]
 foreman [--config PATH] routines list
 foreman [--config PATH] routines run <name> [--dry-run]
 foreman [--config PATH] routines install | uninstall
+foreman [--config PATH] task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--json]
+foreman [--config PATH] task show <id> [--json]
+foreman [--config PATH] task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--json]
+foreman [--config PATH] task update <id> [--title T] [--notes N] [--status S] [--priority P] [--assignee A] [--json]
+foreman [--config PATH] task done <id> [--json]
+foreman [--config PATH] task comment <id> "<text>" [--author A] [--json]
 ```
 
 La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por último en `./foreman.json`. Las rutas relativas se resuelven contra la carpeta del fichero de configuración, que es la **raíz** del workspace usuario. Los logs, el almacén `.foreman/` y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
@@ -93,8 +99,11 @@ stdout: {"result": ...}   o   {"error": "mensaje"}
 | `open_tasks` | `{project}` | lista de tareas **abiertas**: `[{"id", "title", "assignee"}]` |
 | `create_task` | `{project, title, notes, priority, assignee}` | id de la tarea (cadena) |
 | `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
+| `list_tasks` (opcional) | `{project?, status?, assignee?, ids?}`; sin `status`, las que no están hechas; `"all"`, todas | lista de tareas `{id, title, project, notes, status, priority, assignee, comments?}` |
+| `update_task` (opcional) | `{id, changes: {title?, notes?, status?, priority?, assignee?}}` | la tarea actualizada |
+| `comment_task` (opcional) | `{id, author, body}` | el comentario o `null` |
 
-`priority` vale `"high"` o `"medium"`. Cualquier fallo del tracker se convierte en `TrackerError`, que define el paquete.
+`priority` vale `"high"` o `"medium"` en las tareas que crean las rutinas; `foreman task add` también admite `"low"`. `status` vale `open`, `in_progress` o `done`. `task show` usa `list_tasks` con `{ids: [id], status: "all"}` y `task done` usa `update_task` con `{status: "done"}`. Las tres operaciones opcionales solo las usa `foreman task`: si el plugin responde `{"error": "unsupported"}`, se avisa y se sale con 2. El tracker `file` no admite `foreman task`. Cualquier otro fallo del tracker se convierte en `TrackerError`, que define el paquete.
 
 El tracker `file` integrado implementa el mismo contrato en proceso: guarda las tareas en `<dir>/tasks.json` (ids uuid cortos, `status: "open"` mientras estén abiertas; se cierran editando el fichero) y cada informe en `<dir>/<source>/<YYYYmmdd-HHMM>[-n].md` y `.json`. Sirve para probar y para quien no tenga API.
 
@@ -163,7 +172,8 @@ Objetivo: que quien instale foreman lo tenga todo sin conectar nada (tareas, his
 - **Memoria:** notas con ámbito (`persona:<nombre>`, `project:<id>`, `routine:<nombre>` o global) y búsqueda FTS5. Se escriben con `foreman memory add|list|search|rm` o con un campo opcional `memory: [{scope, text}]` en el JSON del informe de una rutina. Al construir un prompt se inyectan las notas de su ámbito (con tope de tamaño configurable).
 - **Interfaz web:** `foreman serve [--port 4317] [--host 127.0.0.1]`, con `node:http` y HTML, CSS y JS estáticos servidos desde el paquete, sin build. Muestra un tablero de tareas, las rutinas con su última ejecución y un botón «ejecutar ahora», los informes con sus hallazgos y la memoria editable. Lee y escribe el mismo SQLite mediante una API JSON local. Por defecto escucha solo en localhost; si se expone fuera, exige un token (`FOREMAN_TOKEN`).
 - **Esquema y migraciones (hecho en el paso 6):** `src/store.js`. Tablas `meta`, `tasks`, `runs`, `reports` y `findings`; WAL, `foreign_keys` y `busy_timeout`. `meta.schema_version` guarda la última migración aplicada; las migraciones son una lista que solo crece (nunca se edita una publicada), cada una se aplica en su transacción junto con la subida de versión, y una base más nueva que el código se rechaza. Los comentarios y la memoria llegan como migraciones nuevas en los pasos 7 y 8. Con tracker `local`, `publishReport` no hace nada: el informe ya lo guarda el historial. En dry-run se registra la ejecución, no el informe.
-- **Orden:** 6) almacén, tracker `local` por defecto e historial de ejecuciones (hecho); 7) CLI de tareas; 8) memoria; 9) `serve`. Cada paso, con sus tests y publicable por sí solo.
+- **Hecho en el paso 7:** migración 2 con `task_comments` y `runs.pid`. Al abrir el almacén, las filas `running` cuyo PID ya no existe pasan a `error` con resumen `process gone` (las anteriores a la migración, sin PID, no se tocan). `bin/foreman.js` silencia solo el `ExperimentalWarning` de SQLite (Node 22/24) y carga la CLI después, con `import()` dinámico.
+- **Orden:** 6) almacén, tracker `local` por defecto e historial de ejecuciones (hecho); 7) CLI de tareas (hecho); 8) memoria; 9) `serve`. Cada paso, con sus tests y publicable por sí solo.
 
 ## Adopción en Devetty (después; no se hace aquí)
 

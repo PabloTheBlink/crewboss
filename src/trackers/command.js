@@ -1,11 +1,29 @@
 /**
  * Tracker plugin run as an executable, one process per operation:
  * stdin {"op", "options", "args"} -> stdout {"result": ...} or {"error": "..."}.
+ * {"error": "unsupported"} means the plugin does not implement that operation.
  */
-import { TrackerError } from '../errors.js';
+import { TrackerError, UnsupportedError } from '../errors.js';
 import { runPlugin } from '../plugin.js';
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isTask = (t) => isObject(t) && t.id != null && typeof t.title === 'string';
+
+/** A task as returned by list_tasks or update_task, with string fields filled in. */
+function normalizeTask(task) {
+  const normalized = {
+    ...task,
+    id: String(task.id),
+    project: String(task.project ?? ''),
+    title: task.title,
+    notes: String(task.notes ?? ''),
+    status: String(task.status ?? ''),
+    priority: String(task.priority ?? ''),
+    assignee: String(task.assignee ?? ''),
+  };
+  if (task.comments !== undefined && !Array.isArray(task.comments)) delete normalized.comments;
+  return normalized;
+}
 
 export class CommandTracker {
   constructor({ command, options = {}, timeout_seconds: timeoutSeconds = 60 }, root, { spawn, kill } = {}) {
@@ -26,6 +44,7 @@ export class CommandTracker {
       throw new TrackerError(`tracker ${op} failed: ${err.message}`);
     }
     if (!isObject(response)) throw new TrackerError(`tracker ${op} failed: response must be a JSON object`);
+    if (response.error === 'unsupported') throw new UnsupportedError(`the tracker plugin does not support ${op}`);
     if ('error' in response) throw new TrackerError(`tracker ${op} failed: ${response.error}`);
     if (!('result' in response)) throw new TrackerError(`tracker ${op} failed: response has no result`);
     return response.result;
@@ -33,7 +52,7 @@ export class CommandTracker {
 
   async openTasks(project) {
     const result = await this.call('open_tasks', { project });
-    if (!Array.isArray(result) || !result.every((t) => isObject(t) && t.id != null && typeof t.title === 'string')) {
+    if (!Array.isArray(result) || !result.every(isTask)) {
       throw new TrackerError('tracker open_tasks failed: result must be a list of {id, title, assignee}');
     }
     return result.map((t) => ({ id: String(t.id), title: t.title, assignee: String(t.assignee ?? '') }));
@@ -49,5 +68,33 @@ export class CommandTracker {
 
   async publishReport(project, source, title, status, summary, body, findings) {
     await this.call('publish_report', { project, source, title, status, summary, body, findings });
+  }
+
+  // Task CLI (optional operations).
+
+  /** filters: {project?, status?, assignee?, ids?}; status null/absent = every task not done. */
+  async listTasks(filters = {}) {
+    const args = Object.fromEntries(Object.entries(filters).filter(([, v]) => v !== null && v !== undefined));
+    const result = await this.call('list_tasks', args);
+    if (!Array.isArray(result) || !result.every(isTask)) {
+      throw new TrackerError('tracker list_tasks failed: result must be a list of tasks with id and title');
+    }
+    return result.map(normalizeTask);
+  }
+
+  async getTask(id) {
+    const [task] = await this.listTasks({ ids: [id], status: 'all' });
+    return task ?? null;
+  }
+
+  async updateTask(id, changes) {
+    const result = await this.call('update_task', { id, changes });
+    if (!isTask(result)) throw new TrackerError('tracker update_task failed: result must be the updated task');
+    return normalizeTask(result);
+  }
+
+  async commentTask(id, author, body) {
+    const result = await this.call('comment_task', { id, author, body });
+    return isObject(result) ? result : { task_id: id, author, body };
   }
 }

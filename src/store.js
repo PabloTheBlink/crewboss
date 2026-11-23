@@ -12,6 +12,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { StoreError } from './errors.js';
+import { processAlive } from './lock.js';
 import { isoNow } from './rundir.js';
 
 export const STORE_DIR = '.foreman';
@@ -78,7 +79,27 @@ export const MIGRATIONS = [
       CREATE INDEX findings_report ON findings (report_id);
     `,
   },
+  {
+    version: 2,
+    sql: `
+      CREATE TABLE task_comments (
+        id INTEGER PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+        author TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX task_comments_task ON task_comments (task_id, id);
+
+      ALTER TABLE runs ADD COLUMN pid INTEGER;
+    `,
+  },
 ];
+
+export const TASK_STATUSES = ['open', 'in_progress', 'done'];
+export const TASK_PRIORITIES = ['high', 'medium', 'low'];
+const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee'];
+export const ORPHAN_SUMMARY = 'process gone';
 
 function readVersion(db) {
   const row = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
@@ -133,8 +154,12 @@ export function storePath(root) {
 const OPEN_STATUSES = ['open', 'in_progress'];
 
 export class Store {
-  /** Open (creating it if needed) and migrate the database at `file`. */
-  constructor(file, { migrations = MIGRATIONS } = {}) {
+  /**
+   * Open (creating it if needed) and migrate the database at `file`, then mark as
+   * errors the runs left `running` by processes that no longer exist.
+   */
+  constructor(file, { migrations = MIGRATIONS, pid = process.pid, isAlive = processAlive } = {}) {
+    this.pid = pid;
     this.file = file;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     try {
@@ -146,11 +171,21 @@ export class Store {
     this.closed = false;
     try {
       this.version = migrate(this.db, migrations);
+      if (this.version >= 2) this.reapOrphanRuns(isAlive);
     } catch (err) {
       this.close();
       throw err;
     }
     this.runStarts = new Map();
+  }
+
+  /** Runs still `running` whose process is gone become errors. Returns how many. */
+  reapOrphanRuns(isAlive = processAlive) {
+    const orphans = this.db.prepare("SELECT id, pid FROM runs WHERE status = 'running' AND pid IS NOT NULL").all()
+      .filter((row) => !isAlive(Number(row.pid)));
+    const mark = this.db.prepare("UPDATE runs SET status = 'error', summary = ?, ended_at = ? WHERE id = ? AND status = 'running'");
+    for (const row of orphans) mark.run(ORPHAN_SUMMARY, isoNow(), row.id);
+    return orphans.length;
   }
 
   close() {
@@ -191,11 +226,55 @@ export class Store {
     this.db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(status, isoNow(), id);
   }
 
+  /**
+   * Tasks filtered by project, assignee and ids. `status` is one of the task statuses,
+   * 'all', or null for every task that is not done. Oldest first.
+   */
+  listTasks({ project = null, status = null, assignee = null, ids = null } = {}) {
+    const where = [];
+    const params = [];
+    if (project !== null) { where.push('project = ?'); params.push(project); }
+    if (assignee !== null) { where.push('assignee = ?'); params.push(assignee); }
+    if (status === null) where.push("status <> 'done'");
+    else if (status !== 'all') { where.push('status = ?'); params.push(status); }
+    if (ids !== null) {
+      if (!ids.length) return [];
+      where.push(`id IN (${ids.map(() => '?').join(', ')})`);
+      params.push(...ids);
+    }
+    const sql = `SELECT * FROM tasks ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at, rowid`;
+    return this.db.prepare(sql).all(...params).map((row) => ({ ...row }));
+  }
+
+  /** Change some of title, notes, status, priority and assignee. Returns the task, or null if missing. */
+  updateTask(id, changes) {
+    const fields = TASK_FIELDS.filter((field) => changes[field] !== undefined);
+    if (fields.length) {
+      this.db.prepare(`UPDATE tasks SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
+        .run(...fields.map((f) => changes[f]), isoNow(), id);
+    }
+    return this.getTask(id);
+  }
+
+  /** Add a comment to a task. Returns the comment, or null if the task does not exist. */
+  addComment(taskId, { author = '', body }) {
+    if (!this.getTask(taskId)) return null;
+    const createdAt = isoNow();
+    const { lastInsertRowid } = this.db.prepare('INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)')
+      .run(taskId, author, body, createdAt);
+    this.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(createdAt, taskId);
+    return { id: Number(lastInsertRowid), task_id: taskId, author, body, created_at: createdAt };
+  }
+
+  comments(taskId) {
+    return this.db.prepare('SELECT * FROM task_comments WHERE task_id = ? ORDER BY id').all(taskId).map((row) => ({ ...row }));
+  }
+
   // History of runs and reports.
 
   startRun({ kind, name, dryRun = false, logDir = null }) {
-    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir)
-      VALUES (?, ?, ?, ?, ?)`).run(kind, name, dryRun ? 1 : 0, isoNow(), logDir);
+    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, this.pid);
     const id = Number(lastInsertRowid);
     this.runStarts.set(id, Date.now());
     return id;

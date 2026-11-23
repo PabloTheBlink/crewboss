@@ -9,38 +9,7 @@ import { makeQuotaChecker } from '../src/quota.js';
 import { CommandTracker } from '../src/trackers/command.js';
 import { FileTracker } from '../src/trackers/file.js';
 import { makeTracker } from '../src/trackers/index.js';
-import { tmpDir } from './helpers.js';
-
-/**
- * Fake spawn for plugins: records the JSON written to stdin and answers with
- * `respond(input)` -> {stdout, stderr, code}; with `hang` it never exits.
- */
-function pluginSpawn(respond, { hang = false } = {}) {
-  const calls = [];
-  const spawn = (cmd, args, opts) => {
-    const child = new EventEmitter();
-    child.pid = 7070;
-    child.stdin = new PassThrough();
-    child.stdout = new PassThrough();
-    child.stderr = new PassThrough();
-    const call = { cmd, args, opts, child, input: '' };
-    calls.push(call);
-    child.stdin.setEncoding('utf8');
-    child.stdin.on('data', (chunk) => { call.input += chunk; });
-    child.stdin.on('end', () => {
-      if (hang) return;
-      const { stdout = '', stderr = '', code = 0 } = respond(JSON.parse(call.input));
-      child.stdout.end(stdout);
-      child.stderr.end(stderr);
-      setImmediate(() => child.emit('close', code, null));
-    });
-    return child;
-  };
-  spawn.calls = calls;
-  return spawn;
-}
-
-const json = (value) => ({ stdout: JSON.stringify(value) });
+import { json, pluginSpawn, tmpDir } from './helpers.js';
 
 test('runPlugin sends JSON on stdin and parses JSON from stdout', async () => {
   const spawn = pluginSpawn((input) => json({ echo: input }));

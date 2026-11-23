@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { after } from 'node:test';
 
 export const TIERS = {
@@ -161,3 +162,34 @@ export function onlyRunDir(base) {
   if (entries.length !== 1) throw new Error(`expected one run dir in ${base}, got ${entries}`);
   return path.join(base, entries[0]);
 }
+
+/**
+ * Fake spawn for plugins: records the JSON written to stdin and answers with
+ * `respond(input)` -> {stdout, stderr, code}; with `hang` it never exits.
+ */
+export function pluginSpawn(respond, { hang = false } = {}) {
+  const calls = [];
+  const spawn = (cmd, args, opts) => {
+    const child = new EventEmitter();
+    child.pid = 7070;
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    const call = { cmd, args, opts, child, input: '' };
+    calls.push(call);
+    child.stdin.setEncoding('utf8');
+    child.stdin.on('data', (chunk) => { call.input += chunk; });
+    child.stdin.on('end', () => {
+      if (hang) return;
+      const { stdout = '', stderr = '', code = 0 } = respond(JSON.parse(call.input));
+      child.stdout.end(stdout);
+      child.stderr.end(stderr);
+      setImmediate(() => child.emit('close', code, null));
+    });
+    return child;
+  };
+  spawn.calls = calls;
+  return spawn;
+}
+
+export const json = (value) => ({ stdout: JSON.stringify(value) });

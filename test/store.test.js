@@ -27,7 +27,7 @@ test('opening a root creates .foreman/foreman.db with WAL, foreign keys and the 
   assert.equal(s.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
   assert.equal(s.db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
   assert.equal(s.version, MIGRATIONS.at(-1).version);
-  assert.deepEqual(tables(s.db), ['findings', 'meta', 'reports', 'runs', 'tasks']);
+  assert.deepEqual(tables(s.db), ['findings', 'meta', 'reports', 'runs', 'task_comments', 'tasks']);
   s.close();
   s.close();
 });
@@ -148,6 +148,80 @@ test('a report with an invalid finding is not stored at all', () => {
   s.close();
 });
 
+test('migration 2 upgrades a version 1 database and keeps its data', () => {
+  const root = tmpDir();
+  const v1 = new Store(storePath(root), { migrations: MIGRATIONS.slice(0, 1) });
+  const id = v1.createTask({ project: 'p', title: 'From v1' });
+  v1.db.prepare("INSERT INTO runs (kind, name, status, started_at) VALUES ('agent', 'dev', 'running', 'x')").run();
+  assert.equal(v1.version, 1);
+  v1.close();
+  const v2 = openStore(root, { isAlive: () => false });
+  assert.equal(v2.version, 2);
+  assert.equal(v2.getTask(id).title, 'From v1');
+  assert.ok(tables(v2.db).includes('task_comments'));
+  const [run] = v2.listRuns();
+  assert.equal(run.pid, null);
+  assert.equal(run.status, 'running', 'runs without a pid are left alone');
+  v2.close();
+});
+
+test('runs record the pid of the process that started them', () => {
+  const root = tmpDir();
+  const s = openStore(root, { pid: 4321 });
+  s.startRun({ kind: 'routine', name: 'audit' });
+  assert.equal(s.listRuns()[0].pid, 4321);
+  s.close();
+  const real = openStore(tmpDir());
+  real.startRun({ kind: 'agent', name: 'dev' });
+  assert.equal(real.listRuns()[0].pid, process.pid);
+  real.close();
+});
+
+test('opening the store marks running runs of dead processes as errors', () => {
+  const root = tmpDir();
+  const dead = openStore(root, { pid: 1111 });
+  const orphan = dead.startRun({ kind: 'routine', name: 'audit' });
+  dead.close();
+  const alive = openStore(root, { pid: 2222, isAlive: () => true });
+  const live = alive.startRun({ kind: 'agent', name: 'dev' });
+  const done = alive.startRun({ kind: 'agent', name: 'dev' });
+  alive.finishRun(done, { status: 'ok' });
+  alive.close();
+
+  const checked = [];
+  const s = openStore(root, { isAlive: (pid) => { checked.push(pid); return pid === 2222; } });
+  const byId = Object.fromEntries(s.listRuns().map((r) => [r.id, r]));
+  assert.deepEqual(checked.sort(), [1111, 2222]);
+  assert.equal(byId[orphan].status, 'error');
+  assert.equal(byId[orphan].summary, 'process gone');
+  assert.match(byId[orphan].ended_at, /T/);
+  assert.equal(byId[live].status, 'running');
+  assert.equal(byId[done].status, 'ok');
+  s.close();
+});
+
+test('tasks: filtered lists, partial updates and comments', () => {
+  const s = store();
+  const a = s.createTask({ project: 'p', title: 'A', assignee: 'ana' });
+  const b = s.createTask({ project: 'p', title: 'B' });
+  s.updateTask(b, { status: 'done' });
+  assert.deepEqual(s.listTasks().map((t) => t.id), [a]);
+  assert.deepEqual(s.listTasks({ status: 'all' }).map((t) => t.id), [a, b]);
+  assert.deepEqual(s.listTasks({ ids: [b], status: 'all' }).map((t) => t.id), [b]);
+  assert.deepEqual(s.listTasks({ ids: [] }), []);
+  assert.deepEqual(s.listTasks({ assignee: 'ana' }).map((t) => t.id), [a]);
+  const updated = s.updateTask(a, { title: 'A2', notes: undefined });
+  assert.equal(updated.title, 'A2');
+  assert.equal(s.updateTask('missing', { title: 'x' }), null);
+  const comment = s.addComment(a, { author: 'bob', body: 'Hi' });
+  assert.equal(comment.task_id, a);
+  assert.deepEqual(s.comments(a).map((c) => [c.author, c.body]), [['bob', 'Hi']]);
+  assert.equal(s.addComment('missing', { body: 'x' }), null);
+  s.db.prepare('DELETE FROM tasks WHERE id = ?').run(a);
+  assert.deepEqual(s.comments(a), []);
+  s.close();
+});
+
 test('the local tracker keeps tasks in the store and leaves reports to the history', async () => {
   const s = store();
   const tracker = makeTracker({ type: 'local' }, '/unused', { store: s });
@@ -156,7 +230,7 @@ test('the local tracker keeps tasks in the store and leaves reports to the histo
   assert.deepEqual(await tracker.openTasks('p'), [{ id, title: 'Broken', assignee: 'me' }]);
   await tracker.publishReport('p', 'audit', 't', 'ok', 's', 'b', []);
   assert.equal(s.listReports().length, 0);
-  await assert.rejects(tracker.createTask('p', 't', 'n', 'low', 'me'), /invalid priority/);
+  await assert.rejects(tracker.createTask('p', 't', 'n', 'urgent', 'me'), /invalid priority/);
   assert.throws(() => makeTracker({ type: 'local' }, '/unused'), /needs the local store/);
   s.close();
 });

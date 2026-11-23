@@ -4,7 +4,11 @@ import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
+import { UnsupportedError } from './errors.js';
 import { listRoutines, runRoutine } from './routines.js';
+import {
+  LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
+} from './tasks.js';
 import { manageUnits } from './units.js';
 
 export const USAGE = `usage: foreman [--config PATH] <command> ...
@@ -15,6 +19,12 @@ commands:
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
+  task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--json]
+  task show <id> [--json]
+  task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--json]
+  task update <id> [--title T] [--notes N] [--status S] [--priority P] [--assignee A] [--json]
+  task done <id> [--json]
+  task comment <id> "<text>" [--author A] [--json]
 
 The config is read from --config, then $FOREMAN_CONFIG, then ./foreman.json.
 `;
@@ -73,12 +83,51 @@ function parseRoutines(rest) {
   return { action, name: positionals[0], dryRun: values['dry-run'] ?? false };
 }
 
+const TASK_SPECS = {
+  list: { positionals: [], options: ['project', 'status', 'assignee'] },
+  show: { positionals: ['id'], options: [] },
+  add: { positionals: ['project', 'title'], options: ['notes', 'priority', 'assignee'] },
+  update: { positionals: ['id'], options: ['title', 'notes', 'status', 'priority', 'assignee'] },
+  done: { positionals: ['id'], options: [] },
+  comment: { positionals: ['id', 'text'], options: ['author'] },
+};
+
+function parseTask(rest) {
+  const [action, ...args] = rest;
+  const spec = TASK_SPECS[action];
+  if (!spec) throw new UsageError(`task needs one of: ${TASK_ACTIONS.join(', ')}`);
+  const options = { json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } };
+  for (const name of spec.options) options[name] = { type: 'string' };
+  const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
+  if (values.help) return { help: true };
+  if (positionals.length !== spec.positionals.length) {
+    throw new UsageError(`task ${action} needs ${spec.positionals.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
+  }
+  const taskArgs = { ...values };
+  spec.positionals.forEach((name, i) => { taskArgs[name] = positionals[i]; });
+  const statuses = action === 'list' ? LIST_STATUSES : TASK_STATUSES;
+  if (taskArgs.status !== undefined && !statuses.includes(taskArgs.status)) {
+    throw new UsageError(`--status must be one of ${statuses.join(', ')}`);
+  }
+  if (taskArgs.priority !== undefined && !TASK_PRIORITIES.includes(taskArgs.priority)) {
+    throw new UsageError(`--priority must be one of ${TASK_PRIORITIES.join(', ')}`);
+  }
+  for (const name of [...spec.positionals, 'title']) {
+    if (taskArgs[name] !== undefined && !taskArgs[name].trim()) throw new UsageError(`${name} must not be empty`);
+  }
+  if (action === 'update' && !spec.options.some((name) => taskArgs[name] !== undefined)) {
+    throw new UsageError('task update needs at least one of --title, --notes, --status, --priority, --assignee');
+  }
+  return { action, taskArgs };
+}
+
 function parseCommand(argv) {
   const global = parseGlobal(argv);
   if (global.help) return global;
   if (!global.command) throw new UsageError('missing command');
   if (global.command === 'agent') return { ...global, ...parseAgent(global.rest) };
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
+  if (global.command === 'task') return { ...global, ...parseTask(global.rest) };
   throw new UsageError(`unknown command '${global.command}'`);
 }
 
@@ -142,6 +191,11 @@ export async function main(argv, {
     if (parsed.command === 'routines') {
       return await runRoutinesCommand(config, parsed, { ...deps, stdout, stderr });
     }
+    if (parsed.command === 'task') {
+      return await runTaskCommand(config, parsed.action, parsed.taskArgs, {
+        tracker: deps.tracker, store: deps.store, stdout, env,
+      });
+    }
     const { values } = parsed;
     return await runAgent(config, parsed.persona, parsed.task, {
       size: values.size,
@@ -156,6 +210,10 @@ export async function main(argv, {
     });
   } catch (err) {
     if (err instanceof UsageError) return usageError(err);
+    if (err instanceof UnsupportedError) {
+      stderr.write(`foreman: warning: ${err.message}\n`);
+      return 2;
+    }
     stderr.write(`foreman: error: ${err.message}\n`);
     return 1;
   }

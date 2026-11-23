@@ -3,8 +3,7 @@
  * because every routine report is already kept in the local history.
  */
 import { TrackerError } from '../errors.js';
-
-export const PRIORITIES = ['high', 'medium'];
+import { TASK_PRIORITIES } from '../store.js';
 
 export class LocalTracker {
   constructor(store) {
@@ -16,13 +15,37 @@ export class LocalTracker {
   }
 
   async createTask(project, title, notes, priority, assignee) {
-    if (!PRIORITIES.includes(priority)) {
-      throw new TrackerError(`invalid priority '${priority}', expected one of ${PRIORITIES.join(', ')}`);
+    if (!TASK_PRIORITIES.includes(priority)) {
+      throw new TrackerError(`invalid priority '${priority}', expected one of ${TASK_PRIORITIES.join(', ')}`);
     }
     return this.store.createTask({ project, title, notes, priority, assignee });
   }
 
   async publishReport() {
     // Kept by the local history (Store.recordReport), which runs for every tracker.
+  }
+
+  // Task CLI.
+
+  async listTasks(filters = {}) {
+    return this.store.listTasks(filters);
+  }
+
+  /** The task with its comments, or null. */
+  async getTask(id) {
+    const task = this.store.getTask(id);
+    return task ? { ...task, comments: this.store.comments(id) } : null;
+  }
+
+  async updateTask(id, changes) {
+    const task = this.store.updateTask(id, changes);
+    if (!task) throw new TrackerError(`task not found: ${id}`);
+    return task;
+  }
+
+  async commentTask(id, author, body) {
+    const comment = this.store.addComment(id, { author, body });
+    if (!comment) throw new TrackerError(`task not found: ${id}`);
+    return comment;
   }
 }

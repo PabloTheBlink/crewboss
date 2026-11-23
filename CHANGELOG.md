@@ -10,6 +10,14 @@ All notable changes to this project are documented here. The format follows [Kee
 - `local` tracker: tasks kept in the local store.
 - Run history: every `foreman agent` and `foreman routines run` (including dry runs and skipped runs) is recorded with candidate, status, exit code, duration and log folder; every routine report is stored with its findings and their task ids, even when publishing to an external tracker fails.
 
+- `foreman task list|show|add|update|done|comment` (with `--json`) on the `local` tracker (SQLite, with task comments) or a `command` plugin through the new optional operations `list_tasks`, `update_task` and `comment_task`; a plugin answering `{"error": "unsupported"}` gives a warning and exit code 2.
+- Schema migration 2: `task_comments` table and the PID of each run.
+
+### Fixed
+
+- Runs left `running` by a process that died are marked as errors ("process gone") the next time the store is opened.
+- The `ExperimentalWarning` printed by `node:sqlite` on Node 22 and 24 is silenced; other warnings still show.
+
 ### Changed
 
 - The default tracker is now `local` (it was `file`). Set `"tracker": {"type": "file"}` to keep the previous behavior.

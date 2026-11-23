@@ -84,6 +84,23 @@ foreman routines run deps-audit             # publishes the report
 foreman routines install                    # one systemd user timer per enabled routine
 ```
 
+## Tasks
+
+People and agents can work with the tasks of the configured tracker (`local` or a `command` plugin):
+
+```bash
+foreman task list [--project P] [--status open|in_progress|done|all] [--assignee A]   # default: tasks not done
+foreman task show <id>
+foreman task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A]
+foreman task update <id> [--title T] [--notes N] [--status open|in_progress|done] [--priority P] [--assignee A]
+foreman task done <id>
+foreman task comment <id> "<text>" [--author A]   # author defaults to $USER
+```
+
+Every command accepts `--json`. Exit codes: 0 ok, 1 error, 2 usage error or an operation the tracker plugin does not support.
+
+## Where things are stored
+
 With the file tracker, tasks land in `reports/tasks.json` and each report in `reports/deps-audit/<YYYYmmdd-HHMM>.md` and `.json`. Without a `tracker` entry, tasks go to the local store instead. Either way, every agent and routine run, and every routine report with its findings, is kept in the local history at `.foreman/foreman.db` (SQLite). Run logs go to `logs/foreman/agents/<persona>/` and `logs/foreman/routines/<routine>/`. Add `.foreman/`, `logs/` and `reports/` to your `.gitignore`.
 
 ## Configuration
@@ -113,7 +130,7 @@ Plugins are executables run without a shell in the config folder. foreman writes
 **Tracker** (`"tracker": {"type": "command", "command": ["python3", "tools/my_tracker.py"]}`), one process per operation:
 
 ```
-stdin:  {"op": "open_tasks" | "create_task" | "publish_report", "options": {...}, "args": {...}}
+stdin:  {"op": "<operation>", "options": {...}, "args": {...}}
 stdout: {"result": ...}  or  {"error": "message"}
 ```
 
@@ -122,6 +139,11 @@ stdout: {"result": ...}  or  {"error": "message"}
 | `open_tasks` | `{project}` | `[{"id", "title", "assignee"}]`, open tasks only |
 | `create_task` | `{project, title, notes, priority, assignee}` | the task id |
 | `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
+| `list_tasks` (optional) | `{project?, status?, assignee?, ids?}`; no `status` means not done, `"all"` means every task | `[{"id", "title", "project", "notes", "status", "priority", "assignee", "comments"?}]` |
+| `update_task` (optional) | `{id, changes: {title?, notes?, status?, priority?, assignee?}}` | the updated task |
+| `comment_task` (optional) | `{id, author, body}` | the comment or `null` |
+
+Routines only send `priority` `high` or `medium`; `foreman task add` may also send `low`. Statuses are `open`, `in_progress` and `done`. The optional operations are only used by `foreman task` (`show` calls `list_tasks` with `{"ids": [id], "status": "all"}`; `done` calls `update_task` with `{"status": "done"}`). A plugin that does not implement one answers `{"error": "unsupported"}`: foreman prints a warning and exits with 2.
 
 **Quota** (`"quota": {"command": [...]}`): stdin `{"candidate": {"tool", "model", "effort"?, "paid"}}`, stdout `{"skip": null}` or `{"skip": "reason"}`.
 
