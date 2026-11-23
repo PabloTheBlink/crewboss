@@ -18,7 +18,7 @@ Hay especificación y código de referencia, pero todavía no hay implementació
 - Tests con `node:test` y `node:assert`. Los procesos (`spawn`) y los relojes se inyectan para poder simularlos: ningún test llama a un CLI real ni a una red.
 - Prohibido en el código: Devetty, Tack, microapps, Gemini o cualquier nombre de empresa, producto o persona. Lo específico va en la configuración o en plugins de quien lo use. Única excepción: el scope del paquete en `package.json`.
 - Nada de alias, capas de compatibilidad ni flags legacy del original: un único modelo limpio.
-- Ejecuta las suites con tope de tiempo y memoria: `bash -c 'ulimit -v 2000000; timeout 120 node --test'`. En macOS `ulimit -v` no se puede fijar (la suite corre igual, sin tope). Si en Linux V8 no arranca con ese tope, usa `timeout 120 node --max-old-space-size=1536 --test`.
+- Ejecuta las suites con tope de tiempo y memoria: `bash -c 'ulimit -v 2000000; timeout 120 node --test'`. En macOS `ulimit -v` no se puede fijar (la suite corre igual, sin tope) y no hay `timeout`: usa `bash -c 'perl -e "alarm 120; exec @ARGV" node --test'`. Si en Linux V8 no arranca con ese tope, usa `timeout 120 node --max-old-space-size=1536 --test`.
 - Código y mensajes de la CLI en inglés. Este documento está en español.
 
 ## Interfaz

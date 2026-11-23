@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import { runAgent } from '../src/agent.js';
+import { loadConfig } from '../src/config.js';
+import { fakeLaunch, makeWorkspace, onlyRunDir, sink, TIERS } from './helpers.js';
+
+function setup(config = {}) {
+  const ws = makeWorkspace(config);
+  return { ...ws, config: loadConfig(ws.configPath), stdout: sink(), stderr: sink() };
+}
+
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+test('dry run writes prompt.txt and choice.json without launching', async () => {
+  const { config, stdout, stderr } = setup({ preamble: 'Rules.' });
+  const launch = fakeLaunch();
+  const code = await runAgent(config, 'dev', 'Dry task', { dryRun: true, launch, stdout, stderr });
+  assert.equal(code, 0);
+  assert.equal(launch.calls.length, 0);
+  assert.match(stdout.text(), /Choice: claude:sonnet \(tier: medium\)/);
+  assert.match(stdout.text(), /Prompt: /);
+  const runDir = onlyRunDir(path.join(config.logsDir, 'agents', 'dev'));
+  assert.match(fs.readFileSync(path.join(runDir, 'prompt.txt'), 'utf8'), /^Rules\.\n\nExecuting dev soul\./);
+  const choice = readJson(path.join(runDir, 'choice.json'));
+  assert.equal(choice.dry_run, true);
+  assert.equal(choice.tier, 'medium');
+  assert.equal(choice.forced, false);
+});
+
+test('logs go under <logs_dir>/agents/<persona>/<stamp>', async () => {
+  const { root, config, stdout, stderr } = setup({ logs_dir: 'custom/logs' });
+  await runAgent(config, 'dev', 'Task', { dryRun: true, stdout, stderr });
+  const runDir = onlyRunDir(path.join(root, 'custom/logs/agents/dev'));
+  assert.match(path.basename(runDir), /^\d{8}-\d{4}$/);
+  await runAgent(config, 'dev', 'Task', { dryRun: true, stdout, stderr });
+  assert.ok(fs.readdirSync(path.join(root, 'custom/logs/agents/dev')).some((d) => /^\d{8}-\d{4}-1$/.test(d)));
+});
+
+test('launches the first usable candidate in write mode in the persona dir', async () => {
+  const { root, config, stdout, stderr } = setup();
+  const launch = fakeLaunch({ returncode: 0 });
+  const code = await runAgent(config, 'dev', 'Real task', { launch, stdout, stderr });
+  assert.equal(code, 0);
+  const [call] = launch.calls;
+  assert.deepEqual(call.candidate, { tool: 'claude', model: 'sonnet', paid: false });
+  assert.equal(call.workDir, root);
+  assert.equal(call.opts.mode, 'write');
+  assert.deepEqual(call.opts.allowedTools, []);
+  assert.match(call.prompt, /# Task\n\nReal task/);
+  const choice = readJson(path.join(call.runDir, 'choice.json'));
+  assert.equal(choice.exit_code, 0);
+  assert.equal(choice.chosen.model, 'sonnet');
+  assert.match(choice.start_time, /T/);
+  assert.match(choice.end_time, /T/);
+  assert.match(stdout.text(), /Chosen candidate: claude:sonnet/);
+  assert.match(stdout.text(), /Answer: .*answer\.md/);
+});
+
+test('returns the agent exit code', async () => {
+  const { config, stdout, stderr } = setup();
+  assert.equal(await runAgent(config, 'dev', 'Task', { launch: fakeLaunch({ returncode: 7 }), stdout, stderr }), 7);
+});
+
+test('--size, --dir and --model override the persona defaults', async () => {
+  const { root, config, stdout, stderr } = setup();
+  fs.mkdirSync(path.join(root, 'sub'));
+  const launch = fakeLaunch();
+  await runAgent(config, 'dev', 'Task', { size: 'small', dir: 'sub', launch, stdout, stderr });
+  assert.equal(launch.calls[0].candidate.model, 'haiku');
+  assert.equal(launch.calls[0].workDir, path.join(root, 'sub'));
+
+  await runAgent(config, 'dev', 'Task', { model: 'claude:opus@high', launch, stdout, stderr });
+  assert.deepEqual(launch.calls[1].candidate, { tool: 'claude', model: 'opus', effort: 'high', paid: false });
+  assert.equal(readJson(path.join(launch.calls[1].runDir, 'choice.json')).forced, true);
+
+  await assert.rejects(runAgent(config, 'dev', 'Task', { dir: 'missing', launch, stdout, stderr }), /working directory not found/);
+});
+
+test('persona allowed_tools are passed to the launcher', async () => {
+  const { root, config, stdout, stderr } = setup();
+  fs.writeFileSync(path.join(root, 'agents/tooled.md'), '---\nname: tooled\nsize: small\nallowed_tools: [Read, Edit]\n---\nBody\n');
+  const launch = fakeLaunch();
+  await runAgent(config, 'tooled', 'Task', { launch, stdout, stderr });
+  assert.deepEqual(launch.calls[0].opts.allowedTools, ['Read', 'Edit']);
+});
+
+test('an attachment is forwarded and named in the prompt for claude', async () => {
+  const { root, config, stdout, stderr } = setup();
+  const attachment = path.join(root, 'context.md');
+  fs.writeFileSync(attachment, 'weekly context');
+  const launch = fakeLaunch();
+  assert.equal(await runAgent(config, 'dev', 'Write post', { attachment, launch, stdout, stderr }), 0);
+  assert.equal(launch.calls[0].opts.attachment, attachment);
+  assert.ok(launch.calls[0].prompt.includes(`Read the attached context file: ${attachment}`));
+  await assert.rejects(runAgent(config, 'dev', 'x', { attachment: path.join(root, 'nope.md'), launch, stdout, stderr }), /attachment not found/);
+});
+
+test('exits 1 with reasons when every candidate is paid', async () => {
+  const { config, stdout, stderr } = setup();
+  const launch = fakeLaunch();
+  const code = await runAgent(config, 'dev', 'Task', { size: 'large', launch, stdout, stderr });
+  assert.equal(code, 1);
+  assert.equal(launch.calls.length, 0);
+  assert.match(stderr.text(), /No usable agent candidate in tier 'large'/);
+  assert.match(stderr.text(), /claude:opus: paid model not allowed without --allow-paid/);
+  assert.equal(await runAgent(config, 'dev', 'Task', { size: 'large', allowPaid: true, launch, stdout, stderr }), 0);
+});
+
+test('a launch error is logged and recorded with exit code 1', async () => {
+  const { config, stdout, stderr } = setup();
+  const launch = fakeLaunch({ error: new Error("Required binary 'claude' not found in PATH: /x") });
+  assert.equal(await runAgent(config, 'dev', 'Task', { launch, stdout, stderr }), 1);
+  const runDir = onlyRunDir(path.join(config.logsDir, 'agents', 'dev'));
+  assert.match(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), /Launch exception: Required binary 'claude'/);
+  assert.equal(readJson(path.join(runDir, 'choice.json')).exit_code, 1);
+  assert.match(stderr.text(), /agent launch failed/);
+});
+
+test('uses the tiers from the config, not a fixed list', async () => {
+  const { config, stdout, stderr } = setup({ tiers: { ...TIERS, medium: [{ tool: 'claude', model: 'custom-model' }] } });
+  const launch = fakeLaunch();
+  await runAgent(config, 'dev', 'Task', { launch, stdout, stderr });
+  assert.equal(launch.calls[0].candidate.model, 'custom-model');
+});

@@ -1,0 +1,19 @@
+{
+  "name": "@pablotheblink/foreman",
+  "version": "0.1.0",
+  "description": "Tool-agnostic orchestrator for CLI AI agents and scheduled routines",
+  "type": "module",
+  "bin": {
+    "foreman": "bin/foreman.js"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

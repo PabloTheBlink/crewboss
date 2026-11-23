@@ -1,0 +1,90 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import { findConfig, loadConfig, loadQuota, loadTiers, loadTracker } from '../src/config.js';
+import { ConfigError } from '../src/errors.js';
+import { TIERS, makeWorkspace, tmpDir } from './helpers.js';
+
+test('findConfig prefers --config over FOREMAN_CONFIG and ./foreman.json', () => {
+  const { root, configPath } = makeWorkspace();
+  const other = path.join(root, 'other.json');
+  fs.writeFileSync(other, '{}');
+  assert.equal(findConfig({ cliPath: 'other.json', env: { FOREMAN_CONFIG: configPath }, cwd: root }), other);
+});
+
+test('findConfig falls back to FOREMAN_CONFIG, then ./foreman.json', () => {
+  const { root, configPath } = makeWorkspace();
+  const elsewhere = tmpDir();
+  assert.equal(findConfig({ env: { FOREMAN_CONFIG: configPath }, cwd: elsewhere }), configPath);
+  assert.equal(findConfig({ env: {}, cwd: root }), configPath);
+});
+
+test('findConfig reports a missing config file', () => {
+  const dir = tmpDir();
+  assert.throws(() => findConfig({ env: {}, cwd: dir }), (err) => err instanceof ConfigError && /config file not found/.test(err.message));
+});
+
+test('loadConfig resolves relative paths against the config folder and applies defaults', () => {
+  const { root, configPath } = makeWorkspace({ logs_dir: 'var/logs' });
+  const config = loadConfig(configPath);
+  assert.equal(config.root, root);
+  assert.equal(config.personasDir, path.join(root, 'agents'));
+  assert.equal(config.logsDir, path.join(root, 'var/logs'));
+  assert.equal(config.preamble, '');
+  assert.equal(config.unitPrefix, 'foreman-');
+  assert.deepEqual(config.tracker, { type: 'file', dir: 'reports' });
+  assert.equal(config.quota, null);
+  assert.deepEqual(config.routines, []);
+});
+
+test('loadConfig rejects unknown keys, invalid JSON and a missing tiers block', () => {
+  const { configPath } = makeWorkspace({ surprise: 1 });
+  assert.throws(() => loadConfig(configPath), /unknown config keys: surprise/);
+  fs.writeFileSync(configPath, '{oops');
+  assert.throws(() => loadConfig(configPath), /not valid JSON/);
+  fs.writeFileSync(configPath, '{}');
+  assert.throws(() => loadConfig(configPath), /config needs tiers/);
+  fs.writeFileSync(configPath, JSON.stringify({ tiers: TIERS, unit_prefix: 'a b' }));
+  assert.throws(() => loadConfig(configPath), /unit_prefix/);
+});
+
+test('loadTiers accepts valid tiers and defaults paid to false', () => {
+  const tiers = loadTiers(TIERS);
+  assert.deepEqual(Object.keys(tiers), ['small', 'medium', 'large']);
+  assert.equal(tiers.small[0].paid, false);
+  assert.equal(tiers.large[0].paid, true);
+  assert.equal(tiers.medium[1].effort, 'high');
+});
+
+test('loadTiers rejects a non-object root and missing tiers', () => {
+  assert.throws(() => loadTiers([]), ConfigError);
+  assert.throws(() => loadTiers({ small: [] }), /exactly/);
+});
+
+test('loadTiers rejects invalid candidate fields', () => {
+  const bad = (candidate) => () => loadTiers({ ...TIERS, small: [candidate] });
+  assert.throws(bad({ tool: 'bad', model: 'm' }), /invalid tool/);
+  assert.throws(bad({ tool: 'claude', model: 'm', paid: 'no' }), /paid must be a boolean/);
+  assert.throws(bad({ tool: 'claude', model: 'm', effort: 'extreme' }), /invalid effort/);
+  assert.throws(bad({ tool: 'claude', model: 'a\nb' }), /invalid model/);
+  assert.throws(bad({ tool: 'claude', model: 'm', extra: 1 }), /unknown keys/);
+});
+
+test('loadTracker validates file and command trackers', () => {
+  assert.deepEqual(loadTracker({ type: 'file' }), { type: 'file', dir: 'reports' });
+  assert.deepEqual(loadTracker({ type: 'command', command: ['python3', 'tools/t.py'] }),
+    { type: 'command', command: ['python3', 'tools/t.py'], options: {}, timeout_seconds: 60 });
+  assert.throws(() => loadTracker({ type: 'python' }), /'file' or 'command'/);
+  assert.throws(() => loadTracker({ type: 'command', command: [] }), /nonempty list/);
+  assert.throws(() => loadTracker({ type: 'command', command: ['x'], timeout_seconds: 0 }), /positive integer/);
+  assert.throws(() => loadTracker({ type: 'file', url: 'x' }), /unknown keys/);
+});
+
+test('loadQuota accepts null or a command plugin', () => {
+  assert.equal(loadQuota(null), null);
+  assert.deepEqual(loadQuota({ command: ['tools/quota'] }), { command: ['tools/quota'], timeout_seconds: 30 });
+  assert.throws(() => loadQuota({ path: 'x.py' }), /unknown keys/);
+  assert.throws(() => loadQuota('x'), ConfigError);
+});
