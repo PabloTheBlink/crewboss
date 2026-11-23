@@ -1,4 +1,4 @@
-# agent-routines
+# foreman
 
 Orquestador agnóstico de agentes de IA por CLI: lanza **agentes** (personas en `.md`) y **rutinas programadas** (timers de systemd) que analizan o corrigen algo y publican un informe con hallazgos en un **gestor de tareas** enchufable.
 
@@ -20,24 +20,24 @@ Hay especificación y código de referencia, pero todavía no hay implementació
 
 ## Interfaz
 
-Paquete `agent_routines/` y ejecutable `python3 -m agent_routines` (opcionalmente un wrapper `bin/agent-routines`).
+Paquete `foreman/` y ejecutable `python3 -m foreman` (opcionalmente un wrapper `bin/foreman`).
 
 ```
-agent-routines [--config PATH] agent <persona> "<task>" [--size small|medium|large]
+foreman [--config PATH] agent <persona> "<task>" [--size small|medium|large]
                [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
-agent-routines [--config PATH] routines list
-agent-routines [--config PATH] routines run <name> [--dry-run]
-agent-routines [--config PATH] routines install | uninstall
+foreman [--config PATH] routines list
+foreman [--config PATH] routines run <name> [--dry-run]
+foreman [--config PATH] routines install | uninstall
 ```
 
-La configuración se busca en `--config`, después en `$AGENT_ROUTINES_CONFIG` y por último en `./agent-routines.json`. Las rutas relativas se resuelven contra la carpeta del fichero de configuración, que es la **raíz** del workspace usuario.
+La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por último en `./foreman.json`. Las rutas relativas se resuelven contra la carpeta del fichero de configuración, que es la **raíz** del workspace usuario.
 
-## Configuración (`agent-routines.json`)
+## Configuración (`foreman.json`)
 
 ```json
 {
   "personas_dir": "agents",
-  "logs_dir": "logs/agent-routines",
+  "logs_dir": "logs/foreman",
   "preamble": "Texto opcional que se antepone a todo prompt (reglas del workspace).",
   "write_instructions": "Texto opcional que se añade a las rutinas en modo write.",
   "tiers": {
@@ -112,7 +112,7 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 7. **Exactamente un informe por ejecución**, también en error y skipped: el error lleva el final de `agent.log`, `answer.md` y `collect.txt`. Los datos recogidos van en un `<details>` de hasta unos 50 KB. `notify` se queda como línea en el cuerpo y no envía nada.
 8. Logs en `<logs_dir>/<rutina>/<YYYYmmdd-HHMM>[-n]/`: `prompt.txt`, `agent.log`, `answer.md`, `collect.txt` y `status.json`.
 9. `--dry-run` lee tareas para simular la deduplicación, imprime el informe y las tareas previstas, y no escribe nada.
-10. `install` crea un `.service` y un `.timer` de usuario por rutina activa, con `OnCalendar` = `schedule`, y retira los de rutinas desactivadas o borradas. `uninstall` los quita todos. El nombre de las unidades lleva un prefijo configurable (`unit_prefix`, por defecto `agent-routines-`).
+10. `install` crea un `.service` y un `.timer` de usuario por rutina activa, con `OnCalendar` = `schedule`, y retira los de rutinas desactivadas o borradas. `uninstall` los quita todos. El nombre de las unidades lleva un prefijo configurable (`unit_prefix`, por defecto `foreman-`).
 
 ## Personas
 
@@ -128,8 +128,8 @@ Formato de `reference/dani.md`: front matter con `name`, `size`, `skills` (rutas
 
 ## Adopción en Devetty (después; no se hace aquí)
 
-En el workspace de Devetty, con este repo en `proyectos/agent-routines/`:
+En el workspace de Devetty, con este repo en `proyectos/foreman/`:
 - `tools/tack_tracker.py`: plugin tracker sobre `tools/tack.py`, equivalente a `report_to_tack()`, `add_task` y `add_report`.
 - `tools/quota_usage.py`: plugin de cupo sobre `tools/usage.py`, equivalente a `quota_status()`.
-- `config/agent-routines.json`: fusión de `config/routines.json` y `config/agent_tiers.json`, con el preamble del CEO.
+- `config/foreman.json`: fusión de `config/routines.json` y `config/agent_tiers.json`, con el preamble del CEO.
 - Retirar `tools/agent.py` y `tools/routines.py`, actualizar `tools/blog_weekly.py` (hoy invoca `tools/agent.py` por CLI) y los docs, y reinstalar los timers.
