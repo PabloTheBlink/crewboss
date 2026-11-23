@@ -14,8 +14,9 @@ export const DEFAULT_CONFIG = 'foreman.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'tracker', 'quota', 'routines',
+  'tiers', 'tracker', 'quota', 'routines', 'memory_max_bytes',
 ]);
+const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid']);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -225,6 +226,10 @@ export function loadConfig(file) {
   const unitPrefix = optionalString(data, 'unit_prefix', 'foreman-');
   if (!/^[A-Za-z0-9_.-]+$/.test(unitPrefix)) throw new ConfigError(`unit_prefix has invalid characters: ${show(unitPrefix)}`);
   const routines = loadRoutines(data.routines ?? [], root);
+  const memoryMaxBytes = data.memory_max_bytes ?? 8192;
+  if (!Number.isInteger(memoryMaxBytes) || memoryMaxBytes < 0 || memoryMaxBytes > MAX_MEMORY_BYTES) {
+    throw new ConfigError(`memory_max_bytes must be an integer between 0 and ${MAX_MEMORY_BYTES}`);
+  }
 
   return {
     path: configPath,
@@ -238,5 +243,6 @@ export function loadConfig(file) {
     tracker: loadTracker(data.tracker ?? { type: 'local' }),
     quota: loadQuota(data.quota),
     routines,
+    memoryMaxBytes,
   };
 }

@@ -94,7 +94,68 @@ export const MIGRATIONS = [
       ALTER TABLE runs ADD COLUMN pid INTEGER;
     `,
   },
+  {
+    // The full-text index (memory_fts) is not part of the migration: it needs FTS5,
+    // which some supported Node versions lack. ensureMemoryIndex() manages it.
+    version: 3,
+    sql: `
+      CREATE TABLE memory (
+        id INTEGER PRIMARY KEY,
+        scope TEXT NOT NULL,
+        text TEXT NOT NULL,
+        author TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX memory_scope_created ON memory (scope, created_at);
+    `,
+  },
 ];
+
+const MEMORY_TRIGGERS = {
+  memory_ai: `CREATE TRIGGER IF NOT EXISTS memory_ai AFTER INSERT ON memory BEGIN
+      INSERT INTO memory_fts (rowid, text) VALUES (new.id, new.text); END`,
+  memory_ad: `CREATE TRIGGER IF NOT EXISTS memory_ad AFTER DELETE ON memory BEGIN
+      INSERT INTO memory_fts (memory_fts, rowid, text) VALUES ('delete', old.id, old.text); END`,
+  memory_au: `CREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE ON memory BEGIN
+      INSERT INTO memory_fts (memory_fts, rowid, text) VALUES ('delete', old.id, old.text);
+      INSERT INTO memory_fts (rowid, text) VALUES (new.id, new.text); END`,
+};
+
+/** True if this SQLite build has the FTS5 module (Node 22.13 does not). */
+export function hasFts5(db) {
+  try {
+    db.exec('CREATE VIRTUAL TABLE temp.foreman_fts5_probe USING fts5(x); DROP TABLE temp.foreman_fts5_probe;');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Keep the FTS5 index of memory in step with this SQLite build. With FTS5, create
+ * memory_fts and its triggers if missing and rebuild it from memory. Without FTS5,
+ * drop the triggers (they would make every write fail) and leave search to LIKE.
+ * Returns whether full-text search is available.
+ */
+export function ensureMemoryIndex(db, available = hasFts5(db)) {
+  const names = Object.keys(MEMORY_TRIGGERS);
+  const existing = new Set(db.prepare(`SELECT name FROM sqlite_master WHERE name IN (${['memory_fts', ...names].map(() => '?').join(', ')})`)
+    .all('memory_fts', ...names).map((row) => row.name));
+  if (!available) {
+    for (const name of names) if (existing.has(name)) db.exec(`DROP TRIGGER IF EXISTS ${name}`);
+    return false;
+  }
+  if (existing.has('memory_fts') && names.every((name) => existing.has(name))) return true;
+  inTransaction(db, () => {
+    db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5 (text, content = 'memory', content_rowid = 'id')");
+    for (const sql of Object.values(MEMORY_TRIGGERS)) db.exec(sql);
+    db.exec("INSERT INTO memory_fts (memory_fts) VALUES ('rebuild')");
+  });
+  return true;
+}
+
+const NOTE_COLUMNS = 'memory.id, memory.scope, memory.text, memory.author, memory.created_at, memory.updated_at';
 
 export const TASK_STATUSES = ['open', 'in_progress', 'done'];
 export const TASK_PRIORITIES = ['high', 'medium', 'low'];
@@ -147,6 +208,12 @@ export function migrate(db, migrations = MIGRATIONS) {
   return readVersion(db);
 }
 
+function scopeFilter(scopes) {
+  if (scopes === null) return ['', []];
+  if (!scopes.length) return ['0', []];
+  return [`memory.scope IN (${scopes.map(() => '?').join(', ')})`, scopes];
+}
+
 export function storePath(root) {
   return path.join(root, STORE_DIR, STORE_FILE);
 }
@@ -158,7 +225,7 @@ export class Store {
    * Open (creating it if needed) and migrate the database at `file`, then mark as
    * errors the runs left `running` by processes that no longer exist.
    */
-  constructor(file, { migrations = MIGRATIONS, pid = process.pid, isAlive = processAlive } = {}) {
+  constructor(file, { migrations = MIGRATIONS, pid = process.pid, isAlive = processAlive, fts5 = undefined } = {}) {
     this.pid = pid;
     this.file = file;
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -172,6 +239,7 @@ export class Store {
     try {
       this.version = migrate(this.db, migrations);
       if (this.version >= 2) this.reapOrphanRuns(isAlive);
+      this.fts = this.version >= 3 ? ensureMemoryIndex(this.db, fts5 ?? hasFts5(this.db)) : false;
     } catch (err) {
       this.close();
       throw err;
@@ -268,6 +336,52 @@ export class Store {
 
   comments(taskId) {
     return this.db.prepare('SELECT * FROM task_comments WHERE task_id = ? ORDER BY id').all(taskId).map((row) => ({ ...row }));
+  }
+
+  // Memory notes.
+
+  addMemory({ scope, text, author = '' }) {
+    const now = isoNow();
+    const { lastInsertRowid } = this.db.prepare('INSERT INTO memory (scope, text, author, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run(scope, text, author, now, now);
+    return this.getMemory(Number(lastInsertRowid));
+  }
+
+  getMemory(id) {
+    const row = this.db.prepare(`SELECT ${NOTE_COLUMNS} FROM memory WHERE id = ?`).get(id);
+    return row ? { ...row } : null;
+  }
+
+  /** Notes of the given scopes (all if null), newest first. */
+  listMemory({ scopes = null, limit = 50 } = {}) {
+    const [where, params] = scopeFilter(scopes);
+    return this.db.prepare(`SELECT ${NOTE_COLUMNS} FROM memory ${where ? `WHERE ${where}` : ''} ORDER BY memory.id DESC LIMIT ?`)
+      .all(...params, limit).map((row) => ({ ...row }));
+  }
+
+  /**
+   * Notes containing every word of `query`: ranked by FTS5 when available, otherwise
+   * matched with LIKE (newest first).
+   */
+  searchMemory(query, { scopes = null, limit = 20 } = {}) {
+    const words = query.split(/\s+/).filter(Boolean);
+    if (!words.length) return [];
+    const [scopeWhere, scopeParams] = scopeFilter(scopes);
+    if (this.fts) {
+      const match = words.map((w) => `"${w.replaceAll('"', '""')}"`).join(' ');
+      return this.db.prepare(`SELECT ${NOTE_COLUMNS} FROM memory_fts JOIN memory ON memory.id = memory_fts.rowid
+        WHERE memory_fts MATCH ? ${scopeWhere ? `AND ${scopeWhere}` : ''} ORDER BY bm25(memory_fts), memory.id DESC LIMIT ?`)
+        .all(match, ...scopeParams, limit).map((row) => ({ ...row }));
+    }
+    const likes = words.map(() => "memory.text LIKE ? ESCAPE '\\'");
+    const patterns = words.map((w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+    return this.db.prepare(`SELECT ${NOTE_COLUMNS} FROM memory WHERE ${[...likes, scopeWhere].filter(Boolean).join(' AND ')}
+      ORDER BY memory.id DESC LIMIT ?`).all(...patterns, ...scopeParams, limit).map((row) => ({ ...row }));
+  }
+
+  /** Delete a note. Returns whether it existed. */
+  removeMemory(id) {
+    return this.db.prepare('DELETE FROM memory WHERE id = ?').run(id).changes > 0;
   }
 
   // History of runs and reports.

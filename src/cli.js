@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
+import { isValidScope, MEMORY_ACTIONS, runMemoryCommand } from './memory.js';
 import { listRoutines, runRoutine } from './routines.js';
 import {
   LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
@@ -25,7 +26,12 @@ commands:
   task update <id> [--title T] [--notes N] [--status S] [--priority P] [--assignee A] [--json]
   task done <id> [--json]
   task comment <id> "<text>" [--author A] [--json]
+  memory add "<text>" [--scope S] [--author A] [--json]
+  memory list [--scope S] [--limit N] [--json]
+  memory search "<query>" [--scope S] [--limit N] [--json]
+  memory rm <id> [--json]
 
+Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>.
 The config is read from --config, then $FOREMAN_CONFIG, then ./foreman.json.
 `;
 
@@ -121,6 +127,39 @@ function parseTask(rest) {
   return { action, taskArgs };
 }
 
+const MEMORY_SPECS = {
+  add: { positionals: ['text'], options: ['scope', 'author'] },
+  list: { positionals: [], options: ['scope', 'limit'] },
+  search: { positionals: ['query'], options: ['scope', 'limit'] },
+  rm: { positionals: ['id'], options: [] },
+};
+
+function parseMemory(rest) {
+  const [action, ...args] = rest;
+  const spec = MEMORY_SPECS[action];
+  if (!spec) throw new UsageError(`memory needs one of: ${MEMORY_ACTIONS.join(', ')}`);
+  const options = { json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } };
+  for (const name of spec.options) options[name] = { type: 'string' };
+  const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
+  if (values.help) return { help: true };
+  if (positionals.length !== spec.positionals.length) {
+    throw new UsageError(`memory ${action} needs ${spec.positionals.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
+  }
+  const memoryArgs = { ...values };
+  spec.positionals.forEach((name, i) => { memoryArgs[name] = positionals[i]; });
+  for (const name of spec.positionals) {
+    if (!memoryArgs[name].trim()) throw new UsageError(`${name} must not be empty`);
+  }
+  if (memoryArgs.scope !== undefined && !isValidScope(memoryArgs.scope)) {
+    throw new UsageError(`invalid scope '${memoryArgs.scope}'; use global, persona:<name>, project:<id> or routine:<name>`);
+  }
+  if (memoryArgs.limit !== undefined && !/^[1-9][0-9]*$/.test(memoryArgs.limit)) {
+    throw new UsageError('--limit must be a positive integer');
+  }
+  if (action === 'rm' && !/^[1-9][0-9]*$/.test(memoryArgs.id)) throw new UsageError('memory rm needs a numeric <id>');
+  return { action, memoryArgs };
+}
+
 function parseCommand(argv) {
   const global = parseGlobal(argv);
   if (global.help) return global;
@@ -128,6 +167,7 @@ function parseCommand(argv) {
   if (global.command === 'agent') return { ...global, ...parseAgent(global.rest) };
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
   if (global.command === 'task') return { ...global, ...parseTask(global.rest) };
+  if (global.command === 'memory') return { ...global, ...parseMemory(global.rest) };
   throw new UsageError(`unknown command '${global.command}'`);
 }
 
@@ -172,7 +212,7 @@ export async function main(argv, {
   ...deps
 } = {}) {
   const usageError = (err) => {
-    stderr.write(`${USAGE}\nforeman: error: ${err.message}\n`);
+    stderr.write(`foreman: error: ${err.message}\nRun foreman --help for usage.\n`);
     return 2;
   };
   let parsed;
@@ -190,6 +230,9 @@ export async function main(argv, {
     const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }));
     if (parsed.command === 'routines') {
       return await runRoutinesCommand(config, parsed, { ...deps, stdout, stderr });
+    }
+    if (parsed.command === 'memory') {
+      return await runMemoryCommand(config, parsed.action, parsed.memoryArgs, { store: deps.store, stdout, env });
     }
     if (parsed.command === 'task') {
       return await runTaskCommand(config, parsed.action, parsed.taskArgs, {

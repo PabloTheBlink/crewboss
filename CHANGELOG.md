@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - `foreman task list|show|add|update|done|comment` (with `--json`) on the `local` tracker (SQLite, with task comments) or a `command` plugin through the new optional operations `list_tasks`, `update_task` and `comment_task`; a plugin answering `{"error": "unsupported"}` gives a warning and exit code 2.
 - Schema migration 2: `task_comments` table and the PID of each run.
+- Memory: notes scoped to `global`, `persona:<name>`, `project:<id>` or `routine:<name>` (schema migration 3), managed with `foreman memory add|list|search|rm` (with `--scope` and `--json`) or saved by a routine through an optional `memory` list in its JSON report. Prompts get the newest notes of their scopes in a `# Memory` section capped by the new `memory_max_bytes` setting (8 KB by default). Search uses FTS5 when SQLite has it and falls back to `LIKE` otherwise (Node 22.13 ships SQLite without FTS5).
 
 ### Fixed
 
@@ -22,6 +23,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - The default tracker is now `local` (it was `file`). Set `"tracker": {"type": "file"}` to keep the previous behavior.
 - Requires Node.js 22.13 or later (was 20).
+- Usage errors print only the error and "Run foreman --help for usage." instead of the whole help.
 
 ## [0.1.0] — 2026-11-23
 

@@ -52,7 +52,7 @@ test('usage errors exit 2', async () => {
   for (const argv of [[], ['nope'], ['agent', 'dev'], ['agent', 'dev', 'Task', '--size', 'huge'], ['agent', 'dev', 'Task', '--bogus'], ['--config']]) {
     const { code, err } = await run(argv, { cwd: root });
     assert.equal(code, 2, argv.join(' '));
-    assert.match(err, /usage: foreman/);
+    assert.match(err, /^foreman: error: .+\nRun foreman --help for usage\.\n$/);
   }
 });
 
@@ -109,7 +109,7 @@ test('routines usage errors exit 2', async () => {
   for (const argv of [['routines'], ['routines', 'run'], ['routines', 'list', 'extra'], ['routines', 'run', 'ghost'], ['routines', 'install', '--dry-run']]) {
     const { code, err } = await run(argv, { cwd: root });
     assert.equal(code, 2, argv.join(' '));
-    assert.match(err, /usage: foreman/);
+    assert.match(err, /^foreman: error: .+\nRun foreman --help for usage\.\n$/);
   }
 });
 

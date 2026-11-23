@@ -37,6 +37,10 @@ foreman [--config PATH] task add <project> "<title>" [--notes N] [--priority hig
 foreman [--config PATH] task update <id> [--title T] [--notes N] [--status S] [--priority P] [--assignee A] [--json]
 foreman [--config PATH] task done <id> [--json]
 foreman [--config PATH] task comment <id> "<text>" [--author A] [--json]
+foreman [--config PATH] memory add "<text>" [--scope S] [--author A] [--json]
+foreman [--config PATH] memory list [--scope S] [--limit N] [--json]
+foreman [--config PATH] memory search "<query>" [--scope S] [--limit N] [--json]
+foreman [--config PATH] memory rm <id> [--json]
 ```
 
 La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por último en `./foreman.json`. Las rutas relativas se resuelven contra la carpeta del fichero de configuración, que es la **raíz** del workspace usuario. Los logs, el almacén `.foreman/` y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
@@ -50,6 +54,7 @@ La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por ú
   "preamble": "Texto opcional que se antepone a todo prompt (reglas del workspace).",
   "write_instructions": "Texto opcional que se añade a las rutinas en modo write.",
   "unit_prefix": "foreman-",
+  "memory_max_bytes": 8192,
   "tiers": {
     "small":  [{"tool": "claude", "model": "haiku"}],
     "medium": [{"tool": "claude", "model": "sonnet"}],
@@ -139,7 +144,7 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 2. Selección de candidatos (nivel o tool fijo + plugin de cupo). Si no queda ninguno, informe `skipped`.
 3. `collect` opcional, ejecutado con shell en la raíz, `stdin` cerrado, `detached: true` y timeout que mata el grupo con `process.kill(-pid, 'SIGKILL')`. La salida va a `collect.txt`; si supera unos 60 KB, se pasa como fichero adjunto o por ruta.
 4. Prompt = preamble + fichero de la rutina + tareas abiertas del proyecto (`open_tasks`) + datos recogidos + instrucción de modo (`write_instructions` en write).
-5. La respuesta debe terminar en un bloque JSON `{status, summary, findings:[{severity, title, evidence, proposal}], notify?}`. El agente solo puede devolver `status` `ok` o `issues`; `error` y `skipped` los pone foreman. Se valida con `parseReport` (`src/routines.js`).
+5. La respuesta debe terminar en un bloque JSON `{status, summary, findings:[{severity, title, evidence, proposal}], notify?, memory?}`. El agente solo puede devolver `status` `ok` o `issues`; `error` y `skipped` los pone foreman. `memory: [{scope, text}]` solo admite `routine:<rutina>` y `project:<proyecto>`; se guarda en la memoria salvo en `--dry-run`, donde solo se imprime. Se valida con `parseReport` (`src/routines.js`).
 6. Los hallazgos `high` y `medium` se convierten en tareas, deduplicadas contra las abiertas por (título, asignado). Cada finding guarda el id de su tarea, existente o nueva.
 7. **Exactamente un informe por ejecución**, también en error y skipped: el error lleva el final de `agent.log`, `answer.md` y `collect.txt`. Los datos recogidos van en un `<details>` de hasta unos 50 KB. `notify` se queda como línea en el cuerpo y no envía nada.
 8. Logs en `<logs_dir>/routines/<rutina>/<YYYYmmdd-HHMM>[-n]/`: `prompt.txt`, `agent.log`, `answer.md`, `collect.txt` y `status.json`.
@@ -173,7 +178,8 @@ Objetivo: que quien instale foreman lo tenga todo sin conectar nada (tareas, his
 - **Interfaz web:** `foreman serve [--port 4317] [--host 127.0.0.1]`, con `node:http` y HTML, CSS y JS estáticos servidos desde el paquete, sin build. Muestra un tablero de tareas, las rutinas con su última ejecución y un botón «ejecutar ahora», los informes con sus hallazgos y la memoria editable. Lee y escribe el mismo SQLite mediante una API JSON local. Por defecto escucha solo en localhost; si se expone fuera, exige un token (`FOREMAN_TOKEN`).
 - **Esquema y migraciones (hecho en el paso 6):** `src/store.js`. Tablas `meta`, `tasks`, `runs`, `reports` y `findings`; WAL, `foreign_keys` y `busy_timeout`. `meta.schema_version` guarda la última migración aplicada; las migraciones son una lista que solo crece (nunca se edita una publicada), cada una se aplica en su transacción junto con la subida de versión, y una base más nueva que el código se rechaza. Los comentarios y la memoria llegan como migraciones nuevas en los pasos 7 y 8. Con tracker `local`, `publishReport` no hace nada: el informe ya lo guarda el historial. En dry-run se registra la ejecución, no el informe.
 - **Hecho en el paso 7:** migración 2 con `task_comments` y `runs.pid`. Al abrir el almacén, las filas `running` cuyo PID ya no existe pasan a `error` con resumen `process gone` (las anteriores a la migración, sin PID, no se tocan). `bin/foreman.js` silencia solo el `ExperimentalWarning` de SQLite (Node 22/24) y carga la CLI después, con `import()` dinámico.
-- **Orden:** 6) almacén, tracker `local` por defecto e historial de ejecuciones (hecho); 7) CLI de tareas (hecho); 8) memoria; 9) `serve`. Cada paso, con sus tests y publicable por sí solo.
+- **Hecho en el paso 8:** migración 3 con la tabla `memory` (`scope`, `text`, `author`, fechas). El índice FTS5 (`memory_fts` y sus triggers) **no** va en la migración: Node 22.13 trae SQLite sin FTS5 (Node 22.23 y 24 sí lo traen). `ensureMemoryIndex()` lo crea y lo reconstruye al abrir el almacén si SQLite tiene FTS5, y si no, quita los triggers para que las escrituras sigan funcionando; entonces `memory search` usa `LIKE` con todas las palabras. Los prompts reciben `# Memory` con las notas más recientes de sus ámbitos (agente: `global` + `persona:<n>`; rutina: `global` + `routine:<n>` + `project:<id>`), justo antes de `# Task` en el agente y tras las tareas abiertas en la rutina, hasta `memory_max_bytes` (8192 por defecto; 0 la desactiva). Sin notas, no hay sección. Los errores de uso imprimen solo el mensaje y `Run foreman --help for usage.`
+- **Orden:** 6) almacén, tracker `local` por defecto e historial de ejecuciones (hecho); 7) CLI de tareas (hecho); 8) memoria (hecho); 9) `serve`. Cada paso, con sus tests y publicable por sí solo.
 
 ## Adopción en Devetty (después; no se hace aquí)
 

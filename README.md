@@ -99,6 +99,21 @@ foreman task comment <id> "<text>" [--author A]   # author defaults to $USER
 
 Every command accepts `--json`. Exit codes: 0 ok, 1 error, 2 usage error or an operation the tracker plugin does not support.
 
+## Memory
+
+Notes that foreman adds to prompts. Each note has a scope: `global`, `persona:<name>`, `project:<id>` or `routine:<name>`.
+
+```bash
+foreman memory add "Integration tests need the VPN" [--scope persona:dev] [--author A]   # scope defaults to global
+foreman memory list [--scope S] [--limit N]
+foreman memory search "vpn tests" [--scope S] [--limit N]
+foreman memory rm <id>
+```
+
+An agent prompt gets the newest `global` and `persona:<name>` notes in a `# Memory` section before the task; a routine prompt gets `global`, `routine:<name>` and `project:<id>` notes. The section is capped at `memory_max_bytes` (8 KB by default, 0 turns it off) and left out when there are no notes. A routine can also save notes by adding `"memory": [{"scope": "routine:<name>" | "project:<id>", "text": "..."}]` to its JSON report; on `--dry-run` they are only printed.
+
+Search uses SQLite FTS5 when the Node.js build includes it (Node 22.13 does not; Node 22.23 and 24 do); otherwise it matches every word with `LIKE`.
+
 ## Where things are stored
 
 With the file tracker, tasks land in `reports/tasks.json` and each report in `reports/deps-audit/<YYYYmmdd-HHMM>.md` and `.json`. Without a `tracker` entry, tasks go to the local store instead. Either way, every agent and routine run, and every routine report with its findings, is kept in the local history at `.foreman/foreman.db` (SQLite). Run logs go to `logs/foreman/agents/<persona>/` and `logs/foreman/routines/<routine>/`. Add `.foreman/`, `logs/` and `reports/` to your `.gitignore`.
@@ -117,6 +132,7 @@ The config is read from `--config`, then `$FOREMAN_CONFIG`, then `./foreman.json
 | `tracker` | `{"type": "local"}` | Where tasks go: `local` (the SQLite store), `{"type": "file", "dir": "reports"}` or `{"type": "command", "command": [...], "options": {...}}`. |
 | `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
 | `unit_prefix` | `foreman-` | Prefix of the systemd units. |
+| `memory_max_bytes` | `8192` | Size cap of the `# Memory` section of each prompt; 0 turns it off. |
 | `routines` | `[]` | See below. |
 
 A routine has `name`, `enabled`, `schedule` (systemd `OnCalendar`), `prompt`, `timeout_minutes`, `project`, `assignee`, and either `size` or `tool` + `model` (+ `effort`). Optional: `mode` (`read` or `write`), `collect` (shell command run in the root), `collect_timeout_minutes`, `allowed_tools` (claude only) and `options` (free-form, for your collectors).

@@ -91,7 +91,7 @@ test('task usage errors exit 2', async () => {
     ['update', 'id1'], ['update', 'id1', '--status', 'all'], ['show'], ['comment', 'id1'], ['add', 'web', '  ']]) {
     const { code, err } = await task(...argv);
     assert.equal(code, 2, argv.join(' '));
-    assert.match(err, /usage: foreman/);
+    assert.match(err, /^foreman: error: .+\nRun foreman --help for usage\.\n$/);
   }
 });
 

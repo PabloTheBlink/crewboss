@@ -5,6 +5,7 @@ import path from 'node:path';
 import { formatCandidateLabel, parseModelArg, selectCandidates } from './candidates.js';
 import { TIER_SIZES } from './config.js';
 import { isDir, isFile, writeJson } from './fsutil.js';
+import { agentScopes, memorySection } from './memory.js';
 import { buildPrompt, loadPersona } from './personas.js';
 import { makeQuotaChecker } from './quota.js';
 import { newRunDir } from './rundir.js';
@@ -61,7 +62,8 @@ export async function runAgent(config, personaName, task, {
 
     const runDir = newRunDir(path.join(config.logsDir, 'agents', persona.name));
     const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir });
-    let prompt = buildPrompt(persona, task, config.root, config.preamble);
+    const memory = memorySection(history, agentScopes(persona.name), config.memoryMaxBytes);
+    let prompt = buildPrompt(persona, task, config.root, config.preamble, memory);
     if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
     const promptPath = path.join(runDir, 'prompt.txt');
     fs.writeFileSync(promptPath, prompt, 'utf8');

@@ -27,7 +27,8 @@ test('opening a root creates .foreman/foreman.db with WAL, foreign keys and the 
   assert.equal(s.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
   assert.equal(s.db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
   assert.equal(s.version, MIGRATIONS.at(-1).version);
-  assert.deepEqual(tables(s.db), ['findings', 'meta', 'reports', 'runs', 'task_comments', 'tasks']);
+  const names = tables(s.db);
+  for (const name of ['findings', 'memory', 'meta', 'reports', 'runs', 'task_comments', 'tasks']) assert.ok(names.includes(name), name);
   s.close();
   s.close();
 });
@@ -148,7 +149,7 @@ test('a report with an invalid finding is not stored at all', () => {
   s.close();
 });
 
-test('migration 2 upgrades a version 1 database and keeps its data', () => {
+test('a version 1 database is upgraded to the latest schema and keeps its data', () => {
   const root = tmpDir();
   const v1 = new Store(storePath(root), { migrations: MIGRATIONS.slice(0, 1) });
   const id = v1.createTask({ project: 'p', title: 'From v1' });
@@ -156,7 +157,7 @@ test('migration 2 upgrades a version 1 database and keeps its data', () => {
   assert.equal(v1.version, 1);
   v1.close();
   const v2 = openStore(root, { isAlive: () => false });
-  assert.equal(v2.version, 2);
+  assert.equal(v2.version, MIGRATIONS.at(-1).version);
   assert.equal(v2.getTask(id).title, 'From v1');
   assert.ok(tables(v2.db).includes('task_comments'));
   const [run] = v2.listRuns();

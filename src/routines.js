@@ -6,6 +6,7 @@ import { formatCandidateLabel, selectCandidates } from './candidates.js';
 import { collectData } from './collect.js';
 import { findBinary, writeJson } from './fsutil.js';
 import { acquireLock } from './lock.js';
+import { memorySection, routineReportScopes, routineScopes } from './memory.js';
 import { makeQuotaChecker, quotaReason } from './quota.js';
 import { humanStamp, isoNow, newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
@@ -25,8 +26,11 @@ const LOCK_HELD = 'Skipped because the routine lock is held.';
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const nonEmptyString = (v) => typeof v === 'string' && v.trim() !== '';
 
-/** Parse and validate the fenced JSON report at the end of an agent answer. */
-export function parseReport(answer) {
+/**
+ * Parse and validate the fenced JSON report at the end of an agent answer. An optional
+ * `memory: [{scope, text}]` may only use `memoryScopes` (the routine and its project).
+ */
+export function parseReport(answer, { memoryScopes = [] } = {}) {
   const blocks = [...answer.matchAll(JSON_BLOCK_RE)].map((match) => match[1]);
   if (!blocks.length) throw new Error('missing fenced JSON report');
   let report;
@@ -48,6 +52,17 @@ export function parseReport(answer) {
     const { notify } = report;
     if (!isObject(notify) || typeof notify.send !== 'boolean' || typeof notify.message !== 'string') {
       throw new Error('notify must contain boolean send and string message');
+    }
+  }
+  if ('memory' in report) {
+    if (!Array.isArray(report.memory)) throw new Error('memory must be a list of {scope, text}');
+    for (const note of report.memory) {
+      if (!isObject(note) || !nonEmptyString(note.text) || typeof note.scope !== 'string') {
+        throw new Error('memory must be a list of {scope, text}');
+      }
+      if (!memoryScopes.includes(note.scope)) {
+        throw new Error(`memory scope '${note.scope}' not allowed; use one of: ${memoryScopes.join(', ')}`);
+      }
     }
   }
   return report;
@@ -132,11 +147,12 @@ export function reportBody(markdown, collected, notify) {
   return body;
 }
 
-/** Prompt = preamble + routine prompt + open tasks + collected data + mode instruction. */
-export function buildRoutinePrompt(config, routine, { openTasks = [], collected = '', collectPath = null } = {}) {
+/** Prompt = preamble + routine prompt + open tasks + memory + collected data + mode instruction. */
+export function buildRoutinePrompt(config, routine, { openTasks = [], collected = '', collectPath = null, memory = '' } = {}) {
   let prompt = config.preamble.trim() ? `${config.preamble.trim()}\n\n` : '';
   prompt += fs.readFileSync(path.resolve(config.root, routine.prompt), 'utf8');
   prompt += formatOpenTasks(openTasks);
+  if (memory.trim()) prompt += `\n\n${memory.trim()}\n`;
   let attachment = null;
   if (collected) {
     if (Buffer.byteLength(collected, 'utf8') < INLINE_COLLECT_BYTES) {
@@ -285,7 +301,8 @@ async function runWithHistory(config, routine, history, {
           fs.writeFileSync(collectPath, collected, 'utf8');
         }
         const openTasks = await activeTracker.openTasks(routine.project);
-        const { prompt, attachment } = buildRoutinePrompt(config, { ...routine, mode }, { openTasks, collected, collectPath });
+        const memory = memorySection(history, routineScopes(routine), config.memoryMaxBytes);
+        const { prompt, attachment } = buildRoutinePrompt(config, { ...routine, mode }, { openTasks, collected, collectPath, memory });
         fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt, 'utf8');
 
         const result = await runners.launchWithFallback(candidates, prompt, runDir, config.root, {
@@ -306,7 +323,7 @@ async function runWithHistory(config, routine, history, {
         if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}; log: ${tail(agentLog, 1200)}`);
         const answer = fs.readFileSync(answerPath, 'utf8');
         try {
-          report = parseReport(answer);
+          report = parseReport(answer, { memoryScopes: routineReportScopes(routine) });
         } catch (err) {
           throw new Error(`${err.message}; raw tail: ${answer.slice(-1500)}`);
         }
@@ -332,6 +349,10 @@ async function runWithHistory(config, routine, history, {
       body = reportBody(markdown, collected, report.notify);
     }
     const published = await publish(report, body, status, runId);
+    for (const note of report.memory ?? []) {
+      if (dryRun) print(`DRY RUN memory [${note.scope}] ${note.text}`);
+      else history.addMemory({ scope: note.scope, text: note.text, author: `routine:${name}` });
+    }
     history.finishRun(runId, { status, summary, tool: chosen?.tool ?? null, model: chosen?.model ?? null, exitCode: agentExit });
     if (!published) return 1;
     print(`${name}: ${status}: ${summary} (${runDir})`);
