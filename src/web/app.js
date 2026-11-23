@@ -4,6 +4,8 @@
  * when you click its objects or the menu. Without WebGL (or if Three.js cannot load) the same
  * panels are shown as a plain page, so foreman is never unusable.
  */
+import { presentChildren } from './logic.js';
+
 const main = document.getElementById('main');
 const statusBox = document.getElementById('status');
 
@@ -26,8 +28,7 @@ function el(tag, attrs = {}, ...children) {
     else if (value === true) node.setAttribute(key, '');
     else node.setAttribute(key, String(value));
   }
-  for (const child of children.flat()) {
-    if (child === null || child === undefined || child === false) continue;
+  for (const child of presentChildren(children)) {
     node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return node;

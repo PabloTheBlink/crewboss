@@ -78,6 +78,9 @@ test('the page and its assets are served with strict security headers', async (t
   assert.equal((await request(srv, 'GET', '/app.js', { auth: 'none' })).headers['content-type'], 'text/javascript; charset=utf-8');
   assert.equal((await request(srv, 'GET', '/app.css', { auth: 'none' })).headers['content-type'], 'text/css; charset=utf-8');
   assert.equal((await request(srv, 'GET', '/office.js', { auth: 'none' })).headers['content-type'], 'text/javascript; charset=utf-8');
+  assert.equal((await request(srv, 'GET', '/logic.js', { auth: 'none' })).headers['content-type'], 'text/javascript; charset=utf-8');
+  assert.equal((await request(srv, 'GET', '/favicon.svg', { auth: 'none' })).headers['content-type'], 'image/svg+xml');
+  assert.match(page.text, /<link rel="icon" href="\/favicon.svg"/);
   assert.match(page.headers['content-security-policy'], /script-src 'self' https:\/\/cdn\.jsdelivr\.net\/npm\/three@0\.160\.0\/;/);
   assert.equal((await request(srv, 'GET', '/../package.json', { auth: 'none' })).status, 404);
   assert.equal((await request(srv, 'POST', '/', { auth: 'none', body: {} })).status, 405);

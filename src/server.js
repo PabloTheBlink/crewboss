@@ -36,6 +36,8 @@ const STATIC_FILES = {
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/app.css': ['app.css', 'text/css; charset=utf-8'],
   '/office.js': ['office.js', 'text/javascript; charset=utf-8'],
+  '/logic.js': ['logic.js', 'text/javascript; charset=utf-8'],
+  '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
 };
 /**
  * The only outside script source: the pinned Three.js release on jsDelivr. Both modules the office

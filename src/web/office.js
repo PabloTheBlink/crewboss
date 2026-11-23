@@ -1,45 +1,61 @@
 /**
  * The office: foreman's home page, a 3D view of its live state built with Three.js (pinned
- * version, loaded from jsDelivr). One zone per project or repository with desks; agent and
- * routine runs are people at the desks; tasks are post-its on a whiteboard; routines are on a
- * wall calendar under a clock; reports are a filing cabinet, the run history a server rack and
- * the memory a bookshelf. Clicking an object opens its panel (built by app.js) beside the scene;
- * the HUD menu reaches every panel too. The API is polled every few seconds and the scene is
- * updated in place. All text reaches the page as canvas drawings or textContent, never as HTML.
+ * version, loaded from jsDelivr). One zone per project or repository, with as many desks as people
+ * in it; every agent or routine run in progress is its own person, sitting and typing, and is gone
+ * as soon as it ends (finished runs are only in the Runs panel; dry runs are never people). Desks
+ * stay empty when nobody works. Tasks are post-its on a whiteboard, routines are on a wall
+ * calendar under a clock, reports are a filing cabinet, the run history a server rack and the
+ * memory a bookshelf. Clicking an object opens its panel (built by app.js) beside the scene; the HUD
+ * lists who is working and reaches every panel. The API is polled every few seconds and the scene
+ * is updated in place. All text reaches the page as canvas drawings or textContent, never as HTML.
+ * The pure decisions (who is drawn, numbering, desks, layout, labels, framing) are in logic.js.
  */
+import {
+  BOARD_TOP, ROOM_MIN_D, ROOM_MIN_W, assignSeats, appearanceOf, bubbleLift, fitFontSize, fitPill, formatElapsed,
+  frameBox, hashOf, initialView, layoutLabels, layoutZones, parseTime, planZones, presentChildren, roomSize,
+  selectPeople, viewInsets, wallLayout, zoneNameOf,
+} from './logic.js';
+
 const THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/+esm';
 const ORBIT_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js/+esm';
 
 const POLL_MS = 5000;
-const FLOOR_W = 50;
-const FLOOR_D = 38;
-const WALL_H = 7;
-const BACK_Z = -FLOOR_D / 2;
-const ZONE_COLS = 4;
-const ZONE_ROWS = 3;
-const MAX_ZONES = ZONE_COLS * ZONE_ROWS;
-const DESK_SPOTS = [[-2.3, -1.5], [2.3, -1.5], [-2.3, 2.2], [2.3, 2.2]];
-const BOARD = { x: 2, y: 3.6, w: 22, h: 5 };
+const WALL_H = 8;
+const BACK_Z = 0;
+const MAX_ZONES = 12;
+const MAX_DESKS = 8;
+const ZONE_W = 10;
+const ZONE_HEAD = 1.4;
+const ZONE_ROW_D = 3.6;
+const ZONE_SIGN = { w: ZONE_W - 1.8, h: 1.2, y: 1.1 };
+const HUD_KEY = 'foreman.office.hud';
+const BOARD = { x: 2, y: BOARD_TOP - 2.15, w: 18.8, h: 4.3 }; // placeWall sets the real size (wallLayout)
 const CALENDAR = { x: -17, y: 2.5, w: 9, h: 3.6 };
 const POSTIT = 0.9;
-const POSTITS_PER_COLUMN = 18;
 const COLUMNS = [['open', 'Open'], ['in_progress', 'In progress'], ['done', 'Done']];
 const PRIORITY_COLORS = { high: '#ff9eb5', medium: '#ffe680', low: '#c3f0b4' };
 const PRIORITY_RANK = { high: 0, medium: 1, low: 2 };
 /** Indicator colours by run status. */
 const STATUS_COLORS = { running: '#3b82f6', ok: '#22c55e', issues: '#f59e0b', error: '#ef4444', skipped: '#9ca3af' };
 const STATUS_TEXT = { running: 'working', ok: 'done', issues: 'issues', error: 'error', skipped: 'skipped' };
-
-/** A stable small number for a string (colours, rotations). */
-function hashOf(text) {
-  let h = 2166136261;
-  for (const ch of String(text)) h = Math.imul(h ^ ch.codePointAt(0), 16777619);
-  return h >>> 0;
-}
+const CARPETS = ['#7f9cc0', '#8fb59a', '#c79a8a', '#b5a1c9', '#c9b27f', '#7fb5b8', '#b88fa3', '#9aa5b5'];
+const CODE_COLORS = ['#7dd3fc', '#86efac', '#fda4af', '#fde68a', '#c4b5fd'];
 
 function truncate(text, max) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+/** Seeded random numbers, so generated textures look the same on every load. */
+function rng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6D2B79F5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 /** True if WebGL works here; the probe context is released at once. */
@@ -145,10 +161,14 @@ function createOffice(THREE, OrbitControls, root, ui) {
 function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const { api, el, showError, Unauthorized } = ui;
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  const room = { w: ROOM_MIN_W, d: ROOM_MIN_D };
 
   // ---- Renderer, camera, controls -------------------------------------------------------
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 0.95;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.domElement.setAttribute('aria-label', 'Office: 3D view of agents, tasks and routines');
@@ -160,35 +180,76 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   const hud = el('div', { class: 'hud' });
   const hudStatus = el('div');
-  hud.append(el('h1', { text: 'foreman · office' }), hudStatus, ui.menu());
+  const hudWorking = el('div', { class: 'working' });
+  const views = el('div', { class: 'views' },
+    el('button', { type: 'button', text: 'Busy zones', onclick: () => frameCamera('busy') }),
+    el('button', { type: 'button', text: 'Whole office', onclick: () => frameCamera('all') }));
+  const hudBody = el('div', { class: 'hud-body' }, hudStatus, el('h2', { text: 'Working now' }), hudWorking, views, ui.menu());
+  const hudToggle = el('button', { type: 'button', class: 'hud-toggle', 'aria-controls': 'hud-body' });
+  hudBody.id = 'hud-body';
+  const setHudCollapsed = (collapsed, save = true) => {
+    hud.classList.toggle('collapsed', collapsed);
+    hudBody.hidden = collapsed;
+    hudToggle.textContent = collapsed ? 'Show' : 'Hide';
+    hudToggle.setAttribute('aria-expanded', String(!collapsed));
+    if (save) {
+      try {
+        localStorage.setItem(HUD_KEY, collapsed ? '1' : '0');
+      } catch {
+        // storage unavailable: the state just is not remembered
+      }
+    }
+    measureBlockers();
+  };
+  hudToggle.onclick = () => setHudCollapsed(!hud.classList.contains('collapsed'));
+  hud.append(el('div', { class: 'hud-head' }, el('h1', { text: 'foreman · office' }), hudToggle), hudBody);
+  const tip = el('div', { class: 'office-tip', hidden: true, 'aria-hidden': 'true' });
   const panel = el('aside', { class: 'panel-side', hidden: true, 'aria-labelledby': 'panel-title' });
-  root.replaceChildren(renderer.domElement, hud, panel);
+  root.replaceChildren(renderer.domElement, hud, tip, panel);
   ui.setHost({
     closable: true,
     show: (...content) => {
       panel.replaceChildren(...content);
       panel.hidden = false;
       panel.scrollTop = 0;
+      measureBlockers();
     },
-    close: () => { panel.hidden = true; },
+    close: () => { panel.hidden = true; measureBlockers(); },
   });
+
+  /** Screen rectangles (relative to the canvas) that cover the scene: no 3D label is drawn under them. */
+  let blockers = [];
+  function measureBlockers() {
+    const base = renderer.domElement.getBoundingClientRect();
+    blockers = [hud, panel].filter((node) => !node.hidden).map((node) => {
+      const r = node.getBoundingClientRect();
+      return { x0: r.left - base.left - 6, y0: r.top - base.top - 6, x1: r.right - base.left + 6, y1: r.bottom - base.top + 6 };
+    });
+  }
+  let hudSaved = null;
+  try {
+    hudSaved = localStorage.getItem(HUD_KEY);
+  } catch {
+    // storage unavailable: start expanded
+  }
+  setHudCollapsed(hudSaved === '1', false);
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color('#1b2230');
-  const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 300);
-  camera.position.set(0, 30, 38);
+  const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 400);
+  camera.position.set(0, 24, 30);
   const controls = new OrbitControls(camera, renderer.domElement);
-  controls.target.set(0, 0, -1);
+  controls.target.set(0, 0, 8);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
-  controls.minDistance = 8;
-  controls.maxDistance = 80;
-  controls.maxPolarAngle = Math.PI * 0.45;
+  controls.minDistance = 4;
+  controls.maxDistance = 120;
+  controls.maxPolarAngle = Math.PI * 0.47;
   controls.screenSpacePanning = false;
   controls.addEventListener('change', () => {
     const t = controls.target;
-    t.x = Math.max(-FLOOR_W / 2, Math.min(FLOOR_W / 2, t.x));
-    t.z = Math.max(-FLOOR_D / 2, Math.min(FLOOR_D / 2, t.z));
+    t.x = Math.max(-room.w / 2, Math.min(room.w / 2, t.x));
+    t.z = Math.max(0, Math.min(room.d, t.z));
     t.y = Math.max(0, Math.min(6, t.y));
   });
   controls.update();
@@ -207,126 +268,535 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     disposables.add(thing);
     return thing;
   };
+  /** Free a material that owns its texture (labels, post-its). */
   const freeMaterial = (material) => {
     material.map?.dispose();
     material.dispose();
     disposables.delete(material);
   };
   const std = (color, extra = {}) => keep(new THREE.MeshStandardMaterial({ color, roughness: 0.8, ...extra }));
-  const mesh = (geometry, material, { shadow = true } = {}) => {
+  const mesh = (geometry, material, { shadow = true, receive = true } = {}) => {
     const m = new THREE.Mesh(geometry, material);
     m.castShadow = shadow;
-    m.receiveShadow = true;
+    m.receiveShadow = receive;
     return m;
   };
-  const geo = {
-    deskTop: keep(new THREE.BoxGeometry(1.8, 0.08, 0.9)),
-    deskLeg: keep(new THREE.BoxGeometry(0.06, 0.75, 0.06)),
-    monitor: keep(new THREE.BoxGeometry(0.95, 0.6, 0.05)),
-    screen: keep(new THREE.PlaneGeometry(0.86, 0.5)),
-    stand: keep(new THREE.CylinderGeometry(0.04, 0.08, 0.3, 8)),
-    seat: keep(new THREE.BoxGeometry(0.55, 0.08, 0.55)),
-    chairBack: keep(new THREE.BoxGeometry(0.55, 0.6, 0.08)),
-    chairLeg: keep(new THREE.CylinderGeometry(0.04, 0.04, 0.45, 6)),
-    body: keep(new THREE.CapsuleGeometry(0.28, 0.5, 4, 10)),
-    head: keep(new THREE.SphereGeometry(0.22, 16, 12)),
-    arm: keep(new THREE.BoxGeometry(0.1, 0.1, 0.5)),
-    indicator: keep(new THREE.SphereGeometry(0.13, 12, 8)),
-    postit: keep(new THREE.PlaneGeometry(POSTIT, POSTIT)),
-    plane: keep(new THREE.PlaneGeometry(1, 1)),
-    hand: keep(new THREE.BoxGeometry(1, 1, 1)),
-  };
-  const mat = {
-    desk: std('#b08968'),
-    metal: std('#6b7280', { metalness: 0.4 }),
-    monitor: std('#111827'),
-    chair: std('#374151'),
-    skin: std('#f1c9a5'),
-    board: std('#fafafa', { roughness: 0.4 }),
-    frame: std('#9ca3af'),
-    wall: std('#e7e2d8'),
-    floor: std('#cbb497'),
-  };
-  const personaMaterials = new Map();
-  const personaMaterial = (name) => {
-    if (!personaMaterials.has(name)) {
-      const color = new THREE.Color().setHSL((hashOf(name) % 360) / 360, 0.55, 0.5);
-      personaMaterials.set(name, std(color));
-    }
-    return personaMaterials.get(name);
+  /** Decoration that clicks pass through. */
+  const decor = (m) => {
+    m.raycast = () => {};
+    return m;
   };
 
-  /** A canvas texture drawn by `draw(ctx, w, h)`; call again to redraw. */
-  function canvasTexture(width, height) {
+  /** A canvas texture; draw on `ctx`, then set `texture.needsUpdate = true`. */
+  function canvasTexture(width, height, { repeat = false } = {}) {
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
     texture.anisotropy = 4;
+    if (repeat) texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
     return { canvas, ctx: canvas.getContext('2d'), texture };
   }
 
-  /** A floating label (sprite) with one bold line and an optional second line. */
-  function makeLabel(width = 3.6) {
-    const c = canvasTexture(512, 128);
-    const material = keep(new THREE.SpriteMaterial({ map: c.texture, depthWrite: false }));
-    const sprite = new THREE.Sprite(material);
-    sprite.scale.set(width, width / 4, 1);
-    sprite.renderOrder = 10;
-    let last = '';
-    sprite.userData.setText = (line1, line2 = '', accent = '#3b82f6') => {
-      const key = `${line1}\n${line2}\n${accent}`;
-      if (key === last) return;
-      last = key;
-      const { ctx } = c;
-      ctx.clearRect(0, 0, 512, 128);
-      roundRect(ctx, 4, 4, 504, 120, 18);
-      ctx.fillStyle = 'rgba(13,17,23,0.82)';
-      ctx.fill();
-      ctx.fillStyle = accent;
-      ctx.fillRect(4, 22, 8, 84);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 36px system-ui, sans-serif';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(wrapLines(ctx, line1, 470, 1)[0] ?? '', 26, line2 ? 44 : 64);
-      if (line2) {
-        ctx.fillStyle = '#9da7b3';
-        ctx.font = '28px system-ui, sans-serif';
-        ctx.fillText(wrapLines(ctx, line2, 470, 1)[0] ?? '', 26, 90);
+  // ---- Generated textures ---------------------------------------------------------------------
+  /** Narrow, long planks in a muted neutral wood; the texture covers 4 m, so a plank is ~0.17 m wide. */
+  function woodFloorTexture() {
+    const size = 1024;
+    const c = canvasTexture(size, size, { repeat: true });
+    const r = rng(7);
+    const { ctx } = c;
+    ctx.fillStyle = '#3a3128';
+    ctx.fillRect(0, 0, size, size);
+    const rows = 24;
+    const h = size / rows;
+    for (let row = 0; row < rows; row += 1) {
+      let x = -r() * 300;
+      while (x < size) {
+        const w = 256 + r() * 300;
+        ctx.fillStyle = `hsl(${28 + r() * 8} ${13 + r() * 8}% ${36 + r() * 9}%)`;
+        ctx.fillRect(x, row * h + 1, w - 2, h - 2);
+        for (let k = 0; k < 4; k += 1) {
+          const y = row * h + 4 + r() * (h - 8);
+          ctx.strokeStyle = `rgba(45,32,20,${0.05 + r() * 0.07})`;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, y);
+          ctx.bezierCurveTo(x + w * 0.3, y + r() * 3 - 1.5, x + w * 0.6, y + r() * 3 - 1.5, x + w, y);
+          ctx.stroke();
+        }
+        x += w;
       }
-      c.texture.needsUpdate = true;
-    };
-    return sprite;
+    }
+    c.texture.needsUpdate = true;
+    return c.texture;
   }
 
-  // ---- Static room ------------------------------------------------------------------------
-  scene.add(new THREE.HemisphereLight('#ffffff', '#4b5563', 0.9));
-  const sun = new THREE.DirectionalLight('#ffffff', 1.5);
-  sun.position.set(14, 30, 16);
+  function paintTexture() {
+    const c = canvasTexture(256, 256, { repeat: true });
+    const r = rng(11);
+    c.ctx.fillStyle = '#ece5d6';
+    c.ctx.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 1800; i += 1) {
+      c.ctx.fillStyle = `rgba(${r() > 0.5 ? '255,255,255' : '120,100,70'},0.05)`;
+      c.ctx.fillRect(r() * 256, r() * 256, 2, 2);
+    }
+    c.texture.needsUpdate = true;
+    return c.texture;
+  }
+
+  function carpetTexture() {
+    const c = canvasTexture(128, 128, { repeat: true });
+    const r = rng(23);
+    c.ctx.fillStyle = '#e8e8e8';
+    c.ctx.fillRect(0, 0, 128, 128);
+    for (let i = 0; i < 2600; i += 1) {
+      const v = 200 + Math.floor(r() * 55);
+      c.ctx.fillStyle = `rgb(${v},${v},${v})`;
+      c.ctx.fillRect(r() * 128, r() * 128, 2, 2);
+    }
+    c.texture.needsUpdate = true;
+    return c.texture;
+  }
+
+  function deskWoodTexture() {
+    const c = canvasTexture(256, 256, { repeat: true });
+    const r = rng(31);
+    c.ctx.fillStyle = '#d2a979';
+    c.ctx.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 40; i += 1) {
+      c.ctx.strokeStyle = `rgba(110,70,30,${0.07 + r() * 0.1})`;
+      c.ctx.lineWidth = 1 + r() * 1.5;
+      const y = r() * 256;
+      c.ctx.beginPath();
+      c.ctx.moveTo(0, y);
+      c.ctx.bezierCurveTo(80, y + r() * 8 - 4, 170, y + r() * 8 - 4, 256, y);
+      c.ctx.stroke();
+    }
+    c.texture.needsUpdate = true;
+    return c.texture;
+  }
+
+  function skyTexture() {
+    const c = canvasTexture(256, 384);
+    const { ctx } = c;
+    const g = ctx.createLinearGradient(0, 0, 0, 384);
+    g.addColorStop(0, '#5ea6f5');
+    g.addColorStop(0.7, '#cfe8ff');
+    g.addColorStop(1, '#eaf6ff');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 256, 384);
+    const r = rng(5);
+    for (let i = 0; i < 7; i += 1) {
+      const x = r() * 256;
+      const y = 40 + r() * 190;
+      for (let k = 0; k < 5; k += 1) {
+        ctx.fillStyle = 'rgba(255,255,255,0.55)';
+        ctx.beginPath();
+        ctx.ellipse(x + k * 16 - 32, y + r() * 8, 26 + r() * 14, 10 + r() * 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.fillStyle = '#9ccf9a';
+    ctx.beginPath();
+    ctx.moveTo(0, 340);
+    ctx.quadraticCurveTo(70, 300, 140, 335);
+    ctx.quadraticCurveTo(200, 360, 256, 320);
+    ctx.lineTo(256, 384);
+    ctx.lineTo(0, 384);
+    ctx.fill();
+    c.texture.needsUpdate = true;
+    return c.texture;
+  }
+
+  function beamTexture() {
+    const c = canvasTexture(256, 64);
+    const { ctx } = c;
+    const g = ctx.createLinearGradient(0, 0, 256, 0);
+    g.addColorStop(0, 'rgba(255,236,190,0.9)');
+    g.addColorStop(1, 'rgba(255,236,190,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 256, 64);
+    ctx.globalCompositeOperation = 'destination-in';
+    const v = ctx.createLinearGradient(0, 0, 0, 64);
+    v.addColorStop(0, 'rgba(0,0,0,0)');
+    v.addColorStop(0.3, 'rgba(0,0,0,1)');
+    v.addColorStop(0.7, 'rgba(0,0,0,1)');
+    v.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = v;
+    ctx.fillRect(0, 0, 256, 64);
+    c.texture.needsUpdate = true;
+    return c.texture;
+  }
+
+  function glowTexture() {
+    const c = canvasTexture(128, 128);
+    const g = c.ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+    g.addColorStop(0, 'rgba(255,214,150,0.9)');
+    g.addColorStop(1, 'rgba(255,214,150,0)');
+    c.ctx.fillStyle = g;
+    c.ctx.fillRect(0, 0, 128, 128);
+    c.texture.needsUpdate = true;
+    return c.texture;
+  }
+
+  /** Lines of "code" that tile vertically; scrolled on the screens of whoever is working. */
+  function codeTexture(seed) {
+    const c = canvasTexture(256, 512, { repeat: true });
+    const r = rng(seed);
+    const { ctx } = c;
+    ctx.fillStyle = '#0b1626';
+    ctx.fillRect(0, 0, 256, 512);
+    for (let y = 12; y < 512; y += 18) {
+      let x = 12 + Math.floor(r() * 3) * 22;
+      while (x < 230) {
+        const w = 18 + r() * 60;
+        ctx.fillStyle = CODE_COLORS[Math.floor(r() * CODE_COLORS.length)];
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(x, y, w, 8);
+        x += w + 8;
+        if (r() < 0.22) break;
+      }
+    }
+    ctx.globalAlpha = 1;
+    c.texture.repeat.set(1, 0.3);
+    c.texture.needsUpdate = true;
+    return c.texture;
+  }
+
+  // ---- Geometries and materials -------------------------------------------------------------
+  function roundedSlab(w, d, h, r, bevel) {
+    const shape = new THREE.Shape();
+    const x = -w / 2;
+    const y = -d / 2;
+    shape.moveTo(x + r, y);
+    shape.lineTo(x + w - r, y);
+    shape.quadraticCurveTo(x + w, y, x + w, y + r);
+    shape.lineTo(x + w, y + d - r);
+    shape.quadraticCurveTo(x + w, y + d, x + w - r, y + d);
+    shape.lineTo(x + r, y + d);
+    shape.quadraticCurveTo(x, y + d, x, y + d - r);
+    shape.lineTo(x, y + r);
+    shape.quadraticCurveTo(x, y, x + r, y);
+    const g = new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: true, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 2, curveSegments: 6 });
+    g.rotateX(-Math.PI / 2);
+    g.translate(0, bevel, 0);
+    return g;
+  }
+  const unitBox = keep(new THREE.BoxGeometry(1, 1, 1));
+  const geo = {
+    unitBox,
+    plane: keep(new THREE.PlaneGeometry(1, 1)),
+    deskTop: keep(roundedSlab(1.8, 0.9, 0.04, 0.12, 0.012)),
+    deskLeg: keep(new THREE.CylinderGeometry(0.022, 0.022, 0.74, 8)),
+    bezel: keep(new THREE.BoxGeometry(1, 0.62, 0.05)),
+    screen: keep(new THREE.PlaneGeometry(0.92, 0.54)),
+    neck: keep(new THREE.BoxGeometry(0.06, 0.26, 0.04)),
+    standBase: keep(new THREE.CylinderGeometry(0.2, 0.22, 0.02, 20)),
+    keyboard: keep(new THREE.BoxGeometry(0.44, 0.02, 0.15)),
+    mouse: keep(new THREE.CapsuleGeometry(0.025, 0.04, 3, 8)),
+    mug: keep(new THREE.CylinderGeometry(0.04, 0.035, 0.09, 12)),
+    mugHandle: keep(new THREE.TorusGeometry(0.025, 0.007, 6, 10)),
+    seat: keep(new THREE.CylinderGeometry(0.27, 0.25, 0.07, 18)),
+    chairBack: keep(roundedSlab(0.5, 0.06, 0.46, 0.08, 0.02)),
+    chairPost: keep(new THREE.CylinderGeometry(0.03, 0.03, 0.3, 8)),
+    chairBase: keep(new THREE.CylinderGeometry(0.25, 0.25, 0.04, 5)),
+    torso: keep(new THREE.CapsuleGeometry(0.23, 0.36, 4, 12)),
+    vest: keep(new THREE.CapsuleGeometry(0.245, 0.2, 4, 12)),
+    neckP: keep(new THREE.CylinderGeometry(0.07, 0.08, 0.12, 10)),
+    head: keep(new THREE.SphereGeometry(0.2, 22, 16)),
+    hairCap: keep(new THREE.SphereGeometry(0.212, 22, 12, 0, Math.PI * 2, 0, Math.PI * 0.54)),
+    hairLong: keep(new THREE.BoxGeometry(0.4, 0.44, 0.13)),
+    hairBun: keep(new THREE.SphereGeometry(0.09, 10, 8)),
+    hairCurl: keep(new THREE.SphereGeometry(0.235, 14, 10)),
+    eye: keep(new THREE.SphereGeometry(0.026, 8, 6)),
+    glass: keep(new THREE.TorusGeometry(0.045, 0.008, 6, 16)),
+    band: keep(new THREE.TorusGeometry(0.205, 0.022, 8, 24)),
+    upperArm: keep(new THREE.CapsuleGeometry(0.06, 0.2, 3, 8)),
+    foreArm: keep(new THREE.CapsuleGeometry(0.052, 0.19, 3, 8)),
+    hand: keep(new THREE.SphereGeometry(0.058, 10, 8)),
+    upperLeg: keep(new THREE.CapsuleGeometry(0.1, 0.32, 3, 8)),
+    lowerLeg: keep(new THREE.CapsuleGeometry(0.083, 0.24, 3, 8)),
+    shoe: keep(new THREE.BoxGeometry(0.15, 0.08, 0.28)),
+    postit: keep(new THREE.PlaneGeometry(POSTIT, POSTIT)),
+    indicator: keep(new THREE.SphereGeometry(0.13, 12, 8)),
+    pot: keep(new THREE.CylinderGeometry(0.3, 0.22, 0.42, 14)),
+    leaf: keep(new THREE.SphereGeometry(0.2, 8, 6)),
+    lampPole: keep(new THREE.CylinderGeometry(0.025, 0.025, 1.5, 8)),
+    lampBase: keep(new THREE.CylinderGeometry(0.22, 0.24, 0.04, 16)),
+    lampShade: keep(new THREE.CylinderGeometry(0.16, 0.3, 0.34, 18, 1, true)),
+    bulb: keep(new THREE.SphereGeometry(0.07, 8, 6)),
+    window: keep(new THREE.PlaneGeometry(2.4, 2.8)),
+    beam: keep(new THREE.PlaneGeometry(6.5, 2.4)),
+  };
+  const floorTex = woodFloorTexture();
+  const mat = {
+    floor: keep(new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.62, metalness: 0.0 })),
+    wall: keep(new THREE.MeshStandardMaterial({ map: paintTexture(), roughness: 0.95 })),
+    skirting: std('#fbf8f1', { roughness: 0.5 }),
+    deskTop: keep(new THREE.MeshStandardMaterial({ map: deskWoodTexture(), roughness: 0.55 })),
+    metal: std('#9aa3af', { metalness: 0.6, roughness: 0.35 }),
+    dark: std('#161b26', { roughness: 0.5 }),
+    screenOff: std('#0a0f18', { roughness: 0.15, metalness: 0.5 }),
+    keyboard: std('#2a303b', { roughness: 0.6 }),
+    mug: std('#f5f5f4', { roughness: 0.3 }),
+    chair: std('#2f3a4a', { roughness: 0.9 }),
+    pants: std('#2b3445', { roughness: 0.85 }),
+    shoe: std('#1b1b1f', { roughness: 0.6 }),
+    eye: std('#15151a', { roughness: 0.4 }),
+    frame: std('#9ca3af', { metalness: 0.3 }),
+    pot: std('#e8e2d6', { roughness: 0.7 }),
+    leaf: std('#3f8f55', { roughness: 0.8 }),
+    divider: std('#5b6b7d', { roughness: 0.95 }),
+    trim: std('#3a2a1c', { roughness: 0.6 }),
+    lampShade: keep(new THREE.MeshBasicMaterial({ color: '#ffd89a', side: THREE.DoubleSide })),
+    bulb: keep(new THREE.MeshBasicMaterial({ color: '#fff3d1' })),
+    glass: keep(new THREE.MeshBasicMaterial({ map: skyTexture() })),
+    windowFrame: std('#f4f1ea', { roughness: 0.5 }),
+    beam: keep(new THREE.MeshBasicMaterial({ map: beamTexture(), transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false })),
+    pool: keep(new THREE.MeshBasicMaterial({ map: glowTexture(), transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false })),
+  };
+  const carpetMap = carpetTexture();
+  const carpets = CARPETS.map((c) => keep(new THREE.MeshStandardMaterial({ color: c, map: carpetMap, roughness: 1 })));
+  const codeTextures = [41, 42, 43].map(codeTexture);
+  const screensOn = codeTextures.map((map) => keep(new THREE.MeshBasicMaterial({ map })));
+
+  const colorCache = new Map();
+  /** One shared material per colour (shirts, skin, hair). */
+  const colorMaterial = (hex, extra = {}) => {
+    const key = `${hex}|${extra.roughness ?? ''}`;
+    if (!colorCache.has(key)) colorCache.set(key, std(hex, { roughness: 0.85, ...extra }));
+    return colorCache.get(key);
+  };
+  const hsl = ({ h, s, l }) => `#${new THREE.Color().setHSL(h, s, l).getHexString()}`;
+
+  // ---- Labels: billboards of constant size on screen ---------------------------------------------
+  const LABEL_STYLES = { bubble: [512, 160], plate: [512, 128] };
+  const BUBBLE_LIFT = 8; // pixels between the head and the tip of the bubble
+  const labels = new Set();
+
+  /** A sprite label of `px` pixels high on screen at any zoom. Style: bubble or plate. */
+  function addLabel(style, px, priority, maxDist) {
+    const [cw, ch] = LABEL_STYLES[style];
+    const c = canvasTexture(cw, ch);
+    const material = keep(new THREE.SpriteMaterial({ map: c.texture, depthWrite: false, depthTest: false, transparent: true }));
+    const sprite = new THREE.Sprite(material);
+    sprite.renderOrder = 10;
+    // A bubble stands on its anchor point, `lift` pixels above it (updateLabels lowers it under a zone sign).
+    const lift = style === 'bubble' ? BUBBLE_LIFT : 0;
+    if (style !== 'plate') sprite.center.set(0.5, -lift / px);
+    const entry = { sprite, px, priority, maxDist, aspect: cw / ch, anchored: style !== 'plate', lift, c, last: '', zoneKey: '' };
+    const redraw = (key, draw) => {
+      if (key === entry.last) return;
+      entry.last = key;
+      c.ctx.clearRect(0, 0, cw, ch);
+      draw(c.ctx);
+      c.texture.needsUpdate = true;
+    };
+    entry.setBubble = (line1, line2, accent) => redraw(`${line1}\n${line2}\n${accent}`, (ctx) => {
+      roundRect(ctx, 6, 6, 500, 118, 22);
+      ctx.fillStyle = 'rgba(13,17,23,0.92)';
+      ctx.fill();
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = accent;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(232, 122);
+      ctx.lineTo(280, 122);
+      ctx.lineTo(256, 154);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(13,17,23,0.92)';
+      ctx.fill();
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 46px system-ui, sans-serif';
+      ctx.fillText(wrapLines(ctx, line1, 468, 1)[0] ?? '', 24, 46);
+      ctx.fillStyle = accent;
+      ctx.font = 'bold 36px system-ui, sans-serif';
+      ctx.fillText(wrapLines(ctx, line2, 468, 1)[0] ?? '', 24, 94);
+    });
+    entry.setPlate = (title, subtitle) => redraw(`${title}|${subtitle}`, (ctx) => {
+      roundRect(ctx, 6, 6, 500, 116, 20);
+      ctx.fillStyle = 'rgba(13,17,23,0.9)';
+      ctx.fill();
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(6, 24, 10, 80);
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 50px system-ui, sans-serif';
+      ctx.fillText(wrapLines(ctx, title, 450, 1)[0] ?? '', 34, 46);
+      ctx.fillStyle = '#9da7b3';
+      ctx.font = '34px system-ui, sans-serif';
+      ctx.fillText(wrapLines(ctx, subtitle, 450, 1)[0] ?? '', 34, 92);
+    });
+    labels.add(entry);
+    return entry;
+  }
+  function removeLabel(entry) {
+    labels.delete(entry);
+    entry.sprite.parent?.remove(entry.sprite);
+    freeMaterial(entry.sprite.material);
+  }
+
+  const tmpVec = new THREE.Vector3();
+  const projVec = new THREE.Vector3();
+  /** Size every label for constant pixels on screen, then hide the ones that overlap or are far. */
+  function updateLabels() {
+    const vw = renderer.domElement.clientWidth;
+    const vh = renderer.domElement.clientHeight;
+    if (!vw || !vh) return;
+    const k = (2 * Math.tan((camera.fov * Math.PI) / 360)) / vh;
+    const items = [];
+    // The zone signs are not labels but they win over them: screen rectangle of each one.
+    const signs = new Map();
+    for (const zone of zones.values()) {
+      let x0 = Infinity;
+      let x1 = -Infinity;
+      let y0 = Infinity;
+      let y1 = -Infinity;
+      let behind = false;
+      zone.sign.mesh.updateWorldMatrix(true, false);
+      for (const [cx, cy] of [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]) {
+        projVec.set(cx, cy, 0);
+        zone.sign.mesh.localToWorld(projVec).project(camera);
+        if (projVec.z > 1) behind = true;
+        const sx = ((projVec.x + 1) / 2) * vw;
+        const sy = ((1 - projVec.y) / 2) * vh;
+        x0 = Math.min(x0, sx);
+        x1 = Math.max(x1, sx);
+        y0 = Math.min(y0, sy);
+        y1 = Math.max(y1, sy);
+      }
+      if (!behind) signs.set(zone.key, { x0, x1, y0, y1 });
+    }
+    for (const entry of labels) {
+      const { sprite } = entry;
+      if (!sprite.parent) {
+        sprite.visible = false;
+        continue;
+      }
+      sprite.getWorldPosition(tmpVec);
+      const dist = tmpVec.distanceTo(camera.position);
+      const worldH = entry.px * dist * k;
+      sprite.scale.set(worldH * entry.aspect, worldH, 1);
+      projVec.copy(tmpVec).project(camera);
+      const w = entry.px * entry.aspect;
+      const h = entry.px;
+      const x = ((projVec.x + 1) / 2) * vw;
+      const y = ((1 - projVec.y) / 2) * vh;
+      if (dist > entry.maxDist || projVec.z > 1 || x < -w || x > vw + w || y < -h || y > vh + h) {
+        sprite.visible = false;
+        continue;
+      }
+      if (entry.anchored) {
+        entry.lift = bubbleLift({ anchorY: y, x, w, h, sign: signs.get(entry.zoneKey) ?? null, base: BUBBLE_LIFT });
+        sprite.center.set(0.5, -entry.lift / entry.px);
+      }
+      items.push({ id: entry, x, y: entry.anchored ? y - h / 2 - entry.lift : y, w, h, priority: entry.priority });
+    }
+    const shown = layoutLabels(items, 4, [...blockers, ...signs.values()]);
+    for (const item of items) item.id.sprite.visible = shown.has(item.id);
+  }
+
+  // ---- Lighting ------------------------------------------------------------------------------
+  scene.add(new THREE.HemisphereLight('#fff6e8', '#8a6a4a', 0.95));
+  const sun = new THREE.DirectionalLight('#fff0d4', 2.3);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
-  Object.assign(sun.shadow.camera, { left: -30, right: 30, top: 25, bottom: -25, near: 1, far: 90 });
-  sun.shadow.camera.updateProjectionMatrix();
-  scene.add(sun);
+  sun.shadow.bias = -0.0004;
+  sun.shadow.normalBias = 0.03;
+  scene.add(sun, sun.target);
+  const fill = new THREE.DirectionalLight('#ffc98f', 0.55);
+  fill.position.set(10, 12, 40);
+  scene.add(fill);
 
-  const floor = mesh(keep(new THREE.PlaneGeometry(FLOOR_W, FLOOR_D)), mat.floor, { shadow: false });
+  // ---- The room (floor, walls, windows, light shafts) -----------------------------------------------
+  const floor = mesh(geo.plane, mat.floor, { shadow: false });
   floor.rotation.x = -Math.PI / 2;
-  scene.add(floor);
-  const backWall = mesh(keep(new THREE.BoxGeometry(FLOOR_W, WALL_H, 0.4)), mat.wall, { shadow: false });
-  backWall.position.set(0, WALL_H / 2, BACK_Z - 0.2);
-  scene.add(backWall);
-  const sideWall = mesh(keep(new THREE.BoxGeometry(0.4, WALL_H, FLOOR_D)), mat.wall, { shadow: false });
-  sideWall.position.set(-FLOOR_W / 2 - 0.2, WALL_H / 2, 0);
-  scene.add(sideWall);
+  const backWall = mesh(unitBox, mat.wall, { shadow: false });
+  const leftWall = mesh(unitBox, mat.wall, { shadow: false });
+  const rightWall = mesh(unitBox, mat.wall, { shadow: false });
+  const skirtBack = mesh(unitBox, mat.skirting, { shadow: false });
+  const skirtLeft = mesh(unitBox, mat.skirting, { shadow: false });
+  const skirtRight = mesh(unitBox, mat.skirting, { shadow: false });
+  const windows = new THREE.Group();
+  scene.add(floor, backWall, leftWall, rightWall, skirtBack, skirtLeft, skirtRight, windows);
+  let shelf = null; // the bookshelf on the left wall, moved with it
+  let wallReady = false; // the things on the back wall exist (they are placed by placeWall)
 
-  // Whiteboard: frame, header texture with the columns, post-its in front.
-  const boardFrame = mesh(keep(new THREE.BoxGeometry(BOARD.w + 0.3, BOARD.h + 0.3, 0.1)), mat.frame, { shadow: false });
-  boardFrame.position.set(BOARD.x, BOARD.y, BACK_Z + 0.05);
+  function buildWindow(side, z) {
+    const group = new THREE.Group();
+    const glass = decor(new THREE.Mesh(geo.window, mat.glass));
+    glass.position.z = 0.01;
+    group.add(glass);
+    const bar = (w, h, x, y) => {
+      const b = mesh(unitBox, mat.windowFrame, { shadow: false });
+      b.scale.set(w, h, 0.1);
+      b.position.set(x, y, 0.06);
+      group.add(b);
+    };
+    bar(2.6, 0.12, 0, 1.46);
+    bar(2.6, 0.12, 0, -1.46);
+    bar(0.12, 3, -1.25, 0);
+    bar(0.12, 3, 1.25, 0);
+    bar(0.07, 2.8, 0, 0);
+    bar(2.4, 0.07, 0, 0.3);
+    const sill = mesh(unitBox, mat.windowFrame, { shadow: false });
+    sill.scale.set(2.9, 0.08, 0.3);
+    sill.position.set(0, -1.52, 0.15);
+    group.add(sill);
+    group.position.set(side * (room.w / 2 - 0.02), 4.1, z);
+    group.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2;
+    windows.add(group);
+    const beamGroup = new THREE.Group();
+    const beam = decor(new THREE.Mesh(geo.beam, mat.beam));
+    beam.rotation.x = -Math.PI / 2;
+    beam.position.set(geo.beam.parameters.width / 2, 0.03, 0);
+    beamGroup.add(beam);
+    beamGroup.position.set(side * (room.w / 2 - 0.05), 0, z);
+    beamGroup.rotation.y = side < 0 ? -0.35 : Math.PI + 0.35;
+    windows.add(beamGroup);
+  }
+
+  /** Set the size of the room (see roomSize in logic.js) and move everything that depends on it. */
+  function layoutRoom(w, d) {
+    if (w === room.w && d === room.d && windows.children.length) return;
+    room.w = w;
+    room.d = d;
+    floor.scale.set(w, d, 1);
+    floor.position.set(0, 0, d / 2);
+    floorTex.repeat.set(w / 4, d / 4);
+    backWall.scale.set(w + 0.8, WALL_H, 0.4);
+    backWall.position.set(0, WALL_H / 2, BACK_Z - 0.2);
+    for (const [wall, side] of [[leftWall, -1], [rightWall, 1]]) {
+      wall.scale.set(0.4, WALL_H, d + 0.4);
+      wall.position.set(side * (w / 2 + 0.2), WALL_H / 2, d / 2 - 0.2);
+    }
+    skirtBack.scale.set(w, 0.28, 0.06);
+    skirtBack.position.set(0, 0.14, BACK_Z + 0.03);
+    for (const [skirt, side] of [[skirtLeft, -1], [skirtRight, 1]]) {
+      skirt.scale.set(0.06, 0.28, d);
+      skirt.position.set(side * (w / 2 - 0.03), 0.14, d / 2);
+    }
+    windows.clear();
+    for (let z = 12; z < d - 2; z += 8) buildWindow(-1, z);
+    for (let z = 6; z < d - 2; z += 8) buildWindow(1, z);
+    if (shelf) shelf.position.x = -w / 2 + 0.6;
+    if (wallReady) placeWall(w);
+    sun.position.set(-w / 2 + 4, 26, d * 0.6);
+    sun.target.position.set(0, 0, d * 0.45);
+    Object.assign(sun.shadow.camera, { left: -w * 0.7, right: w * 0.7, top: d * 0.8, bottom: -d * 0.8, near: 1, far: 90 });
+    sun.shadow.camera.updateProjectionMatrix();
+  }
+  layoutRoom(ROOM_MIN_W, ROOM_MIN_D);
+
+  // Whiteboard: frame, header texture with the columns, post-its in front. Everything on the back
+  // wall sits flat against it (the wall surface is at z = 0): frame 0.06 deep, face and post-its just in front.
+  const boardFrame = mesh(unitBox, mat.frame, { shadow: false });
+  boardFrame.position.set(BOARD.x, BOARD.y, BACK_Z + 0.03);
   const boardHeader = canvasTexture(1100, 250);
   const boardFace = new THREE.Mesh(geo.plane, keep(new THREE.MeshStandardMaterial({ map: boardHeader.texture, roughness: 0.5 })));
-  boardFace.scale.set(BOARD.w, BOARD.h, 1);
-  boardFace.position.set(BOARD.x, BOARD.y, BACK_Z + 0.11);
+  boardFace.position.set(BOARD.x, BOARD.y, BACK_Z + 0.065);
   boardFrame.userData.pick = { type: 'tasks' };
   boardFace.userData.pick = { type: 'tasks' };
   scene.add(boardFrame, boardFace);
@@ -334,7 +804,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   // Clock and routine calendar.
   const clock = new THREE.Group();
-  clock.position.set(CALENDAR.x, CALENDAR.y + CALENDAR.h / 2 + 1.5, BACK_Z + 0.05);
+  clock.position.set(CALENDAR.x, CALENDAR.y + CALENDAR.h / 2 + 1.5, BACK_Z + 0.02);
   const clockFace = canvasTexture(256, 256);
   {
     const { ctx } = clockFace;
@@ -356,9 +826,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     keep(new THREE.MeshStandardMaterial({ map: clockFace.texture, transparent: true })));
   clockDisc.position.z = 0.06;
   const handMaterial = std('#111827');
-  const hourHand = new THREE.Mesh(geo.hand, handMaterial);
+  const hourHand = new THREE.Mesh(unitBox, handMaterial);
   hourHand.scale.set(0.08, 0.55, 0.02);
-  const minuteHand = new THREE.Mesh(geo.hand, handMaterial);
+  const minuteHand = new THREE.Mesh(unitBox, handMaterial);
   minuteHand.scale.set(0.05, 0.85, 0.02);
   const hourPivot = new THREE.Group();
   const minutePivot = new THREE.Group();
@@ -375,197 +845,456 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const calendarTexture = canvasTexture(900, 360);
   const calendar = mesh(geo.plane, keep(new THREE.MeshStandardMaterial({ map: calendarTexture.texture, roughness: 0.6 })), { shadow: false });
   calendar.scale.set(CALENDAR.w, CALENDAR.h, 1);
-  calendar.position.set(CALENDAR.x, CALENDAR.y, BACK_Z + 0.06);
+  calendar.position.set(CALENDAR.x, CALENDAR.y, BACK_Z + 0.03);
   calendar.userData.pick = { type: 'routines' };
   scene.add(calendar);
 
-  /** A piece of furniture against the wall that opens a panel, with a sign above it. */
+  const box = (w, h, d, material, x, y, z) => {
+    const m = mesh(unitBox, material);
+    m.scale.set(w, h, d);
+    m.position.set(x, y, z);
+    return m;
+  };
+  /** A piece of furniture against a wall that opens a panel, with a plate above it. */
   function furniture(pick, title, subtitle, x, z, rotationY, build) {
     const group = new THREE.Group();
     build(group);
     group.position.set(x, 0, z);
     group.rotation.y = rotationY;
     group.userData.pick = { type: pick };
-    const sign = makeLabel(3.4);
-    sign.position.set(0, 3.4, 0);
-    sign.userData.setText(title, subtitle, '#f59e0b');
-    group.add(sign);
+    const plate = addLabel('plate', 44, 30, 70);
+    plate.setPlate(title, subtitle);
+    plate.sprite.position.set(0, 3.4, 0);
+    group.add(plate.sprite);
     scene.add(group);
     return group;
   }
-  const box = (w, h, d, material, x, y, z) => {
-    const m = mesh(keep(new THREE.BoxGeometry(w, h, d)), material);
-    m.position.set(x, y, z);
-    return m;
-  };
   // Reports: a filing cabinet with three drawers.
-  furniture('reports', 'Reports', 'filing cabinet', 15, BACK_Z + 0.7, 0, (g) => {
+  const cabinet = furniture('reports', 'Reports', 'filing cabinet', 15, BACK_Z + 0.7, 0, (g) => {
     const steel = std('#64748b', { metalness: 0.3 });
+    const drawer = std('#94a3b8', { metalness: 0.3 });
     g.add(box(1.4, 2.4, 1.1, steel, 0, 1.2, 0));
     for (let i = 0; i < 3; i += 1) {
-      g.add(box(1.2, 0.62, 0.05, std('#94a3b8', { metalness: 0.3 }), 0, 0.5 + i * 0.75, 0.56));
+      g.add(box(1.2, 0.62, 0.05, drawer, 0, 0.5 + i * 0.75, 0.56));
       g.add(box(0.4, 0.06, 0.08, mat.metal, 0, 0.62 + i * 0.75, 0.62));
     }
   });
   // Run history: a server rack with blinking lights.
   const rackLights = [];
-  furniture('runs', 'Runs', 'history of agents and routines', 19.5, BACK_Z + 0.8, 0, (g) => {
-    g.add(box(1.6, 3.2, 1.3, std('#111827'), 0, 1.6, 0));
+  const rack = furniture('runs', 'Runs', 'history of agents and routines', 19.5, BACK_Z + 0.8, 0, (g) => {
+    const unit = std('#1f2937');
+    g.add(box(1.6, 3.2, 1.3, mat.dark, 0, 1.6, 0));
+    const green = keep(new THREE.MeshBasicMaterial({ color: '#22c55e' }));
+    const blue = keep(new THREE.MeshBasicMaterial({ color: '#3b82f6' }));
     for (let i = 0; i < 8; i += 1) {
-      const light = new THREE.Mesh(geo.indicator, keep(new THREE.MeshBasicMaterial({ color: i % 3 ? '#22c55e' : '#3b82f6' })));
+      const light = new THREE.Mesh(geo.indicator, i % 3 ? green : blue);
       light.scale.setScalar(0.35);
       light.position.set(-0.5 + (i % 2) * 0.25, 0.5 + Math.floor(i / 2) * 0.7, 0.67);
       rackLights.push(light);
       g.add(light);
-      g.add(box(1.3, 0.5, 0.04, std('#1f2937'), 0.1, 0.5 + Math.floor(i / 2) * 0.7, 0.66));
+      g.add(box(1.3, 0.5, 0.04, unit, 0.1, 0.5 + Math.floor(i / 2) * 0.7, 0.66));
     }
   });
-  // Memory: a bookshelf on the side wall.
-  furniture('memory', 'Memory', 'notes for the agents', -FLOOR_W / 2 + 0.6, 6, Math.PI / 2, (g) => {
+  // Memory: a bookshelf on the left wall.
+  shelf = furniture('memory', 'Memory', 'notes for the agents', -room.w / 2 + 0.6, 6, Math.PI / 2, (g) => {
     const wood = std('#8b5e3c');
     g.add(box(3.2, 0.1, 0.8, wood, 0, 0.05, 0), box(3.2, 0.1, 0.8, wood, 0, 2.6, 0));
     g.add(box(0.1, 2.6, 0.8, wood, -1.55, 1.3, 0), box(0.1, 2.6, 0.8, wood, 1.55, 1.3, 0));
-    for (let shelf = 0; shelf < 3; shelf += 1) {
-      g.add(box(3.1, 0.06, 0.78, wood, 0, 0.85 * shelf + 0.1, 0));
+    for (let shelfIndex = 0; shelfIndex < 3; shelfIndex += 1) {
+      g.add(box(3.1, 0.06, 0.78, wood, 0, 0.85 * shelfIndex + 0.1, 0));
       for (let i = 0; i < 9; i += 1) {
-        const color = new THREE.Color().setHSL(((shelf * 9 + i) * 0.13) % 1, 0.5, 0.45);
-        const h = 0.5 + ((i * 7 + shelf) % 4) * 0.06;
-        g.add(box(0.22, h, 0.55, std(color), -1.3 + i * 0.32, 0.85 * shelf + 0.13 + h / 2, 0));
+        const book = colorMaterial(`#${new THREE.Color().setHSL(((shelfIndex * 9 + i) * 0.13) % 1, 0.5, 0.45).getHexString()}`);
+        const h = 0.5 + ((i * 7 + shelfIndex) % 4) * 0.06;
+        g.add(box(0.22, h, 0.55, book, -1.3 + i * 0.32, 0.85 * shelfIndex + 0.13 + h / 2, 0));
       }
     }
   });
 
-  // ---- Zones, desks and people ------------------------------------------------------------
-  const zones = new Map(); // key -> {key, name, slot, group, sign, desks: [{group, screen, runId}]}
-  const people = new Map(); // run id -> {group, body, head, arms, indicator, label, run, zoneKey, desk, phase}
-
-  function zonePosition(slot) {
-    const col = slot % ZONE_COLS;
-    const row = Math.floor(slot / ZONE_COLS);
-    return new THREE.Vector3(-16.5 + col * 11, 0, -8 + row * 9.5);
+  /** Place the wall furniture for a room `w` wide (wallLayout) and remember the board size. */
+  let postitsPerRow = 6;
+  function placeWall(w) {
+    const l = wallLayout(w);
+    BOARD.x = l.board.x;
+    BOARD.w = l.board.w;
+    BOARD.h = l.board.h;
+    BOARD.y = l.board.y;
+    postitsPerRow = l.perRow;
+    boardFrame.scale.set(BOARD.w + 0.3, BOARD.h + 0.3, 0.06);
+    boardFrame.position.set(BOARD.x, BOARD.y, BACK_Z + 0.03);
+    boardFace.scale.set(BOARD.w, BOARD.h, 1);
+    boardFace.position.set(BOARD.x, BOARD.y, BACK_Z + 0.065);
+    CALENDAR.x = l.calendar.x;
+    calendar.position.x = CALENDAR.x;
+    clock.position.x = CALENDAR.x;
+    cabinet.position.x = l.cabinet.x;
+    rack.position.x = l.rack.x;
   }
+  wallReady = true;
+  placeWall(room.w);
 
-  function makeDesk() {
+  // ---- Zones, desks and people ------------------------------------------------------------
+  const zones = new Map(); // key -> {key, name, order, group, rug, sign, desks, seats, depth}
+  const people = new Map(); // run id -> person
+
+  function makeDesk(index) {
     const group = new THREE.Group();
-    const top = mesh(geo.deskTop, mat.desk);
-    top.position.y = 0.75;
+    const col = index % 2;
+    const row = Math.floor(index / 2);
+    group.position.set(col ? 2.3 : -2.3, 0, ZONE_HEAD + 0.9 + row * ZONE_ROW_D);
+    const top = mesh(geo.deskTop, mat.deskTop);
+    top.position.y = 0.74;
     group.add(top);
-    for (const [x, z] of [[-0.82, -0.38], [0.82, -0.38], [-0.82, 0.38], [0.82, 0.38]]) {
+    for (const [x, z] of [[-0.84, -0.38], [0.84, -0.38], [-0.84, 0.38], [0.84, 0.38]]) {
       const leg = mesh(geo.deskLeg, mat.metal);
-      leg.position.set(x, 0.375, z);
+      leg.position.set(x, 0.37, z);
       group.add(leg);
     }
-    const stand = mesh(geo.stand, mat.metal);
-    stand.position.set(0, 0.94, -0.25);
-    const monitor = mesh(geo.monitor, mat.monitor);
-    monitor.position.set(0, 1.35, -0.25);
-    const screenMaterial = keep(new THREE.MeshStandardMaterial({ color: '#0b1220', emissive: '#000000', roughness: 0.3 }));
-    const screen = new THREE.Mesh(geo.screen, screenMaterial);
-    screen.position.set(0, 1.35, -0.22);
+    const base = mesh(geo.standBase, mat.metal);
+    base.position.set(0, 0.8, -0.2);
+    const neck = mesh(geo.neck, mat.metal);
+    neck.position.set(0, 0.94, -0.2);
+    const bezel = mesh(geo.bezel, mat.dark);
+    bezel.position.set(0, 1.2, -0.2);
+    const screen = new THREE.Mesh(geo.screen, mat.screenOff);
+    screen.position.set(0, 1.2, -0.17);
+    const keyboard = mesh(geo.keyboard, mat.keyboard, { shadow: false });
+    keyboard.position.set(0, 0.8, 0.2);
+    const mouse = mesh(geo.mouse, mat.keyboard, { shadow: false });
+    mouse.rotation.x = Math.PI / 2;
+    mouse.position.set(0.4, 0.795, 0.2);
+    const mug = mesh(geo.mug, mat.mug, { shadow: false });
+    mug.position.set(-0.65, 0.84, 0.05);
+    const handle = mesh(geo.mugHandle, mat.mug, { shadow: false });
+    handle.position.set(-0.61, 0.84, 0.05);
+    group.add(base, neck, bezel, screen, keyboard, mouse, mug, handle);
     const chair = new THREE.Group();
     const seat = mesh(geo.seat, mat.chair);
-    seat.position.y = 0.45;
+    seat.position.y = 0.44;
     const back = mesh(geo.chairBack, mat.chair);
-    back.position.set(0, 0.8, 0.27);
-    const post = mesh(geo.chairLeg, mat.metal);
-    post.position.y = 0.22;
-    chair.add(seat, back, post);
-    chair.position.z = 0.95;
-    group.add(stand, monitor, screen, chair);
-    return { group, screen, runId: null };
+    back.position.set(0, 0.5, 0.25);
+    const post = mesh(geo.chairPost, mat.metal);
+    post.position.y = 0.26;
+    const star = mesh(geo.chairBase, mat.dark);
+    star.position.y = 0.06;
+    chair.add(seat, back, post, star);
+    chair.position.set(0, 0, 1.0);
+    group.add(chair);
+    return { group, screen, chair, index, col, runId: null };
   }
 
-  function makeZone(key, name, slot) {
+  function setDeskScreen(desk, working, variant) {
+    desk.screen.material = working ? screensOn[variant % screensOn.length] : mat.screenOff;
+  }
+  function setDeskChair(desk, state) {
+    // Seated: tucked in. Empty: slightly out.
+    if (state === 'working') desk.chair.position.set(0, 0, 0.8);
+    else desk.chair.position.set(0, 0, 1.0);
+    desk.chair.rotation.y = state === 'working' ? 0 : 0.25;
+  }
+
+  function addPlant(group, x, z, seed) {
+    const plant = new THREE.Group();
+    const pot = mesh(geo.pot, mat.pot);
+    pot.position.y = 0.21;
+    plant.add(pot);
+    const r = rng(seed);
+    for (let i = 0; i < 7; i += 1) {
+      const leaf = mesh(geo.leaf, mat.leaf, { receive: false });
+      const a = (i / 7) * Math.PI * 2 + r();
+      leaf.scale.set(0.5, 2.2 + r() * 0.9, 0.35);
+      leaf.position.set(Math.cos(a) * 0.14, 0.75, Math.sin(a) * 0.14);
+      leaf.rotation.set(Math.sin(a) * 0.5, a, -Math.cos(a) * 0.5);
+      plant.add(leaf);
+    }
+    plant.position.set(x, 0, z);
+    group.add(plant);
+  }
+
+  function addLamp(group, x, z) {
+    const lamp = new THREE.Group();
+    const base = mesh(geo.lampBase, mat.dark, { receive: false });
+    base.position.y = 0.02;
+    const pole = mesh(geo.lampPole, mat.metal, { receive: false });
+    pole.position.y = 0.78;
+    const shade = decor(new THREE.Mesh(geo.lampShade, mat.lampShade));
+    shade.position.y = 1.6;
+    const bulb = decor(new THREE.Mesh(geo.bulb, mat.bulb));
+    bulb.position.y = 1.55;
+    const pool = decor(new THREE.Mesh(geo.plane, mat.pool));
+    pool.scale.set(5.5, 5.5, 1);
+    pool.rotation.x = -Math.PI / 2;
+    pool.position.y = 0.04;
+    lamp.add(base, pole, shade, bulb, pool);
+    lamp.position.set(x, 0, z);
+    group.add(lamp);
+  }
+
+  /**
+   * The zone's sign: a physical plate on the front of the back screen (a plane, not a billboard),
+   * readable up close. The name is the big text; only the "N working" pill is coloured.
+   */
+  function makeZoneSign() {
+    const c = canvasTexture(1640, 240);
+    const material = keep(new THREE.MeshBasicMaterial({ map: c.texture, toneMapped: false }));
+    const plane = new THREE.Mesh(geo.plane, material);
+    plane.scale.set(ZONE_SIGN.w, ZONE_SIGN.h, 1);
+    plane.position.set(0, ZONE_SIGN.y, 0.35 + 0.05 + 0.012);
+    plane.raycast = () => {};
+    let last = '';
+    const { ctx } = c;
+    const measure = (text, size, weight = 'bold') => {
+      ctx.font = `${weight} ${size}px system-ui, sans-serif`;
+      return ctx.measureText(text).width;
+    };
+    return {
+      mesh: plane,
+      setSign(name, working, open) {
+        const key = `${name}|${working}|${open}`;
+        if (key === last) return;
+        last = key;
+        const accent = working ? STATUS_COLORS.running : '#6b7280';
+        ctx.clearRect(0, 0, 1640, 240);
+        roundRect(ctx, 6, 6, 1628, 228, 36);
+        ctx.fillStyle = '#10151d';
+        ctx.fill();
+        ctx.lineWidth = 8;
+        ctx.strokeStyle = accent;
+        ctx.stroke();
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        // Right side: the pill sized to its text, then the open count; the name gets what is left.
+        const pillText = `${working} working`;
+        const pill = fitPill(measure(pillText, 80), { pad: 36 });
+        const openText = `${open} open`;
+        const openW = measure(openText, 56, 'normal');
+        const right = 1640 - 48;
+        const pillX = right - pill.width;
+        const openX = pillX - 36 - openW;
+        const nameMax = openX - 48 - 56;
+        const { px } = fitFontSize((t, size) => measure(t, size), name, nameMax, 130, 56);
+        ctx.font = `bold ${px}px system-ui, sans-serif`;
+        ctx.fillStyle = '#f3f6fa';
+        ctx.fillText(wrapLines(ctx, name, nameMax, 1)[0] ?? '', 56, 124);
+        ctx.font = '56px system-ui, sans-serif';
+        ctx.fillStyle = '#9da7b3';
+        ctx.fillText(openText, openX, 126);
+        roundRect(ctx, pillX, 60, pill.width, 120, 60);
+        ctx.fillStyle = accent;
+        ctx.fill();
+        ctx.font = 'bold 80px system-ui, sans-serif';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(pillText, pillX + pill.textX, 124);
+        c.texture.needsUpdate = true;
+      },
+    };
+  }
+
+  function makeZone(key, name) {
     const group = new THREE.Group();
-    group.position.copy(zonePosition(slot));
-    const hue = (hashOf(key) % 360) / 360;
-    const rug = mesh(geo.plane, std(new THREE.Color().setHSL(hue, 0.35, 0.55), { transparent: true, opacity: 0.55 }), { shadow: false });
+    const rug = mesh(geo.plane, carpets[hashOf(key) % carpets.length], { shadow: false });
     rug.rotation.x = -Math.PI / 2;
-    rug.scale.set(9.6, 7.8, 1);
-    rug.position.set(0, 0.01, 0.6);
     group.add(rug);
-    const desks = DESK_SPOTS.map(([x, z]) => {
-      const desk = makeDesk();
-      desk.group.position.set(x, 0, z);
-      group.add(desk.group);
-      return desk;
-    });
-    const sign = makeLabel(4.4);
-    sign.position.set(0, 3.6, -1.6);
-    group.add(sign);
+    // A low screen at the back of the zone separates it from the next one.
+    const divider = mesh(unitBox, mat.divider);
+    divider.scale.set(ZONE_W - 1.2, 1.8, 0.1);
+    divider.position.set(0, 0.9, 0.35);
+    const trim = mesh(unitBox, mat.trim, { shadow: false });
+    trim.scale.set(ZONE_W - 1.1, 0.06, 0.14);
+    trim.position.set(0, 1.8, 0.35);
+    group.add(divider, trim);
+    addPlant(group, -ZONE_W / 2 + 0.7, 0.9, hashOf(key));
+    addLamp(group, ZONE_W / 2 - 0.7, 0.9);
+    const sign = makeZoneSign();
+    group.add(sign.mesh);
     scene.add(group);
-    return { key, name, slot, group, sign, desks, rug };
+    return { key, name, group, rug, sign, desks: [], seats: new Map(), depth: 0 };
+  }
+
+  /** Give the zone `count` desks (two columns, rows towards the front) and size its rug. */
+  function sizeZone(zone, count) {
+    while (zone.desks.length < count) {
+      const desk = makeDesk(zone.desks.length);
+      zone.group.add(desk.group);
+      zone.desks.push(desk);
+    }
+    while (zone.desks.length > count) {
+      const desk = zone.desks.pop();
+      zone.group.remove(desk.group);
+    }
+    zone.depth = ZONE_HEAD + (count / 2) * ZONE_ROW_D + 0.6;
+    zone.rug.scale.set(ZONE_W - 0.2, zone.depth, 1);
+    zone.rug.position.set(0, 0.01, zone.depth / 2);
   }
 
   function removeZone(zone) {
-    for (const desk of zone.desks) if (desk.runId !== null) removePerson(desk.runId);
-    zone.group.traverse((obj) => {
-      if (obj.material && obj.material !== mat.desk && obj.material !== mat.metal && obj.material !== mat.monitor
-        && obj.material !== mat.chair) freeMaterial(obj.material);
-    });
+    for (const [id, person] of [...people]) if (person.zoneKey === zone.key) removePerson(id);
+    freeMaterial(zone.sign.mesh.material);
     scene.remove(zone.group);
     zones.delete(zone.key);
   }
 
-  function makePerson(run) {
+  // ---- People ---------------------------------------------------------------------------------
+  function makePerson(p) {
+    const { run } = p;
+    const look = appearanceOf(run, p.n, p.count);
+    const shirt = colorMaterial(hsl(look.shirt));
+    const skin = colorMaterial(look.skin, { roughness: 0.65 });
+    const hair = colorMaterial(look.hairColor, { roughness: 0.9 });
     const group = new THREE.Group();
-    const shirt = personaMaterial(run.name);
-    const body = mesh(geo.body, shirt);
-    body.position.y = 1.03;
-    const head = mesh(geo.head, mat.skin);
-    head.position.y = 1.78;
-    const arms = [-0.33, 0.33].map((x) => {
-      const arm = mesh(geo.arm, shirt);
-      arm.position.set(x, 1.22, -0.3);
-      return arm;
+    const model = new THREE.Group();
+    model.scale.setScalar(0.85);
+    const body = new THREE.Group();
+    model.add(body);
+    group.add(model);
+
+    const torso = mesh(geo.torso, shirt);
+    torso.position.y = 1.29;
+    body.add(torso);
+    if (look.vest) {
+      const vest = mesh(geo.vest, colorMaterial(hsl(look.vest)));
+      vest.position.y = 1.32;
+      body.add(vest);
+    }
+    const neck = mesh(geo.neckP, skin, { shadow: false });
+    neck.position.y = 1.72;
+    body.add(neck);
+
+    // The head turns (nods, looks around) on its own pivot. The face looks towards -z.
+    const headPivot = new THREE.Group();
+    headPivot.position.y = 1.92;
+    const head = mesh(geo.head, skin);
+    headPivot.add(head);
+    for (const x of [-0.07, 0.07]) {
+      const eye = mesh(geo.eye, mat.eye, { shadow: false, receive: false });
+      eye.position.set(x, 0.02, -0.18);
+      headPivot.add(eye);
+    }
+    const addHair = (geometry, x, y, z, rotX = 0) => {
+      const h = mesh(geometry, hair, { receive: false });
+      h.position.set(x, y, z);
+      h.rotation.x = rotX;
+      headPivot.add(h);
+      return h;
+    };
+    if (look.hairStyle === 'short') addHair(geo.hairCap, 0, 0.005, 0.01, 0.35);
+    if (look.hairStyle === 'long') {
+      addHair(geo.hairCap, 0, 0.005, 0.01, 0.35);
+      addHair(geo.hairLong, 0, -0.1, 0.13);
+    }
+    if (look.hairStyle === 'bun') {
+      addHair(geo.hairCap, 0, 0.005, 0.01, 0.35);
+      addHair(geo.hairBun, 0, 0.2, 0.1);
+    }
+    if (look.hairStyle === 'curly') addHair(geo.hairCurl, 0, 0.05, 0.03).scale.set(1, 0.7, 1);
+    if (look.accessory === 'glasses') {
+      for (const x of [-0.075, 0.075]) {
+        const lens = mesh(geo.glass, mat.dark, { shadow: false, receive: false });
+        lens.position.set(x, 0.03, -0.19);
+        headPivot.add(lens);
+      }
+    }
+    if (look.accessory === 'headband') {
+      const band = mesh(geo.band, colorMaterial(hsl({ h: (hashOf(run.id) % 360) / 360, s: 0.8, l: 0.55 })), { shadow: false });
+      band.rotation.x = Math.PI / 2;
+      band.position.y = 0.07;
+      headPivot.add(band);
+    }
+    body.add(headPivot);
+
+    // Arms hang from the shoulders: shoulder pivot -> elbow pivot -> forearm and hand.
+    const arms = [-1, 1].map((side) => {
+      const shoulder = new THREE.Group();
+      shoulder.position.set(side * 0.31, 1.55, 0);
+      const upper = mesh(geo.upperArm, shirt);
+      upper.position.y = -0.16;
+      const elbow = new THREE.Group();
+      elbow.position.y = -0.32;
+      const fore = mesh(geo.foreArm, skin);
+      fore.position.y = -0.15;
+      const hand = mesh(geo.hand, skin, { shadow: false });
+      hand.position.y = -0.31;
+      elbow.add(fore, hand);
+      shoulder.add(upper, elbow);
+      body.add(shoulder);
+      return { shoulder, elbow };
     });
-    const indicator = new THREE.Mesh(geo.indicator, keep(new THREE.MeshBasicMaterial({ color: '#ffffff' })));
-    indicator.position.y = 2.2;
-    const label = makeLabel();
-    label.position.y = 2.85;
-    group.add(body, head, ...arms, indicator, label);
+    // Legs: hip pivot -> knee pivot.
+    const legs = [-1, 1].map((side) => {
+      const hip = new THREE.Group();
+      hip.position.set(side * 0.11, 0.93, 0);
+      const upper = mesh(geo.upperLeg, mat.pants);
+      upper.position.y = -0.26;
+      const knee = new THREE.Group();
+      knee.position.y = -0.52;
+      const lower = mesh(geo.lowerLeg, mat.pants);
+      lower.position.y = -0.205;
+      const shoe = mesh(geo.shoe, mat.shoe, { shadow: false });
+      shoe.position.set(0, -0.4, -0.05);
+      knee.add(lower, shoe);
+      hip.add(upper, knee);
+      body.add(hip);
+      return { hip, knee };
+    });
+
+    // One bubble over the head: persona #n, repository and time.
+    const label = addLabel('bubble', 72, 40, 110);
+    label.sprite.position.y = 1.95;
+    group.add(label.sprite);
     group.userData.pick = { type: 'run', id: run.id };
-    return { group, body, head, arms, indicator, label, run: null, phase: (hashOf(run.id) % 100) / 16 };
+    return {
+      id: run.id, group, body, headPivot, arms, legs, label, run, p, state: null, desk: null, zoneKey: '', zoneName: '',
+      phase: (hashOf(run.id) % 100) / 16, variant: hashOf(run.id),
+    };
   }
 
   function removePerson(runId) {
     const person = people.get(runId);
     if (!person) return;
     person.group.parent?.remove(person.group);
-    freeMaterial(person.indicator.material);
-    freeMaterial(person.label.material);
+    removeLabel(person.label);
     if (person.desk) {
       person.desk.runId = null;
-      setScreen(person.desk, null);
+      setDeskScreen(person.desk, false, 0);
+      setDeskChair(person.desk, null);
     }
     people.delete(runId);
   }
 
-  function setScreen(desk, status) {
-    const m = desk.screen.material;
-    if (status === 'running') {
-      m.emissive.set('#60a5fa');
-      m.emissiveIntensity = 1;
-    } else if (status) {
-      m.emissive.set(STATUS_COLORS[status] ?? '#9ca3af');
-      m.emissiveIntensity = 0.25;
-    } else {
-      m.emissive.set('#000000');
-      m.emissiveIntensity = 0;
+  /** Everybody drawn is working: seated at the desk, typing (the animation loop moves the limbs). */
+  function poseFor(person) {
+    const { desk } = person;
+    person.body.position.y = -0.34;
+    for (const leg of person.legs) {
+      leg.hip.rotation.x = Math.PI / 2;
+      leg.knee.rotation.x = -Math.PI / 2;
     }
+    for (const arm of person.arms) {
+      arm.shoulder.rotation.x = 0.5;
+      arm.elbow.rotation.x = 1.0;
+    }
+    person.group.position.set(0, 0, 0.72);
+    person.group.rotation.y = 0;
+    person.body.rotation.set(0, 0, 0);
+    person.headPivot.rotation.set(0, 0, 0);
+    setDeskScreen(desk, true, person.variant);
+    setDeskChair(desk, 'working');
   }
 
-  function updatePerson(person, run, zone) {
-    person.run = run;
-    person.indicator.material.color.set(STATUS_COLORS[run.status] ?? '#9ca3af');
-    const task = run.kind === 'routine' ? `routine ${run.name}` : run.task ? truncate(run.task, 44) : run.name;
-    const who = run.kind === 'routine' ? (run.summary ? truncate(run.summary, 30) : 'routine') : run.name;
-    const where = `${run.repo || zone.name} · ${who} · ${STATUS_TEXT[run.status] ?? run.status}`;
-    person.label.userData.setText(task, where, STATUS_COLORS[run.status] ?? '#9ca3af');
-    // People who finished lean back a little; working ones sit at the keyboard.
-    person.body.rotation.x = run.status === 'running' ? 0 : -0.12;
-    for (const arm of person.arms) arm.rotation.x = run.status === 'running' ? 0 : 0.9;
-    if (person.desk) setScreen(person.desk, run.status);
+  /** Label texts that change with time (elapsed, "n min ago"); cheap, called every second. */
+  function refreshPersonText(person, now) {
+    const { run } = person;
+    const where = run.repo || person.zoneName;
+    person.label.setBubble(`${person.p.label} · ${where}`, `${formatElapsed(now - parseTime(run.started_at))} · working`, STATUS_COLORS.running);
+  }
+
+  function updatePerson(person, p, zone, now) {
+    person.p = p;
+    person.run = p.run;
+    person.zoneName = zone.name;
+    person.label.zoneKey = zone.key;
+    if (person.state !== p.state) poseFor(person);
+    person.state = p.state;
+    refreshPersonText(person, now);
   }
 
   // ---- Post-its -----------------------------------------------------------------------------
@@ -619,9 +1348,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         ? String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? ''))
         : (PRIORITY_RANK[a.priority] ?? 1) - (PRIORITY_RANK[b.priority] ?? 1)
           || String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? ''))));
-      list.slice(0, POSTITS_PER_COLUMN).forEach((task, i) => {
-        const x = BOARD.x - BOARD.w / 2 + col * colW + 0.75 + (i % 6) * 1.1;
-        const y = BOARD.y + BOARD.h / 2 - 1.15 - Math.floor(i / 6) * 1.2;
+      list.slice(0, postitsPerRow * 3).forEach((task, i) => {
+        const x = BOARD.x - BOARD.w / 2 + col * colW + 0.75 + (i % postitsPerRow) * 1.1;
+        const y = BOARD.y + BOARD.h / 2 - 1.15 - Math.floor(i / postitsPerRow) * 1.2;
         shown.set(String(task.id), { task, x, y });
       });
     });
@@ -648,7 +1377,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         postit.key = key;
         drawPostit(postit, task);
       }
-      postit.mesh.position.set(x, y, BACK_Z + 0.14);
+      postit.mesh.position.set(x, y, BACK_Z + 0.08);
     }
   }
 
@@ -698,97 +1427,201 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     texture.needsUpdate = true;
   }
 
+  // ---- Camera: framing and flights ------------------------------------------------------------
+  let fly = null;
+  let userMoved = false;
+  const frames = { busy: null, all: null };
+  let framedKey = '';
+
+  function flyTo(position, target, instant = false) {
+    if (instant || reducedMotion) {
+      camera.position.set(position.x, position.y, position.z);
+      controls.target.set(target.x, target.y, target.z);
+      controls.update();
+      fly = null;
+      return;
+    }
+    fly = {
+      start: performance.now(), duration: 700,
+      p0: camera.position.clone(), t0: controls.target.clone(),
+      p1: new THREE.Vector3(position.x, position.y, position.z), t1: new THREE.Vector3(target.x, target.y, target.z),
+    };
+  }
+
+  function frameCamera(kind, instant = false) {
+    const box = frames[kind] ?? frames.all;
+    if (!box) return;
+    // The HUD (left) and the side panel (right) cover part of the view: fit the box in what is left.
+    measureBlockers();
+    const inset = viewInsets(blockers, renderer.domElement.clientWidth);
+    const f = frameBox(box, {
+      fov: camera.fov, aspect: camera.aspect, insetLeft: inset.left, insetRight: inset.right, margin: kind === 'all' ? 0.6 : 1.5,
+    });
+    flyTo(f.position, f.target, instant);
+  }
+
+  function focusPerson(id) {
+    const person = people.get(id);
+    if (!person) return;
+    scene.updateMatrixWorld(true);
+    const at = new THREE.Vector3();
+    person.group.getWorldPosition(at);
+    at.y = 1.2;
+    flyTo({ x: at.x, y: at.y + 3.2, z: at.z + 6.5 }, at);
+    ui.open('run', id);
+  }
+
   // ---- Applying data -----------------------------------------------------------------------
   const state = { tasks: [], runs: [], routines: [], tasksError: null, updated: null, error: null, hiddenZones: 0 };
 
   function applyData() {
     const { tasks, runs, routines } = state;
-    // Zones: every project with tasks or routines, every repository with agent runs.
-    const info = new Map();
-    const zoneOf = (name) => {
-      const label = String(name || 'workspace');
-      const key = label.toLowerCase();
-      if (!info.has(key)) info.set(key, { key, name: label, running: 0, open: 0, runs: [] });
-      return info.get(key);
-    };
-    for (const task of tasks) if (task.status !== 'done') zoneOf(task.project).open += 1;
-    for (const task of tasks) zoneOf(task.project);
-    for (const routine of routines) zoneOf(routine.project);
-    const routineProject = new Map(routines.map((r) => [r.name, r.project]));
-    for (const run of runs) {
-      const z = zoneOf(run.kind === 'routine' ? routineProject.get(run.name) : run.repo);
-      z.runs.push(run);
-      if (run.status === 'running') z.running += 1;
+    const now = Date.now();
+    // Zones: one per repository in the run history and per routine project (planZones), in a stable
+    // order, whether anybody works there or not. Tasks only add to the open count of the sign.
+    const plan = planZones({ runs, routines, sticky: [...zones.values()].map((z) => z.name), max: MAX_ZONES });
+    state.hiddenZones = plan.hidden;
+    const info = new Map(plan.zones.map((z) => [z.key, { key: z.key, name: z.name, working: 0, open: 0, people: [] }]));
+    for (const task of tasks) {
+      const z = info.get(String(task.project || 'workspace').toLowerCase());
+      if (z && task.status !== 'done') z.open += 1;
     }
-    const wanted = [...info.values()];
-    // Keep zones that already have a place; new ones take free places, busiest first.
-    wanted.sort((a, b) => (zones.has(b.key) - zones.has(a.key)) || b.running - a.running || b.open - a.open
-      || b.runs.length - a.runs.length || a.key.localeCompare(b.key));
-    const kept = wanted.slice(0, MAX_ZONES);
-    state.hiddenZones = wanted.length - kept.length;
+    const routineProject = new Map(routines.map((r) => [r.name, r.project]));
+    for (const p of selectPeople(runs)) {
+      const z = info.get(zoneNameOf(p.run, routineProject).toLowerCase());
+      if (!z) continue;
+      z.people.push(p);
+      if (p.state === 'working') z.working += 1;
+    }
+    const kept = [...info.values()];
     const keptKeys = new Set(kept.map((z) => z.key));
     for (const zone of [...zones.values()]) if (!keptKeys.has(zone.key)) removeZone(zone);
-    const usedSlots = new Set([...zones.values()].map((z) => z.slot));
-    for (const z of kept) {
-      if (zones.has(z.key)) continue;
-      let slot = 0;
-      while (usedSlots.has(slot)) slot += 1;
-      usedSlots.add(slot);
-      zones.set(z.key, makeZone(z.key, z.name, slot));
-    }
+    for (const z of kept) if (!zones.has(z.key)) zones.set(z.key, makeZone(z.key, z.name));
 
-    // People: per zone, everyone working plus the latest finished runs, one per desk.
-    const shownRuns = new Map();
+    // Desks: everybody drawn has their own, kept between updates; the zone grows with its people.
+    const shown = new Map(); // run id -> {p, zone}
     for (const z of kept) {
-      const ordered = [...z.runs.filter((r) => r.status === 'running'), ...z.runs.filter((r) => r.status !== 'running')];
-      for (const run of ordered.slice(0, DESK_SPOTS.length)) shownRuns.set(run.id, { run, zone: zones.get(z.key) });
       const zone = zones.get(z.key);
-      const extra = Math.max(0, z.running - DESK_SPOTS.length);
-      zone.sign.userData.setText(z.name,
-        `${z.running} working${extra ? ` (+${extra} not seated)` : ''} · ${z.open} open task${z.open === 1 ? '' : 's'}`,
-        z.running ? STATUS_COLORS.running : '#6b7280');
+      const seated = z.people.slice(0, MAX_DESKS);
+      const { seats, count } = assignSeats(zone.seats, seated.map((p) => p.run.id));
+      zone.seats = seats;
+      sizeZone(zone, Math.max(count, zone.desks.length)); // a zone never shrinks: nothing moves when somebody leaves
+      for (const p of seated) shown.set(p.run.id, { p, zone });
+      zone.sign.setSign(z.name, z.working, z.open);
     }
-    for (const id of [...people.keys()]) {
-      const target = shownRuns.get(id);
-      if (!target || people.get(id).zoneKey !== target.zone.key) removePerson(id);
+    for (const [id, person] of [...people]) {
+      const target = shown.get(id);
+      if (!target || person.zoneKey !== target.zone.key || person.desk !== target.zone.desks[target.zone.seats.get(id)]) removePerson(id);
     }
-    for (const [id, { run, zone }] of shownRuns) {
+    for (const [id, { p, zone }] of shown) {
       let person = people.get(id);
       if (!person) {
-        const desk = zone.desks.find((d) => d.runId === null);
+        const desk = zone.desks[zone.seats.get(id)];
         if (!desk) continue;
-        person = makePerson(run);
+        person = makePerson(p);
         person.zoneKey = zone.key;
         person.desk = desk;
         desk.runId = id;
-        person.group.position.set(0, 0, 0.95);
         desk.group.add(person.group);
         people.set(id, person);
       }
-      updatePerson(person, run, zone);
+      updatePerson(person, p, zone, now);
     }
+
+    // Layout: zones in rows, the room grows to fit them.
+    const placed = layoutZones(kept.map((z) => ({ key: z.key, width: ZONE_W, depth: zones.get(z.key).depth })));
+    for (const z of kept) {
+      const zone = zones.get(z.key);
+      const at = placed.positions.get(z.key);
+      zone.group.position.set(at.x, 0, at.z);
+    }
+    const size = roomSize(placed);
+    layoutRoom(size.w, size.d);
+    updateFrames(kept, placed);
 
     updatePostits(tasks);
     updateCalendar(routines);
     updateHud();
   }
 
+  /** The boxes the camera can frame: the zones with people (or all zones), and the whole room. */
+  function updateFrames(kept, placed) {
+    const boxOf = (list) => {
+      const box = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity, height: 3.4 };
+      for (const z of list) {
+        const zone = zones.get(z.key);
+        const { x, z: zz } = placed.positions.get(z.key);
+        box.minX = Math.min(box.minX, x - ZONE_W / 2);
+        box.maxX = Math.max(box.maxX, x + ZONE_W / 2);
+        box.minZ = Math.min(box.minZ, zz);
+        box.maxZ = Math.max(box.maxZ, zz + zone.depth);
+      }
+      return Number.isFinite(box.minX) ? box : null;
+    };
+    const busy = kept.filter((z) => z.people.length);
+    frames.busy = busy.length ? boxOf(busy) : null;
+    // The whole room: floor and the three walls (8 high, 0.4 thick).
+    frames.all = { minX: -room.w / 2 - 0.4, maxX: room.w / 2 + 0.4, minZ: -0.4, maxZ: room.d, height: WALL_H };
+    // At load: the zones with people, or the whole room if nobody works. Later, only while nobody has
+    // moved the camera and what it shows (the view or its box) changes.
+    const view = frames.busy ? initialView(busy.length) : 'all';
+    const key = `${view}${JSON.stringify(frames[view])}`;
+    if (key !== framedKey && (!framedKey || !userMoved)) {
+      frameCamera(view, !framedKey);
+      framedKey = key;
+    }
+  }
+
+  // ---- HUD ---------------------------------------------------------------------------------
+  const timeSpans = new Map(); // run id -> span with the elapsed time in the "working now" list
+
   function updateHud() {
-    const running = state.runs.filter((r) => r.status === 'running').length;
+    const working = [...people.values()].filter((person) => person.state === 'working')
+      .sort((a, b) => parseTime(a.run.started_at) - parseTime(b.run.started_at));
     const open = state.tasks.filter((t) => t.status !== 'done').length;
+    const running = state.runs.filter((r) => r.status === 'running' && !r.dry_run).length;
     const legend = Object.entries(STATUS_COLORS).filter(([s]) => s !== 'skipped').map(([status, color]) => {
       const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
       dot.style.background = color;
       return el('span', {}, dot, STATUS_TEXT[status]);
     });
-    hudStatus.replaceChildren(
+    hudStatus.replaceChildren(...presentChildren([
       el('div', { text: `${running} working · ${open} open task${open === 1 ? '' : 's'} · ${state.routines.length} routine${state.routines.length === 1 ? '' : 's'}` }),
       state.hiddenZones ? el('div', { text: `${state.hiddenZones} more project(s) not shown` }) : null,
       state.tasksError ? el('div', { text: `Tasks: ${state.tasksError}` }) : null,
       el('div', { text: state.error ? `Update failed: ${state.error}` : `Updated ${state.updated ? state.updated.toLocaleTimeString() : '…'}` }),
       el('div', { class: 'legend' }, legend),
-      el('div', { class: 'hint', text: 'Drag to orbit, scroll to zoom. Click people, post-its, the whiteboard, calendar, cabinet, rack or bookshelf.' }));
+      el('div', { class: 'hint', text: 'Drag to orbit, scroll to zoom, hover a person for details. Click people, post-its, whiteboard, calendar, cabinet, rack or bookshelf.' }),
+    ]));
+    timeSpans.clear();
+    const now = Date.now();
+    hudWorking.replaceChildren(...presentChildren(working.length
+      ? working.map((person) => {
+        const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
+        dot.style.background = STATUS_COLORS.running;
+        const time = el('span', { class: 'time', text: formatElapsed(now - parseTime(person.run.started_at)) });
+        timeSpans.set(person.id, time);
+        return el('button', { type: 'button', class: 'who', onclick: () => focusPerson(person.id) },
+          dot, el('span', { text: `${person.p.label} · ${person.run.repo || person.zoneName}` }), time);
+      })
+      : [el('div', { class: 'muted', text: 'Nobody is working.' })]));
   }
+
+  /** Once a second: elapsed times in the bubbles and in the list. */
+  function tick() {
+    if (document.hidden) return;
+    const now = Date.now();
+    for (const person of people.values()) refreshPersonText(person, now);
+    for (const [id, span] of timeSpans) {
+      const person = people.get(id);
+      if (person) span.textContent = formatElapsed(now - parseTime(person.run.started_at));
+    }
+  }
+  const tickTimer = setInterval(() => {
+    tick();
+    measureBlockers();
+  }, 1000);
+  cleanups.push(() => clearInterval(tickTimer));
 
   // ---- Polling -----------------------------------------------------------------------------
   let stopped = false;
@@ -838,7 +1671,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     else pollTimer = setTimeout(poll, POLL_MS);
   }
 
-  // ---- Picking -------------------------------------------------------------------------------
+  // ---- Picking and hover ---------------------------------------------------------------------
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
   let downAt = null;
@@ -848,26 +1681,67 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     pointer.set(((event.clientX - rect.left) / rect.width) * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
     raycaster.setFromCamera(pointer, camera);
     for (const hit of raycaster.intersectObjects(scene.children, true)) {
-      for (let obj = hit.object; obj; obj = obj.parent) if (obj.userData.pick) return obj.userData.pick;
+      let hidden = false;
+      let pick = null;
+      for (let obj = hit.object; obj; obj = obj.parent) {
+        if (!obj.visible) hidden = true;
+        if (!pick && obj.userData.pick) pick = obj.userData.pick;
+      }
+      if (!hidden && pick) return pick;
     }
     return null;
   }
 
-  const onPointerDown = (event) => { downAt = [event.clientX, event.clientY]; };
+  function showTip(person, event) {
+    const { run } = person;
+    const started = parseTime(run.started_at);
+    tip.replaceChildren(...presentChildren([
+      el('div', { class: 'tip-title', text: `${person.p.label} (${run.kind}) · ${run.repo || person.zoneName}` }),
+      run.task ? el('div', { text: truncate(run.task, 240) }) : null,
+      run.summary && person.state !== 'working' ? el('div', { text: truncate(run.summary, 160) }) : null,
+      el('div', { class: 'tip-muted', text: `${STATUS_TEXT[run.status] ?? run.status}${Number.isNaN(started) ? '' : ` · started ${new Date(started).toLocaleTimeString()}`}` }),
+      run.tool ? el('div', { class: 'tip-muted', text: `${run.tool}:${run.model}` }) : null,
+    ]));
+    tip.hidden = false;
+    const rect = root.getBoundingClientRect();
+    const x = Math.min(event.clientX - rect.left + 16, rect.width - tip.offsetWidth - 8);
+    const y = Math.min(event.clientY - rect.top + 16, rect.height - tip.offsetHeight - 8);
+    tip.style.left = `${Math.max(8, x)}px`;
+    tip.style.top = `${Math.max(8, y)}px`;
+  }
+
+  const onPointerDown = (event) => {
+    downAt = [event.clientX, event.clientY];
+    userMoved = true;
+    fly = null;
+  };
   const onPointerUp = (event) => {
     if (!downAt || Math.hypot(event.clientX - downAt[0], event.clientY - downAt[1]) > 6) return;
     downAt = null;
     const pick = pickAt(event);
     if (pick) ui.open(pick.type, ...(pick.id === undefined ? [] : [pick.id]));
   };
+  const onWheel = () => {
+    userMoved = true;
+    fly = null;
+  };
   let hoverFrame = 0;
   const onPointerMove = (event) => {
-    if (event.buttons || hoverFrame) return;
+    if (event.buttons) {
+      tip.hidden = true;
+      return;
+    }
+    if (hoverFrame) return;
     hoverFrame = requestAnimationFrame(() => {
       hoverFrame = 0;
-      renderer.domElement.style.cursor = pickAt(event) ? 'pointer' : 'grab';
+      const pick = pickAt(event);
+      renderer.domElement.style.cursor = pick ? 'pointer' : 'grab';
+      const person = pick?.type === 'run' ? people.get(pick.id) : null;
+      if (person) showTip(person, event);
+      else tip.hidden = true;
     });
   };
+  const onPointerLeave = () => { tip.hidden = true; };
   const onKey = (event) => {
     if (event.key !== 'Escape' || panel.hidden) return;
     const target = event.target;
@@ -877,6 +1751,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   renderer.domElement.addEventListener('pointerdown', onPointerDown);
   renderer.domElement.addEventListener('pointerup', onPointerUp);
   renderer.domElement.addEventListener('pointermove', onPointerMove);
+  renderer.domElement.addEventListener('pointerleave', onPointerLeave);
+  renderer.domElement.addEventListener('wheel', onWheel, { passive: true });
   document.addEventListener('keydown', onKey);
   cleanups.push(() => {
     cancelAnimationFrame(hoverFrame);
@@ -893,6 +1769,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
+    measureBlockers();
   }
   const resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(root);
@@ -907,30 +1784,38 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   let frame = 0;
   function animate() {
     frame = requestAnimationFrame(animate);
-    const t = timer.getElapsedTime();
+    const dt = Math.min(timer.getDelta(), 0.1);
+    const t = timer.elapsedTime;
     const now = new Date();
     const minutes = now.getMinutes() + now.getSeconds() / 60;
     minutePivot.rotation.z = -(minutes / 60) * Math.PI * 2;
     hourPivot.rotation.z = -(((now.getHours() % 12) + minutes / 60) / 12) * Math.PI * 2;
+    if (fly) {
+      const k = Math.min(1, (performance.now() - fly.start) / fly.duration);
+      const e = 1 - (1 - k) ** 3;
+      camera.position.lerpVectors(fly.p0, fly.p1, e);
+      controls.target.lerpVectors(fly.t0, fly.t1, e);
+      if (k >= 1) fly = null;
+    }
     if (!reducedMotion) {
       for (const person of people.values()) {
-        if (person.run?.status !== 'running') {
-          person.body.position.y = 1.03;
-          person.head.position.y = 1.78;
-          person.indicator.scale.setScalar(1);
-          continue;
+        const ph = person.phase;
+        {
+          // Typing: forearms tap, the head follows the screen, the body breathes.
+          person.arms[0].shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph) * 0.04;
+          person.arms[1].shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph + 2) * 0.04;
+          person.arms[0].elbow.rotation.x = 1.0 + Math.sin(t * 17 + ph) * 0.14;
+          person.arms[1].elbow.rotation.x = 1.0 + Math.sin(t * 15 + ph + 1) * 0.14;
+          person.headPivot.rotation.x = 0.12 + Math.sin(t * 1.3 + ph) * 0.05;
+          person.headPivot.rotation.y = Math.sin(t * 0.7 + ph) * 0.12;
+          person.body.rotation.x = 0.08 + Math.sin(t * 2 + ph) * 0.015;
         }
-        const bob = Math.sin(t * 3 + person.phase) * 0.03;
-        person.body.position.y = 1.03 + bob;
-        person.head.position.y = 1.78 + bob * 1.4;
-        person.arms[0].rotation.x = Math.sin(t * 16 + person.phase) * 0.12;
-        person.arms[1].rotation.x = Math.sin(t * 16 + person.phase + Math.PI) * 0.12;
-        person.indicator.scale.setScalar(1 + Math.sin(t * 4 + person.phase) * 0.18);
-        if (person.desk) person.desk.screen.material.emissiveIntensity = 0.85 + Math.sin(t * 9 + person.phase) * 0.08;
       }
+      for (const texture of codeTextures) texture.offset.y -= dt * 0.06;
+      rackLights.forEach((light, i) => { light.visible = Math.sin(t * (2 + i * 0.7) + i) > -0.6; });
     }
-    if (!reducedMotion) rackLights.forEach((light, i) => { light.visible = Math.sin(t * (2 + i * 0.7) + i) > -0.6; });
     controls.update();
+    updateLabels();
     renderer.render(scene, camera);
   }
 
