@@ -473,7 +473,11 @@ export async function startServer(config, {
       if (stamp === configStamp) return;
       configStamp = stamp;
       try {
-        ctx.config = loadConfig(config.path);
+        const next = loadConfig(config.path);
+        if (next.root !== ctx.config.root) {
+          throw new Error(`root changed from ${ctx.config.root} to ${next.root}; restart foreman serve to use it`);
+        }
+        ctx.config = next;
         if (!tracker) activeTracker = null;
       } catch (err) {
         stderr.write(`foreman serve: keeping the previous configuration: ${err.message}\n`);

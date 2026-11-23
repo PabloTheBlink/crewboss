@@ -236,6 +236,22 @@ test('changes to foreman.json show up without restarting, and a broken file keep
   assert.match(stderr.text(), /keeping the previous configuration/);
 });
 
+test('a reloaded foreman.json that moves the root keeps the last good config', async (t) => {
+  const stderr = sink();
+  const { srv, root, configPath } = await serve(t, { stderr });
+  const elsewhere = path.join(root, 'elsewhere');
+  fs.mkdirSync(path.join(elsewhere, 'agents/routines'), { recursive: true });
+  fs.writeFileSync(path.join(elsewhere, 'agents/routines/a.md'), 'Audit', 'utf8');
+  const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  data.root = 'elsewhere';
+  data.routines.push({ ...ROUTINE, name: 'second', enabled: false });
+  fs.writeFileSync(configPath, JSON.stringify(data));
+  const later = new Date(Date.now() + 5000);
+  fs.utimesSync(configPath, later, later);
+  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit']);
+  assert.match(stderr.text(), /root changed .*restart foreman serve/);
+});
+
 test('run now launches foreman routines run with the same config', async (t) => {
   const { config } = await serve(t);
   assert.deepEqual(routineRunCommand(config, 'audit'),

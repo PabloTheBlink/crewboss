@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { ConfigError } from './errors.js';
-import { isFile } from './fsutil.js';
+import { isDir, isFile } from './fsutil.js';
 import { TOOLS } from './runners/index.js';
 
 export const TIER_SIZES = ['small', 'medium', 'large'];
@@ -13,7 +13,7 @@ export const CONFIG_ENV = 'FOREMAN_CONFIG';
 export const DEFAULT_CONFIG = 'foreman.json';
 
 const TOP_LEVEL_KEYS = new Set([
-  'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
+  'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
   'tiers', 'tracker', 'quota', 'routines', 'memory_max_bytes',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
@@ -176,7 +176,8 @@ function validateRoutine(routine, seen, root) {
 
   if (!nonEmptyString(routine.prompt)) throw new ConfigError(`${where}: missing prompt`);
   const promptPath = path.resolve(root, routine.prompt);
-  if (!promptPath.startsWith(root + path.sep) || !isFile(promptPath)) {
+  const inside = path.relative(root, promptPath);
+  if (!inside || inside === '..' || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside) || !isFile(promptPath)) {
     throw new ConfigError(`${where}: prompt must be an existing file inside ${root}`);
   }
   if ('collect' in routine && !nonEmptyString(routine.collect)) throw new ConfigError(`${where}: invalid collect command`);
@@ -206,7 +207,22 @@ export function loadRoutines(data, root) {
   return data.map((routine) => validateRoutine(routine, seen, root));
 }
 
-/** Load and validate a config file; relative paths resolve against its folder (the root). */
+/**
+ * The workspace root: the `root` key resolved against the config file's folder, or that folder
+ * when `root` is absent. Every other relative path in the config resolves against it.
+ */
+export function resolveRoot(data, configPath) {
+  const configDir = path.dirname(configPath);
+  if (!('root' in data)) return configDir;
+  const value = data.root;
+  if (typeof value !== 'string' || !value.trim()) throw new ConfigError(`root must be a nonempty string, got ${show(value)}`);
+  const root = path.resolve(configDir, value);
+  if (!fs.existsSync(root)) throw new ConfigError(`root ${show(value)} does not exist: ${root}`);
+  if (!isDir(root)) throw new ConfigError(`root ${show(value)} is not a directory: ${root}`);
+  return root;
+}
+
+/** Load and validate a config file; relative paths resolve against the root (see resolveRoot). */
 export function loadConfig(file) {
   const configPath = path.resolve(file);
   let data;
@@ -222,7 +238,7 @@ export function loadConfig(file) {
   if (unknown.length) throw new ConfigError(`unknown config keys: ${unknown.join(', ')}`);
   if (!('tiers' in data)) throw new ConfigError('config needs tiers');
 
-  const root = path.dirname(configPath);
+  const root = resolveRoot(data, configPath);
   const unitPrefix = optionalString(data, 'unit_prefix', 'foreman-');
   if (!/^[A-Za-z0-9_.-]+$/.test(unitPrefix)) throw new ConfigError(`unit_prefix has invalid characters: ${show(unitPrefix)}`);
   const routines = loadRoutines(data.routines ?? [], root);

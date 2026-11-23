@@ -44,12 +44,13 @@ foreman [--config PATH] memory rm <id> [--json]
 foreman [--config PATH] serve [--port 4317] [--host 127.0.0.1] [--public-url URL]
 ```
 
-La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por último en `./foreman.json`. Las rutas relativas se resuelven contra la carpeta del fichero de configuración, que es la **raíz** del workspace usuario. Los logs, el almacén `.foreman/` y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
+La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por último en `./foreman.json`. La **raíz** del workspace usuario es la clave opcional `root` (relativa a la carpeta del fichero de configuración, o absoluta; debe existir y ser una carpeta, si no es un `ConfigError` con el valor y la ruta resuelta) o, sin ella, la carpeta del fichero de configuración. Todas las rutas relativas se resuelven contra la raíz (`resolveRoot` en `src/config.js`, que deja el resultado en `config.root`), y es también el `cwd` de colectores y plugins, el `WorkingDirectory` de las unidades de systemd y launchd y la base de `agent --dir`. Los logs, el almacén `.foreman/` y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
 
 ## Configuración (`foreman.json`)
 
 ```json
 {
+  "root": ".",
   "personas_dir": "agents",
   "logs_dir": "logs/foreman",
   "preamble": "Texto opcional que se antepone a todo prompt (reglas del workspace).",
@@ -81,6 +82,7 @@ La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por ú
 }
 ```
 
+- `root`: opcional; ver arriba. `foreman serve` recarga `foreman.json` al cambiar, pero si cambia la raíz conserva la configuración anterior y avisa de que hay que reiniciarlo (el almacén ya está abierto en la raíz antigua).
 - `tiers`: exactamente `small`, `medium` y `large`; cada uno, lista de candidatos `{tool, model, effort?, paid?}` de más barato a más caro. `paid` es opcional y vale `false` por defecto. `tool` tiene que ser un runner existente.
 - `tracker.type`: `local` (por defecto: tareas en el almacén SQLite), `file` (ficheros) o `command` (plugin ejecutable, ver «Plugins»).
 - `quota`: `null`, o bien un plugin ejecutable `{"command": [...]}`.

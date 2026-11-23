@@ -26,7 +26,7 @@ These steps take about five minutes and use Claude Code. Replace the models with
 
 ### 1. Create a workspace
 
-A workspace is a folder with a `foreman.json` file. foreman reads it from the current folder (or from `--config PATH`, or from `$FOREMAN_CONFIG`), and every relative path in it is relative to that folder. Use the root of the repository you want agents to work on.
+A workspace is a folder with a `foreman.json` file. foreman reads it from the current folder (or from `--config PATH`, or from `$FOREMAN_CONFIG`), and every relative path in it is relative to that folder. Use the root of the repository you want agents to work on, or keep `foreman.json` elsewhere and point `root` at that folder.
 
 ```bash
 cd ~/my-project
@@ -250,6 +250,7 @@ Security:
 | Key | Default | Meaning |
 |---|---|---|
 | `tiers` | required | `small`, `medium` and `large`: lists of candidates `{tool, model, effort?, paid?}` from cheapest to most expensive. `tool` is `claude`, `codex`, `agy` or `opencode`. |
+| `root` | the config file's folder | Workspace root, relative to the config file's folder or absolute; it must be an existing folder. Every other relative path (personas, logs, prompts, skills, `.foreman/`, `reports/`) and the working directory of collectors, plugins and scheduled routines resolve against it. `foreman serve` needs a restart to pick up a new `root`. |
 | `personas_dir` | `agents` | Folder of persona files. |
 | `logs_dir` | `logs/foreman` | Folder of run logs. |
 | `preamble` | `""` | Text added at the start of every prompt (rules of your workspace). |

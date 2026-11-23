@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Optional `root` key in `foreman.json`: the workspace root, relative to the config file's folder or absolute. Personas, logs, routine prompts, persona skills, the `.foreman/` store, the `file` tracker, the working directory of collectors and plugins and the systemd/launchd units resolve against it. Without it nothing changes. A missing root or one that is not a folder is a config error; `foreman serve` keeps its previous config if a reload changes the root.
+
 ## [0.2.0] — 2026-11-23
 
 foreman now works on its own, without connecting anything: tasks, run history, memory and a web UI live in a local SQLite database. External trackers keep working as before.
