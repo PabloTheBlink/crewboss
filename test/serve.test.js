@@ -217,6 +217,25 @@ test('routines show their last run and run now starts a separate process unless 
   assert.equal((await request(srv, 'POST', '/api/routines/ghost/run', { body: {} })).status, 404);
 });
 
+test('changes to foreman.json show up without restarting, and a broken file keeps the last good config', async (t) => {
+  const stderr = sink();
+  const { srv, configPath } = await serve(t, { stderr });
+  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit']);
+  const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  data.routines.push({ ...ROUTINE, name: 'second', enabled: false });
+  fs.writeFileSync(configPath, JSON.stringify(data));
+  const later = new Date(Date.now() + 5000);
+  fs.utimesSync(configPath, later, later);
+  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit', 'second']);
+  assert.equal((await request(srv, 'GET', '/api/status')).json.routines, 2);
+
+  fs.writeFileSync(configPath, '{ broken');
+  const evenLater = new Date(Date.now() + 10000);
+  fs.utimesSync(configPath, evenLater, evenLater);
+  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit', 'second']);
+  assert.match(stderr.text(), /keeping the previous configuration/);
+});
+
 test('run now launches foreman routines run with the same config', async (t) => {
   const { config } = await serve(t);
   assert.deepEqual(routineRunCommand(config, 'audit'),

@@ -14,6 +14,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { loadConfig } from './config.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { isLockHeld } from './lock.js';
 import { isValidScope } from './memory.js';
@@ -207,27 +208,27 @@ function optionalString(body, key) {
 
 /** Build the request handler. ctx: {config, store, tracker(), token, expectedHost, origin, spawnRoutine}. */
 function makeRoutes(ctx) {
-  const { config, store } = ctx;
+  const { store } = ctx;
 
   const taskTracker = () => {
     const tracker = ctx.tracker();
     if (typeof tracker.listTasks !== 'function') {
-      throw new HttpError(501, `the ${config.tracker.type} tracker does not support task management`);
+      throw new HttpError(501, `the ${ctx.config.tracker.type} tracker does not support task management`);
     }
     return tracker;
   };
 
   const routine = (name) => {
-    const found = config.routines.find((r) => r.name === name);
+    const found = ctx.config.routines.find((r) => r.name === name);
     if (!found) throw new HttpError(404, `unknown routine: ${name}`);
     return found;
   };
 
-  const lockFile = (name) => path.join(config.logsDir, 'routines', `${name}.lock`);
+  const lockFile = (name) => path.join(ctx.config.logsDir, 'routines', `${name}.lock`);
 
   return [
     ['GET', /^\/api\/status$/, () => ({
-      tracker: config.tracker.type, routines: config.routines.length, fullTextSearch: store.fts,
+      tracker: ctx.config.tracker.type, routines: ctx.config.routines.length, fullTextSearch: store.fts,
     })],
 
     ['GET', /^\/api\/tasks$/, async (_, query) => {
@@ -270,7 +271,7 @@ function makeRoutes(ctx) {
       return [201, await taskTracker().commentTask(id, author, body.body)];
     }],
 
-    ['GET', /^\/api\/routines$/, () => config.routines.map((r) => ({
+    ['GET', /^\/api\/routines$/, () => ctx.config.routines.map((r) => ({
       name: r.name,
       enabled: r.enabled,
       schedule: r.schedule,
@@ -283,7 +284,7 @@ function makeRoutes(ctx) {
     ['POST', /^\/api\/routines\/([^/]+)\/run$/, ([name]) => {
       routine(name);
       if (isLockHeld(lockFile(name))) throw new HttpError(409, `routine ${name} is already running`);
-      const pid = ctx.spawnRoutine(config, name);
+      const pid = ctx.spawnRoutine(ctx.config, name);
       return [202, { started: true, routine: name, pid }];
     }],
 
@@ -352,6 +353,7 @@ async function handle(req, res, ctx) {
   const url = new URL(req.url, 'http://foreman.invalid');
   if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url, ctx);
   if (!authorized(req, ctx)) return sendJson(res, 401, { error: 'missing or invalid token' });
+  ctx.refreshConfig();
 
   const candidates = ctx.routes.filter(([, pattern]) => pattern.test(url.pathname));
   if (!candidates.length) return sendJson(res, 404, { error: 'not found' });
@@ -362,6 +364,14 @@ async function handle(req, res, ctx) {
   const result = await route[2](params, url.searchParams, body);
   const [status, value] = Array.isArray(result) && typeof result[0] === 'number' ? result : [200, result];
   return sendJson(res, status, value);
+}
+
+function configMtime(file) {
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
 }
 
 function errorResponse(res, err, stderr) {
@@ -408,14 +418,30 @@ export async function startServer(config, {
   }
   const db = store ?? openStore(config.root);
   let activeTracker = tracker ?? null;
+  let configStamp = configMtime(config.path);
   const ctx = {
     config,
     store: db,
     token: secret,
     spawnRoutine,
     tracker: () => {
-      activeTracker ??= makeTracker(config.tracker, config.root, { store: db });
+      activeTracker ??= makeTracker(ctx.config.tracker, ctx.config.root, { store: db });
       return activeTracker;
+    },
+    /**
+     * Reload foreman.json when it changed on disk, so new routines or a new tracker show up
+     * without restarting. An invalid file keeps the last good config and is reported once.
+     */
+    refreshConfig: () => {
+      const stamp = configMtime(config.path);
+      if (stamp === configStamp) return;
+      configStamp = stamp;
+      try {
+        ctx.config = loadConfig(config.path);
+        if (!tracker) activeTracker = null;
+      } catch (err) {
+        stderr.write(`foreman serve: keeping the previous configuration: ${err.message}\n`);
+      }
     },
   };
   ctx.routes = makeRoutes(ctx);
