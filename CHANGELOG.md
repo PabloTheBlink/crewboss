@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased] — 0.1.0 (not published yet)
+
+### Pending before publishing
+
+- **License:** `package.json` has no `license` field yet. Choose one (e.g. MIT) and add a `LICENSE` file.
+- **`reference/`:** the original Python implementation is fully ported; delete the folder.
+- **Publish:** run `npm publish` from the repository root with an npm session (the package is scoped and already set to public access; `prepublishOnly` runs the test suite).
+
+### Postponed
+
+- **Work task tracker:** a `command` plugin for the internal task manager used at work. Its API is read-only for tasks today (no way to create tasks or publish reports), so it is postponed; notes live outside this repository. Until then, use the built-in `file` tracker.
+
+### Added
+
+- `foreman agent <persona> "<task>"`: personas in Markdown with front matter (`name`, `size`, `skills`, `dir`, `allowed_tools`); prompt = `preamble` + persona + skills + task; `--size`, `--model tool:model[@effort]`, `--dir`, `--allow-paid`, `--dry-run`, `--attachment`. Each run keeps `prompt.txt`, `agent.log`, `answer.md` and `choice.json` under `<logs_dir>/agents/<persona>/`.
+- Model tiers (`small`, `medium`, `large`) from cheapest to most expensive, with paid candidates excluded unless `--allow-paid`.
+- Runners for `claude`, `codex`, `agy` and `opencode`, in `read` and `write` mode, always with stdin closed.
+- Fallback within a tier when a candidate fails at startup (non-zero exit within 60 s, or 429, quota, `model_not_found`, "Free usage limit" in its log). A forced `--model` is never retried.
+- `foreman routines list | run <name> [--dry-run] | install | uninstall`:
+  - per-routine lock file (exclusive create with the PID, stale locks cleaned);
+  - optional `collect` command with a timeout that kills its whole process group;
+  - prompt with preamble, open tasks, collected data (inline, or attached above ~60 KB) and a mode instruction;
+  - exactly one report per run, including `error` (with log, answer and collected tails) and `skipped` (lock held, no usable candidate, quota);
+  - high and medium findings become tasks, deduplicated by (title, assignee) against open tasks;
+  - systemd user `.service` and `.timer` per enabled routine, with a configurable `unit_prefix`.
+- Built-in `file` tracker: tasks in `<dir>/tasks.json`, reports in `<dir>/<routine>/<YYYYmmdd-HHMM>.md` and `.json`.
+- Executable plugins in any language (one JSON on stdin, one on stdout, timeout, stderr tail on errors): `command` tracker (`open_tasks`, `create_task`, `publish_report`) and `quota` (`{candidate}` → `{skip}`).
+- README with an end-to-end example, and `package.json` ready to publish as `@pablotheblink/foreman`.
+
+### Changed (compared with the original Python implementation)
+
+- Ported from Python to Node.js (≥ 20, ES modules, no dependencies); tests with `node:test`.
+- Plugins are executables speaking JSON instead of Python modules.
+- The agent may only return `ok` or `issues`; `error` and `skipped` are set by foreman.
+- A launch exception counts with its real duration, so a timeout after a long run is not retried as a startup failure.
+- The attachment line is added to the prompt for every CLI (opencode also gets `-f`); before, other CLIs silently dropped it.
+- `routines run --dry-run` always runs the agent in `read` mode.
+- A routine sets either `size` or `tool` + `model`, never both; unknown keys are rejected, and collector settings go under `options`.
+- Logs are split into `<logs_dir>/agents/` and `<logs_dir>/routines/`.
