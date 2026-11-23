@@ -65,7 +65,7 @@ export async function runAgent(config, personaName, task, {
       allowPaid, forced, quota: check, warn: (message) => stderr.write(`${message}\n`),
     });
     if (!usable.length) {
-      const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, workDir });
+      const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, workDir, notify });
       history.finishRun(runId, { status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${reasonsOf(skipped)}` });
       recordFinished(history, runId);
       printSkipped(stderr, `No usable agent candidate in tier '${tier}':`, skipped);
@@ -73,7 +73,7 @@ export async function runAgent(config, personaName, task, {
     }
 
     const runDir = newRunDir(path.join(config.logsDir, 'agents', persona.name));
-    const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir, workDir });
+    const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir, workDir, notify });
     const memory = memorySection(history, agentScopes(persona.name), config.memoryMaxBytes);
     const communication = communicationSection(config.preamble, { notify, claude: usable[0].tool === 'claude' });
     let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication);

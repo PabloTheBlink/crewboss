@@ -121,9 +121,9 @@ function show(title, ...content) {
 
 // Each panel has an address in the hash, so links and the Back button work:
 // #tasks?project=P&status=S, #newTask?project=P, #task/ID, #routines, #runs?kind=K, #run/ID,
-// #reports, #report/ID, #memory?q=Q&scope=S. No hash: no panel (the plain page shows tasks).
+// #reports, #report/ID, #ceo/SESSION, #memory?q=Q&scope=S. No hash: no panel (the plain page shows tasks).
 const QUERY_ARGS = { tasks: ['project', 'status'], newTask: ['project'], runs: ['kind'], memory: ['q', 'scope'] };
-const ID_PANELS = ['task', 'run', 'report'];
+const ID_PANELS = ['task', 'run', 'report', 'ceo'];
 const ARG_DEFAULTS = { status: 'all' };
 
 function toHash(name, args) {
@@ -462,6 +462,40 @@ async function showRun(id) {
     run.log_dir ? el('p', { class: 'muted', text: `Logs: ${run.log_dir}` }) : null];
 }
 
+// ---- CEOs ---------------------------------------------------------------------------------
+
+/** A main Claude Code session with a presence: the agents it directs and their latest events. */
+async function showCeo(session) {
+  const presence = await api('GET', '/presence');
+  const ceo = presence.find((entry) => entry.session === session);
+  if (!ceo) return [`CEO · ${session}`, el('p', { class: 'muted', text: 'This session is not present any more (it ended, or sent nothing for a while).' })];
+  const agents = ceo.agents ?? [];
+  return [`CEO · ${ceo.session}`,
+    el('p', { class: 'meta' },
+      el('span', { class: `badge ${ceo.state === 'busy' ? 'running' : 'skipped'}`, text: ceo.state }),
+      el('span', { text: `${agents.length} agent${agents.length === 1 ? '' : 's'} running` }),
+      el('span', { text: `here since ${formatTime(ceo.started_at)}` }),
+      el('span', { text: `last sign ${formatTime(ceo.updated_at)}` })),
+    ceo.cwd ? el('p', { class: 'muted', text: `Directory: ${ceo.cwd}` }) : null,
+    el('h3', { text: 'Agents it directs' }),
+    agents.length
+      ? el('ul', { class: 'list' }, agents.map((run) => el('li', {},
+        el('button', { type: 'button', class: 'card', onclick: () => open('run', run.id) },
+          el('span', { class: 'head-line' }, el('span', { class: 'title', text: `${run.name}${run.repo ? ` · ${run.repo}` : ''}` }), badge(run.status)),
+          el('span', { class: 'meta' }, el('span', { text: formatTime(run.started_at) }), run.tool ? el('span', { text: `${run.tool}:${run.model}` }) : null),
+          run.task ? el('span', { text: run.task }) : null))))
+      : el('p', { class: 'muted', text: 'No agent is running with --notify for this session.' }),
+    el('h3', { text: 'Latest events of its agents' }),
+    (ceo.events ?? []).length
+      ? el('ul', { class: 'list events' }, ceo.events.slice().reverse().map((event) => el('li', { class: 'event out' },
+        el('span', { class: 'meta' },
+          el('span', { text: `${event.run_name ?? 'run'}${event.repo ? ` · ${event.repo}` : ''} #${event.run_id}` }),
+          el('span', { class: `badge ${event.kind}`, text: event.kind }),
+          el('span', { text: new Date(event.at).toLocaleTimeString() })),
+        el('span', { class: 'event-message', text: event.message }))))
+      : el('p', { class: 'muted', text: 'No events yet.' })];
+}
+
 // ---- Reports ------------------------------------------------------------------------------
 
 async function showReports() {
@@ -547,7 +581,7 @@ async function showMemory(q = '', scope = '') {
 
 const PANELS = {
   tasks: showTasks, newTask: showNewTask, task: showTask, routines: showRoutines, runs: showRuns,
-  run: showRun, reports: showReports, report: showReport, memory: showMemory,
+  run: showRun, ceo: showCeo, reports: showReports, report: showReport, memory: showMemory,
 };
 
 function menu() {

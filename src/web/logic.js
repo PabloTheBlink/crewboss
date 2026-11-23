@@ -389,3 +389,108 @@ export function fitFontSize(measure, text, maxWidth, startPx, minPx) {
   px = Math.max(px, minPx);
   return { px, fits: measure(text, px) <= maxWidth };
 }
+
+// ---- The CEOs: main Claude Code sessions with a presence (GET /api/presence) -------------------
+
+/** The glass executive office, built outside the right wall at the back; its size in metres. */
+export const SUITE_W = 8;
+export const SUITE_D = 7.5;
+/** How many CEOs the office draws (slots at the big desk); the rest are only counted. */
+export const MAX_CEOS = 3;
+/** Offsets along the desk (z, from the middle of the suite) of each slot: the first CEO sits in the middle. */
+export const CEO_SLOT_Z = [0, 1.7, -1.7];
+/** Suite-local x of the big desk's centre; a seated CEO sits east of it and faces the office (west). */
+export const CEO_DESK_X = SUITE_W - 1.9;
+export const CEO_JACKETS = ['#1f2937', '#2b3a4d', '#3b2f2f', '#1e3a5f', '#2f3b34', '#43404f'];
+export const CEO_TIES = ['#b91c1c', '#1d4ed8', '#7c3aed', '#047857', '#b45309'];
+
+/** "directing 3 agents", "directing 1 agent", "no agents running". */
+export function directingText(count) {
+  const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  if (!n) return 'no agents running';
+  return `directing ${n} agent${n === 1 ? '' : 's'}`;
+}
+
+/**
+ * The CEOs to draw from the presences the API gives: [{session, state: 'busy'|'idle', cwd, startedAt,
+ * count, agentIds, text}], oldest first (ties by name), at most `max`; `hidden` counts the others.
+ * Entries without a session name are ignored, a repeated session counts once, and any state but
+ * `busy` is `idle`. `count` is the number of agents the session is directing (agent_count, else its list).
+ */
+export function selectCeos(presences, { max = MAX_CEOS } = {}) {
+  const seen = new Map();
+  for (const entry of Array.isArray(presences) ? presences : []) {
+    const session = typeof entry?.session === 'string' ? entry.session.trim() : '';
+    if (!session || seen.has(session)) continue;
+    const agentIds = (Array.isArray(entry.agents) ? entry.agents : []).map((a) => a?.id).filter((id) => id !== undefined && id !== null);
+    const count = Number.isFinite(entry.agent_count) ? entry.agent_count : agentIds.length;
+    seen.set(session, {
+      session,
+      state: entry.state === 'busy' ? 'busy' : 'idle',
+      cwd: typeof entry.cwd === 'string' ? entry.cwd : '',
+      startedAt: entry.started_at ?? null,
+      count,
+      agentIds,
+      text: directingText(count),
+    });
+  }
+  const sorted = [...seen.values()].sort((a, b) => byStart({ started_at: a.startedAt, id: 0 }, { started_at: b.startedAt, id: 0 })
+    || a.session.localeCompare(b.session));
+  return { ceos: sorted.slice(0, Math.max(0, max)), hidden: Math.max(0, sorted.length - Math.max(0, max)) };
+}
+
+/**
+ * Where a CEO is in the suite (suite-local x, z and the rotation that makes them face the office,
+ * towards -x): busy, seated at the big desk, active; idle, standing by the glass, still. `slot` picks
+ * the place along the desk (CEO_SLOT_Z), so a CEO never moves when another one comes or goes.
+ */
+export function ceoPlacement(state, slot = 0) {
+  const z = SUITE_D / 2 + CEO_SLOT_Z[Math.min(Math.max(Math.floor(slot) || 0, 0), MAX_CEOS - 1)];
+  return state === 'busy'
+    ? { pose: 'seated', x: CEO_DESK_X + 0.97, z, rotY: Math.PI / 2 }
+    : { pose: 'standing', x: 1.1, z, rotY: Math.PI / 2 };
+}
+
+/**
+ * Look of a CEO: the hair, skin and glasses come from the session name (like any person) but they
+ * always wear a white shirt under a jacket and a tie, which no agent does.
+ */
+export function ceoLook(session) {
+  const h = hashOf(`ceo:${session}`);
+  return {
+    ...appearanceOf({ name: session, kind: 'agent' }, 1, 1),
+    accessory: (h >>> 3) % 2 ? 'glasses' : 'none',
+    shirt: { h: 0, s: 0, l: 0.96 },
+    jacket: CEO_JACKETS[(h >>> 6) % CEO_JACKETS.length],
+    tie: CEO_TIES[(h >>> 10) % CEO_TIES.length],
+  };
+}
+
+/**
+ * The box "Whole office" frames for a room: floor and walls, plus the executive office beyond the
+ * right wall when `suite` is true. Its minX, minZ, maxZ and height never depend on the suite, so
+ * the zones are laid out exactly as without it.
+ */
+export function wholeBox(room, { suite = true, wallH = 8 } = {}) {
+  return { minX: -room.w / 2 - 0.4, maxX: room.w / 2 + 0.4 + (suite ? SUITE_W : 0), minZ: -0.4, maxZ: room.d, height: wallH };
+}
+
+/** z of the windows of one side wall (-1 left, 1 right) of a room `d` deep; the right wall leaves the suite's glass free. */
+export function windowZs(side, d, { suiteD = SUITE_D } = {}) {
+  const zs = [];
+  for (let z = side < 0 ? 12 : 6; z < d - 2; z += 8) {
+    if (side > 0 && z < suiteD + 1.5) continue;
+    zs.push(z);
+  }
+  return zs;
+}
+
+/** The HUD line of a CEO: "CEO · workspace-fd · busy · directing 2 agents". */
+export function ceoHudLine(ceo) {
+  return `CEO · ${ceo.session} · ${ceo.state} · ${ceo.text}`;
+}
+
+/** Run ids of the agents of the CEO named `session` (an empty Set for an unknown one or null). */
+export function ceoAgentSet(ceos, session) {
+  return new Set(ceos.find((c) => c.session === session)?.agentIds ?? []);
+}

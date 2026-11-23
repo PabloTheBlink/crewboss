@@ -4,6 +4,8 @@ import {
   ACCESSORIES, BOARD_ASPECT, BOARD_TOP, ROOM_MIN_D, ROOM_MIN_W, appearanceOf, assignSeats, bubbleLift, classifyRun,
   fitFontSize, fitPill, formatAgo, formatElapsed, frameBox, initialView, layoutLabels, layoutZones, numberRuns,
   planZones, presentChildren, roomSize, selectPeople, viewInsets, wallLayout, zoneNameOf,
+  CEO_DESK_X, CEO_JACKETS, CEO_SLOT_Z, MAX_CEOS, SUITE_D, SUITE_W, ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement,
+  directingText, selectCeos, wholeBox, windowZs,
 } from '../src/web/logic.js';
 
 const NOW = Date.parse('2026-11-23T12:00:00.000Z');
@@ -405,4 +407,124 @@ test('app.js and office.js load as modules (syntax and imports) without a browse
   // Without WebGL (here: no window at all) it asks for the plain page instead of throwing.
   const result = await office.mountOffice({}, { el() {}, withTimeout: (p) => p, loadTimeoutMs: 10 });
   assert.equal(result.ok, false);
+});
+
+// ---- CEOs ---------------------------------------------------------------------------------
+
+const presence = (session, extra = {}) => ({
+  session, state: 'busy', cwd: '/w', started_at: iso(10 * MIN), updated_at: iso(MIN), agent_count: 0, agents: [], ...extra,
+});
+
+test('directingText: singular, plural and nobody', () => {
+  assert.equal(directingText(0), 'no agents running');
+  assert.equal(directingText(1), 'directing 1 agent');
+  assert.equal(directingText(3), 'directing 3 agents');
+  assert.equal(directingText(undefined), 'no agents running');
+  assert.equal(directingText(-2), 'no agents running');
+});
+
+test('selectCeos: one CEO per live presence, oldest first, with their agents and text', () => {
+  const { ceos, hidden } = selectCeos([
+    presence('beta', { started_at: iso(5 * MIN), state: 'idle' }),
+    presence('alpha', { started_at: iso(30 * MIN), agent_count: 2, agents: [{ id: 7 }, { id: 9 }] }),
+  ]);
+  assert.equal(hidden, 0);
+  assert.deepEqual(ceos.map((c) => [c.session, c.state, c.count, c.text]), [
+    ['alpha', 'busy', 2, 'directing 2 agents'],
+    ['beta', 'idle', 0, 'no agents running'],
+  ]);
+  assert.deepEqual(ceos[0].agentIds, [7, 9]);
+  assert.equal(ceos[0].cwd, '/w');
+});
+
+test('selectCeos: nobody present means an empty office; bad entries and repeats are ignored; unknown state is idle', () => {
+  assert.deepEqual(selectCeos([]), { ceos: [], hidden: 0 });
+  assert.deepEqual(selectCeos(undefined), { ceos: [], hidden: 0 });
+  assert.deepEqual(selectCeos(null), { ceos: [], hidden: 0 });
+  const { ceos } = selectCeos([null, {}, { session: '' }, { session: 5 }, presence('a'), presence('a', { state: 'idle' }),
+    presence('b', { state: 'weird' })]);
+  assert.deepEqual(ceos.map((c) => [c.session, c.state]), [['a', 'busy'], ['b', 'idle']]);
+});
+
+test('selectCeos: agent_count wins over the list, the list is the fallback, and over MAX_CEOS the rest are hidden', () => {
+  assert.equal(selectCeos([presence('a', { agent_count: 4, agents: [{ id: 1 }] })]).ceos[0].count, 4);
+  const noCount = { session: 'a', state: 'busy', agents: [{ id: 1 }, { id: 2 }] };
+  assert.equal(selectCeos([noCount]).ceos[0].count, 2);
+  const many = ['a', 'b', 'c', 'd', 'e'].map((name, i) => presence(name, { started_at: iso((10 - i) * MIN) }));
+  const { ceos, hidden } = selectCeos(many);
+  assert.equal(MAX_CEOS, 3);
+  assert.deepEqual(ceos.map((c) => c.session), ['a', 'b', 'c']);
+  assert.equal(hidden, 2);
+  assert.deepEqual(selectCeos(many, { max: 1 }).ceos.map((c) => c.session), ['a']);
+});
+
+test('selectCeos: same start time orders by name, so nothing flips between polls', () => {
+  const when = iso(MIN);
+  const names = (list) => selectCeos(list).ceos.map((c) => c.session);
+  assert.deepEqual(names([presence('z', { started_at: when }), presence('m', { started_at: when })]), ['m', 'z']);
+  assert.deepEqual(names([presence('m', { started_at: when }), presence('z', { started_at: when })]), ['m', 'z']);
+});
+
+test('ceoPlacement: busy sits at the desk facing the office, idle stands by the glass; the slot keeps its place', () => {
+  const busy = ceoPlacement('busy', 0);
+  const idle = ceoPlacement('idle', 0);
+  assert.equal(busy.pose, 'seated');
+  assert.equal(idle.pose, 'standing');
+  assert.ok(busy.x > CEO_DESK_X, 'the seated CEO is east of the desk, facing west (the office)');
+  assert.ok(idle.x < busy.x && idle.x > 0 && idle.x < SUITE_W);
+  assert.equal(busy.rotY, Math.PI / 2);
+  assert.equal(idle.rotY, Math.PI / 2);
+  assert.equal(busy.z, SUITE_D / 2);
+  const zs = [0, 1, 2].map((slot) => ceoPlacement('busy', slot).z);
+  assert.equal(new Set(zs).size, 3);
+  assert.deepEqual(zs, CEO_SLOT_Z.map((dz) => SUITE_D / 2 + dz));
+  for (const z of zs) assert.ok(z > 0.5 && z < SUITE_D - 0.5, 'inside the suite');
+  // The same slot is the same z in both poses; out-of-range slots are clamped.
+  assert.equal(ceoPlacement('idle', 1).z, ceoPlacement('busy', 1).z);
+  assert.equal(ceoPlacement('busy', 9).z, ceoPlacement('busy', 2).z);
+  assert.equal(ceoPlacement('busy', -1).z, ceoPlacement('busy', 0).z);
+});
+
+test('ceoLook: a suit nobody else wears, and the same look every time for the same session', () => {
+  const look = ceoLook('workspace-fd');
+  assert.deepEqual(ceoLook('workspace-fd'), look);
+  assert.ok(CEO_JACKETS.includes(look.jacket));
+  assert.ok(look.tie.startsWith('#'));
+  assert.ok(look.shirt.l > 0.9, 'white shirt');
+  assert.equal(look.vest, null);
+  for (const agent of ['dev', 'reviewer', 'workspace-fd']) assert.equal(appearanceOf({ name: agent, kind: 'agent' }).jacket, undefined);
+  const jackets = new Set(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map((name) => ceoLook(name).jacket));
+  assert.ok(jackets.size > 1, 'different sessions do not all look the same');
+});
+
+test('wholeBox: the suite widens "Whole office" to the right only; the room and the zones are untouched', () => {
+  const room = { w: 40, d: 24 };
+  const plain = wholeBox(room, { suite: false });
+  const full = wholeBox(room);
+  assert.deepEqual(plain, { minX: -20.4, maxX: 20.4, minZ: -0.4, maxZ: 24, height: 8 });
+  assert.equal(full.maxX, plain.maxX + SUITE_W);
+  for (const key of ['minX', 'minZ', 'maxZ', 'height']) assert.equal(full[key], plain[key]);
+  const f = frameBox(full, { fov: 45, aspect: 16 / 9, margin: 0.6 });
+  assert.ok(Number.isFinite(f.position.x) && Number.isFinite(f.position.y) && Number.isFinite(f.position.z));
+  // The room size depends only on the zones, never on the suite.
+  const zones = [{ key: 'a', width: 10, depth: 8 }, { key: 'b', width: 10, depth: 8 }];
+  assert.deepEqual(roomSize(layoutZones(zones)), roomSize(layoutZones(zones)));
+});
+
+test('windowZs: the right wall leaves the suite glass free; the left wall and deeper windows are as before', () => {
+  assert.deepEqual(windowZs(-1, 30), [12, 20]);
+  assert.deepEqual(windowZs(1, 30), [14, 22]); // no window at z = 6: that is the executive office
+  assert.deepEqual(windowZs(1, 16), []);
+  assert.deepEqual(windowZs(1, 30, { suiteD: 0 }), [6, 14, 22]);
+  for (const z of windowZs(1, 60)) assert.ok(z - 1.2 > SUITE_D);
+});
+
+test('ceoHudLine and ceoAgentSet', () => {
+  const { ceos } = selectCeos([presence('workspace-fd', { agent_count: 2, agents: [{ id: 4 }, { id: 5 }] }), presence('idle-one', { state: 'idle' })]);
+  assert.equal(ceoHudLine(ceos.find((c) => c.session === 'workspace-fd')), 'CEO · workspace-fd · busy · directing 2 agents');
+  assert.equal(ceoHudLine(ceos.find((c) => c.session === 'idle-one')), 'CEO · idle-one · idle · no agents running');
+  assert.deepEqual([...ceoAgentSet(ceos, 'workspace-fd')].sort(), [4, 5]);
+  assert.equal(ceoAgentSet(ceos, 'idle-one').size, 0);
+  assert.equal(ceoAgentSet(ceos, 'nobody').size, 0);
+  assert.equal(ceoAgentSet(ceos, null).size, 0);
 });

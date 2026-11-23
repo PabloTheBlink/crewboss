@@ -47,6 +47,7 @@ foreman [--config PATH] notify [--kind blocked|question|note] [--run ID] [--json
 foreman [--config PATH] inbox [--run ID] [--json]
 foreman [--config PATH] events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]
 foreman [--config PATH] say <run id> "<message>" [--json]
+foreman [--config PATH] presence busy|idle|gone --session NAME [--cwd DIR]
 ```
 
 (`agent` también acepta `--notify <sesión>`, o `FOREMAN_NOTIFY`; ver «Canal agente ↔ lanzador».)
@@ -177,6 +178,28 @@ Común a todos los runners (`src/events.js`). Son comandos de terminal más dos 
 - **Permisos:** `runners/claude.js` añade siempre `Bash(foreman notify:*)` y `Bash(foreman inbox:*)` a `--allowedTools` (sin duplicar; con `notify`, también `SendMessage,ListAgents`). Si `disallowed_tools` los contiene, `ConfigError` (`assertCommunicationAllowed`, antes de lanzar y también en `--dry-run`; en una rutina sale como informe de error); un `Bash` a secas solo deja una nota en `agent.log`. Los demás runners exportan `communicationNote(mode)`: `codex` (el store queda fuera del directorio de trabajo de su sandbox, y en lectura no se puede escribir), `agy` y `opencode` en modo lectura dejan una nota en `agent.log`. `foreman` debe estar en el `PATH` del agente.
 - **Web:** `GET /api/events?since=&run=&direction=&limit=` (con `run_name` y `repo`), `POST /api/runs/<id>/messages` `{message}` (404 si no existe, 409 si no está `running`, hasta 10 000 caracteres; mismo token, `Host`, `Origin` y `Content-Type` que el resto) y `events` en `GET /api/runs/<id>`. El panel de un run los muestra y sondea cada 3 s mientras está en pantalla; todo con `textContent`.
 - **Receta para la sesión principal:** lanzar `foreman --config <config> events --follow` con la herramienta Monitor (cada línea nueva = un aviso) y contestar con `foreman --config <config> say <run id> "<mensaje>"`; el agente lo lee en su siguiente `foreman inbox`.
+
+## Presencia del «CEO» (la sesión principal en la oficina 3D)
+
+Cada sesión principal de Claude Code que dirige agentes aparece en la oficina como un «CEO», solo mientras existe de verdad. Se apoya en el canal anterior (`--notify`, `run_events`, `FOREMAN_RUN_ID`) y vive en `src/presence.js`.
+
+- **Store:** migración 6 (append-only) con la tabla `presence` (`session` clave, `state` `busy|idle`, `cwd`, `updated_at`, `started_at`) y la columna `runs.notify` (la sesión que se pasó a `agent --notify`; `startRun` acepta `notify` y solo lo escribe si la base tiene la migración 6). Métodos de `Store`: `setPresence(session, {state, cwd, expired})` (conserva `started_at` mientras la fila siga viva; si `expired(fila)` dice que caducó, empieza de nuevo; un `cwd` vacío no pisa el anterior), `removePresence`, `listPresence`; `listEvents` acepta `notify` (eventos de los runs de esa sesión).
+- **Comando:** `foreman presence busy|idle|gone --session NAME [--cwd DIR]`, pensado para hooks de Claude Code (`UserPromptSubmit` → busy, `Stop` → idle, `SessionEnd` → gone). Rapidísimo y silencioso: no escribe nada en stdout ni stderr y **sale siempre con 0**, también con argumentos inválidos, config ausente o base rota; los errores van a `<logs_dir>/presence.log` (o a `presence.log` en el directorio temporal si no se pudo cargar la config). Con `FOREMAN_RUN_ID` en el entorno no hace nada (los agentes de foreman también son sesiones de Claude, pero no son CEO). Con `--session` no lee stdin; sin él lee el JSON del hook (`session_id`, `cwd`, `hook_event_name`, con tope de 1 s) y nombra la sesión `claude-<8 primeros caracteres de session_id>`; la sesión principal puede pasar con `--session` el nombre que le da `ListAgents` (p. ej. `workspace-fd`), que es el mismo que se pasa a `agent --notify`. Sin `--cwd` ni cwd del hook, usa el directorio actual.
+- **Caducidad:** `isPresent` / `livePresence`: una presencia sin actualizar en 15 min (`idle`, `IDLE_TTL_MS`) o 60 min (`busy`, `BUSY_TTL_MS`) se considera ida; `gone` borra la fila.
+- **API:** `GET /api/presence` (mismo token que el resto) → `[{session, state, cwd, started_at, updated_at, agent_count, agents, events}]` solo con las presencias vivas, de la más antigua a la más reciente; `agents` son los runs `running` (no dry-run) con esa sesión en `notify` (como `GET /api/runs`), `events` los últimos 20 eventos `out` de todos los runs que la tienen como `notify`.
+- **Oficina 3D (`office.js`; lógica pura en `logic.js`):** despacho acristalado fuera de la pared derecha, al fondo (`SUITE_W` × `SUITE_D`; la pared derecha empieza donde acaba su cristal y no hay ventana en ese tramo, `windowZs`), con una mesa grande y hasta `MAX_CEOS` (3) puestos. `selectCeos` elige las presencias a dibujar (más antiguas primero, empates por nombre, el resto se cuenta aparte); cada CEO ocupa un hueco estable (`assignSeats`) y `ceoPlacement` da su sitio: `busy`, sentado ante la mesa mirando a la oficina y tecleando; `idle`, de pie junto al cristal, quieto. `ceoLook` le da americana, corbata y camisa blanca. Etiqueta `CEO · <sesión>` y `directing N agents` (`directingText`). Sin presencia, el despacho está vacío. «Whole office» (`wholeBox`) incluye el despacho a la derecha; `minX`, `minZ`, `maxZ` y la altura no dependen de él, así que las zonas (`planZones`, `layoutZones`, `roomSize`) no cambian.
+- **Interacción:** al pasar el ratón por un CEO, o por su línea del HUD, un anillo marca a sus agentes (`ceoAgentSet`) y al propio CEO; al pulsarlo se abre el panel `#ceo/<sesión>` con sus agentes y sus últimos eventos. El HUD muestra una línea por CEO vivo encima de «Working now» (`ceoHudLine`). La página sondea `/api/presence` junto al resto; si falla, la oficina sigue sin CEO.
+- **Hooks de ejemplo** (los instala la sesión principal con el visto bueno de Pablo, nunca foreman) en `.claude/settings.json` del workspace:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "foreman --config <ruta>/foreman.json presence busy --session workspace-fd" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "foreman --config <ruta>/foreman.json presence idle --session workspace-fd" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "foreman --config <ruta>/foreman.json presence gone --session workspace-fd" }] }]
+  }
+}
+```
 
 ## Personas
 

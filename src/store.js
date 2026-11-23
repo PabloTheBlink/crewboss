@@ -132,7 +132,25 @@ export const MIGRATIONS = [
       CREATE INDEX run_events_run ON run_events (run_id, id);
     `,
   },
+  {
+    // Presence of the main Claude Code sessions (the "CEOs" of the office), kept by `foreman presence`
+    // from Claude Code hooks, and the session each run was launched with --notify (runs.notify).
+    version: 6,
+    sql: `
+      CREATE TABLE presence (
+        session TEXT PRIMARY KEY,
+        state TEXT NOT NULL CHECK (state IN ('busy', 'idle')),
+        cwd TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        started_at TEXT NOT NULL
+      );
+
+      ALTER TABLE runs ADD COLUMN notify TEXT;
+    `,
+  },
 ];
+
+export const PRESENCE_STATES = ['busy', 'idle'];
 
 export const EVENT_DIRECTIONS = ['out', 'in'];
 export const EVENT_KINDS = ['started', 'finished', 'blocked', 'question', 'note', 'reply'];
@@ -413,9 +431,12 @@ export class Store {
 
   // History of runs and reports.
 
-  startRun({ kind, name, dryRun = false, logDir = null, workDir = null }) {
-    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir)
-      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, this.pid, workDir);
+  startRun({ kind, name, dryRun = false, logDir = null, workDir = null, notify = null }) {
+    // `notify` needs migration 6; a database opened with older migrations (tests) simply lacks it.
+    const withNotify = this.version >= 6;
+    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''})
+      VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''})`)
+      .run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, this.pid, workDir, ...(withNotify ? [notify] : []));
     const id = Number(lastInsertRowid);
     this.runStarts.set(id, Date.now());
     return id;
@@ -460,14 +481,44 @@ export class Store {
    * Events with id > `since`, oldest first, optionally of one run and/or one direction.
    * With `limit`, the newest `limit` events (still oldest first).
    */
-  listEvents({ since = 0, runId = null, direction = null, limit = null } = {}) {
+  listEvents({ since = 0, runId = null, direction = null, limit = null, notify = null } = {}) {
     const where = ['id > ?'];
     const params = [since];
     if (runId !== null) { where.push('run_id = ?'); params.push(runId); }
     if (direction !== null) { where.push('direction = ?'); params.push(direction); }
+    if (notify !== null) { where.push('run_id IN (SELECT id FROM runs WHERE notify = ?)'); params.push(notify); }
     const sql = `SELECT * FROM run_events WHERE ${where.join(' AND ')}`;
     if (limit === null) return this.db.prepare(`${sql} ORDER BY id`).all(...params).map((row) => ({ ...row }));
     return this.db.prepare(`SELECT * FROM (${sql} ORDER BY id DESC LIMIT ?) ORDER BY id`).all(...params, limit).map((row) => ({ ...row }));
+  }
+
+  // Presence of the main sessions. Needs migration 6.
+
+  /**
+   * Record that `session` is `state` now. `startedAt` is kept while the session stays present;
+   * if the previous row had `expired` (a function of the row), it starts over.
+   */
+  setPresence(session, { state, cwd = '', expired = () => false }) {
+    if (!PRESENCE_STATES.includes(state)) throw new StoreError(`invalid presence state: ${state}`);
+    const now = isoNow();
+    inTransaction(this.db, () => {
+      const old = this.db.prepare('SELECT * FROM presence WHERE session = ?').get(session);
+      const keep = old && !expired({ ...old });
+      this.db.prepare(`INSERT INTO presence (session, state, cwd, updated_at, started_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (session) DO UPDATE SET state = excluded.state, cwd = excluded.cwd, updated_at = excluded.updated_at,
+        started_at = excluded.started_at`)
+        .run(session, state, cwd || (keep ? old.cwd : ''), now, keep ? old.started_at : now);
+    });
+  }
+
+  /** Forget a session. Returns whether it was there. */
+  removePresence(session) {
+    return this.db.prepare('DELETE FROM presence WHERE session = ?').run(session).changes > 0;
+  }
+
+  /** Every presence row, oldest start first (expired ones included: see livePresence). */
+  listPresence() {
+    return this.db.prepare('SELECT * FROM presence ORDER BY started_at, session').all().map((row) => ({ ...row }));
   }
 
   /** Id of the newest event (0 when there are none). */

@@ -1,4 +1,5 @@
 /** Command-line entry point for the `foreman` binary. */
+import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -8,6 +9,7 @@ import { UnsupportedError } from './errors.js';
 import { EVENTS_ACTIONS, NOTIFY_ENV, resolveRunId, runEventsCommand } from './events.js';
 import { isValidScope, MEMORY_ACTIONS, runMemoryCommand } from './memory.js';
 import { PERSONA_MODES } from './personas.js';
+import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from './presence.js';
 import { listRoutines, runRoutine } from './routines.js';
 import {
   DEFAULT_HOST, DEFAULT_PORT, exposureWarning, isWildcard, parsePublicUrl, startServer,
@@ -28,6 +30,7 @@ commands:
   inbox [--run ID] [--json]                                                  (for agents: read their messages)
   events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]     (for the launcher: watch the agents)
   say <run id> "<message>" [--json]                                          (for the launcher: answer an agent)
+  presence busy|idle|gone --session NAME [--cwd DIR]                         (for Claude Code hooks: show the main session as CEO)
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
@@ -45,6 +48,8 @@ commands:
         (--public-url is required with --host 0.0.0.0 or ::)
 
 Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>.
+presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); without --session it reads the
+hook JSON on stdin and names the session claude-<first 8 characters of session_id>; with $FOREMAN_RUN_ID it does nothing.
 notify and inbox use $FOREMAN_RUN_ID and $FOREMAN_CONFIG, which foreman sets for the agents it launches.
 The config is read from --config, then $FOREMAN_CONFIG, then ./foreman.json.
 `;
@@ -214,6 +219,22 @@ function parseEvents(action, rest) {
   return { eventsAction: action, eventsArgs };
 }
 
+/** presence: lenient, because a hook must never fail; anything odd is reported as `invalid` and logged. */
+function parsePresence(rest) {
+  try {
+    const { values, positionals } = parseArgs({
+      args: rest, options: { session: { type: 'string' }, cwd: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+      allowPositionals: true, strict: true,
+    });
+    if (values.help) return { help: true };
+    const [action, ...extra] = positionals;
+    if (!PRESENCE_ACTIONS.includes(action) || extra.length) throw new Error(`presence needs one of: ${PRESENCE_ACTIONS.join(', ')}`);
+    return { presenceArgs: { action, session: values.session, cwd: values.cwd } };
+  } catch (err) {
+    return { presenceInvalid: err.message };
+  }
+}
+
 function parseServe(rest) {
   const { values, positionals } = parseArgs({
     args: rest,
@@ -260,6 +281,7 @@ function parseCommand(argv) {
   if (global.command === 'task') return { ...global, ...parseTask(global.rest) };
   if (global.command === 'memory') return { ...global, ...parseMemory(global.rest) };
   if (global.command === 'serve') return { ...global, ...parseServe(global.rest) };
+  if (global.command === 'presence') return { ...global, ...parsePresence(global.rest) };
   if (EVENTS_ACTIONS.includes(global.command)) return { ...global, ...parseEvents(global.command, global.rest) };
   throw new UsageError(`unknown command '${global.command}'`);
 }
@@ -304,6 +326,7 @@ async function runRoutinesCommand(config, parsed, deps) {
 export async function main(argv, {
   env = process.env,
   cwd = process.cwd(),
+  stdin = process.stdin,
   stdout = process.stdout,
   stderr = process.stderr,
   ...deps
@@ -316,11 +339,24 @@ export async function main(argv, {
   try {
     parsed = parseCommand(argv);
   } catch (err) {
+    // A hook never fails, not even with a broken command line.
+    if (argv.includes('presence')) {
+      logPresenceError(path.join(os.tmpdir(), LOG_NAME), `presence: ${err.message}`);
+      return 0;
+    }
     return usageError(err);
+  }
+  if (parsed.command === 'presence' && parsed.presenceInvalid) {
+    logPresenceError(path.join(os.tmpdir(), LOG_NAME), `presence: ${parsed.presenceInvalid}`);
+    return 0;
   }
   if (parsed.help) {
     stdout.write(USAGE);
     return 0;
+  }
+
+  if (parsed.command === 'presence') {
+    return runPresenceCommand(parsed.presenceArgs, { configPath: parsed.configPath, env, cwd, stdin, store: deps.store, now: deps.now });
   }
 
   try {

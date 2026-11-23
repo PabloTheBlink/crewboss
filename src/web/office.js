@@ -11,9 +11,10 @@
  * The pure decisions (who is drawn, numbering, desks, layout, labels, framing) are in logic.js.
  */
 import {
-  BOARD_TOP, ROOM_MIN_D, ROOM_MIN_W, assignSeats, appearanceOf, bubbleLift, fitFontSize, fitPill, formatElapsed,
-  frameBox, hashOf, initialView, layoutLabels, layoutZones, parseTime, planZones, presentChildren, roomSize,
-  selectPeople, viewInsets, wallLayout, zoneNameOf,
+  BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, assignSeats, appearanceOf,
+  bubbleLift, ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, fitFontSize, fitPill, formatElapsed, frameBox, hashOf,
+  initialView, layoutLabels, layoutZones, parseTime, planZones, presentChildren, roomSize, selectCeos, selectPeople,
+  viewInsets, wallLayout, wholeBox, windowZs, zoneNameOf,
 } from './logic.js';
 
 const THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/+esm';
@@ -181,10 +182,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const hud = el('div', { class: 'hud' });
   const hudStatus = el('div');
   const hudWorking = el('div', { class: 'working' });
+  const hudCeos = el('div', { class: 'working ceos', hidden: true });
   const views = el('div', { class: 'views' },
     el('button', { type: 'button', text: 'Busy zones', onclick: () => frameCamera('busy') }),
     el('button', { type: 'button', text: 'Whole office', onclick: () => frameCamera('all') }));
-  const hudBody = el('div', { class: 'hud-body' }, hudStatus, el('h2', { text: 'Working now' }), hudWorking, views, ui.menu());
+  const hudBody = el('div', { class: 'hud-body' }, hudStatus, hudCeos, el('h2', { text: 'Working now' }), hudWorking, views, ui.menu());
   const hudToggle = el('button', { type: 'button', class: 'hud-toggle', 'aria-controls': 'hud-body' });
   hudBody.id = 'hud-body';
   const setHudCollapsed = (collapsed, save = true) => {
@@ -248,7 +250,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   controls.screenSpacePanning = false;
   controls.addEventListener('change', () => {
     const t = controls.target;
-    t.x = Math.max(-room.w / 2, Math.min(room.w / 2, t.x));
+    t.x = Math.max(-room.w / 2, Math.min(room.w / 2 + SUITE_W, t.x));
     t.z = Math.max(0, Math.min(room.d, t.z));
     t.y = Math.max(0, Math.min(6, t.y));
   });
@@ -518,6 +520,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     upperLeg: keep(new THREE.CapsuleGeometry(0.1, 0.32, 3, 8)),
     lowerLeg: keep(new THREE.CapsuleGeometry(0.083, 0.24, 3, 8)),
     shoe: keep(new THREE.BoxGeometry(0.15, 0.08, 0.28)),
+    jacket: keep(new THREE.CapsuleGeometry(0.248, 0.4, 4, 12)),
+    tie: keep(new THREE.BoxGeometry(0.075, 0.34, 0.02)),
+    halo: keep(new THREE.RingGeometry(0.55, 0.72, 40)),
     postit: keep(new THREE.PlaneGeometry(POSTIT, POSTIT)),
     indicator: keep(new THREE.SphereGeometry(0.13, 12, 8)),
     pot: keep(new THREE.CylinderGeometry(0.3, 0.22, 0.42, 14)),
@@ -552,6 +557,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     lampShade: keep(new THREE.MeshBasicMaterial({ color: '#ffd89a', side: THREE.DoubleSide })),
     bulb: keep(new THREE.MeshBasicMaterial({ color: '#fff3d1' })),
     glass: keep(new THREE.MeshBasicMaterial({ map: skyTexture() })),
+    suiteFloor: std('#4d5868', { roughness: 0.85 }),
+    glassPane: keep(new THREE.MeshStandardMaterial({
+      color: '#bfe3f5', transparent: true, opacity: 0.16, roughness: 0.08, metalness: 0.1, depthWrite: false, side: THREE.DoubleSide,
+    })),
+    halo: keep(new THREE.MeshBasicMaterial({ color: '#fbbf24', transparent: true, opacity: 0.7, depthWrite: false, side: THREE.DoubleSide })),
     windowFrame: std('#f4f1ea', { roughness: 0.5 }),
     beam: keep(new THREE.MeshBasicMaterial({ map: beamTexture(), transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false })),
     pool: keep(new THREE.MeshBasicMaterial({ map: glowTexture(), transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false })),
@@ -724,6 +734,84 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   let shelf = null; // the bookshelf on the left wall, moved with it
   let wallReady = false; // the things on the back wall exist (they are placed by placeWall)
 
+  // The executive office: a glass room outside the right wall at the back, where the CEOs (main
+  // sessions with a presence) sit or stand. Local coordinates: x east from the inner face of the right
+  // wall, z from the back wall; layoutRoom keeps it at x = room.w / 2.
+  const suite = new THREE.Group();
+  const suiteScreens = []; // per slot: the monitor screen
+  const suiteChairs = []; // per slot: the chair
+  const suiteStations = []; // per slot: monitor, keyboard and chair (slots after the first only show with their CEO)
+  scene.add(suite);
+  {
+    const part = (material, w, h, d, x, y, z, { shadow = false, ghost = false } = {}) => {
+      const m = mesh(unitBox, material, { shadow, receive: !ghost });
+      m.scale.set(w, h, d);
+      m.position.set(x, y, z);
+      if (ghost) m.raycast = () => {}; // clicks and hovers go through the glass
+      suite.add(m);
+      return m;
+    };
+    const floorPlane = mesh(geo.plane, mat.suiteFloor, { shadow: false });
+    floorPlane.rotation.x = -Math.PI / 2;
+    floorPlane.scale.set(SUITE_W, SUITE_D, 1);
+    floorPlane.position.set(SUITE_W / 2, 0.004, SUITE_D / 2);
+    suite.add(floorPlane);
+    part(mat.wall, SUITE_W, WALL_H, 0.4, 0.4 + SUITE_W / 2, WALL_H / 2, -0.2); // back wall
+    part(mat.wall, 0.4, WALL_H, SUITE_D + 0.4, SUITE_W + 0.2, WALL_H / 2, SUITE_D / 2 - 0.2); // outer wall
+    // Glass towards the office (x = 0..0.4, above a knee wall) and towards the front (z = SUITE_D).
+    part(mat.wall, 0.4, 0.9, SUITE_D, 0.2, 0.45, SUITE_D / 2);
+    part(mat.glassPane, 0.05, WALL_H - 0.9, SUITE_D, 0.2, 0.9 + (WALL_H - 0.9) / 2, SUITE_D / 2, { ghost: true });
+    part(mat.glassPane, SUITE_W + 0.4, WALL_H - 0.1, 0.05, (SUITE_W + 0.4) / 2, WALL_H / 2, SUITE_D, { ghost: true });
+    for (const z of [0, SUITE_D / 2, SUITE_D]) part(mat.windowFrame, 0.12, WALL_H, 0.12, 0.2, WALL_H / 2, z);
+    part(mat.windowFrame, 0.12, WALL_H, 0.12, SUITE_W / 2, WALL_H / 2, SUITE_D);
+    part(mat.windowFrame, 0.12, WALL_H, 0.12, SUITE_W + 0.2, WALL_H / 2, SUITE_D);
+    part(mat.windowFrame, 0.14, 0.14, SUITE_D, 0.2, WALL_H - 0.07, SUITE_D / 2);
+    part(mat.windowFrame, SUITE_W + 0.4, 0.14, 0.14, (SUITE_W + 0.4) / 2, WALL_H - 0.07, SUITE_D);
+    part(mat.windowFrame, SUITE_W + 0.4, 0.14, 0.14, (SUITE_W + 0.4) / 2, 0.07, SUITE_D);
+    // The big desk, along z, with a monitor and a chair for each of the MAX_CEOS slots.
+    part(mat.deskTop, 1.4, 0.07, 5.6, CEO_DESK_X, 0.76, SUITE_D / 2, { shadow: true });
+    for (const [x, z] of [[-0.6, -2.6], [0.6, -2.6], [-0.6, 2.6], [0.6, 2.6]]) {
+      part(mat.metal, 0.06, 0.74, 0.06, CEO_DESK_X + x, 0.37, SUITE_D / 2 + z, { shadow: true });
+    }
+    CEO_SLOT_Z.slice(0, MAX_CEOS).forEach((dz, slot) => {
+      const station = new THREE.Group();
+      station.position.set(CEO_DESK_X, 0, SUITE_D / 2 + dz);
+      const stand = mesh(geo.standBase, mat.metal);
+      stand.position.set(-0.1, 0.8, 0);
+      const neck = mesh(geo.neck, mat.metal);
+      neck.position.set(-0.1, 0.94, 0);
+      const bezel = mesh(geo.bezel, mat.dark);
+      bezel.rotation.y = Math.PI / 2;
+      bezel.position.set(-0.1, 1.2, 0);
+      const screen = new THREE.Mesh(geo.screen, mat.screenOff);
+      screen.rotation.y = Math.PI / 2;
+      screen.position.set(-0.07, 1.2, 0);
+      const keyboard = mesh(geo.keyboard, mat.keyboard, { shadow: false });
+      keyboard.rotation.y = Math.PI / 2;
+      keyboard.position.set(0.45, 0.81, 0);
+      const chair = new THREE.Group();
+      const seat = mesh(geo.seat, mat.chair);
+      seat.position.y = 0.44;
+      const back = mesh(geo.chairBack, mat.chair);
+      back.position.set(0, 0.5, 0.25);
+      const post = mesh(geo.chairPost, mat.metal);
+      post.position.y = 0.26;
+      const star = mesh(geo.chairBase, mat.dark);
+      star.position.y = 0.06;
+      chair.add(seat, back, post, star);
+      chair.rotation.y = Math.PI / 2; // its back to the east, the seat facing the desk
+      chair.position.set(1.35, 0, 0);
+      station.add(stand, neck, bezel, screen, keyboard, chair);
+      station.visible = slot === 0;
+      suite.add(station);
+      suiteStations.push(station);
+      suiteScreens.push(screen);
+      suiteChairs.push(chair);
+    });
+    addPlant(suite, SUITE_W - 0.8, 0.9, 99);
+    addPlant(suite, 1.0, SUITE_D - 0.8, 100);
+  }
+
   function buildWindow(side, z) {
     const group = new THREE.Group();
     const glass = decor(new THREE.Mesh(geo.window, mat.glass));
@@ -772,6 +860,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       wall.scale.set(0.4, WALL_H, d + 0.4);
       wall.position.set(side * (w / 2 + 0.2), WALL_H / 2, d / 2 - 0.2);
     }
+    // The right wall starts where the executive office's glass ends.
+    rightWall.scale.set(0.4, WALL_H, d - SUITE_D);
+    rightWall.position.set(w / 2 + 0.2, WALL_H / 2, (SUITE_D + d) / 2);
+    suite.position.set(w / 2, 0, 0);
     skirtBack.scale.set(w, 0.28, 0.06);
     skirtBack.position.set(0, 0.14, BACK_Z + 0.03);
     for (const [skirt, side] of [[skirtLeft, -1], [skirtRight, 1]]) {
@@ -779,13 +871,13 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       skirt.position.set(side * (w / 2 - 0.03), 0.14, d / 2);
     }
     windows.clear();
-    for (let z = 12; z < d - 2; z += 8) buildWindow(-1, z);
-    for (let z = 6; z < d - 2; z += 8) buildWindow(1, z);
+    for (const z of windowZs(-1, d)) buildWindow(-1, z);
+    for (const z of windowZs(1, d)) buildWindow(1, z);
     if (shelf) shelf.position.x = -w / 2 + 0.6;
     if (wallReady) placeWall(w);
     sun.position.set(-w / 2 + 4, 26, d * 0.6);
     sun.target.position.set(0, 0, d * 0.45);
-    Object.assign(sun.shadow.camera, { left: -w * 0.7, right: w * 0.7, top: d * 0.8, bottom: -d * 0.8, near: 1, far: 90 });
+    Object.assign(sun.shadow.camera, { left: -w * 0.7, right: w / 2 + SUITE_W + 2, top: d * 0.8, bottom: -d * 0.8, near: 1, far: 90 });
     sun.shadow.camera.updateProjectionMatrix();
   }
   layoutRoom(ROOM_MIN_W, ROOM_MIN_D);
@@ -1134,10 +1226,14 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }
 
   // ---- People ---------------------------------------------------------------------------------
-  function makePerson(p) {
-    const { run } = p;
-    const look = appearanceOf(run, p.n, p.count);
+  /**
+   * The body of a person (agent or CEO) from a look (see appearanceOf and ceoLook): {group, body,
+   * headPivot, arms, legs}. `seed` varies the little details. A look with a `jacket` is a suit: jacket,
+   * trousers, white shirt and tie. The figure stands at the origin, facing -z.
+   */
+  function makeFigure(look, seed) {
     const shirt = colorMaterial(hsl(look.shirt));
+    const suit = look.jacket ? colorMaterial(look.jacket, { roughness: 0.7 }) : null;
     const skin = colorMaterial(look.skin, { roughness: 0.65 });
     const hair = colorMaterial(look.hairColor, { roughness: 0.9 });
     const group = new THREE.Group();
@@ -1154,6 +1250,17 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       const vest = mesh(geo.vest, colorMaterial(hsl(look.vest)));
       vest.position.y = 1.32;
       body.add(vest);
+    }
+    if (suit) {
+      const jacket = mesh(geo.jacket, suit);
+      jacket.position.y = 1.29;
+      body.add(jacket);
+      const front = mesh(unitBox, shirt, { shadow: false });
+      front.scale.set(0.17, 0.26, 0.02);
+      front.position.set(0, 1.52, -0.25);
+      const tie = mesh(geo.tie, colorMaterial(look.tie ?? '#b91c1c', { roughness: 0.6 }), { shadow: false });
+      tie.position.set(0, 1.4, -0.258);
+      body.add(front, tie);
     }
     const neck = mesh(geo.neckP, skin, { shadow: false });
     neck.position.y = 1.72;
@@ -1194,7 +1301,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       }
     }
     if (look.accessory === 'headband') {
-      const band = mesh(geo.band, colorMaterial(hsl({ h: (hashOf(run.id) % 360) / 360, s: 0.8, l: 0.55 })), { shadow: false });
+      const band = mesh(geo.band, colorMaterial(hsl({ h: (hashOf(seed) % 360) / 360, s: 0.8, l: 0.55 })), { shadow: false });
       band.rotation.x = Math.PI / 2;
       band.position.y = 0.07;
       headPivot.add(band);
@@ -1205,11 +1312,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const arms = [-1, 1].map((side) => {
       const shoulder = new THREE.Group();
       shoulder.position.set(side * 0.31, 1.55, 0);
-      const upper = mesh(geo.upperArm, shirt);
+      const upper = mesh(geo.upperArm, suit ?? shirt);
       upper.position.y = -0.16;
       const elbow = new THREE.Group();
       elbow.position.y = -0.32;
-      const fore = mesh(geo.foreArm, skin);
+      const fore = mesh(geo.foreArm, suit ?? skin);
       fore.position.y = -0.15;
       const hand = mesh(geo.hand, skin, { shadow: false });
       hand.position.y = -0.31;
@@ -1222,11 +1329,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const legs = [-1, 1].map((side) => {
       const hip = new THREE.Group();
       hip.position.set(side * 0.11, 0.93, 0);
-      const upper = mesh(geo.upperLeg, mat.pants);
+      const upper = mesh(geo.upperLeg, suit ?? mat.pants);
       upper.position.y = -0.26;
       const knee = new THREE.Group();
       knee.position.y = -0.52;
-      const lower = mesh(geo.lowerLeg, mat.pants);
+      const lower = mesh(geo.lowerLeg, suit ?? mat.pants);
       lower.position.y = -0.205;
       const shoe = mesh(geo.shoe, mat.shoe, { shadow: false });
       shoe.position.set(0, -0.4, -0.05);
@@ -1236,13 +1343,32 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       return { hip, knee };
     });
 
+    return { group, body, headPivot, arms, legs };
+  }
+
+  /** The ring on the floor that marks the agents (and the CEO) a hover points at; the animation loop pulses it. */
+  function makeHalo() {
+    const halo = new THREE.Mesh(geo.halo, mat.halo);
+    halo.rotation.x = -Math.PI / 2;
+    halo.position.set(0, 0.05, 0.08);
+    halo.visible = false;
+    halo.raycast = () => {};
+    return halo;
+  }
+
+  function makePerson(p) {
+    const { run } = p;
+    const figure = makeFigure(appearanceOf(run, p.n, p.count), run.id);
+    const { group } = figure;
+    const halo = makeHalo();
+    group.add(halo);
     // One bubble over the head: persona #n, repository and time.
     const label = addLabel('bubble', 72, 40, 110);
     label.sprite.position.y = 1.95;
     group.add(label.sprite);
     group.userData.pick = { type: 'run', id: run.id };
     return {
-      id: run.id, group, body, headPivot, arms, legs, label, run, p, state: null, desk: null, zoneKey: '', zoneName: '',
+      id: run.id, ...figure, label, halo, run, p, state: null, desk: null, zoneKey: '', zoneName: '',
       phase: (hashOf(run.id) % 100) / 16, variant: hashOf(run.id),
     };
   }
@@ -1295,6 +1421,109 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     if (person.state !== p.state) poseFor(person);
     person.state = p.state;
     refreshPersonText(person, now);
+  }
+
+  // ---- CEOs: the main sessions with a presence, in the executive office --------------------------
+  const ceos = new Map(); // session -> figure
+  const ceoPresence = new Map(); // session -> the presence as the API gave it (agents, events)
+  let ceoSeats = new Map(); // session -> slot, stable while the session stays
+  let ceoList = []; // selectCeos(...).ceos
+  let ceoHidden = 0;
+  let highlighted = null; // session whose agents are marked
+  const suitePlate = addLabel('plate', 44, 30, 70);
+  suitePlate.sprite.position.set(SUITE_W / 2, 3.6, SUITE_D / 2);
+  suite.add(suitePlate.sprite);
+  suitePlate.setPlate('Direction', 'nobody in');
+
+  /** Seated and typing at the big desk (busy) or standing by the glass, still (idle). */
+  function poseCeo(f) {
+    const seated = f.c.state === 'busy';
+    const at = ceoPlacement(f.c.state, f.slot);
+    f.group.position.set(at.x, 0, at.z);
+    f.group.rotation.y = at.rotY;
+    f.body.position.y = seated ? -0.34 : 0;
+    for (const leg of f.legs) {
+      leg.hip.rotation.x = seated ? Math.PI / 2 : 0;
+      leg.knee.rotation.x = seated ? -Math.PI / 2 : 0;
+    }
+    for (const arm of f.arms) {
+      arm.shoulder.rotation.x = seated ? 0.5 : 0.04;
+      arm.elbow.rotation.x = seated ? 1.0 : 0.12;
+    }
+    f.body.rotation.set(0, 0, 0);
+    f.headPivot.rotation.set(0, 0, 0);
+    suiteScreens[f.slot].material = seated ? screensOn[f.variant % screensOn.length] : mat.screenOff;
+    suiteChairs[f.slot].position.x = seated ? 1.05 : 1.45;
+  }
+
+  function makeCeo(c, slot) {
+    const figure = makeFigure(ceoLook(c.session), c.session);
+    const halo = makeHalo();
+    figure.group.add(halo);
+    const label = addLabel('bubble', 72, 50, 140);
+    label.sprite.position.y = 1.95;
+    figure.group.add(label.sprite);
+    figure.group.userData.pick = { type: 'ceo', id: c.session };
+    suite.add(figure.group);
+    return { ...figure, halo, label, c, slot, state: null, phase: (hashOf(c.session) % 100) / 16, variant: hashOf(c.session) };
+  }
+
+  function removeCeo(session) {
+    const f = ceos.get(session);
+    if (!f) return;
+    f.group.parent?.remove(f.group);
+    removeLabel(f.label);
+    suiteScreens[f.slot].material = mat.screenOff;
+    ceos.delete(session);
+  }
+
+  function refreshCeoText(f) {
+    f.label.setBubble(`CEO · ${f.c.session}`, `${f.c.state} · ${f.c.text}`, f.c.state === 'busy' ? '#f59e0b' : '#9ca3af');
+  }
+
+  /** Draw one CEO per live presence (at most MAX_CEOS); the slot of each stays while it stays. */
+  function applyCeos() {
+    const selected = selectCeos(state.presence, { max: MAX_CEOS });
+    ceoList = selected.ceos;
+    ceoHidden = selected.hidden;
+    ceoPresence.clear();
+    for (const entry of state.presence) ceoPresence.set(entry.session, entry);
+    const sessions = ceoList.map((c) => c.session);
+    for (const session of [...ceos.keys()]) if (!sessions.includes(session)) removeCeo(session);
+    ceoSeats = assignSeats(ceoSeats, sessions, 1).seats;
+    for (const c of ceoList) {
+      const slot = ceoSeats.get(c.session);
+      let f = ceos.get(c.session);
+      if (f && f.slot !== slot) {
+        removeCeo(c.session);
+        f = null;
+      }
+      if (!f) {
+        f = makeCeo(c, slot);
+        ceos.set(c.session, f);
+      }
+      f.c = c;
+      if (f.state !== c.state) {
+        f.state = c.state;
+        poseCeo(f);
+      }
+      refreshCeoText(f);
+    }
+    suiteStations.forEach((station, slot) => {
+      station.visible = slot === 0 || [...ceos.values()].some((f) => f.slot === slot);
+    });
+    suitePlate.setPlate('Direction', ceoList.length
+      ? `${ceoList.length} CEO${ceoList.length === 1 ? '' : 's'}${ceoHidden ? ` (+${ceoHidden})` : ''} in`
+      : 'nobody in');
+    setHighlight(highlighted);
+  }
+
+  /** Mark the agents a CEO directs (and the CEO) with a ring on the floor; null clears it. */
+  function setHighlight(session) {
+    highlighted = session && ceos.has(session) ? session : null;
+    const ids = ceoAgentSet(ceoList, highlighted);
+    for (const person of people.values()) person.halo.visible = ids.has(person.id);
+    for (const [name, f] of ceos) f.halo.visible = name === highlighted;
   }
 
   // ---- Post-its -----------------------------------------------------------------------------
@@ -1471,8 +1700,19 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     ui.open('run', id);
   }
 
+  function focusCeo(session) {
+    const f = ceos.get(session);
+    if (!f) return;
+    scene.updateMatrixWorld(true);
+    const at = new THREE.Vector3();
+    f.group.getWorldPosition(at);
+    at.y = 1.2;
+    flyTo({ x: at.x - 5.5, y: at.y + 3.4, z: at.z + 6.5 }, at);
+    ui.open('ceo', session);
+  }
+
   // ---- Applying data -----------------------------------------------------------------------
-  const state = { tasks: [], runs: [], routines: [], tasksError: null, updated: null, error: null, hiddenZones: 0 };
+  const state = { tasks: [], runs: [], routines: [], presence: [], tasksError: null, updated: null, error: null, hiddenZones: 0 };
 
   function applyData() {
     const { tasks, runs, routines } = state;
@@ -1541,6 +1781,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
     updatePostits(tasks);
     updateCalendar(routines);
+    applyCeos();
     updateHud();
   }
 
@@ -1560,8 +1801,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     };
     const busy = kept.filter((z) => z.people.length);
     frames.busy = busy.length ? boxOf(busy) : null;
-    // The whole room: floor and the three walls (8 high, 0.4 thick).
-    frames.all = { minX: -room.w / 2 - 0.4, maxX: room.w / 2 + 0.4, minZ: -0.4, maxZ: room.d, height: WALL_H };
+    // The whole room: floor and the three walls (8 high, 0.4 thick), and the executive office beside it.
+    frames.all = wholeBox(room, { wallH: WALL_H });
     // At load: the zones with people, or the whole room if nobody works. Later, only while nobody has
     // moved the camera and what it shows (the view or its box) changes.
     const view = frames.busy ? initialView(busy.length) : 'all';
@@ -1592,6 +1833,23 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       el('div', { text: state.error ? `Update failed: ${state.error}` : `Updated ${state.updated ? state.updated.toLocaleTimeString() : '…'}` }),
       el('div', { class: 'legend' }, legend),
       el('div', { class: 'hint', text: 'Drag to orbit, scroll to zoom, hover a person for details. Click people, post-its, whiteboard, calendar, cabinet, rack or bookshelf.' }),
+    ]));
+    hudCeos.hidden = !ceoList.length;
+    hudCeos.replaceChildren(...presentChildren([
+      ...ceoList.map((c) => {
+        const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
+        dot.style.background = c.state === 'busy' ? '#f59e0b' : '#9ca3af';
+        return el('button', {
+          type: 'button',
+          class: 'who ceo',
+          onclick: () => focusCeo(c.session),
+          onmouseenter: () => setHighlight(c.session),
+          onmouseleave: () => setHighlight(null),
+          onfocus: () => setHighlight(c.session),
+          onblur: () => setHighlight(null),
+        }, dot, el('span', { text: ceoHudLine(c) }));
+      }),
+      ceoHidden ? el('div', { class: 'muted', text: `+${ceoHidden} more session(s) not drawn` }) : null,
     ]));
     timeSpans.clear();
     const now = Date.now();
@@ -1640,7 +1898,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     polling = true;
     again = false;
     try {
-      const [tasks, runs, routines] = await Promise.all([
+      const [tasks, runs, routines, presence] = await Promise.all([
         api('GET', '/tasks?status=all').then((list) => {
           state.tasksError = null;
           return list;
@@ -1651,9 +1909,13 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         }),
         api('GET', '/runs?limit=100'),
         api('GET', '/routines'),
+        api('GET', '/presence').catch((err) => {
+          if (err instanceof Unauthorized) throw err;
+          return []; // the office works without CEOs
+        }),
       ]);
       if (stopped) return;
-      Object.assign(state, { tasks, runs, routines, updated: new Date(), error: null });
+      Object.assign(state, { tasks, runs, routines, presence, updated: new Date(), error: null });
       applyData();
     } catch (err) {
       if (err instanceof Unauthorized) {
@@ -1710,6 +1972,25 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     tip.style.top = `${Math.max(8, y)}px`;
   }
 
+  function showCeoTip(f, event) {
+    const entry = ceoPresence.get(f.c.session);
+    const agents = (entry?.agents ?? []).slice(0, 5);
+    tip.replaceChildren(...presentChildren([
+      el('div', { class: 'tip-title', text: `CEO · ${f.c.session}` }),
+      el('div', { text: `${f.c.state === 'busy' ? 'busy' : 'idle'} · ${f.c.text}` }),
+      ...agents.map((run) => el('div', { class: 'tip-muted', text: `${run.name}${run.repo ? `@${run.repo}` : ''}` })),
+      (entry?.agents?.length ?? 0) > agents.length ? el('div', { class: 'tip-muted', text: `+${entry.agents.length - agents.length} more` }) : null,
+      f.c.cwd ? el('div', { class: 'tip-muted', text: f.c.cwd }) : null,
+      el('div', { class: 'tip-muted', text: 'Click for its agents and events.' }),
+    ]));
+    tip.hidden = false;
+    const rect = root.getBoundingClientRect();
+    const x = Math.min(event.clientX - rect.left + 16, rect.width - tip.offsetWidth - 8);
+    const y = Math.min(event.clientY - rect.top + 16, rect.height - tip.offsetHeight - 8);
+    tip.style.left = `${Math.max(8, x)}px`;
+    tip.style.top = `${Math.max(8, y)}px`;
+  }
+
   const onPointerDown = (event) => {
     downAt = [event.clientX, event.clientY];
     userMoved = true;
@@ -1737,11 +2018,18 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       const pick = pickAt(event);
       renderer.domElement.style.cursor = pick ? 'pointer' : 'grab';
       const person = pick?.type === 'run' ? people.get(pick.id) : null;
+      const ceo = pick?.type === 'ceo' ? ceos.get(pick.id) : null;
       if (person) showTip(person, event);
+      else if (ceo) showCeoTip(ceo, event);
       else tip.hidden = true;
+      const marked = ceo ? ceo.c.session : null;
+      if (marked !== highlighted) setHighlight(marked);
     });
   };
-  const onPointerLeave = () => { tip.hidden = true; };
+  const onPointerLeave = () => {
+    tip.hidden = true;
+    setHighlight(null);
+  };
   const onKey = (event) => {
     if (event.key !== 'Escape' || panel.hidden) return;
     const target = event.target;
@@ -1811,6 +2099,24 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
           person.body.rotation.x = 0.08 + Math.sin(t * 2 + ph) * 0.015;
         }
       }
+      for (const f of ceos.values()) {
+        const ph = f.phase;
+        if (f.c.state === 'busy') {
+          // Typing, and looking out over the office from time to time.
+          f.arms[0].shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph) * 0.04;
+          f.arms[1].shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph + 2) * 0.04;
+          f.arms[0].elbow.rotation.x = 1.0 + Math.sin(t * 17 + ph) * 0.14;
+          f.arms[1].elbow.rotation.x = 1.0 + Math.sin(t * 15 + ph + 1) * 0.14;
+          f.headPivot.rotation.x = 0.04 + Math.sin(t * 1.1 + ph) * 0.04;
+          f.headPivot.rotation.y = Math.sin(t * 0.45 + ph) * 0.5;
+          f.body.rotation.x = 0.05 + Math.sin(t * 2 + ph) * 0.015;
+        } else {
+          // Standing by the window: breathing, a slow look around.
+          f.headPivot.rotation.y = Math.sin(t * 0.3 + ph) * 0.3;
+          f.body.rotation.x = Math.sin(t * 1.2 + ph) * 0.012;
+        }
+      }
+      mat.halo.opacity = 0.5 + Math.sin(t * 5) * 0.25;
       for (const texture of codeTextures) texture.offset.y -= dt * 0.06;
       rackLights.forEach((light, i) => { light.visible = Math.sin(t * (2 + i * 0.7) + i) > -0.6; });
     }

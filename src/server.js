@@ -21,6 +21,7 @@ import { TrackerError, UnsupportedError } from './errors.js';
 import { nextRunAt } from './launchd.js';
 import { isLockHeld } from './lock.js';
 import { isValidScope } from './memory.js';
+import { livePresence } from './presence.js';
 import { EVENT_DIRECTIONS, openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
@@ -63,6 +64,8 @@ const MAX_LOG_TAIL_BYTES = 20_000;
 /** Longest message the web UI can send to an agent. */
 const MAX_MESSAGE_CHARS = 10_000;
 const RUN_EVENTS_SHOWN = 200;
+const PRESENCE_EVENTS_SHOWN = 20;
+const PRESENCE_RUNS_SCANNED = 500;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -466,6 +469,18 @@ function makeRoutes(ctx) {
       return eventViews(store.listEvents({
         since: since === null ? 0 : Number(since), runId: run === null ? null : Number(run), direction, limit: limitOf(query, 100),
       }));
+    }],
+    ['GET', /^\/api\/presence$/, () => {
+      const running = store.listRuns({ limit: PRESENCE_RUNS_SCANNED }).filter((run) => run.status === 'running' && !run.dry_run);
+      return livePresence(store).map((row) => {
+        const agents = running.filter((run) => run.notify === row.session);
+        return {
+          ...row,
+          agent_count: agents.length,
+          agents: agents.map((run) => runView(run)),
+          events: eventViews(store.listEvents({ notify: row.session, direction: 'out', limit: PRESENCE_EVENTS_SHOWN })),
+        };
+      });
     }],
     ['GET', /^\/api\/reports$/, async (_, query) => {
       const reports = store.listReports({ source: query.get('source'), limit: limitOf(query) })

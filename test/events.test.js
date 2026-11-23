@@ -56,8 +56,8 @@ test('migration 5 adds run_events and upgrades a version 4 database without touc
   assert.equal(v4.version, 4);
   v4.close();
   const store = openStore(root);
-  assert.equal(store.version, 5);
-  assert.equal(MIGRATIONS.at(-1).version, 5);
+  assert.equal(store.version, MIGRATIONS.at(-1).version);
+  assert.ok(MIGRATIONS.some((m) => m.version === 5));
   assert.equal(store.listRuns().length, 1);
   const columns = store.db.prepare('PRAGMA table_info(run_events)').all().map((c) => c.name);
   assert.deepEqual(columns, ['id', 'run_id', 'at', 'direction', 'kind', 'message', 'read_at']);

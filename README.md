@@ -182,6 +182,42 @@ foreman --config <your foreman.json> say <run id> "use the staging database"
 
 The web UI shows the same thing: a run's panel lists its events in both directions and has a field to message the agent while it runs.
 
+## The CEO in the office
+
+The 3D office draws the **CEO**: every main Claude Code session that is directing agents in your workspace, and only while it really exists. With nobody present the glass executive office (outside the right wall, at the back) is empty. A session is present when Claude Code hooks tell foreman so:
+
+```bash
+foreman presence busy|idle|gone --session <name> [--cwd <dir>]
+```
+
+- `busy` (a prompt was submitted): the CEO sits at the big desk, typing, and looks out over the office. `idle` (Claude stopped): the CEO stands by the window, still. `gone` (the session ended) removes the presence.
+- A presence that sends nothing for 15 minutes (idle) or 60 minutes (busy) is considered gone, so a session that dies without `SessionEnd` disappears by itself.
+- `presence` is made to hang from hooks: it is fast, silent and **always exits 0**. Errors only go to `<logs_dir>/presence.log` (or `presence.log` in the system temp folder if the config cannot be read). It reads nothing from stdin when you give `--session`; without it, it reads the JSON Claude Code sends to hooks (`session_id`, `cwd`, `hook_event_name`) and names the session `claude-` plus the first 8 characters of `session_id` (for example `claude-3f2a9c1d`).
+- Inside a foreman agent (`FOREMAN_RUN_ID` is set) it does nothing: agents are Claude sessions too, but they are not CEOs.
+- The agents a CEO directs are the running agents launched with `--notify <session>` (or `FOREMAN_NOTIFY`), so use the same name for both: the one in `--session` and the one `ListAgents` shows for your session (for example `workspace-fd`). foreman stores it in `runs.notify`.
+
+The CEO's label says `directing N agents`. Hover a CEO to ring its agents on the floor (and see them listed); click it for a panel with its agents and their latest events. The HUD lists one line per live CEO above "Working now" (click to fly to it). `GET /api/presence` gives the same data: `[{session, state, cwd, started_at, updated_at, agent_count, agents, events}]`.
+
+To switch it on, add the hooks to the `.claude/settings.json` of your workspace (foreman never edits it for you). With a fixed `--session` name:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "foreman --config /path/to/foreman.json presence busy --session workspace-fd" }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "foreman --config /path/to/foreman.json presence idle --session workspace-fd" }] }
+    ],
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "foreman --config /path/to/foreman.json presence gone --session workspace-fd" }] }
+    ]
+  }
+}
+```
+
+Without `--session` (drop it from the three commands) every session gets its own CEO named `claude-<8 characters>`, which is then the name to pass to `foreman agent --notify`.
+
 ## Routines
 
 A routine asks an agent to review something on a schedule and report back. Add it to `foreman.json`:
