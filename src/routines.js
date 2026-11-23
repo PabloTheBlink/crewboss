@@ -9,6 +9,7 @@ import { acquireLock } from './lock.js';
 import { makeQuotaChecker, quotaReason } from './quota.js';
 import { humanStamp, isoNow, newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
+import { openStore } from './store.js';
 import { makeTracker } from './trackers/index.js';
 
 export const JSON_BLOCK_RE = /```json\s*([\s\S]*?)\s*```/gi;
@@ -92,7 +93,8 @@ export function planTasks(findings, openTasks, assignee) {
 
 /**
  * Create the pending tasks, link them to their findings and publish the report.
- * With dryRun, only read open tasks. Returns the lines describing what was (or would be) written.
+ * With dryRun, only read open tasks. Resolves with {lines, findings}: the lines describing
+ * what was (or would be) written, and the findings with the ids of their tasks.
  */
 export async function publishRoutineReport(tracker, routine, report, { dryRun = false, title, body, status }) {
   const { name, project, assignee } = routine;
@@ -103,7 +105,7 @@ export async function publishRoutineReport(tracker, routine, report, { dryRun = 
     `report ${name}: ${title} [${status}]\nSummary: ${report.summary}\n\n${body}`,
     ...pending.map((task) => `task project ${project}: ${task.title} (assignee ${task.assignee})\n${task.notes}`),
   ];
-  if (dryRun) return lines;
+  if (dryRun) return { lines, findings };
   for (const task of pending) {
     const id = await tracker.createTask(project, task.title, task.notes, task.priority, task.assignee);
     for (const finding of findings) {
@@ -111,7 +113,7 @@ export async function publishRoutineReport(tracker, routine, report, { dryRun = 
     }
   }
   await tracker.publishReport(project, name, title, status, report.summary, body, findings);
-  return lines;
+  return { lines, findings };
 }
 
 function truncateBytes(text, maxBytes) {
@@ -196,9 +198,19 @@ function startupFailureMessage(routine, candidates, skipped) {
  * Run one routine under its lock and publish exactly one report (ok, issues, error
  * or skipped). Candidates are filtered by quota and tried with fallback on startup
  * failure. With dryRun the agent always runs in read mode and the tracker is only read.
- * Resolves with 0 for ok/issues/skipped and 1 otherwise.
+ * The run, and the report unless dryRun, are always kept in the local history, even
+ * when publishing to the tracker fails. Resolves with 0 for ok/issues/skipped and 1 otherwise.
  */
-export async function runRoutine(config, routine, {
+export async function runRoutine(config, routine, options = {}) {
+  const history = options.store ?? openStore(config.root);
+  try {
+    return await runWithHistory(config, routine, history, options);
+  } finally {
+    if (!options.store) history.close();
+  }
+}
+
+async function runWithHistory(config, routine, history, {
   dryRun = false,
   tracker = null,
   launch = runners.launch,
@@ -211,33 +223,46 @@ export async function runRoutine(config, routine, {
   stderr = process.stderr,
 } = {}) {
   const { name } = routine;
-  const activeTracker = tracker ?? makeTracker(config.tracker, config.root);
+  const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: history });
   const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
   const mode = dryRun ? 'read' : routine.mode;
   const base = path.join(config.logsDir, 'routines');
   const title = `${name} ${humanStamp()}`;
   const print = (line) => stdout.write(`${line}\n`);
 
-  const publish = async (report, body, status) => {
+  /** Publish to the tracker, then keep the report in the local history (not on dry runs). */
+  const publish = async (report, body, status, runId) => {
+    let findings = report.findings;
+    let published = true;
     try {
-      const lines = await publishRoutineReport(activeTracker, routine, report, { dryRun, title, body, status });
-      for (const line of lines) print(`${dryRun ? 'DRY RUN' : 'POSTED'} ${line}`);
-      return true;
+      const result = await publishRoutineReport(activeTracker, routine, report, { dryRun, title, body, status });
+      findings = result.findings;
+      for (const line of result.lines) print(`${dryRun ? 'DRY RUN' : 'POSTED'} ${line}`);
     } catch (err) {
       stderr.write(`${name}: reporting error: ${err.message}\n`);
-      return false;
+      published = false;
     }
+    if (!dryRun) {
+      history.recordReport({ runId, project: routine.project, source: name, title, status, summary: report.summary, body, findings });
+    }
+    return published;
   };
 
   const release = acquireLock(path.join(base, `${name}.lock`), lock);
   if (!release) {
     print(`${name}: skipped: already running`);
+    const runId = history.startRun({ kind: 'routine', name, dryRun });
     const report = { status: 'skipped', summary: LOCK_HELD, findings: [] };
-    return (await publish(report, LOCK_HELD, 'skipped')) ? 0 : 1;
+    const published = await publish(report, LOCK_HELD, 'skipped', runId);
+    history.finishRun(runId, { status: 'skipped', summary: LOCK_HELD });
+    return published ? 0 : 1;
   }
 
   try {
     const runDir = newRunDir(path.join(base, name));
+    const runId = history.startRun({ kind: 'routine', name, dryRun, logDir: runDir });
+    let chosen = null;
+    let agentExit = null;
     const agentLog = path.join(runDir, 'agent.log');
     const answerPath = path.join(runDir, 'answer.md');
     const collectPath = path.join(runDir, 'collect.txt');
@@ -275,7 +300,9 @@ export async function runRoutine(config, routine, {
           stderr,
         });
         if (!result.chosen) throw new Error(startupFailureMessage(routine, candidates, result.skipped));
+        chosen = result.chosen;
         if (result.error) throw result.error;
+        agentExit = result.proc.returncode;
         if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}; log: ${tail(agentLog, 1200)}`);
         const answer = fs.readFileSync(answerPath, 'utf8');
         try {
@@ -304,7 +331,9 @@ export async function runRoutine(config, routine, {
     } else {
       body = reportBody(markdown, collected, report.notify);
     }
-    if (!(await publish(report, body, status))) return 1;
+    const published = await publish(report, body, status, runId);
+    history.finishRun(runId, { status, summary, tool: chosen?.tool ?? null, model: chosen?.model ?? null, exitCode: agentExit });
+    if (!published) return 1;
     print(`${name}: ${status}: ${summary} (${runDir})`);
     return OK_STATUSES.has(status) ? 0 : 1;
   } finally {

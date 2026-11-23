@@ -14,7 +14,7 @@ Pasos 1–3 y 5 del «Orden de trabajo» hechos; el 4 (tracker del trabajo, iERP
 
 ## Reglas
 
-- Node ≥ 20, módulos ES (`"type": "module"`) y **sin dependencias** (ni de ejecución ni de desarrollo): solo la librería estándar de Node.
+- Node ≥ 22.13 (por `node:sqlite`), módulos ES (`"type": "module"`) y **sin dependencias** (ni de ejecución ni de desarrollo): solo la librería estándar de Node.
 - Tests con `node:test` y `node:assert`. Los procesos (`spawn`) y los relojes se inyectan para poder simularlos: ningún test llama a un CLI real ni a una red.
 - Prohibido en el código: Devetty, Tack, microapps, Gemini o cualquier nombre de empresa, producto o persona. Lo específico va en la configuración o en plugins de quien lo use. Única excepción: el scope del paquete en `package.json`.
 - Nada de alias, capas de compatibilidad ni flags legacy del original: un único modelo limpio.
@@ -33,7 +33,7 @@ foreman [--config PATH] routines run <name> [--dry-run]
 foreman [--config PATH] routines install | uninstall
 ```
 
-La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por último en `./foreman.json`. Las rutas relativas se resuelven contra la carpeta del fichero de configuración, que es la **raíz** del workspace usuario. Los logs y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
+La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por último en `./foreman.json`. Las rutas relativas se resuelven contra la carpeta del fichero de configuración, que es la **raíz** del workspace usuario. Los logs, el almacén `.foreman/` y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
 
 ## Configuración (`foreman.json`)
 
@@ -70,7 +70,7 @@ La configuración se busca en `--config`, después en `$FOREMAN_CONFIG` y por ú
 ```
 
 - `tiers`: exactamente `small`, `medium` y `large`; cada uno, lista de candidatos `{tool, model, effort?, paid?}` de más barato a más caro. `paid` es opcional y vale `false` por defecto. `tool` tiene que ser un runner existente.
-- `tracker.type`: `file` (integrado) o `command` (plugin ejecutable, ver «Plugins»).
+- `tracker.type`: `local` (por defecto: tareas en el almacén SQLite), `file` (ficheros) o `command` (plugin ejecutable, ver «Plugins»).
 - `quota`: `null`, o bien un plugin ejecutable `{"command": [...]}`.
 - Una rutina indica `size` (elige de `tiers`) **o** `tool` + `model` (+ `effort`), nunca ambos. `mode` vale `read` (por defecto) o `write`. Opcionales: `allowed_tools` (lista) y `options` (objeto libre que foreman ignora, para que lo lean los colectores). Cualquier otra clave es un error.
 - El `prompt` de una rutina debe ser un fichero existente dentro de la raíz.
@@ -162,7 +162,8 @@ Objetivo: que quien instale foreman lo tenga todo sin conectar nada (tareas, his
 - **CLI de tareas para personas y agentes:** `foreman task list|show|add|update|done|comment` (con `--json`). Con tracker `local` opera en SQLite; con `command`, añade al contrato las operaciones `list_tasks`, `update_task` y `comment_task` (opcionales: si el plugin responde `{"error": "unsupported"}`, se avisa).
 - **Memoria:** notas con ámbito (`persona:<nombre>`, `project:<id>`, `routine:<nombre>` o global) y búsqueda FTS5. Se escriben con `foreman memory add|list|search|rm` o con un campo opcional `memory: [{scope, text}]` en el JSON del informe de una rutina. Al construir un prompt se inyectan las notas de su ámbito (con tope de tamaño configurable).
 - **Interfaz web:** `foreman serve [--port 4317] [--host 127.0.0.1]`, con `node:http` y HTML, CSS y JS estáticos servidos desde el paquete, sin build. Muestra un tablero de tareas, las rutinas con su última ejecución y un botón «ejecutar ahora», los informes con sus hallazgos y la memoria editable. Lee y escribe el mismo SQLite mediante una API JSON local. Por defecto escucha solo en localhost; si se expone fuera, exige un token (`FOREMAN_TOKEN`).
-- **Orden:** 6) almacén, tracker `local` por defecto e historial de ejecuciones; 7) CLI de tareas; 8) memoria; 9) `serve`. Cada paso, con sus tests y publicable por sí solo.
+- **Esquema y migraciones (hecho en el paso 6):** `src/store.js`. Tablas `meta`, `tasks`, `runs`, `reports` y `findings`; WAL, `foreign_keys` y `busy_timeout`. `meta.schema_version` guarda la última migración aplicada; las migraciones son una lista que solo crece (nunca se edita una publicada), cada una se aplica en su transacción junto con la subida de versión, y una base más nueva que el código se rechaza. Los comentarios y la memoria llegan como migraciones nuevas en los pasos 7 y 8. Con tracker `local`, `publishReport` no hace nada: el informe ya lo guarda el historial. En dry-run se registra la ejecución, no el informe.
+- **Orden:** 6) almacén, tracker `local` por defecto e historial de ejecuciones (hecho); 7) CLI de tareas; 8) memoria; 9) `serve`. Cada paso, con sus tests y publicable por sí solo.
 
 ## Adopción en Devetty (después; no se hace aquí)
 

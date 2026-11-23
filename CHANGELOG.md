@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Local store in SQLite (`node:sqlite`) at `<root>/.foreman/foreman.db`, with append-only schema migrations tracked in `meta.schema_version`; a database newer than the installed foreman is refused.
+- `local` tracker: tasks kept in the local store.
+- Run history: every `foreman agent` and `foreman routines run` (including dry runs and skipped runs) is recorded with candidate, status, exit code, duration and log folder; every routine report is stored with its findings and their task ids, even when publishing to an external tracker fails.
+
+### Changed
+
+- The default tracker is now `local` (it was `file`). Set `"tracker": {"type": "file"}` to keep the previous behavior.
+- Requires Node.js 22.13 or later (was 20).
+
 ## [0.1.0] — 2026-11-23
 
 First release of `@pablotheblink/foreman`, under the MIT license. The original Python implementation it was ported from has been removed from the repository.

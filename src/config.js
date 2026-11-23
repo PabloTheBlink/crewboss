@@ -97,6 +97,11 @@ function validateTimeout(value, fallback, where) {
 
 export function loadTracker(data) {
   if (!isObject(data)) throw new ConfigError('tracker must be an object');
+  if (data.type === 'local') {
+    const unknown = unknownKeys(data, new Set(['type']));
+    if (unknown.length) throw new ConfigError(`tracker local: unknown keys: ${unknown.join(', ')}`);
+    return { type: 'local' };
+  }
   if (data.type === 'file') {
     const unknown = unknownKeys(data, new Set(['type', 'dir']));
     if (unknown.length) throw new ConfigError(`tracker file: unknown keys: ${unknown.join(', ')}`);
@@ -116,7 +121,7 @@ export function loadTracker(data) {
       timeout_seconds: validateTimeout(data.timeout_seconds, 60, 'tracker command'),
     };
   }
-  throw new ConfigError(`tracker type must be 'file' or 'command', got ${show(data.type)}`);
+  throw new ConfigError(`tracker type must be 'local', 'file' or 'command', got ${show(data.type)}`);
 }
 
 export function loadQuota(data) {
@@ -230,7 +235,7 @@ export function loadConfig(file) {
     writeInstructions: optionalString(data, 'write_instructions', ''),
     unitPrefix,
     tiers: loadTiers(data.tiers),
-    tracker: loadTracker(data.tracker ?? { type: 'file' }),
+    tracker: loadTracker(data.tracker ?? { type: 'local' }),
     quota: loadQuota(data.quota),
     routines,
   };

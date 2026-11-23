@@ -34,7 +34,7 @@ test('loadConfig resolves relative paths against the config folder and applies d
   assert.equal(config.logsDir, path.join(root, 'var/logs'));
   assert.equal(config.preamble, '');
   assert.equal(config.unitPrefix, 'foreman-');
-  assert.deepEqual(config.tracker, { type: 'file', dir: 'reports' });
+  assert.deepEqual(config.tracker, { type: 'local' });
   assert.equal(config.quota, null);
   assert.deepEqual(config.routines, []);
 });
@@ -70,6 +70,11 @@ test('loadTiers rejects invalid candidate fields', () => {
   assert.throws(bad({ tool: 'claude', model: 'm', effort: 'extreme' }), /invalid effort/);
   assert.throws(bad({ tool: 'claude', model: 'a\nb' }), /invalid model/);
   assert.throws(bad({ tool: 'claude', model: 'm', extra: 1 }), /unknown keys/);
+});
+
+test('loadTracker accepts the local tracker without options', () => {
+  assert.deepEqual(loadTracker({ type: 'local' }), { type: 'local' });
+  assert.throws(() => loadTracker({ type: 'local', dir: 'x' }), /tracker local: unknown keys: dir/);
 });
 
 test('loadTracker validates file and command trackers', () => {

@@ -14,6 +14,14 @@ export class TrackerError extends Error {
   }
 }
 
+/** The local store (SQLite) could not be opened, migrated or written. */
+export class StoreError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'StoreError';
+  }
+}
+
 /** An executable plugin failed: non-zero exit, timeout or invalid JSON. */
 export class PluginError extends Error {
   constructor(message) {

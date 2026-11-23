@@ -66,7 +66,7 @@ test('dedups high/medium findings by title and assignee against open tasks and w
 test('dry run prints the report and planned tasks and only reads tasks', async () => {
   const tracker = fakeTracker([{ id: 'existing', title: 'Broken URL', assignee: '12', project: 'project-99' }]);
   const report = { status: 'issues', summary: 'One issue', findings: [finding('Broken URL')] };
-  const lines = await publishRoutineReport(tracker, ROUTINE, report, { dryRun: true, title: TITLE, body: 'Body', status: 'issues' });
+  const { lines } = await publishRoutineReport(tracker, ROUTINE, report, { dryRun: true, title: TITLE, body: 'Body', status: 'issues' });
   assert.match(lines[0], /^report audit: audit 2026-11-23 10:00 \[issues\]/);
   assert.equal(lines.length, 2, 'a task in another project does not deduplicate');
   assert.match(lines[1], /task project project-20: Broken URL \(assignee 12\)/);

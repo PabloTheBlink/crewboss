@@ -6,7 +6,7 @@ Run AI coding agents (Claude Code, Codex, agy, opencode) from the command line w
 - **Routines:** scheduled jobs (systemd user timers) that collect data, ask an agent for a report, turn high and medium findings into deduplicated tasks, and publish exactly one report per run.
 - **Pluggable:** the task tracker and the quota check are executables that speak JSON, written in any language. A built-in file tracker works out of the box.
 
-Requires Node.js 20 or later. No dependencies.
+Requires Node.js 22.13 or later (it uses the built-in `node:sqlite`). No dependencies.
 
 ## Install
 
@@ -84,7 +84,7 @@ foreman routines run deps-audit             # publishes the report
 foreman routines install                    # one systemd user timer per enabled routine
 ```
 
-With the file tracker, tasks land in `reports/tasks.json` and each report in `reports/deps-audit/<YYYYmmdd-HHMM>.md` and `.json`. Run logs go to `logs/foreman/agents/<persona>/` and `logs/foreman/routines/<routine>/`. Add both folders to your `.gitignore`.
+With the file tracker, tasks land in `reports/tasks.json` and each report in `reports/deps-audit/<YYYYmmdd-HHMM>.md` and `.json`. Without a `tracker` entry, tasks go to the local store instead. Either way, every agent and routine run, and every routine report with its findings, is kept in the local history at `.foreman/foreman.db` (SQLite). Run logs go to `logs/foreman/agents/<persona>/` and `logs/foreman/routines/<routine>/`. Add `.foreman/`, `logs/` and `reports/` to your `.gitignore`.
 
 ## Configuration
 
@@ -97,7 +97,7 @@ The config is read from `--config`, then `$FOREMAN_CONFIG`, then `./foreman.json
 | `logs_dir` | `logs/foreman` | Run logs. |
 | `preamble` | `""` | Text prepended to every prompt. |
 | `write_instructions` | `""` | Added to routines that run in `write` mode. |
-| `tracker` | `{"type": "file"}` | `{"type": "file", "dir": "reports"}` or `{"type": "command", "command": [...], "options": {...}}`. |
+| `tracker` | `{"type": "local"}` | Where tasks go: `local` (the SQLite store), `{"type": "file", "dir": "reports"}` or `{"type": "command", "command": [...], "options": {...}}`. |
 | `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
 | `unit_prefix` | `foreman-` | Prefix of the systemd units. |
 | `routines` | `[]` | See below. |
