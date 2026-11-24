@@ -6,11 +6,12 @@ export const SUPPORTS_TOOL_LISTS = false;
 export const SUPPORTS_ATTACHMENT = true;
 
 export function buildCommand(candidate, prompt, { workDir, mode, attachment = null } = {}) {
+  // `-f` is an array option, so it swallows following positionals; keep it last.
   const attach = attachment ? ['-f', String(attachment)] : [];
   if (mode === 'write') {
-    return ['opencode', 'run', '--auto', '-m', candidate.model, '--dir', String(workDir), ...attach, prompt];
+    return ['opencode', 'run', '--auto', '-m', candidate.model, '--dir', String(workDir), prompt, ...attach];
   }
-  return ['opencode', 'run', '-m', candidate.model, '--agent', 'plan', ...attach, prompt];
+  return ['opencode', 'run', '-m', candidate.model, '--agent', 'plan', prompt, ...attach];
 }
 
 export function warnings(candidate) {

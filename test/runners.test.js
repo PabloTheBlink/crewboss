@@ -44,7 +44,13 @@ test('read mode commands for every CLI', () => {
   ]);
   assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read'), ['opencode', 'run', '-m', 'beam-free', '--agent', 'plan', 'My Prompt']);
   assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read', { attachment: '/run/collect.txt' }).slice(-3),
-    ['-f', '/run/collect.txt', 'My Prompt']);
+    ['My Prompt', '-f', '/run/collect.txt']);
+});
+
+test('opencode write mode attachment follows the prompt', () => {
+  const command = cmd({ tool: 'opencode', model: 'opencode-go/beam-free' }, 'write', { attachment: '/run/collect.txt' });
+  assert.deepEqual(command.slice(-3), ['My Prompt', '-f', '/run/collect.txt']);
+  assert.deepEqual(command.slice(-2), ['-f', '/run/collect.txt']);
 });
 
 test('a working dir is never mistaken for an attachment', () => {
