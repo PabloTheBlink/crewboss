@@ -294,15 +294,15 @@ The scheduled job runs with the `PATH` you had when you ran `install`, so the ag
 Tasks are kept by the configured tracker: the local database by default.
 
 ```bash
-foreman task list [--project P] [--status open|in_progress|done|all] [--assignee A]   # default: not done
+foreman task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD]   # default: not done
 foreman task show <id>
-foreman task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A]
-foreman task update <id> [--title T] [--notes N] [--status open|in_progress|done] [--priority P] [--assignee A]
+foreman task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD]
+foreman task update <id> [--title T] [--notes N] [--status open|in_progress|done] [--priority P] [--assignee A] [--due YYYY-MM-DD|none]
 foreman task done <id>
 foreman task comment <id> "<text>" [--author A]   # author defaults to $USER
 ```
 
-Agents can use these commands too: add `--json` for machine-readable output.
+Agents can use these commands too: add `--json` for machine-readable output. Tasks have a `due` date (`YYYY-MM-DD`) or `null`; `--due none` clears it. `--due-before` includes tasks with a due date on or before that day.
 
 ## Memory
 
@@ -401,13 +401,13 @@ stdout: {"result": ...}   or   {"error": "message"}
 | `op` | `args` | `result` |
 |---|---|---|
 | `open_tasks` | `{project}` | open tasks: `[{"id", "title", "assignee"}]` |
-| `create_task` | `{project, title, notes, priority, assignee}` | the new task's id |
+| `create_task` | `{project, title, notes, priority, assignee, due?}`; `due` is `YYYY-MM-DD` or `null` | the new task's id |
 | `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
-| `list_tasks` (optional) | `{project?, status?, assignee?, ids?}`; no `status` means not done, `"all"` means all | `[{"id", "title", "project", "notes", "status", "priority", "assignee", "comments"?}]` |
-| `update_task` (optional) | `{id, changes: {title?, notes?, status?, priority?, assignee?}}` | the updated task |
+| `list_tasks` (optional) | `{project?, status?, assignee?, ids?}`; no `status` means not done, `"all"` means all | `[{"id", "title", "project", "notes", "status", "priority", "assignee", "due"?, "comments"?}]` |
+| `update_task` (optional) | `{id, changes: {title?, notes?, status?, priority?, assignee?, due?}}`; `due` is `YYYY-MM-DD` or `null` | the updated task |
 | `comment_task` (optional) | `{id, author, body}` | the comment, or `null` |
 
-Routines need the first three. The optional ones are used by `foreman task` and the web UI; answer `{"error": "unsupported"}` for any you do not implement. Statuses are `open`, `in_progress` and `done`; priorities `high`, `medium` and `low`.
+Routines need the first three. The optional ones are used by `foreman task` and the web UI; answer `{"error": "unsupported"}` for any you do not implement. Trackers without due date support may ignore `due`. Statuses are `open`, `in_progress` and `done`; priorities `high`, `medium` and `low`.
 
 Reports and run history are always kept in the local database too, whatever the tracker.
 

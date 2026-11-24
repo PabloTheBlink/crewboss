@@ -223,6 +223,39 @@ test('tasks: filtered lists, partial updates and comments', () => {
   s.close();
 });
 
+test('task due dates survive store reopen and can be cleared', () => {
+  const root = tmpDir();
+  const first = openStore(root);
+  const id = first.createTask({ project: 'p', title: 'A', due: '2028-02-29' });
+  assert.equal(first.listTasks()[0].due, '2028-02-29');
+  first.close();
+  const second = openStore(root);
+  assert.equal(second.getTask(id).due, '2028-02-29');
+  assert.equal(second.updateTask(id, { due: null }).due, null);
+  assert.equal(second.listTasks()[0].due, null);
+  second.close();
+});
+
+test('task due dates reject invalid store values', () => {
+  const s = store();
+  const id = s.createTask({ project: 'p', title: 'A' });
+  assert.throws(() => s.createTask({ project: 'p', title: 'B', due: '2026-02-30' }), /invalid due date/);
+  assert.throws(() => s.updateTask(id, { due: 123 }), /invalid due date/);
+  assert.equal(s.getTask(id).due, null);
+  s.close();
+});
+
+test('migration 8 adds due dates to existing tasks', () => {
+  const root = tmpDir();
+  const old = new Store(storePath(root), { migrations: MIGRATIONS.slice(0, 7) });
+  const id = old.createTask({ project: 'p', title: 'Old' });
+  old.close();
+  const current = openStore(root);
+  assert.equal(current.getTask(id).due, null);
+  assert.equal(current.updateTask(id, { due: '2026-11-24' }).due, '2026-11-24');
+  current.close();
+});
+
 test('the local tracker keeps tasks in the store and leaves reports to the history', async () => {
   const s = store();
   const tracker = makeTracker({ type: 'local' }, '/unused', { store: s });

@@ -188,6 +188,21 @@ test('task validation errors are 400 and missing tasks 404', async (t) => {
   assert.equal((await request(srv, 'POST', '/api/tasks/missing/comments', { body: { body: 'y' } })).status, 404);
 });
 
+test('task API accepts, returns and clears due dates', async (t) => {
+  const { srv } = await serve(t);
+  const created = await request(srv, 'POST', '/api/tasks', { body: { project: 'web', title: 'A', due: '2026-11-24' } });
+  assert.equal(created.status, 201);
+  const { id } = created.json;
+  assert.equal((await request(srv, 'GET', '/api/tasks')).json[0].due, '2026-11-24');
+  const updated = await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { due: '2026-11-25' } });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.json.due, '2026-11-25');
+  assert.equal((await request(srv, 'GET', `/api/tasks/${id}`)).json.due, '2026-11-25');
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { due: null } })).json.due, null);
+  assert.equal((await request(srv, 'POST', '/api/tasks', { body: { project: 'web', title: 'Bad', due: '2026-02-30' } })).status, 400);
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { due: 12 } })).status, 400);
+});
+
 test('with the file tracker the task endpoints answer 501', async (t) => {
   const { srv } = await serve(t, { config: { tracker: { type: 'file', dir: 'reports' } } });
   const res = await request(srv, 'GET', '/api/tasks');

@@ -144,8 +144,7 @@ test('migration 7 adds presence.label and upgrades a version 6 database keeping 
   assert.equal(v6.version, 6);
   v6.close();
   const store = openStore(root);
-  assert.equal(store.version, 7);
-  assert.equal(MIGRATIONS.at(-1).version, 7);
+  assert.equal(store.version, MIGRATIONS.at(-1).version);
   const [row] = store.listPresence();
   assert.deepEqual([row.session, row.state, row.cwd, row.label], ['old', 'busy', '/w', '']);
   store.setPresence('old', { state: 'idle', label: 'Old one' });

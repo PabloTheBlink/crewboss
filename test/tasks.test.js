@@ -29,7 +29,7 @@ test('task add creates a local task and task list shows it', async () => {
   assert.match(id, /^[0-9a-f]{8}$/);
   const listed = await task('list');
   assert.equal(listed.code, 0);
-  assert.equal(listed.out, `${id}  open        high   ana  [web] Fix the footer\n`);
+  assert.equal(listed.out, `${id}  open        high   ana  due: -  [web] Fix the footer\n`);
   const store = openStore(root);
   assert.equal(store.getTask(id).notes, 'It overlaps');
   store.close();
@@ -76,6 +76,37 @@ test('task update changes fields and task done closes the task', async () => {
   assert.equal((await task('list')).out, 'No tasks.\n');
 });
 
+test('task due dates: add, update, clear, show and list before a day', async () => {
+  const { task } = local();
+  const a = (await task('add', 'web', 'A', '--due', '2026-11-24')).out.trim();
+  const b = (await task('add', 'web', 'B', '--due', '2026-11-25')).out.trim();
+  await task('add', 'web', 'Unscheduled');
+  assert.match((await task('list')).out, new RegExp(`${a}.*due: 2026-11-24`));
+  assert.match((await task('show', a)).out, /due: 2026-11-24/);
+  assert.equal(JSON.parse((await task('show', a, '--json')).out).due, '2026-11-24');
+  assert.deepEqual(JSON.parse((await task('list', '--json', '--due-before', '2026-11-24')).out).map((t) => t.id), [a]);
+  assert.equal(JSON.parse((await task('update', b, '--due', '2026-11-23', '--json')).out).due, '2026-11-23');
+  assert.deepEqual(JSON.parse((await task('list', '--json', '--due-before', '2026-11-24')).out).map((t) => t.id), [a, b]);
+  assert.equal(JSON.parse((await task('update', a, '--due', 'none', '--json')).out).due, null);
+  assert.deepEqual(JSON.parse((await task('list', '--json', '--due-before', '2026-11-24')).out).map((t) => t.id), [b]);
+});
+
+test('task due date options reject invalid formats and calendar dates', async () => {
+  const { task } = local();
+  const id = (await task('add', 'web', 'A')).out.trim();
+  for (const argv of [
+    ['add', 'web', 'Bad', '--due', 'tomorrow'],
+    ['add', 'web', 'Bad', '--due', '2026-02-30'],
+    ['add', 'web', 'Bad', '--due', 'none'],
+    ['update', id, '--due', '2026-1-01'],
+    ['list', '--due-before', '2026-13-01'],
+  ]) {
+    const result = await task(...argv);
+    assert.equal(result.code, 2, argv.join(' '));
+    assert.match(result.err, /YYYY-MM-DD/);
+  }
+});
+
 test('a missing task is an error with exit 1', async () => {
   const { task } = local();
   for (const argv of [['show', 'nope'], ['done', 'nope'], ['comment', 'nope', 'x'], ['update', 'nope', '--title', 'x']]) {
@@ -117,8 +148,28 @@ test('with a command tracker, task list sends list_tasks with the given filters'
   const { tracker, inputs } = commandTracker(() => json({ result: [REMOTE] }));
   const { code, out } = await run(['task', 'list', '--project', 'web', '--status', 'all'], { cwd: root, tracker });
   assert.equal(code, 0);
-  assert.equal(out, '42  open        high   ana  [web] Remote task\n');
+  assert.equal(out, '42  open        high   ana  due: -  [web] Remote task\n');
   assert.deepEqual(inputs(), [{ op: 'list_tasks', options: { url: 'u' }, args: { project: 'web', status: 'all' } }]);
+});
+
+test('command tracker passes task due dates through create, list and update', async () => {
+  const { root } = makeWorkspace();
+  const { tracker, inputs } = commandTracker(({ op, args }) => {
+    if (op === 'create_task') return json({ result: 'T-1' });
+    if (op === 'list_tasks') return json({ result: [{ ...REMOTE, due: '2026-11-24' }] });
+    if (op === 'update_task') return json({ result: { ...REMOTE, ...args.changes } });
+    return json({ error: 'unexpected' });
+  });
+  const opts = { cwd: root, tracker };
+  await run(['task', 'add', 'web', 'New', '--due', '2026-11-24'], opts);
+  const listed = await run(['task', 'list', '--json', '--due-before', '2026-11-24'], opts);
+  assert.equal(JSON.parse(listed.out)[0].due, '2026-11-24');
+  assert.equal(JSON.parse((await run(['task', 'update', '42', '--due', 'none', '--json'], opts)).out).due, null);
+  assert.deepEqual(inputs().map(({ op, args }) => [op, args]), [
+    ['create_task', { project: 'web', title: 'New', notes: '', priority: 'medium', assignee: '', due: '2026-11-24' }],
+    ['list_tasks', {}],
+    ['update_task', { id: '42', changes: { due: null } }],
+  ]);
 });
 
 test('with a command tracker, show, add, update, done and comment use the contract operations', async () => {

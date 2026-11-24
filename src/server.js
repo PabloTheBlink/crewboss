@@ -17,6 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { loadConfig } from './config.js';
+import { isDue } from './due.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { nextRunAt } from './launchd.js';
 import { isLockHeld } from './lock.js';
@@ -228,6 +229,12 @@ function optionalString(body, key) {
   return body[key];
 }
 
+function optionalDue(body) {
+  if (body.due === undefined) return undefined;
+  if (!isDue(body.due)) throw new HttpError(400, 'due must be a date in YYYY-MM-DD format or null');
+  return body.due;
+}
+
 /** Read a UTF-8 file, at most `max` bytes (the first ones, or the last with `tail`); null if missing. */
 function readCapped(file, max, { tail = false } = {}) {
   // No symlinks (O_NOFOLLOW), no blocking on a FIFO (O_NONBLOCK), and only regular files.
@@ -377,8 +384,9 @@ function makeRoutes(ctx) {
       if (!nonEmpty(body.project) || !nonEmpty(body.title)) throw new HttpError(400, 'project and title are required');
       const priority = body.priority ?? 'medium';
       if (!TASK_PRIORITIES.includes(priority)) throw new HttpError(400, `priority must be one of ${TASK_PRIORITIES.join(', ')}`);
+      const due = optionalDue(body);
       const id = await taskTracker().createTask(body.project.trim(), body.title.trim(),
-        optionalString(body, 'notes') ?? '', priority, optionalString(body, 'assignee') ?? '');
+        optionalString(body, 'notes') ?? '', priority, optionalString(body, 'assignee') ?? '', due);
       return [201, { id }];
     }],
     ['GET', /^\/api\/tasks\/([^/]+)$/, async ([id]) => {
@@ -392,7 +400,9 @@ function makeRoutes(ctx) {
         const value = optionalString(body, field);
         if (value !== undefined) changes[field] = value;
       }
-      if (!Object.keys(changes).length) throw new HttpError(400, `send at least one of ${TASK_FIELDS.join(', ')}`);
+      const due = optionalDue(body);
+      if (due !== undefined) changes.due = due;
+      if (!Object.keys(changes).length) throw new HttpError(400, `send at least one of ${TASK_FIELDS.join(', ')}, due`);
       if (changes.title !== undefined && !changes.title.trim()) throw new HttpError(400, 'title must not be empty');
       if (changes.status !== undefined && !TASK_STATUSES.includes(changes.status)) {
         throw new HttpError(400, `status must be one of ${TASK_STATUSES.join(', ')}`);

@@ -4,6 +4,7 @@
  * {"error": "unsupported"} means the plugin does not implement that operation.
  */
 import { TrackerError, UnsupportedError } from '../errors.js';
+import { isDue } from '../due.js';
 import { runPlugin } from '../plugin.js';
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -11,6 +12,7 @@ const isTask = (t) => isObject(t) && t.id != null && typeof t.title === 'string'
 
 /** A task as returned by list_tasks or update_task, with string fields filled in. */
 function normalizeTask(task) {
+  if (task.due !== undefined && !isDue(task.due)) throw new TrackerError('tracker task has invalid due date; expected YYYY-MM-DD or null');
   const normalized = {
     ...task,
     id: String(task.id),
@@ -20,6 +22,7 @@ function normalizeTask(task) {
     status: String(task.status ?? ''),
     priority: String(task.priority ?? ''),
     assignee: String(task.assignee ?? ''),
+    due: task.due ?? null,
   };
   if (task.comments !== undefined && !Array.isArray(task.comments)) delete normalized.comments;
   return normalized;
@@ -58,8 +61,9 @@ export class CommandTracker {
     return result.map((t) => ({ id: String(t.id), title: t.title, assignee: String(t.assignee ?? '') }));
   }
 
-  async createTask(project, title, notes, priority, assignee) {
-    const id = await this.call('create_task', { project, title, notes, priority, assignee });
+  async createTask(project, title, notes, priority, assignee, due = undefined) {
+    if (due !== undefined && !isDue(due)) throw new TrackerError('invalid due date; expected YYYY-MM-DD or null');
+    const id = await this.call('create_task', { project, title, notes, priority, assignee, ...(due === undefined ? {} : { due }) });
     if ((typeof id !== 'string' && typeof id !== 'number') || String(id) === '') {
       throw new TrackerError('tracker create_task failed: result must be the task id');
     }
@@ -88,6 +92,7 @@ export class CommandTracker {
   }
 
   async updateTask(id, changes) {
+    if (changes.due !== undefined && !isDue(changes.due)) throw new TrackerError('invalid due date; expected YYYY-MM-DD or null');
     const result = await this.call('update_task', { id, changes });
     if (!isTask(result)) throw new TrackerError('tracker update_task failed: result must be the updated task');
     return normalizeTask(result);

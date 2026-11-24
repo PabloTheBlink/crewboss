@@ -14,11 +14,11 @@ export class LocalTracker {
     return this.store.openTasks(project);
   }
 
-  async createTask(project, title, notes, priority, assignee) {
+  async createTask(project, title, notes, priority, assignee, due = null) {
     if (!TASK_PRIORITIES.includes(priority)) {
       throw new TrackerError(`invalid priority '${priority}', expected one of ${TASK_PRIORITIES.join(', ')}`);
     }
-    return this.store.createTask({ project, title, notes, priority, assignee });
+    return this.store.createTask({ project, title, notes, priority, assignee, due });
   }
 
   async publishReport() {

@@ -14,13 +14,13 @@ function supportsTaskCli(tracker) {
 
 function formatTask(task) {
   return `${task.id}  ${(task.status || '-').padEnd(11)} ${(task.priority || '-').padEnd(6)} `
-    + `${task.assignee || '-'}  [${task.project}] ${task.title}`;
+    + `${task.assignee || '-'}  due: ${task.due || '-'}  [${task.project}] ${task.title}`;
 }
 
 function formatDetails(task) {
   const lines = [
     `${task.id}  ${task.title}`,
-    `project: ${task.project}  status: ${task.status || '-'}  priority: ${task.priority || '-'}  assignee: ${task.assignee || '-'}`,
+    `project: ${task.project}  status: ${task.status || '-'}  priority: ${task.priority || '-'}  assignee: ${task.assignee || '-'}  due: ${task.due || '-'}`,
   ];
   if (task.created_at || task.updated_at) lines.push(`created: ${task.created_at ?? '-'}  updated: ${task.updated_at ?? '-'}`);
   if (task.notes) lines.push('', task.notes);
@@ -52,9 +52,10 @@ export async function runTaskCommand(config, action, args, {
     const print = (value, text) => stdout.write(args.json ? `${JSON.stringify(value, null, 2)}\n` : text);
 
     if (action === 'list') {
-      const tasks = await active.listTasks({
+      let tasks = await active.listTasks({
         project: args.project ?? null, status: args.status ?? null, assignee: args.assignee ?? null,
       });
+      if (args.dueBefore !== undefined) tasks = tasks.filter((task) => task.due && task.due <= args.dueBefore);
       print(tasks, tasks.length ? `${tasks.map(formatTask).join('\n')}\n` : 'No tasks.\n');
       return 0;
     }
@@ -65,14 +66,14 @@ export async function runTaskCommand(config, action, args, {
       return 0;
     }
     if (action === 'add') {
-      const id = await active.createTask(args.project, args.title, args.notes ?? '', args.priority ?? 'medium', args.assignee ?? '');
+      const id = await active.createTask(args.project, args.title, args.notes ?? '', args.priority ?? 'medium', args.assignee ?? '', args.due);
       print({ id }, `${id}\n`);
       return 0;
     }
     if (action === 'update' || action === 'done') {
       const changes = action === 'done'
         ? { status: 'done' }
-        : Object.fromEntries(['title', 'notes', 'status', 'priority', 'assignee']
+        : Object.fromEntries(['title', 'notes', 'status', 'priority', 'assignee', 'due']
           .filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
       const task = await active.updateTask(args.id, changes);
       print(task, `updated ${task.id}: ${task.status}\n`);

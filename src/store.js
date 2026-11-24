@@ -12,6 +12,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { StoreError } from './errors.js';
+import { isDue } from './due.js';
 import { processAlive } from './lock.js';
 import { isoNow } from './rundir.js';
 
@@ -155,6 +156,10 @@ export const MIGRATIONS = [
       ALTER TABLE presence ADD COLUMN label TEXT NOT NULL DEFAULT '';
     `,
   },
+  {
+    version: 8,
+    sql: 'ALTER TABLE tasks ADD COLUMN due TEXT;',
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -211,7 +216,7 @@ const NOTE_COLUMNS = 'memory.id, memory.scope, memory.text, memory.author, memor
 
 export const TASK_STATUSES = ['open', 'in_progress', 'done'];
 export const TASK_PRIORITIES = ['high', 'medium', 'low'];
-const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee'];
+const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee', 'due'];
 export const ORPHAN_SUMMARY = 'process gone';
 
 function readVersion(db) {
@@ -316,14 +321,16 @@ export class Store {
 
   // Tasks of the local tracker.
 
-  createTask({ project, title, notes = '', priority = 'medium', assignee = '' }) {
+  createTask({ project, title, notes = '', priority = 'medium', assignee = '', due = null }) {
+    if (!isDue(due)) throw new StoreError('invalid due date; expected YYYY-MM-DD or null');
     const now = isoNow();
-    const insert = this.db.prepare(`INSERT INTO tasks (id, project, title, notes, priority, assignee, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    const withDue = this.version >= 8;
+    const insert = this.db.prepare(`INSERT INTO tasks (id, project, title, notes, priority, assignee${withDue ? ', due' : ''}, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?${withDue ? ', ?' : ''}, ?, ?)`);
     for (;;) {
       const id = randomUUID().replaceAll('-', '').slice(0, 8);
       try {
-        insert.run(id, project, title, notes, priority, assignee, now, now);
+        insert.run(id, project, title, notes, priority, assignee, ...(withDue ? [due] : []), now, now);
         return id;
       } catch (err) {
         if (!/UNIQUE constraint failed: tasks\.id/.test(err.message)) throw new StoreError(`cannot create task: ${err.message}`);
@@ -366,8 +373,9 @@ export class Store {
     return this.db.prepare(sql).all(...params).map((row) => ({ ...row }));
   }
 
-  /** Change some of title, notes, status, priority and assignee. Returns the task, or null if missing. */
+  /** Change some task fields. Returns the task, or null if missing. */
   updateTask(id, changes) {
+    if (changes.due !== undefined && !isDue(changes.due)) throw new StoreError('invalid due date; expected YYYY-MM-DD or null');
     const fields = TASK_FIELDS.filter((field) => changes[field] !== undefined);
     if (fields.length) {
       this.db.prepare(`UPDATE tasks SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)

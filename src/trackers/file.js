@@ -9,6 +9,7 @@ import path from 'node:path';
 
 import { NAME_RE } from '../config.js';
 import { TrackerError } from '../errors.js';
+import { isDue } from '../due.js';
 import { isoNow, stamp, uniquePath } from '../rundir.js';
 
 export const PRIORITIES = ['high', 'medium'];
@@ -38,17 +39,18 @@ export class FileTracker {
       .map((task) => ({ id: String(task.id ?? ''), title: String(task.title ?? ''), assignee: String(task.assignee ?? '') }));
   }
 
-  async createTask(project, title, notes, priority, assignee) {
+  async createTask(project, title, notes, priority, assignee, due = null) {
     if (!PRIORITIES.includes(priority)) {
       throw new TrackerError(`invalid priority '${priority}', expected one of ${PRIORITIES.join(', ')}`);
     }
+    if (!isDue(due)) throw new TrackerError('invalid due date; expected YYYY-MM-DD or null');
     const tasks = this.readTasks();
     const ids = new Set(tasks.map((task) => task.id));
     let id;
     do {
       id = randomUUID().replaceAll('-', '').slice(0, 8);
     } while (ids.has(id));
-    tasks.push({ id, project, title, notes, priority, assignee, status: OPEN, created: isoNow() });
+    tasks.push({ id, project, title, notes, priority, assignee, due, status: OPEN, created: isoNow() });
     try {
       fs.mkdirSync(this.dir, { recursive: true });
       const tmp = `${this.tasksPath}.tmp`;

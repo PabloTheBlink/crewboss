@@ -54,8 +54,7 @@ test('migration 6 adds presence and runs.notify, and upgrades a version 5 databa
   assert.equal(v5.version, 5);
   v5.close();
   const store = openStore(root);
-  assert.equal(store.version, 7);
-  assert.equal(MIGRATIONS.at(-1).version, 7);
+  assert.equal(store.version, MIGRATIONS.at(-1).version);
   assert.equal(store.listRuns().length, 1);
   assert.equal(store.listRuns()[0].notify, null);
   const columns = store.db.prepare('PRAGMA table_info(presence)').all().map((c) => c.name);

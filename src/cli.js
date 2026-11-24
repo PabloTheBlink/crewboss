@@ -18,6 +18,7 @@ import {
 import {
   LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
 } from './tasks.js';
+import { isDueDate } from './due.js';
 import { manageSchedules } from './schedule.js';
 import { NOTIFY_KINDS } from './store.js';
 
@@ -36,10 +37,10 @@ commands:
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
-  task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--json]
+  task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD] [--json]
   task show <id> [--json]
-  task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--json]
-  task update <id> [--title T] [--notes N] [--status S] [--priority P] [--assignee A] [--json]
+  task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD] [--json]
+  task update <id> [--title T] [--notes N] [--status S] [--priority P] [--assignee A] [--due YYYY-MM-DD|none] [--json]
   task done <id> [--json]
   task comment <id> "<text>" [--author A] [--json]
   memory add "<text>" [--scope S] [--author A] [--json]
@@ -117,10 +118,10 @@ function parseRoutines(rest) {
 }
 
 const TASK_SPECS = {
-  list: { positionals: [], options: ['project', 'status', 'assignee'] },
+  list: { positionals: [], options: ['project', 'status', 'assignee', 'due-before'] },
   show: { positionals: ['id'], options: [] },
-  add: { positionals: ['project', 'title'], options: ['notes', 'priority', 'assignee'] },
-  update: { positionals: ['id'], options: ['title', 'notes', 'status', 'priority', 'assignee'] },
+  add: { positionals: ['project', 'title'], options: ['notes', 'priority', 'assignee', 'due'] },
+  update: { positionals: ['id'], options: ['title', 'notes', 'status', 'priority', 'assignee', 'due'] },
   done: { positionals: ['id'], options: [] },
   comment: { positionals: ['id', 'text'], options: ['author'] },
 };
@@ -137,6 +138,15 @@ function parseTask(rest) {
     throw new UsageError(`task ${action} needs ${spec.positionals.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
   }
   const taskArgs = { ...values };
+  if (taskArgs['due-before'] !== undefined) {
+    taskArgs.dueBefore = taskArgs['due-before'];
+    delete taskArgs['due-before'];
+    if (!isDueDate(taskArgs.dueBefore)) throw new UsageError('--due-before must be a date in YYYY-MM-DD format');
+  }
+  if (taskArgs.due !== undefined) {
+    if (action === 'update' && taskArgs.due === 'none') taskArgs.due = null;
+    else if (!isDueDate(taskArgs.due)) throw new UsageError('--due must be a date in YYYY-MM-DD format (or none for update)');
+  }
   spec.positionals.forEach((name, i) => { taskArgs[name] = positionals[i]; });
   const statuses = action === 'list' ? LIST_STATUSES : TASK_STATUSES;
   if (taskArgs.status !== undefined && !statuses.includes(taskArgs.status)) {
@@ -149,7 +159,7 @@ function parseTask(rest) {
     if (taskArgs[name] !== undefined && !taskArgs[name].trim()) throw new UsageError(`${name} must not be empty`);
   }
   if (action === 'update' && !spec.options.some((name) => taskArgs[name] !== undefined)) {
-    throw new UsageError('task update needs at least one of --title, --notes, --status, --priority, --assignee');
+    throw new UsageError('task update needs at least one of --title, --notes, --status, --priority, --assignee, --due');
   }
   return { action, taskArgs };
 }

@@ -33,6 +33,15 @@ test('createTask rejects priorities other than high and medium', async () => {
   await assert.rejects(new FileTracker(tmpDir()).createTask('p', 't', 'n', 'low', 'a'), TrackerError);
 });
 
+test('file tracker persists due on creation and rejects invalid dates', async () => {
+  const dir = tmpDir();
+  const tracker = new FileTracker(dir);
+  const id = await tracker.createTask('p', 'Scheduled', '', 'high', 'a', '2026-11-24');
+  const tasks = JSON.parse(fs.readFileSync(path.join(dir, 'tasks.json'), 'utf8'));
+  assert.equal(tasks.find((task) => task.id === id).due, '2026-11-24');
+  await assert.rejects(tracker.createTask('p', 'Bad', '', 'high', 'a', '2026-02-30'), /invalid due date/);
+});
+
 test('createTask gives each task a distinct id', async () => {
   const tracker = new FileTracker(tmpDir());
   const ids = new Set();
