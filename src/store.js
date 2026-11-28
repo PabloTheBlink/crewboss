@@ -446,13 +446,28 @@ export class Store {
 
   // History of runs and reports.
 
-  startRun({ kind, name, dryRun = false, logDir = null, workDir = null, notify = null }) {
+  startRun({ kind, name, dryRun = false, logDir = null, workDir = null, notify = null, reserved = false }) {
     // `notify` needs migration 6; a database opened with older migrations (tests) simply lacks it.
     const withNotify = this.version >= 6;
     const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''})
       VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''})`)
-      .run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, this.pid, workDir, ...(withNotify ? [notify] : []));
+      .run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, reserved ? null : this.pid, workDir, ...(withNotify ? [notify] : []));
     const id = Number(lastInsertRowid);
+    this.runStarts.set(id, Date.now());
+    return id;
+  }
+
+  /** Atomically attach this agent process to an MCP-reserved run. */
+  claimAgentRun(id, name, { dryRun = false, logDir = null, workDir = null, notify = null } = {}) {
+    const row = this.getRun(id);
+    if (!row || row.kind !== 'agent' || row.name !== name || row.status !== 'running' || row.pid !== null) {
+      throw new StoreError(`run ${id} is not an unclaimed agent run for ${name}`);
+    }
+    const withNotify = this.version >= 6;
+    const result = this.db.prepare(`UPDATE runs SET pid = ?, dry_run = ?, log_dir = ?, work_dir = ?${withNotify ? ', notify = ?' : ''}
+      WHERE id = ? AND kind = 'agent' AND name = ? AND status = 'running' AND pid IS NULL`)
+      .run(this.pid, dryRun ? 1 : 0, logDir, workDir, ...(withNotify ? [notify] : []), id, name);
+    if (result.changes !== 1) throw new StoreError(`run ${id} was already claimed`);
     this.runStarts.set(id, Date.now());
     return id;
   }

@@ -19,15 +19,18 @@ import {
   LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
 } from './tasks.js';
 import { isDueDate } from './due.js';
+import { initWorkspace } from './init.js';
+import { startMcpServer } from './mcp.js';
 import { manageSchedules } from './schedule.js';
 import { NOTIFY_KINDS } from './store.js';
 
 export const USAGE = `usage: crewboss [--config PATH] <command> ...
 
 commands:
+  init [--dir DIR] [--force] [--json]
   agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
         [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
-        [--notify SESSION]
+        [--notify SESSION] [--run-id ID] (reserved MCP run)
         (--notify defaults to $CREWBOSS_NOTIFY, else uds:$CLAUDE_CODE_MESSAGING_SOCKET, unless run inside an agent)
   notify [--kind blocked|question|note] [--run ID] [--json] "<message>"      (for agents: tell whoever launched you)
   inbox [--run ID] [--json]                                                  (for agents: read their messages)
@@ -48,6 +51,7 @@ commands:
   memory search "<query>" [--scope S] [--limit N] [--json]
   memory rm <id> [--json]
   serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR]
+  mcp                                                                   (stdio MCP server)
         (--public-url is required with --host 0.0.0.0 or ::)
 
 Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>.
@@ -67,6 +71,7 @@ const AGENT_OPTIONS = {
   'dry-run': { type: 'boolean' },
   attachment: { type: 'string' },
   notify: { type: 'string' },
+  'run-id': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 };
 const ROUTINE_ACTIONS = ['list', 'run', 'install', 'uninstall'];
@@ -101,7 +106,20 @@ function parseAgent(rest) {
   if (values.mode && !PERSONA_MODES.includes(values.mode)) {
     throw new UsageError(`--mode must be one of ${PERSONA_MODES.join(', ')}`);
   }
+  if (values['run-id'] !== undefined && !/^[1-9][0-9]*$/.test(values['run-id'])) throw new UsageError('--run-id must be a positive integer');
   return { persona: positionals[0], task: positionals[1], values };
+}
+
+function parseInit(rest) {
+  const { values, positionals } = parseArgs({
+    args: rest,
+    options: { dir: { type: 'string' }, force: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+    allowPositionals: true, strict: true,
+  });
+  if (values.help) return { help: true };
+  if (positionals.length) throw new UsageError('init takes no positional arguments');
+  if (values.dir !== undefined && !values.dir.trim()) throw new UsageError('--dir must not be empty');
+  return { initArgs: { dir: values.dir, force: values.force, json: values.json } };
 }
 
 function parseRoutines(rest) {
@@ -289,11 +307,16 @@ function parseCommand(argv) {
   const global = parseGlobal(argv);
   if (global.help) return global;
   if (!global.command) throw new UsageError('missing command');
+  if (global.command === 'init') return { ...global, ...parseInit(global.rest) };
   if (global.command === 'agent') return { ...global, ...parseAgent(global.rest) };
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
   if (global.command === 'task') return { ...global, ...parseTask(global.rest) };
   if (global.command === 'memory') return { ...global, ...parseMemory(global.rest) };
   if (global.command === 'serve') return { ...global, ...parseServe(global.rest) };
+  if (global.command === 'mcp') {
+    if (global.rest.length) throw new UsageError('mcp takes no arguments');
+    return global;
+  }
   if (global.command === 'presence') return { ...global, ...parsePresence(global.rest) };
   if (EVENTS_ACTIONS.includes(global.command)) return { ...global, ...parseEvents(global.command, global.rest) };
   throw new UsageError(`unknown command '${global.command}'`);
@@ -373,10 +396,17 @@ export async function main(argv, {
   }
 
   try {
+    if (parsed.command === 'init') {
+      return await initWorkspace(parsed.initArgs, { cwd, env, stdout, stderr, ...deps });
+    }
     // Before the config: an agent without a run should be told that, not about a missing config.
     if (parsed.command === 'notify' || parsed.command === 'inbox') resolveRunId(parsed.eventsArgs.run, env);
     const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }),
       parsed.command === 'serve' ? { ui: parsed.ui, uiBase: cwd } : {});
+    if (parsed.command === 'mcp') {
+      await startMcpServer(config, { stdin, stdout, stderr, env, spawn: deps.spawn, store: deps.store, tracker: deps.tracker });
+      return 0;
+    }
     if (EVENTS_ACTIONS.includes(parsed.command)) {
       const follow = parsed.command === 'events' && parsed.eventsArgs.follow;
       return await runEventsCommand(config, parsed.command, parsed.eventsArgs, {
@@ -421,6 +451,7 @@ export async function main(argv, {
       dir: values.dir,
       allowPaid: values['allow-paid'] ?? false,
       dryRun: values['dry-run'] ?? false,
+      runId: values['run-id'] ? Number(values['run-id']) : null,
       attachment: values.attachment ? path.resolve(cwd, values.attachment) : null,
       ...notifyOf,
       launch: deps.launch,

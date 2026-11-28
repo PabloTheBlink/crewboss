@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+
+import { main } from '../src/cli.js';
+import { loadConfig } from '../src/config.js';
+import { startMcpServer } from '../src/mcp.js';
+import { openStore } from '../src/store.js';
+import { fakeLaunch, makeRoutineWorkspace, sink } from './helpers.js';
+
+function fixture() {
+  const ws = makeRoutineWorkspace();
+  const calls = [];
+  const spawn = (command, args, options) => {
+    calls.push({ command, args, options });
+    return { pid: 4343, unref() {} };
+  };
+  const stdin = new PassThrough();
+  const stdout = sink();
+  const stderr = sink();
+  const config = loadConfig(ws.configPath);
+  const done = startMcpServer(config, { stdin, stdout, stderr, spawn, env: { USER: 'tester' } });
+  const ask = async (messages) => {
+    for (const message of messages) stdin.write(typeof message === 'string' ? `${message}\n` : `${JSON.stringify(message)}\n`);
+    stdin.end();
+    await done;
+    return stdout.text().trim().split('\n').filter(Boolean).map(JSON.parse);
+  };
+  const call = (name, args = {}, id = 1) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+  return { ...ws, calls, stdin, stdout, stderr, config, done, ask, call };
+}
+
+test('MCP initialize negotiates a supported protocol version', async () => {
+  const f = fixture();
+  const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }]);
+  assert.equal(res.result.protocolVersion, '2025-06-18');
+  assert.deepEqual(res.result.capabilities, { tools: {} });
+  assert.equal(res.result.serverInfo.name, 'crewboss');
+});
+
+test('MCP initialize defaults unsupported protocol versions to the latest', async () => {
+  const f = fixture();
+  const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 'old' } }]);
+  assert.equal(res.result.protocolVersion, '2025-11-25');
+});
+
+test('MCP tools/list exposes complete strict input schemas', async () => {
+  const f = fixture();
+  const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
+  assert.equal(res.result.tools.length, 18);
+  for (const tool of res.result.tools) {
+    assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
+    assert.ok(Array.isArray(tool.inputSchema.required), tool.name);
+    for (const rule of Object.values(tool.inputSchema.properties)) assert.ok(rule.description, tool.name);
+  }
+});
+
+test('MCP agent_start reserves the exact ID passed to the detached agent', async () => {
+  const f = fixture();
+  const [res] = await f.ask([f.call('agent_start', { persona: 'dev', task: 'Do work' })]);
+  const id = res.result.structuredContent.run_id;
+  assert.deepEqual(JSON.parse(res.result.content[0].text), res.result.structuredContent);
+  assert.equal(f.calls[0].args.at(-1), String(id));
+  assert.ok(f.calls[0].args.includes('--run-id'));
+  assert.equal(f.calls[0].options.detached, true);
+  const db = openStore(f.root);
+  assert.equal(db.getRun(id).name, 'dev');
+  assert.equal(db.getRun(id).pid, null);
+  db.close();
+});
+
+test('agent --run-id claims its reserved ID end to end through the CLI with a fake runner', async () => {
+  const f = fixture();
+  const [res] = await f.ask([f.call('agent_start', { persona: 'dev', task: 'Do work' })]);
+  const id = res.result.structuredContent.run_id;
+  const code = await main(['--config', f.configPath, 'agent', 'dev', 'Do work', '--run-id', String(id)],
+    { launch: fakeLaunch(), stdout: sink(), stderr: sink() });
+  assert.equal(code, 0);
+  const db = openStore(f.root);
+  assert.equal(db.getRun(id).status, 'ok');
+  assert.equal(db.listRuns({ kind: 'agent' }).length, 1);
+  db.close();
+});
+
+test('agent --run-id rejects an already claimed or mismatched reservation', async () => {
+  const f = fixture();
+  f.stdin.end();
+  await f.done;
+  const db = openStore(f.root);
+  const id = db.startRun({ kind: 'agent', name: 'dev', reserved: true });
+  assert.throws(() => db.claimAgentRun(id, 'other'), /not an unclaimed agent run/);
+  assert.equal(db.claimAgentRun(id, 'dev'), id);
+  assert.throws(() => db.claimAgentRun(id, 'dev'), /not an unclaimed agent run/);
+  db.close();
+});
+
+test('MCP run_show, runs_list, events, and say use the reserved run', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const id = db.startRun({ kind: 'agent', name: 'dev', reserved: true });
+  db.addEvent(id, { direction: 'out', kind: 'question', message: 'Which branch?' });
+  db.close();
+  const rows = await f.ask([
+    f.call('run_show', { run_id: id }, 1), f.call('runs_list', { kind: 'agent', status: 'running' }, 2),
+    f.call('events', { run_id: id }, 3), f.call('say', { run_id: id, message: 'main' }, 4),
+  ]);
+  assert.equal(rows[0].result.structuredContent.id, id);
+  assert.equal(rows[1].result.structuredContent.items[0].id, id);
+  assert.equal(rows[2].result.structuredContent.items[0].message, 'Which branch?');
+  assert.equal(rows[3].result.structuredContent.message, 'main');
+});
+
+test('MCP run_show caps answers at the API byte limit', async () => {
+  const f = fixture();
+  const dir = path.join(f.config.logsDir, 'agents', 'dev', 'run');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'answer.md'), 'x'.repeat(200_010));
+  const db = openStore(f.root);
+  const id = db.startRun({ kind: 'agent', name: 'dev', logDir: dir });
+  db.close();
+  const [res] = await f.ask([f.call('run_show', { run_id: id })]);
+  assert.equal(res.result.structuredContent.answer.length, 200_000);
+  assert.equal(res.result.structuredContent.answer_truncated, true);
+});
+
+test('MCP task tools cover list, show, add, update, done, and comment', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const id = db.createTask({ project: 'P', title: 'One', notes: '', priority: 'medium', assignee: '' });
+  db.close();
+  const rows = await f.ask([
+    f.call('task_list', { project: 'P' }, 1), f.call('task_show', { id }, 2),
+    f.call('task_add', { project: 'P', title: 'Two' }, 3), f.call('task_update', { id, title: 'Renamed' }, 4),
+    f.call('task_comment', { id, text: 'Good' }, 5), f.call('task_done', { id }, 6),
+  ]);
+  for (const row of rows) assert.equal(row.result.isError, undefined, JSON.stringify(row));
+  assert.equal(rows[0].result.structuredContent.items[0].id, id);
+  assert.equal(rows[1].result.structuredContent.id, id);
+  assert.ok(rows[2].result.structuredContent.id);
+  assert.equal(rows[3].result.structuredContent.title, 'Renamed');
+  assert.equal(rows[4].result.structuredContent.body, 'Good');
+  assert.equal(rows[5].result.structuredContent.status, 'done');
+});
+
+test('MCP memory tools cover add, list, search, and remove', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const id = db.addMemory({ scope: 'global', text: 'Remember this', author: 'tester' }).id;
+  db.close();
+  const rows = await f.ask([
+    f.call('memory_list', {}, 1), f.call('memory_search', { query: 'Remember' }, 2),
+    f.call('memory_add', { text: 'Other note' }, 3), f.call('memory_remove', { id }, 4),
+  ]);
+  assert.equal(rows[0].result.structuredContent.items[0].id, id);
+  assert.equal(rows[1].result.structuredContent.items[0].id, id);
+  assert.ok(rows[2].result.structuredContent.id);
+  assert.equal(rows[3].result.structuredContent.removed, true);
+});
+
+test('MCP routines_list, routine_run, and personas_list return configured entries', async () => {
+  const f = fixture();
+  const rows = await f.ask([
+    f.call('routines_list', {}, 1), f.call('routine_run', { name: 'audit', dry_run: true }, 2),
+    f.call('personas_list', {}, 3),
+  ]);
+  assert.equal(rows[0].result.structuredContent.items[0].name, 'audit');
+  assert.equal(rows[1].result.structuredContent.pid, 4343);
+  assert.ok(f.calls[0].args.includes('--dry-run'));
+  assert.equal(rows[2].result.structuredContent.items[0].name, 'dev');
+});
+
+test('MCP invalid arguments return -32602 and tool failures use isError', async () => {
+  const f = fixture();
+  const rows = await f.ask([
+    f.call('task_add', { project: 'P' }, 1), f.call('task_list', { status: 'bad' }, 2),
+    f.call('agent_start', { persona: 'missing', task: 'Hi' }, 3),
+    f.call('task_show', { id: 'missing' }, 4),
+    f.call('task_list', null, 5),
+  ]);
+  assert.equal(rows[0].error.code, -32602);
+  assert.equal(rows[1].error.code, -32602);
+  assert.equal(rows[2].result.isError, true);
+  assert.equal(rows[3].result.isError, true);
+  assert.equal(rows[4].error.code, -32602);
+});
+
+test('MCP unknown method, parse error, and notifications obey JSON-RPC response rules', async () => {
+  const f = fixture();
+  const rows = await f.ask([
+    { jsonrpc: '2.0', id: 1, method: 'unknown' }, '{bad',
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'ping' },
+  ]);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].error.code, -32601);
+  assert.equal(rows[1].error.code, -32700);
+  assert.deepEqual(rows[2].result, {});
+  assert.ok(f.stdout.text().split('\n').filter(Boolean).every((line) => JSON.parse(line).jsonrpc === '2.0'));
+});
+
+test('MCP reloads changed config while retaining its workspace store', async () => {
+  const f = fixture();
+  const data = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
+  data.routines = [];
+  fs.writeFileSync(f.configPath, JSON.stringify(data) + ' ', 'utf8');
+  const [res] = await f.ask([f.call('routines_list')]);
+  assert.deepEqual(res.result.structuredContent, { items: [] });
+});

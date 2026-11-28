@@ -50,7 +50,7 @@ const MAX_LIMIT = 500;
 const LIST_STATUSES = [...TASK_STATUSES, 'all'];
 const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee'];
 /** Largest answer.md the API returns; longer answers are cut and flagged. */
-const MAX_ANSWER_BYTES = 200_000;
+export const MAX_ANSWER_BYTES = 200_000;
 const TASK_SUMMARY_CHARS = 300;
 const MAX_LOG_TAIL_BYTES = 20_000;
 /** Longest message the API can send to an agent. */
@@ -227,7 +227,7 @@ function optionalDue(body) {
 }
 
 /** Read a UTF-8 file, at most `max` bytes (the first ones, or the last with `tail`); null if missing. */
-function readCapped(file, max, { tail = false } = {}) {
+export function readCapped(file, max, { tail = false } = {}) {
   // No symlinks (O_NOFOLLOW), no blocking on a FIFO (O_NONBLOCK), and only regular files.
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
   let fd;

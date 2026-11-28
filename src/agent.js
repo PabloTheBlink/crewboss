@@ -39,6 +39,7 @@ export async function runAgent(config, personaName, task, {
   dir = null,
   allowPaid = false,
   dryRun = false,
+  runId = null,
   attachment = null,
   notify = process.env[NOTIFY_ENV] || null,
   notifySource = null,
@@ -66,15 +67,19 @@ export async function runAgent(config, personaName, task, {
       allowPaid, forced, quota: check, warn: (message) => stderr.write(`${message}\n`),
     });
     if (!usable.length) {
-      const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, workDir, notify });
-      history.finishRun(runId, { status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${reasonsOf(skipped)}` });
-      recordFinished(history, runId);
+      const id = runId === null
+        ? history.startRun({ kind: 'agent', name: persona.name, dryRun, workDir, notify })
+        : history.claimAgentRun(runId, persona.name, { dryRun, workDir, notify });
+      history.finishRun(id, { status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${reasonsOf(skipped)}` });
+      recordFinished(history, id);
       printSkipped(stderr, `No usable agent candidate in tier '${tier}':`, skipped);
       return 1;
     }
 
     const runDir = newRunDir(path.join(config.logsDir, 'agents', persona.name));
-    const runId = history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir, workDir, notify });
+    const id = runId === null
+      ? history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir, workDir, notify })
+      : history.claimAgentRun(runId, persona.name, { dryRun, logDir: runDir, workDir, notify });
     const memory = memorySection(history, agentScopes(persona.name), config.memoryMaxBytes);
     const communication = communicationSection(config.preamble, { notify, claude: usable[0].tool === 'claude' });
     let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication);
@@ -88,19 +93,19 @@ export async function runAgent(config, personaName, task, {
       try {
         assertCommunicationAllowed(persona.disallowedTools, `persona '${persona.name}' disallowed_tools`);
       } catch (err) {
-        history.finishRun(runId, { status: 'error', exitCode: 1, summary: err.message });
+        history.finishRun(id, { status: 'error', exitCode: 1, summary: err.message });
         throw err;
       }
     }
     /** Close the run in the history and tell the channel (not for dry runs, which launch nothing). */
     const finish = (fields, answerPath = null) => {
-      history.finishRun(runId, fields);
-      recordFinished(history, runId, { answerPath });
+      history.finishRun(id, fields);
+      recordFinished(history, id, { answerPath });
     };
 
     if (dryRun) {
       writeJson(choiceFile, { ...base, chosen: usable[0], skipped, dry_run: true });
-      history.finishRun(runId, { status: 'ok', tool: usable[0].tool, model: usable[0].model, exitCode: 0, summary: 'dry run' });
+      history.finishRun(id, { status: 'ok', tool: usable[0].tool, model: usable[0].model, exitCode: 0, summary: 'dry run' });
       const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, mode: runMode, attachment, ...toolLists });
       stdout.write(`Choice: ${formatCandidateLabel(usable[0])} (tier: ${tier})\n`);
       stdout.write(`Mode: ${runMode}\n`);
@@ -110,14 +115,14 @@ export async function runAgent(config, personaName, task, {
       return 0;
     }
 
-    recordStarted(history, runId, task);
+    recordStarted(history, id, task);
     let result;
     try {
       result = await runners.launchWithFallback(usable, prompt, runDir, workDir, {
         mode: runMode,
         attachment,
         ...toolLists,
-        env: runEnv(runId, config),
+        env: runEnv(id, config),
         checkStartup: !forced,
         launcher: launch,
         clock,

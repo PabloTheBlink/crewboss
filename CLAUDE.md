@@ -27,8 +27,9 @@ Pasos 1–3 y 5 del «Orden de trabajo» hechos; el 4 (tracker del trabajo, iERP
 Paquete npm con `"bin": {"crewboss": "bin/crewboss.js"}`; código en `src/`, tests en `test/`.
 
 ```
+crewboss init [--dir DIR] [--force] [--json]
 crewboss [--config PATH] agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
-               [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
+               [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE] [--run-id ID]
 crewboss [--config PATH] routines list
 crewboss [--config PATH] routines run <name> [--dry-run]
 crewboss [--config PATH] routines install | uninstall
@@ -43,6 +44,7 @@ crewboss [--config PATH] memory list [--scope S] [--limit N] [--json]
 crewboss [--config PATH] memory search "<query>" [--scope S] [--limit N] [--json]
 crewboss [--config PATH] memory rm <id> [--json]
 crewboss [--config PATH] serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR]
+crewboss [--config PATH] mcp
 crewboss [--config PATH] notify [--kind blocked|question|note] [--run ID] [--json] "<message>"
 crewboss [--config PATH] inbox [--run ID] [--json]
 crewboss [--config PATH] events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]
@@ -51,6 +53,8 @@ crewboss [--config PATH] presence busy|idle|gone [--session NAME] [--label TEXT]
 ```
 
 (`agent` también acepta `--notify <sesión>`, o `CREWBOSS_NOTIFY`; ver «Canal agente ↔ lanzador».)
+
+`mcp` sirve JSON-RPC 2.0 por stdin/stdout (un JSON por línea, solo protocolo en stdout). Expone `agent_start`, `run_show`, `runs_list`, `events`, `say`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run` y `personas_list`. Recarga la configuración cuando cambia el fichero, conservando la anterior si es inválida o cambia `root`. `agent_start` reserva una fila `runs` con PID nulo antes de lanzar un proceso separado y devuelve su ID inmediatamente. El hijo recibe `agent --run-id ID`, que reclama atómicamente esa fila y falla si el ID no corresponde a una ejecución de agente pendiente con esa persona; este flag es interno y no crea un segundo run. `routine_run` lanza otro proceso separado y devuelve su PID.
 
 La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por último en `./crewboss.json`. La **raíz** del workspace usuario es la clave opcional `root` (relativa a la carpeta del fichero de configuración, o absoluta; debe existir y ser una carpeta, si no es un `ConfigError` con el valor y la ruta resuelta) o, sin ella, la carpeta del fichero de configuración. Todas las rutas relativas se resuelven contra la raíz (`resolveRoot` en `src/config.js`, que deja el resultado en `config.root`), y es también el `cwd` de colectores y plugins, el `WorkingDirectory` de las unidades de systemd y launchd y la base de `agent --dir`. Los logs, el almacén `.crewboss/` y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
 

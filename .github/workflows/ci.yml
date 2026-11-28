@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [22.x, 24.x]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node --version
+      - name: Run test suite (Linux)
+        if: runner.os == 'Linux'
+        run: timeout 300 node --test
+      - name: Run test suite (macOS)
+        if: runner.os == 'macOS'
+        run: perl -e 'alarm 120; exec @ARGV' node --test
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - name: Check package contents
+        run: |
+          npm pack --dry-run --json > pack.json
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const [{ files }] = JSON.parse(fs.readFileSync("pack.json", "utf8"));
+            const allowed = (path) => ["package.json", "README.md", "LICENSE", "CHANGELOG.md"].includes(path)
+              || path.startsWith("bin/") || path.startsWith("src/");
+            const invalid = files.map(({ path }) => path).filter((path) => !allowed(path));
+            if (invalid.length) {
+              console.error(`Unexpected package files: ${invalid.join(", ")}`);
+              process.exit(1);
+            }
+          '

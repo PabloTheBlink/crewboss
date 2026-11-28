@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- GitHub Actions CI on Linux and macOS with Node 22 and 24, package contents validation, and tagged npm releases with provenance.
+- `crewboss mcp` serves MCP over stdio with tools for detached agent and routine runs, run history, events, messages, tasks, memory, and personas. `agent --run-id ID` atomically claims a run reserved by the MCP server, so `agent_start` returns a stable ID immediately.
+- `crewboss init [--dir DIR] [--force] [--json]` detects installed agent CLIs and available models, then creates a validated three-tier config, a `dev` persona and workspace ignore entries. It leaves existing config and persona files untouched unless `--force` is given.
 - Task due dates (`YYYY-MM-DD` or null) in the local store, file and command trackers, task CLI and API. `task list --due-before` filters scheduled tasks; `task update --due none` clears a date. Migration 8 adds `tasks.due` to existing databases.
 - A session identifies itself with no configuration: `crewboss presence` without `--session` names the session `uds:$CLAUDE_CODE_MESSAGING_SOCKET` (the address `SendMessage` accepts), and `crewboss agent` reports to that same address when there is no `--notify` or `CREWBOSS_NOTIFY` (never inside an agent, where `CREWBOSS_RUN_ID` is set; `--dry-run` shows where the notify came from). `--session` still wins. crewboss removes `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` from the environment of every agent and routine process. Migration 7 adds `presence.label`, the label returned by `GET /api/presence` (`--label`, else `<cwd folder>·<short id>`, never the socket path). The README hooks example no longer has `--session`.
 - Main session presence: migration 6 adds `presence` and `runs.notify`; `crewboss presence busy|idle|gone` supports Claude Code hooks, expires stale sessions, and `GET /api/presence` returns live sessions with their running agents and events.
@@ -20,6 +23,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `crewboss init` prefers opencode models ending in `-free`, marks other opencode models paid, and orders subscription CLIs before agy and paid opencode candidates within each tier.
 - Renamed to crewboss: npm package and CLI `@pablotheblink/foreman` / `foreman` → `crewboss`; `bin/foreman.js` → `bin/crewboss.js`; `foreman.json` → `crewboss.json`; `.foreman/foreman.db` → `.crewboss/crewboss.db`; `logs/foreman/` → `logs/crewboss/`; `foreman_token` → `crewboss_token`; default systemd unit prefix and launchd labels `foreman-` → `crewboss-`. Environment variables: `FOREMAN_CONFIG` → `CREWBOSS_CONFIG`, `FOREMAN_TOKEN` → `CREWBOSS_TOKEN`, `FOREMAN_NOTIFY` → `CREWBOSS_NOTIFY`, and `FOREMAN_RUN_ID` → `CREWBOSS_RUN_ID`. Existing workspaces should move their config, store and log files by hand, update `.gitignore`, and remove old `foreman-*` scheduled units or agents before reinstalling. No automatic migration is provided.
 - `loadConfig` resolves the optional `ui` path without requiring the directory to exist. `crewboss serve` validates the directory and `index.html` on startup and hot reload.
 - `crewboss serve` is a JSON API with optional static UI hosting via config `ui` or `--ui DIR`; without a UI, `/` returns a JSON hint. Built-in UI files and their tests are removed. Static hosting rejects traversal, dotfiles and escaping symlinks; CSP allows only `'self'`.

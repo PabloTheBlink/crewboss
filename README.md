@@ -1,3 +1,5 @@
+[![CI](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml)
+
 # crewboss
 
 crewboss runs AI coding agents from the command line (Claude Code, Codex, agy and opencode) and keeps track of what they did.
@@ -12,7 +14,7 @@ crewboss was previously called foreman.
 ## Requirements
 
 - **Node.js 22.13 or later.** Check with `node --version`.
-- **At least one agent CLI**, installed and signed in: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), Codex (`codex`), agy (`agy`) or opencode (`opencode`). crewboss runs them for you; it does not replace them.
+- **At least one agent CLI**, installed and signed in: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`), [agy](https://www.npmjs.com/package/agy) (`agy`) or [opencode](https://opencode.ai/docs/) (`opencode`). crewboss runs them for you; it does not replace them.
 - **Linux (systemd) or macOS (launchd)**, only if you want crewboss to schedule routines for you (`crewboss routines install`). Anywhere else you can run routines by hand or from your own scheduler.
 
 ## Install
@@ -24,7 +26,26 @@ npx crewboss --help
 
 ## First steps
 
-These steps take about five minutes and use Claude Code. Replace the models with the ones your CLI offers.
+In the repository you want agents to work on, run:
+
+```bash
+cd ~/my-project
+npx crewboss init
+```
+
+`init` detects installed agent CLIs, creates `crewboss.json` and `agents/dev.md`, and adds `.crewboss/` and `logs/crewboss/` to `.gitignore`. It reads the top-level `model` from `~/.codex/config.toml` for Codex and runs `opencode models` or `agy models` to find their listed models. It prefers an opencode model whose ID ends in `-free`; any other opencode model is marked `paid: true`. Subscription CLIs (Claude and Codex) precede agy and paid opencode candidates within each tier; a free opencode model may lead `small`. If a detected CLI has no discoverable model, it tells you to add one to `crewboss.json` by hand. Review the generated tiers for your pricing and plan. Use `--dir DIR` for another workspace, `--json` for structured output, or `--force` to replace an existing config and persona.
+
+Next, preview an agent run, run it, and view the results:
+
+```bash
+crewboss agent dev "Add a section about running the tests to the README" --dry-run
+crewboss agent dev "Add a section about running the tests to the README"
+crewboss serve
+```
+
+## Manual setup
+
+These steps use Claude Code. Replace the models with the ones your CLI offers.
 
 ### 1. Create a workspace
 
@@ -183,6 +204,29 @@ crewboss --config <your crewboss.json> say <run id> "use the staging database"
 ```
 
 The API exposes both event directions in run details and accepts messages while an agent is running.
+
+## Use crewboss from Claude Code, Cursor or Codex (MCP)
+
+Crewboss serves MCP over stdio, so an MCP client can start agents, inspect runs, exchange messages, and manage tasks and memory. Add it to Claude Code with an absolute config path:
+
+```bash
+claude mcp add crewboss -- crewboss --config /path/crewboss.json mcp
+```
+
+For clients that use an `mcpServers` configuration:
+
+```json
+{
+  "mcpServers": {
+    "crewboss": {
+      "command": "crewboss",
+      "args": ["--config", "/path/crewboss.json", "mcp"]
+    }
+  }
+}
+```
+
+Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, and `personas_list`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
 
 ## Main sessions (presence)
 
@@ -450,7 +494,17 @@ cd crewboss
 npm test
 ```
 
-No dependencies to install. Tests use `node:test`; they never run a real agent CLI and only use the network on 127.0.0.1 (to test the web server).
+No dependencies to install. GitHub Actions runs the suite on Ubuntu and macOS with Node 22 and 24. Linux runs `timeout 300 node --test`; macOS runs the suite under Perl's 120-second alarm. CI also checks that `npm pack` contains only the intended package files.
+
+## Releasing
+
+Bump the version in `package.json` and update `CHANGELOG.md`, then commit the changes. Push a version tag to publish:
+
+```bash
+git tag vX.Y.Z && git push --tags
+```
+
+The release workflow checks that the tag matches the package version, runs the test suite and publishes with provenance. For the first publish, add an `NPM_TOKEN` repository secret so publishing can proceed before npm trusted publishing is configured. Configure the trusted publisher for this GitHub repository and workflow on npmjs.com; after that, the `NPM_TOKEN` secret can be removed.
 
 ## License
 

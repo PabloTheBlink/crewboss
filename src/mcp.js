@@ -1,0 +1,278 @@
+/** Newline-delimited JSON-RPC MCP server. stdout is reserved for protocol messages. */
+import { spawn as nodeSpawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+import { parseModelArg } from './candidates.js';
+import { loadConfig, NAME_RE, TIER_SIZES } from './config.js';
+import { isDueDate } from './due.js';
+import { isValidScope } from './memory.js';
+import { loadPersona, PERSONA_MODES } from './personas.js';
+import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './server.js';
+import { isLockHeld } from './lock.js';
+import { nextRunAt } from './launchd.js';
+import { openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
+import { makeTracker } from './trackers/index.js';
+import { BIN_PATH } from './units.js';
+
+const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const prop = (type, description, extra = {}) => ({ type, description, ...extra });
+const str = (description, extra) => prop('string', description, extra);
+const num = (description, extra) => prop('integer', description, extra);
+const bool = (description) => prop('boolean', description);
+const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+const id = num('Positive run or memory note ID.', { minimum: 1 });
+const limit = num('Maximum results, from 1 to 500.', { minimum: 1, maximum: 500 });
+const text = str('Nonempty text.');
+const taskId = str('Task ID.');
+const scope = str('Memory scope: global, persona:<name>, project:<id>, or routine:<name>.');
+const status = str('Task status.', { enum: TASK_STATUSES });
+const priority = str('Task priority.', { enum: TASK_PRIORITIES });
+const due = str('Due date as YYYY-MM-DD.');
+const taskFields = { title: text, notes: str('Task notes.'), status, priority, assignee: str('Assignee.'), due: str('Due date as YYYY-MM-DD, or none to clear it.') };
+const TOOLS = [
+  ['agent_start', 'Start a detached persona run and return its reserved run ID.', schema({
+    persona: str('Persona name.'), task: text, size: str('Model tier.', { enum: TIER_SIZES }),
+    mode: str('Agent mode.', { enum: PERSONA_MODES }), model: str('Forced tool:model[@effort].'),
+    dir: str('Working directory relative to the workspace root.'), allow_paid: bool('Allow paid candidates.'),
+    dry_run: bool('Record a dry run without launching an agent runner.'),
+  }, ['persona', 'task'])],
+  ['run_show', 'Show a run and its capped answer.', schema({ run_id: id }, ['run_id'])],
+  ['runs_list', 'List recent runs.', schema({ kind: str('Run kind.', { enum: ['agent', 'routine'] }), name: str('Persona or routine name.'), status: str('Run status.', { enum: ['running', 'ok', 'issues', 'error', 'skipped'] }), limit })],
+  ['events', 'List agent and launcher messages.', schema({ run_id: id, since: num('Return events after this event ID.', { minimum: 0 }), limit })],
+  ['say', 'Send a reply to a running agent.', schema({ run_id: id, message: text }, ['run_id', 'message'])],
+  ['task_list', 'List tracker tasks.', schema({ project: str('Project ID.'), status: str('Status filter.', { enum: [...TASK_STATUSES, 'all'] }), assignee: str('Assignee.'), due_before: due })],
+  ['task_show', 'Show a tracker task.', schema({ id: taskId }, ['id'])],
+  ['task_add', 'Create a tracker task.', schema({ project: text, title: text, notes: str('Task notes.'), priority, assignee: str('Assignee.'), due }, ['project', 'title'])],
+  ['task_update', 'Update tracker task fields.', schema({ id: taskId, ...taskFields }, ['id'])],
+  ['task_done', 'Mark a tracker task done.', schema({ id: taskId }, ['id'])],
+  ['task_comment', 'Comment on a tracker task.', schema({ id: taskId, text, author: str('Comment author.') }, ['id', 'text'])],
+  ['memory_add', 'Add a scoped memory note.', schema({ text, scope, author: str('Note author.') }, ['text'])],
+  ['memory_list', 'List memory notes.', schema({ scope, limit })],
+  ['memory_search', 'Search memory notes.', schema({ query: text, scope, limit }, ['query'])],
+  ['memory_remove', 'Delete a memory note.', schema({ id }, ['id'])],
+  ['routines_list', 'List configured routines.', schema({})],
+  ['routine_run', 'Start a detached routine run.', schema({ name: str('Routine name.'), dry_run: bool('Run without tracker writes.') }, ['name'])],
+  ['personas_list', 'List usable personas.', schema({})],
+].map(([name, description, inputSchema]) => ({ name, description, inputSchema }));
+const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
+const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const positive = (v) => Number.isSafeInteger(v) && v > 0;
+
+class ParamsError extends Error {}
+function validateInput(input, inputSchema, toolName) {
+  if (!object(input)) throw new ParamsError('arguments must be an object');
+  for (const key of Object.keys(input)) {
+    if (!(key in inputSchema.properties)) throw new ParamsError(`unknown argument: ${key}`);
+    const rule = inputSchema.properties[key];
+    const value = input[key];
+    if (rule.type === 'integer' ? !Number.isSafeInteger(value) : typeof value !== rule.type) throw new ParamsError(`${key} must be ${rule.type}`);
+    if (rule.enum && !rule.enum.includes(value)) throw new ParamsError(`${key} must be one of ${rule.enum.join(', ')}`);
+    if (rule.minimum !== undefined && value < rule.minimum || rule.maximum !== undefined && value > rule.maximum) throw new ParamsError(`${key} is out of range`);
+  }
+  for (const key of inputSchema.required) if (!(key in input)) throw new ParamsError(`missing argument: ${key}`);
+  for (const key of ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir']) {
+    if (key in input && typeof input[key] === 'string' && !input[key].trim()) throw new ParamsError(`${key} must not be empty`);
+  }
+  if (input.message?.length > 10_000) throw new ParamsError('message is longer than 10000 characters');
+  if (input.scope !== undefined && !isValidScope(input.scope)) throw new ParamsError('invalid memory scope');
+  if (input.due !== undefined && (input.due === 'none' ? toolName !== 'task_update' : !isDueDate(input.due))) throw new ParamsError('due must be YYYY-MM-DD');
+  if (input.due_before !== undefined && !isDueDate(input.due_before)) throw new ParamsError('due_before must be YYYY-MM-DD');
+  if (input.model !== undefined) {
+    try { parseModelArg(input.model); } catch (err) { throw new ParamsError(err.message); }
+  }
+  if (toolName === 'task_update' && Object.keys(input).length === 1) throw new ParamsError('task_update needs at least one field');
+  return input;
+}
+
+function stamp(file) {
+  try { const stat = fs.statSync(file); return `${stat.mtimeMs}:${stat.size}`; }
+  catch { return null; }
+}
+function cappedAnswer(run, config) {
+  if (!run.log_dir) return { answer: null, answer_truncated: false, answer_path: null };
+  try {
+    const dir = fs.realpathSync(run.log_dir);
+    const logs = fs.realpathSync(config.logsDir);
+    if (!dir.startsWith(`${logs}${path.sep}`)) return { answer: null, answer_truncated: false, answer_path: null };
+    const value = readCapped(path.join(dir, 'answer.md'), MAX_ANSWER_BYTES);
+    return { answer: value?.text ?? null, answer_truncated: value?.truncated ?? false,
+      answer_path: value ? path.join(dir, 'answer.md') : null };
+  } catch { return { answer: null, answer_truncated: false, answer_path: null }; }
+}
+function viewRun(run) { return { ...run, repo: run.work_dir ? path.basename(run.work_dir) : null }; }
+function eventViews(db, rows) {
+  return rows.map((row) => {
+    const run = db.getRun(row.run_id);
+    return { ...row, run_name: run?.name ?? null, repo: run?.work_dir ? path.basename(run.work_dir) : null };
+  });
+}
+function detached(spawn, args, config, env, onFailure = () => {}) {
+  const child = spawn(process.execPath, [BIN_PATH, '--config', config.path, ...args], {
+    cwd: config.root, stdio: 'ignore', detached: true, env,
+  });
+  child.on?.('error', onFailure);
+  child.on?.('close', (code) => { if (code !== 0) onFailure(new Error(`detached process exited with code ${code}`)); });
+  child.unref?.();
+  if (!positive(child.pid)) throw new Error('detached process has no PID');
+  return child.pid;
+}
+function toolResult(value) {
+  const result = Array.isArray(value) ? { items: value } : value;
+  return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], structuredContent: result };
+}
+function toolError(error) {
+  return { isError: true, content: [{ type: 'text', text: error.message }], structuredContent: { error: error.message } };
+}
+
+/** Serve until stdin ends. All collaborators are injectable for stream and process tests. */
+export async function startMcpServer(config, {
+  stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, env = process.env,
+  spawn = nodeSpawn, store = undefined, tracker = undefined,
+} = {}) {
+  const db = store ?? openStore(config.root);
+  let current = config;
+  let configStamp = stamp(config.path);
+  let activeTracker = tracker ?? null;
+  const refresh = () => {
+    const nextStamp = stamp(config.path);
+    if (nextStamp === configStamp) return;
+    configStamp = nextStamp;
+    try {
+      const next = loadConfig(config.path);
+      if (next.root !== current.root) throw new Error(`root changed from ${current.root} to ${next.root}; restart crewboss mcp to use it`);
+      current = next;
+      if (!tracker) activeTracker = null;
+    } catch (err) { stderr.write(`crewboss mcp: keeping the previous configuration: ${err.message}\n`); }
+  };
+  const taskTracker = () => {
+    activeTracker ??= makeTracker(current.tracker, current.root, { store: db });
+    for (const method of ['listTasks', 'getTask', 'updateTask', 'commentTask']) {
+      if (typeof activeTracker[method] !== 'function') throw new Error(`the ${current.tracker.type} tracker does not support task commands`);
+    }
+    return activeTracker;
+  };
+  const call = async (name, a) => {
+    const t = taskTracker;
+    switch (name) {
+      case 'agent_start': {
+        const persona = loadPersona(a.persona, current.personasDir, current.root);
+        const workDir = path.resolve(current.root, a.dir ?? persona.dir);
+        if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) throw new Error(`working directory not found: ${workDir}`);
+        const runId = db.startRun({ kind: 'agent', name: persona.name, dryRun: a.dry_run ?? false, workDir, reserved: true });
+        const args = ['agent', a.persona, a.task, '--run-id', String(runId)];
+        for (const [key, flag] of [['size', '--size'], ['mode', '--mode'], ['model', '--model'], ['dir', '--dir']]) if (a[key] !== undefined) args.push(flag, a[key]);
+        if (a.allow_paid) args.push('--allow-paid');
+        if (a.dry_run) args.push('--dry-run');
+        try {
+          const pid = detached(spawn, args, current, env, (err) => {
+            try {
+              const run = db.getRun(runId);
+              if (run?.status === 'running' && run.pid === null) db.finishRun(runId, { status: 'error', exitCode: 1, summary: err.message });
+            } catch { /* The MCP stream may have closed after the child exited. */ }
+          });
+          return { run_id: runId, persona: persona.name, pid, status: 'running' };
+        } catch (err) {
+          db.finishRun(runId, { status: 'error', exitCode: 1, summary: err.message });
+          throw err;
+        }
+      }
+      case 'run_show': {
+        const run = db.getRun(a.run_id);
+        if (!run) throw new Error(`run not found: ${a.run_id}`);
+        let task = '';
+        if (run.kind === 'agent' && run.log_dir) {
+          const prompt = readCapped(path.join(run.log_dir, 'prompt.txt'), MAX_ANSWER_BYTES);
+          if (prompt) task = taskFromPrompt(prompt.text);
+        }
+        return { ...viewRun(run), task, ...cappedAnswer(run, current) };
+      }
+      case 'runs_list': return db.listRuns({ kind: a.kind ?? null, name: a.name ?? null, limit: 500 }).filter((r) => !a.status || r.status === a.status).slice(0, a.limit ?? 50).map(viewRun);
+      case 'events': return eventViews(db, db.listEvents({ runId: a.run_id ?? null, since: a.since ?? 0, limit: a.limit ?? 100 }));
+      case 'say': {
+        const run = db.getRun(a.run_id);
+        if (!run) throw new Error(`run not found: ${a.run_id}`);
+        if (run.status !== 'running') throw new Error(`run ${run.id} already finished (${run.status}); nobody will read it`);
+        return eventViews(db, [db.addEvent(run.id, { direction: 'in', kind: 'reply', message: a.message.trim() })])[0];
+      }
+      case 'task_list': {
+        let rows = await t().listTasks({ project: a.project ?? null, status: a.status ?? null, assignee: a.assignee ?? null });
+        if (a.due_before) rows = rows.filter((row) => row.due && row.due <= a.due_before);
+        return rows;
+      }
+      case 'task_show': {
+        const row = await t().getTask(a.id);
+        if (!row) throw new Error(`task not found: ${a.id}`);
+        return row;
+      }
+      case 'task_add': return { id: await t().createTask(a.project.trim(), a.title.trim(), a.notes ?? '', a.priority ?? 'medium', a.assignee ?? '', a.due) };
+      case 'task_update': return t().updateTask(a.id, Object.fromEntries(Object.entries(a).filter(([k]) => k !== 'id').map(([k, v]) => [k, k === 'due' && v === 'none' ? null : v])));
+      case 'task_done': return t().updateTask(a.id, { status: 'done' });
+      case 'task_comment': return t().commentTask(a.id, a.author ?? env.USER ?? '', a.text);
+      case 'memory_add': return db.addMemory({ scope: a.scope ?? 'global', text: a.text, author: a.author ?? env.USER ?? '' });
+      case 'memory_list': return db.listMemory({ scopes: a.scope ? [a.scope] : null, limit: a.limit ?? 50 });
+      case 'memory_search': return db.searchMemory(a.query, { scopes: a.scope ? [a.scope] : null, limit: a.limit ?? 20 });
+      case 'memory_remove':
+        if (!db.removeMemory(a.id)) throw new Error(`memory note not found: ${a.id}`);
+        return { id: a.id, removed: true };
+      case 'routines_list': return current.routines.map((r) => {
+        let nextRun = null;
+        if (r.enabled) {
+          try { nextRun = nextRunAt(r.schedule, new Date())?.toISOString() ?? null; } catch { /* Some schedules cannot be expressed on this platform. */ }
+        }
+        return { name: r.name, enabled: r.enabled, schedule: r.schedule, mode: r.mode, project: r.project,
+          choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
+          running: isLockHeld(path.join(current.logsDir, 'routines', `${r.name}.lock`)),
+          last: db.listRuns({ kind: 'routine', name: r.name, limit: 1 })[0] ?? null, next_run: nextRun };
+      });
+      case 'routine_run': {
+        if (!current.routines.some((r) => r.name === a.name)) throw new Error(`unknown routine: ${a.name}`);
+        if (isLockHeld(path.join(current.logsDir, 'routines', `${a.name}.lock`))) throw new Error(`routine ${a.name} is already running`);
+        const pid = detached(spawn, ['routines', 'run', a.name, ...(a.dry_run ? ['--dry-run'] : [])], current, env);
+        return { started: true, routine: a.name, pid };
+      }
+      case 'personas_list': return fs.readdirSync(current.personasDir).filter((file) => file.endsWith('.md') && NAME_RE.test(file.slice(0, -3))).map((file) => {
+        const p = loadPersona(file.slice(0, -3), current.personasDir, current.root);
+        return { name: p.name, size: p.size, mode: p.mode, dir: p.dir, description: p.body.split(/\r?\n/)[0] };
+      });
+      default: throw new ParamsError(`unknown tool: ${name}`);
+    }
+  };
+  const send = (message) => stdout.write(`${JSON.stringify(message)}\n`);
+  const error = (idValue, code, message) => send({ jsonrpc: '2.0', id: idValue, error: { code, message } });
+  try {
+    for await (const line of readline.createInterface({ input: stdin, crlfDelay: Infinity })) {
+      let request;
+      try { request = JSON.parse(line); } catch { error(null, -32700, 'Parse error'); continue; }
+      if (!object(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string' || ('id' in request && !(typeof request.id === 'string' || typeof request.id === 'number'))) {
+        error(object(request) && 'id' in request ? request.id : null, -32600, 'Invalid Request');
+        continue;
+      }
+      const hasId = 'id' in request;
+      if (!hasId) continue;
+      try {
+        let result;
+        if (request.method === 'initialize') {
+          if (!object(request.params) || typeof request.params.protocolVersion !== 'string') throw new ParamsError('initialize needs protocolVersion');
+          result = { protocolVersion: PROTOCOLS.includes(request.params.protocolVersion) ? request.params.protocolVersion : PROTOCOLS[0], capabilities: { tools: {} }, serverInfo: { name: 'crewboss', version: VERSION }, instructions: 'Crewboss runs coding agents, routines, tasks, and memory. Agent runs are asynchronous: start one, then poll events and run_show.' };
+        } else if (request.method === 'ping') result = {};
+        else if (request.method === 'tools/list') result = { tools: TOOLS };
+        else if (request.method === 'tools/call') {
+          if (!object(request.params) || typeof request.params.name !== 'string') throw new ParamsError('tools/call needs a tool name');
+          const tool = TOOL_BY_NAME.get(request.params.name);
+          if (!tool) throw new ParamsError(`unknown tool: ${request.params.name}`);
+          const args = validateInput(request.params.arguments === undefined ? {} : request.params.arguments, tool.inputSchema, tool.name);
+          refresh();
+          try { result = toolResult(await call(tool.name, args)); }
+          catch (err) { result = toolError(err); }
+        } else { error(request.id, -32601, 'Method not found'); continue; }
+        send({ jsonrpc: '2.0', id: request.id, result });
+      } catch (err) {
+        if (err instanceof ParamsError) error(request.id, -32602, err.message);
+        else { stderr.write(`crewboss mcp: ${err.stack ?? err.message}\n`); error(request.id, -32603, 'Internal error'); }
+      }
+    }
+  } finally { if (!store) db.close(); }
+}
