@@ -9,13 +9,13 @@ import { manageLaunchd, nextRunAt, onCalendarToLaunchd, renderPlist } from '../s
 import { schedulerFor } from '../src/schedule.js';
 import { ROUTINE, makeRoutineWorkspace, sink, tmpDir } from './helpers.js';
 
-const PATHS = { env: { PATH: '/opt/homebrew/bin:/usr/bin', HOME: '/Users/test' }, nodeCommand: ['/opt/homebrew/bin/node'], binPath: '/opt/foreman/bin/foreman.js' };
+const PATHS = { env: { PATH: '/opt/homebrew/bin:/usr/bin', HOME: '/Users/test' }, nodeCommand: ['/opt/homebrew/bin/node'], binPath: '/opt/crewboss/bin/crewboss.js' };
 
 test('without a nodeCommand the plist uses a stable node, never a versioned path', () => {
   const ws = makeRoutineWorkspace();
   const config = loadConfig(ws.configPath);
-  const plist = renderPlist(config, config.routines[0], { env: { PATH: '/nonexistent-dir', HOME: '/h' }, binPath: '/opt/foreman/bin/foreman.js' });
-  assert.match(plist, /<array>\n    <string>\/usr\/bin\/env<\/string>\n    <string>node<\/string>\n    <string>\/opt\/foreman\/bin\/foreman\.js<\/string>/);
+  const plist = renderPlist(config, config.routines[0], { env: { PATH: '/nonexistent-dir', HOME: '/h' }, binPath: '/opt/crewboss/bin/crewboss.js' });
+  assert.match(plist, /<array>\n    <string>\/usr\/bin\/env<\/string>\n    <string>node<\/string>\n    <string>\/opt\/crewboss\/bin\/crewboss\.js<\/string>/);
 });
 
 test('OnCalendar shorthands become launchd calendar intervals', () => {
@@ -53,15 +53,15 @@ test('schedules launchd cannot express are refused with a hint', () => {
   }
 });
 
-test('the plist runs foreman routines run with the config, PATH, HOME, logs and calendar', () => {
+test('the plist runs crewboss routines run with the config, PATH, HOME, logs and calendar', () => {
   const ws = makeRoutineWorkspace([{ ...ROUTINE, schedule: 'Mon..Tue 09:00' }]);
   const config = loadConfig(ws.configPath);
   const plist = renderPlist(config, config.routines[0], PATHS);
-  const log = path.join(ws.root, 'logs/foreman/routines/audit.log');
-  assert.match(plist, /<key>Label<\/key><string>foreman-audit<\/string>/);
+  const log = path.join(ws.root, 'logs/crewboss/routines/audit.log');
+  assert.match(plist, /<key>Label<\/key><string>crewboss-audit<\/string>/);
   assert.ok(plist.includes([
     '    <string>/opt/homebrew/bin/node</string>',
-    '    <string>/opt/foreman/bin/foreman.js</string>',
+    '    <string>/opt/crewboss/bin/crewboss.js</string>',
     '    <string>--config</string>',
     `    <string>${ws.configPath}</string>`,
     '    <string>routines</string>',
@@ -80,8 +80,8 @@ test('the plist runs foreman routines run with the config, PATH, HOME, logs and 
 test('plist values are XML-escaped', () => {
   const ws = makeRoutineWorkspace();
   const config = loadConfig(ws.configPath);
-  const plist = renderPlist({ ...config, path: '/a & b/<foreman>.json' }, config.routines[0], PATHS);
-  assert.ok(plist.includes('<string>/a &amp; b/&lt;foreman&gt;.json</string>'));
+  const plist = renderPlist({ ...config, path: '/a & b/<crewboss>.json' }, config.routines[0], PATHS);
+  assert.ok(plist.includes('<string>/a &amp; b/&lt;crewboss&gt;.json</string>'));
 });
 
 function fakeLaunchctl() {
@@ -95,17 +95,17 @@ test('install writes a plist per enabled routine, removes stale ones and bootstr
   const ws = makeRoutineWorkspace([ROUTINE, { ...ROUTINE, name: 'paused', enabled: false }]);
   const config = loadConfig(ws.configPath);
   const agentsDir = tmpDir();
-  for (const file of ['foreman-paused.plist', 'foreman-gone.plist', 'com.other.plist']) fs.writeFileSync(path.join(agentsDir, file), 'old');
+  for (const file of ['crewboss-paused.plist', 'crewboss-gone.plist', 'com.other.plist']) fs.writeFileSync(path.join(agentsDir, file), 'old');
   const launchctl = fakeLaunchctl();
   const result = manageLaunchd(config, { agentsDir, launchctl, uid: 501, ...PATHS });
   assert.deepEqual(result, { installed: ['audit'], removed: ['gone', 'paused'] });
-  assert.deepEqual(fs.readdirSync(agentsDir).sort(), ['com.other.plist', 'foreman-audit.plist']);
-  assert.match(fs.readFileSync(path.join(agentsDir, 'foreman-audit.plist'), 'utf8'), /<key>Minute<\/key><integer>0<\/integer>/);
+  assert.deepEqual(fs.readdirSync(agentsDir).sort(), ['com.other.plist', 'crewboss-audit.plist']);
+  assert.match(fs.readFileSync(path.join(agentsDir, 'crewboss-audit.plist'), 'utf8'), /<key>Minute<\/key><integer>0<\/integer>/);
   assert.deepEqual(launchctl.calls, [
-    ['bootout gui/501/foreman-gone', false],
-    ['bootout gui/501/foreman-paused', false],
-    ['bootout gui/501/foreman-audit', false],
-    [`bootstrap gui/501 ${path.join(agentsDir, 'foreman-audit.plist')}`, true],
+    ['bootout gui/501/crewboss-gone', false],
+    ['bootout gui/501/crewboss-paused', false],
+    ['bootout gui/501/crewboss-audit', false],
+    [`bootstrap gui/501 ${path.join(agentsDir, 'crewboss-audit.plist')}`, true],
   ]);
 });
 
@@ -117,7 +117,7 @@ test('uninstall removes every plist with the prefix', () => {
   const launchctl = fakeLaunchctl();
   assert.deepEqual(manageLaunchd(config, { uninstall: true, agentsDir, launchctl, uid: 501, ...PATHS }), { installed: [], removed: ['audit'] });
   assert.deepEqual(fs.readdirSync(agentsDir), []);
-  assert.deepEqual(launchctl.calls, [['bootout gui/501/foreman-audit', false]]);
+  assert.deepEqual(launchctl.calls, [['bootout gui/501/crewboss-audit', false]]);
 });
 
 test('an untranslatable schedule fails before anything is written', () => {
@@ -143,8 +143,8 @@ test('routines install on macOS goes through launchd from the CLI', async () => 
   const stdout = sink();
   const code = await main(['routines', 'install'], { cwd: root, env: {}, stdout, stderr: sink(), platform: 'darwin', agentsDir, launchctl, uid: 501 });
   assert.equal(code, 0);
-  assert.match(stdout.text(), /installed foreman-audit \(launchd\)/);
-  assert.deepEqual(fs.readdirSync(agentsDir), ['foreman-audit.plist']);
+  assert.match(stdout.text(), /installed crewboss-audit \(launchd\)/);
+  assert.deepEqual(fs.readdirSync(agentsDir), ['crewboss-audit.plist']);
   const stderr = sink();
   assert.equal(await main(['routines', 'install'], { cwd: root, env: {}, stdout: sink(), stderr, platform: 'win32' }), 1);
   assert.match(stderr.text(), /not supported on win32/);

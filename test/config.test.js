@@ -7,17 +7,17 @@ import { findConfig, loadConfig, loadQuota, loadTiers, loadTracker } from '../sr
 import { ConfigError } from '../src/errors.js';
 import { TIERS, makeWorkspace, tmpDir } from './helpers.js';
 
-test('findConfig prefers --config over FOREMAN_CONFIG and ./foreman.json', () => {
+test('findConfig prefers --config over CREWBOSS_CONFIG and ./crewboss.json', () => {
   const { root, configPath } = makeWorkspace();
   const other = path.join(root, 'other.json');
   fs.writeFileSync(other, '{}');
-  assert.equal(findConfig({ cliPath: 'other.json', env: { FOREMAN_CONFIG: configPath }, cwd: root }), other);
+  assert.equal(findConfig({ cliPath: 'other.json', env: { CREWBOSS_CONFIG: configPath }, cwd: root }), other);
 });
 
-test('findConfig falls back to FOREMAN_CONFIG, then ./foreman.json', () => {
+test('findConfig falls back to CREWBOSS_CONFIG, then ./crewboss.json', () => {
   const { root, configPath } = makeWorkspace();
   const elsewhere = tmpDir();
-  assert.equal(findConfig({ env: { FOREMAN_CONFIG: configPath }, cwd: elsewhere }), configPath);
+  assert.equal(findConfig({ env: { CREWBOSS_CONFIG: configPath }, cwd: elsewhere }), configPath);
   assert.equal(findConfig({ env: {}, cwd: root }), configPath);
 });
 
@@ -33,7 +33,7 @@ test('loadConfig resolves relative paths against the config folder and applies d
   assert.equal(config.personasDir, path.join(root, 'agents'));
   assert.equal(config.logsDir, path.join(root, 'var/logs'));
   assert.equal(config.preamble, '');
-  assert.equal(config.unitPrefix, 'foreman-');
+  assert.equal(config.unitPrefix, 'crewboss-');
   assert.deepEqual(config.tracker, { type: 'local' });
   assert.equal(config.quota, null);
   assert.deepEqual(config.routines, []);
@@ -48,6 +48,35 @@ test('loadConfig rejects unknown keys, invalid JSON and a missing tiers block', 
   assert.throws(() => loadConfig(configPath), /config needs tiers/);
   fs.writeFileSync(configPath, JSON.stringify({ tiers: TIERS, unit_prefix: 'a b' }));
   assert.throws(() => loadConfig(configPath), /unit_prefix/);
+});
+
+test('loadConfig accepts a missing UI directory for non-serve commands', () => {
+  const { root, configPath } = makeWorkspace();
+  const original = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  fs.writeFileSync(configPath, JSON.stringify({ ...original, ui: 'missing-ui' }));
+  assert.equal(loadConfig(configPath).uiPath, path.join(root, 'missing-ui'));
+});
+
+test('loadConfig rejects empty and non-string UI paths', () => {
+  const { configPath } = makeWorkspace();
+  const original = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  for (const ui of ['', '  ', null, 7]) {
+    fs.writeFileSync(configPath, JSON.stringify({ ...original, ui }));
+    assert.throws(() => loadConfig(configPath), (err) => err instanceof ConfigError && /ui must be a nonempty directory path/.test(err.message));
+  }
+});
+
+test('ui config resolves relative to root and accepts an absolute directory', () => {
+  const { root, configPath } = makeWorkspace();
+  const workspace = path.join(root, 'workspace');
+  const ui = path.join(workspace, 'office');
+  fs.mkdirSync(ui, { recursive: true });
+  fs.writeFileSync(path.join(ui, 'index.html'), 'office');
+  const original = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  fs.writeFileSync(configPath, JSON.stringify({ ...original, root: 'workspace', ui: 'office' }));
+  assert.equal(loadConfig(configPath).uiPath, ui);
+  fs.writeFileSync(configPath, JSON.stringify({ ...original, root: 'workspace', ui }));
+  assert.equal(loadConfig(configPath).uiPath, ui);
 });
 
 test('loadTiers accepts valid tiers and defaults paid to false', () => {

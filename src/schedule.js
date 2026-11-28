@@ -5,7 +5,7 @@ import { manageUnits } from './units.js';
 export function schedulerFor(platform) {
   if (platform === 'linux') return 'systemd';
   if (platform === 'darwin') return 'launchd';
-  throw new Error(`routines install is not supported on ${platform}; run routines with "foreman routines run <name>" from your own scheduler`);
+  throw new Error(`routines install is not supported on ${platform}; run routines with "crewboss routines run <name>" from your own scheduler`);
 }
 
 /**

@@ -48,8 +48,8 @@ test('in a real process the SQLite warning is silent and other warnings still pr
   assert.match(result.stderr, /ExperimentalWarning: Something else is experimental/);
 });
 
-test('bin/foreman.js installs the filter before loading the CLI', () => {
-  const source = fs.readFileSync(path.join(here, '..', 'bin', 'foreman.js'), 'utf8');
+test('bin/crewboss.js installs the filter before loading the CLI', () => {
+  const source = fs.readFileSync(path.join(here, '..', 'bin', 'crewboss.js'), 'utf8');
   assert.ok(!/^import .*cli\.js/m.test(source), 'the CLI must not be imported statically');
   assert.ok(source.indexOf('silenceSqliteExperimentalWarning()') < source.indexOf("import('../src/cli.js')"));
 });

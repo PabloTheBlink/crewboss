@@ -1,7 +1,7 @@
 /**
  * Identity of a Claude Code session. Every session has CLAUDE_CODE_MESSAGING_SOCKET in its
  * environment (inherited by its hooks and Bash commands), and `uds:<that path>` is the address
- * `SendMessage` accepts to write to it. foreman uses that address as the session's name: the CEO in
+ * `SendMessage` accepts to write to it. crewboss uses that address as the main session's name in
  * `presence` and the default `agent --notify`, so nothing needs to be configured.
  */
 import { NOTIFY_ENV, RUN_ID_ENV } from './events.js';
@@ -17,8 +17,8 @@ export function sessionFromEnv(env = process.env) {
 }
 
 /**
- * Which session `foreman agent` reports to: `--notify`, else $FOREMAN_NOTIFY, else the session whose
- * socket is in the environment. Inside a foreman agent ($FOREMAN_RUN_ID) the socket is never used:
+ * Which session `crewboss agent` reports to: `--notify`, else $CREWBOSS_NOTIFY, else the session whose
+ * socket is in the environment. Inside a crewboss agent ($CREWBOSS_RUN_ID) the socket is never used:
  * it is not the launcher's. Returns {notify, source} (`source` names where it came from), or nulls.
  */
 export function resolveNotify(flag, env = process.env) {

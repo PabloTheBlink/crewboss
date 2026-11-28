@@ -22,5 +22,5 @@ export function warnings() {
 export function communicationNote(mode) {
   return mode === 'write'
     ? null
-    : 'note: the agy read-mode sandbox may block `foreman notify` / `foreman inbox`; if they fail, say so in the answer';
+    : 'note: the agy read-mode sandbox may block `crewboss notify` / `crewboss inbox`; if they fail, say so in the answer';
 }

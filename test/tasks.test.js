@@ -112,7 +112,7 @@ test('a missing task is an error with exit 1', async () => {
   for (const argv of [['show', 'nope'], ['done', 'nope'], ['comment', 'nope', 'x'], ['update', 'nope', '--title', 'x']]) {
     const { code, err } = await task(...argv);
     assert.equal(code, 1, argv.join(' '));
-    assert.match(err, /foreman: error: task not found: nope/);
+    assert.match(err, /crewboss: error: task not found: nope/);
   }
 });
 
@@ -122,7 +122,7 @@ test('task usage errors exit 2', async () => {
     ['update', 'id1'], ['update', 'id1', '--status', 'all'], ['show'], ['comment', 'id1'], ['add', 'web', '  ']]) {
     const { code, err } = await task(...argv);
     assert.equal(code, 2, argv.join(' '));
-    assert.match(err, /^foreman: error: .+\nRun foreman --help for usage\.\n$/);
+    assert.match(err, /^crewboss: error: .+\nRun crewboss --help for usage\.\n$/);
   }
 });
 
@@ -131,7 +131,7 @@ test('the file tracker does not support the task commands', async () => {
   const { code, err } = await run(['task', 'list'], { cwd: root });
   assert.equal(code, 1);
   assert.match(err, /the file tracker does not support the task commands/);
-  assert.ok(!fs.existsSync(path.join(root, '.foreman')));
+  assert.ok(!fs.existsSync(path.join(root, '.crewboss')));
 });
 
 function commandTracker(respond) {
@@ -201,7 +201,7 @@ test('an unsupported operation warns and exits 2', async () => {
   const { tracker } = commandTracker(() => json({ error: 'unsupported' }));
   const { code, err } = await run(['task', 'comment', '42', 'x'], { cwd: root, tracker });
   assert.equal(code, 2);
-  assert.equal(err, 'foreman: warning: the tracker plugin does not support comment_task\n');
+  assert.equal(err, 'crewboss: warning: the tracker plugin does not support comment_task\n');
 });
 
 test('a malformed list_tasks result is an error with exit 1', async () => {

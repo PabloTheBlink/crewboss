@@ -1,6 +1,6 @@
 /**
  * Local store in SQLite (node:sqlite): tasks of the `local` tracker and the history
- * of runs and reports, in <root>/.foreman/foreman.db.
+ * of runs and reports, in <root>/.crewboss/crewboss.db.
  *
  * Schema changes are append-only migrations: `meta.schema_version` records the last
  * one applied, each pending migration runs in its own transaction, and a database
@@ -16,8 +16,8 @@ import { isDue } from './due.js';
 import { processAlive } from './lock.js';
 import { isoNow } from './rundir.js';
 
-export const STORE_DIR = '.foreman';
-export const STORE_FILE = 'foreman.db';
+export const STORE_DIR = '.crewboss';
+export const STORE_FILE = 'crewboss.db';
 
 /** Ordered schema migrations. Only ever append; never edit a released one. */
 export const MIGRATIONS = [
@@ -112,13 +112,13 @@ export const MIGRATIONS = [
     `,
   },
   {
-    // The working directory of agent runs, so the web UI can tell which repository they work on.
+    // The working directory of agent runs, exposed as a repository name by the API.
     version: 4,
     sql: 'ALTER TABLE runs ADD COLUMN work_dir TEXT;',
   },
   {
     // The channel between a run's agent and whoever launched it. `out` goes agent -> launcher,
-    // `in` goes launcher -> agent (read_at is set when the agent reads it with `foreman inbox`).
+    // `in` goes launcher -> agent (read_at is set when the agent reads it with `crewboss inbox`).
     version: 5,
     sql: `
       CREATE TABLE run_events (
@@ -134,7 +134,7 @@ export const MIGRATIONS = [
     `,
   },
   {
-    // Presence of the main Claude Code sessions (the "CEOs" of the office), kept by `foreman presence`
+    // Presence of main sessions, kept by `crewboss presence`
     // from Claude Code hooks, and the session each run was launched with --notify (runs.notify).
     version: 6,
     sql: `
@@ -166,7 +166,7 @@ export const PRESENCE_STATES = ['busy', 'idle'];
 
 export const EVENT_DIRECTIONS = ['out', 'in'];
 export const EVENT_KINDS = ['started', 'finished', 'blocked', 'question', 'note', 'reply'];
-/** Kinds an agent can send with `foreman notify` (started and finished are foreman's own). */
+/** Kinds an agent can send with `crewboss notify` (started and finished are crewboss's own). */
 export const NOTIFY_KINDS = ['blocked', 'question', 'note'];
 
 const MEMORY_TRIGGERS = {
@@ -182,7 +182,7 @@ const MEMORY_TRIGGERS = {
 /** True if this SQLite build has the FTS5 module (Node 22.13 does not). */
 export function hasFts5(db) {
   try {
-    db.exec('CREATE VIRTUAL TABLE temp.foreman_fts5_probe USING fts5(x); DROP TABLE temp.foreman_fts5_probe;');
+    db.exec('CREATE VIRTUAL TABLE temp.crewboss_fts5_probe USING fts5(x); DROP TABLE temp.crewboss_fts5_probe;');
     return true;
   } catch {
     return false;
@@ -247,7 +247,7 @@ export function migrate(db, migrations = MIGRATIONS) {
   const latest = migrations.length ? migrations.at(-1).version : 0;
   const current = readVersion(db);
   if (current > latest) {
-    throw new StoreError(`database schema version ${current} is newer than this foreman supports (${latest}); upgrade foreman`);
+    throw new StoreError(`database schema version ${current} is newer than this crewboss supports (${latest}); upgrade crewboss`);
   }
   for (const migration of migrations) {
     if (migration.version <= current) continue;
@@ -579,7 +579,7 @@ export class Store {
   }
 }
 
-/** Open the store of a workspace root: <root>/.foreman/foreman.db. */
+/** Open the store of a workspace root: <root>/.crewboss/crewboss.db. */
 export function openStore(root, options = {}) {
   return new Store(storePath(root), options);
 }

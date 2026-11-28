@@ -21,9 +21,9 @@ import {
   ROUTINE, answerWith, fakeLaunch, fakeSpawn, fakeTracker, makeRoutineWorkspace, makeWorkspace, sink, tmpDir,
 } from './helpers.js';
 
-const COMM = ['Bash(foreman notify:*)', 'Bash(foreman inbox:*)'];
+const COMM = ['Bash(crewboss notify:*)', 'Bash(crewboss inbox:*)'];
 
-/** A workspace with a running agent run in repos/shop; `cli(...)` runs foreman with an agent's environment. */
+/** A workspace with a running agent run in repos/shop; `cli(...)` runs crewboss with an agent's environment. */
 function setup(config = {}) {
   const ws = makeWorkspace(config);
   const cfg = loadConfig(ws.configPath);
@@ -35,7 +35,7 @@ function setup(config = {}) {
     const code = await main(argv, { env, cwd, stdout, stderr });
     return { code, out: stdout.text(), err: stderr.text() };
   };
-  const agentEnv = { FOREMAN_RUN_ID: String(runId), FOREMAN_CONFIG: ws.configPath };
+  const agentEnv = { CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: ws.configPath };
   return { ...ws, config: cfg, store, runId, cli, agentEnv };
 }
 
@@ -72,7 +72,7 @@ test('migration 5 adds run_events and upgrades a version 4 database without touc
 
 // ---- notify / inbox -------------------------------------------------------------------
 
-test('notify writes an out event of the run in FOREMAN_RUN_ID, finding the config only through FOREMAN_CONFIG', async () => {
+test('notify writes an out event of the run in CREWBOSS_RUN_ID, finding the config only through CREWBOSS_CONFIG', async () => {
   const { cli, agentEnv, store, runId } = setup();
   const sent = await cli(['notify', '--kind', 'blocked', 'permission denied on deploy.sh'], { env: agentEnv });
   assert.equal(sent.code, 0, sent.err);
@@ -86,24 +86,24 @@ test('notify writes an out event of the run in FOREMAN_RUN_ID, finding the confi
   store.close();
 });
 
-test('notify and inbox fail with a clear message and code 1 without FOREMAN_RUN_ID or --run', async () => {
+test('notify and inbox fail with a clear message and code 1 without CREWBOSS_RUN_ID or --run', async () => {
   const { cli, configPath, store, runId } = setup();
   for (const argv of [['notify', 'hi'], ['inbox']]) {
-    const result = await cli(argv, { env: { FOREMAN_CONFIG: configPath } });
+    const result = await cli(argv, { env: { CREWBOSS_CONFIG: configPath } });
     assert.equal(result.code, 1);
-    assert.match(result.err, /FOREMAN_RUN_ID is not set.*--run <id>/);
+    assert.match(result.err, /CREWBOSS_RUN_ID is not set.*--run <id>/);
   }
   // Even with no config at all the message is about the run, not the config.
   const noConfig = await cli(['inbox'], { env: {} });
   assert.equal(noConfig.code, 1);
-  assert.match(noConfig.err, /FOREMAN_RUN_ID is not set/);
+  assert.match(noConfig.err, /CREWBOSS_RUN_ID is not set/);
   // --run works instead of the variable.
-  const viaFlag = await cli(['notify', '--run', String(runId), 'hello'], { env: { FOREMAN_CONFIG: configPath } });
+  const viaFlag = await cli(['notify', '--run', String(runId), 'hello'], { env: { CREWBOSS_CONFIG: configPath } });
   assert.equal(viaFlag.code, 0, viaFlag.err);
   assert.equal(events(store, { runId }).at(-1).message, 'hello');
   // Bad ids and unknown runs.
-  assert.match((await cli(['inbox', '--run', 'abc'], { env: { FOREMAN_CONFIG: configPath } })).err, /--run must be a positive integer/);
-  const unknown = await cli(['inbox', '--run', '999'], { env: { FOREMAN_CONFIG: configPath } });
+  assert.match((await cli(['inbox', '--run', 'abc'], { env: { CREWBOSS_CONFIG: configPath } })).err, /--run must be a positive integer/);
+  const unknown = await cli(['inbox', '--run', '999'], { env: { CREWBOSS_CONFIG: configPath } });
   assert.equal(unknown.code, 1);
   assert.match(unknown.err, /run not found: 999/);
   store.close();
@@ -152,7 +152,7 @@ test('inbox prints unread in messages once, marks them read, and prints nothing 
 
 test('say sends a reply to a running run, which the agent then reads with inbox', async () => {
   const { cli, agentEnv, store, runId } = setup();
-  const said = await cli(['say', String(runId), 'go ahead with option B'], { env: { FOREMAN_CONFIG: agentEnv.FOREMAN_CONFIG } });
+  const said = await cli(['say', String(runId), 'go ahead with option B'], { env: { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG } });
   assert.equal(said.code, 0, said.err);
   assert.match(said.out, new RegExp(`^sent to run ${runId} \\(event #\\d+\\)\\n$`));
   const [event] = events(store, { runId });
@@ -163,7 +163,7 @@ test('say sends a reply to a running run, which the agent then reads with inbox'
 
 test('say fails for a run that does not exist or has finished', async () => {
   const { cli, agentEnv, store, runId } = setup();
-  const env = { FOREMAN_CONFIG: agentEnv.FOREMAN_CONFIG };
+  const env = { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG };
   const missing = await cli(['say', '4242', 'hi'], { env });
   assert.equal(missing.code, 1);
   assert.match(missing.err, /run not found: 4242/);
@@ -184,7 +184,7 @@ test('events lists out events as one short line each, with --since, --run, --all
   const a = store.addEvent(runId, { direction: 'out', kind: 'blocked', message: 'cannot write\nto /etc' });
   store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'use /tmp' });
   const b = store.addEvent(second, { direction: 'out', kind: 'question', message: 'which branch?' });
-  const env = { FOREMAN_CONFIG: agentEnv.FOREMAN_CONFIG };
+  const env = { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG };
 
   const all = await cli(['events'], { env });
   assert.equal(all.code, 0, all.err);
@@ -294,7 +294,7 @@ test('an agent run records started and finished, and puts its identity in the ag
   assert.deepEqual(list.map((e) => [e.direction, e.kind]), [['out', 'started'], ['out', 'finished']]);
   assert.equal(list[0].message, 'dev@shop: Fix the login page');
   assert.match(list[1].message, /^ok, exit 0, \d+s, answer: .*answer\.md$/);
-  assert.deepEqual(launcher.calls[0].opts.env, { FOREMAN_RUN_ID: String(run.id), FOREMAN_CONFIG: path.resolve(configPath) });
+  assert.deepEqual(launcher.calls[0].opts.env, { CREWBOSS_RUN_ID: String(run.id), CREWBOSS_CONFIG: path.resolve(configPath) });
   store.close();
 });
 
@@ -343,7 +343,7 @@ test('a routine records started and finished and runs its agent with the run ide
   assert.deepEqual(list.map((e) => e.kind), ['started', 'finished']);
   assert.match(list[0].message, /^audit: read mode, project project-20$/);
   assert.match(list[1].message, /^ok, exit 0, .*answer\.md$/);
-  assert.equal(launcher.calls[0].opts.env.FOREMAN_RUN_ID, String(run.id));
+  assert.equal(launcher.calls[0].opts.env.CREWBOSS_RUN_ID, String(run.id));
   assert.match(launcher.calls[0].prompt, /# Communication/);
   store.close();
 });
@@ -352,11 +352,11 @@ test('every runner passes the run identity to the agent process', async () => {
   for (const tool of ['claude', 'codex', 'agy', 'opencode']) {
     const spawnFn = fakeSpawn({ stdout: 'ok' });
     await launch({ tool, model: 'm' }, 'Prompt', tmpDir(), tmpDir(), {
-      env: { FOREMAN_RUN_ID: '12', FOREMAN_CONFIG: '/ws/foreman.json' }, spawn: spawnFn, which: () => `/bin/${tool}`,
+      env: { CREWBOSS_RUN_ID: '12', CREWBOSS_CONFIG: '/ws/crewboss.json' }, spawn: spawnFn, which: () => `/bin/${tool}`,
     });
     const { env } = spawnFn.calls[0].opts;
-    assert.equal(env.FOREMAN_RUN_ID, '12', tool);
-    assert.equal(env.FOREMAN_CONFIG, '/ws/foreman.json', tool);
+    assert.equal(env.CREWBOSS_RUN_ID, '12', tool);
+    assert.equal(env.CREWBOSS_CONFIG, '/ws/crewboss.json', tool);
     assert.equal(env.PATH, process.env.PATH, `${tool} keeps the rest of the environment`);
   }
 });
@@ -370,9 +370,9 @@ test('every runner gets the Communication section in its prompt', async () => {
     await runAgent(config, 'dev', 'Do it', { model, launch: launcher, stdout: sink(), stderr: sink() });
     const { prompt } = launcher.calls[0];
     assert.match(prompt, /\n# Communication\n/, model);
-    assert.match(prompt, /foreman notify --kind blocked/, model);
-    assert.match(prompt, /foreman notify --kind question/, model);
-    assert.match(prompt, /`foreman inbox`/, model);
+    assert.match(prompt, /crewboss notify --kind blocked/, model);
+    assert.match(prompt, /crewboss notify --kind question/, model);
+    assert.match(prompt, /`crewboss inbox`/, model);
     assert.match(prompt, /always before you call the work finished/, model);
     assert.match(prompt, /Do not send routine progress/, model);
     assert.ok(!prompt.includes('SendMessage'), `${model}: no live session without --notify`);
@@ -385,13 +385,13 @@ test('the section follows the language of the preamble', async () => {
   const launcher = fakeLaunch();
   await runAgent(config, 'dev', 'Hazlo', { launch: launcher, stdout: sink(), stderr: sink() });
   assert.match(launcher.calls[0].prompt, /\n# Comunicación\n/);
-  assert.match(launcher.calls[0].prompt, /foreman inbox` imprime los mensajes/);
+  assert.match(launcher.calls[0].prompt, /crewboss inbox` imprime los mensajes/);
   assert.equal(detectLanguage(''), 'en');
   assert.equal(detectLanguage('You are a careful developer.'), 'en');
   assert.equal(detectLanguage('Trabaja en la rama de cada repo'), 'es');
 });
 
-test('--notify (or FOREMAN_NOTIFY) adds SendMessage to the prompt and allowed tools of claude only', async () => {
+test('--notify (or CREWBOSS_NOTIFY) adds SendMessage to the prompt and allowed tools of claude only', async () => {
   const { config, configPath } = agentWorkspace();
 
   const withSession = fakeLaunch();
@@ -404,7 +404,7 @@ test('--notify (or FOREMAN_NOTIFY) adds SendMessage to the prompt and allowed to
   assert.ok(!other.calls[0].prompt.includes('SendMessage'));
 
   // Through the CLI: the flag, and the environment variable.
-  for (const [argv, env] of [[['--notify', 'sess-a'], {}], [[], { FOREMAN_NOTIFY: 'sess-a' }]]) {
+  for (const [argv, env] of [[['--notify', 'sess-a'], {}], [[], { CREWBOSS_NOTIFY: 'sess-a' }]]) {
     const launcher = fakeLaunch();
     const code = await main(['--config', configPath, 'agent', 'dev', 'Do it', '--model', 'claude:haiku', ...argv], {
       env, launch: launcher, stdout: sink(), stderr: sink(),
@@ -432,7 +432,7 @@ test('claude always gets the two channel commands in --allowedTools, without dup
   // The other runners take no tool lists at all.
   for (const tool of ['codex', 'agy', 'opencode']) {
     const cmd = buildCommand({ tool, model: 'm' }, 'P', { mode: 'write', runDir: '/r', workDir: '/w', notify: 'sess' });
-    assert.ok(!cmd.some((arg) => /allowedTools|foreman notify/.test(arg)), tool);
+    assert.ok(!cmd.some((arg) => /allowedTools|crewboss notify/.test(arg)), tool);
   }
 });
 
@@ -448,7 +448,7 @@ test('a persona that forbids notify or inbox is a clear configuration error for 
     // A runner without tool lists is not affected.
     assert.equal(await runAgent(config, 'strict', 'Task', { model: 'codex:gpt-sol', launch: fakeLaunch(), stdout: sink(), stderr: sink() }), 0);
   }
-  assert.throws(() => buildCommand({ tool: 'claude', model: 'm' }, 'P', { mode: 'read', disallowedTools: [COMM[1]] }), /forbids Bash\(foreman inbox:\*\)/);
+  assert.throws(() => buildCommand({ tool: 'claude', model: 'm' }, 'P', { mode: 'read', disallowedTools: [COMM[1]] }), /forbids Bash\(crewboss inbox:\*\)/);
 });
 
 test('a routine that forbids the commands reports an error instead of launching', async () => {
@@ -462,7 +462,7 @@ test('a routine that forbids the commands reports an error instead of launching'
   });
   assert.equal(code, 1);
   assert.equal(launcher.calls.length, 0);
-  assert.match(tracker.reports()[0].summary, /forbids Bash\(foreman notify:\*\)/);
+  assert.match(tracker.reports()[0].summary, /forbids Bash\(crewboss notify:\*\)/);
 });
 
 test('runners that cannot run the commands say so in agent.log', async () => {
@@ -471,19 +471,19 @@ test('runners that cannot run the commands say so in agent.log', async () => {
     await launch({ tool, model: 'm' }, 'P', runDir, tmpDir(), { mode, spawn: fakeSpawn({ stdout: 'ok' }), which: () => `/bin/${tool}` });
     return fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8');
   };
-  assert.match(await noteFor('codex', 'read'), /codex read-only sandbox blocks `foreman notify`/);
+  assert.match(await noteFor('codex', 'read'), /codex read-only sandbox blocks `crewboss notify`/);
   assert.match(await noteFor('codex', 'write'), /workspace-write sandbox may block/);
   assert.match(await noteFor('agy', 'read'), /agy read-mode sandbox may block/);
   assert.match(await noteFor('opencode', 'read'), /opencode plan agent may deny/);
-  assert.ok(!/foreman notify/.test(await noteFor('agy', 'write')));
-  assert.ok(!/foreman notify/.test(await noteFor('opencode', 'write')));
-  assert.ok(!/foreman notify/.test(await noteFor('claude', 'read')));
+  assert.ok(!/crewboss notify/.test(await noteFor('agy', 'write')));
+  assert.ok(!/crewboss notify/.test(await noteFor('opencode', 'write')));
+  assert.ok(!/crewboss notify/.test(await noteFor('claude', 'read')));
 
   const runDir = tmpDir();
   await launch({ tool: 'claude', model: 'm' }, 'P', runDir, tmpDir(), {
     mode: 'write', disallowedTools: ['Bash'], spawn: fakeSpawn({ stdout: 'ok' }), which: () => '/bin/claude',
   });
-  assert.match(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), /forbids Bash, so this agent cannot run `foreman notify`/);
+  assert.match(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), /forbids Bash, so this agent cannot run `crewboss notify`/);
 });
 
 test('communicationSection names the live session only for claude', () => {
@@ -575,7 +575,7 @@ test('POST /api/runs/<id>/messages sends a reply that the agent reads with inbox
   assert.equal(sent.status, 201);
   assert.deepEqual([sent.json.direction, sent.json.kind, sent.json.message, sent.json.run_name], ['in', 'reply', 'use staging', 'dev']);
   const out = sink();
-  assert.equal(await main(['inbox'], { env: { FOREMAN_RUN_ID: String(runId), FOREMAN_CONFIG: configPath }, stdout: out, stderr: sink() }), 0);
+  assert.equal(await main(['inbox'], { env: { CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: configPath }, stdout: out, stderr: sink() }), 0);
   assert.match(out.text(), /use staging/);
   assert.notEqual(store.listEvents({ direction: 'in' })[0].read_at, null);
 });
@@ -611,12 +611,4 @@ test('the new write endpoint has the same access control as the rest of the API'
   // A same-origin request still works.
   assert.equal((await request(srv, 'POST', url, { body, headers: { Origin: `http://127.0.0.1:${srv.port}` } })).status, 201);
   assert.equal((await request(srv, 'GET', '/api/events', { headers: { Origin: 'http://evil.example' } })).status, 403);
-});
-
-test('the web panel inserts events as text only', () => {
-  const source = fs.readFileSync(new URL('../src/web/app.js', import.meta.url), 'utf8');
-  const block = source.slice(source.indexOf('function eventItem'), source.indexOf('async function showRun(id)'));
-  assert.ok(block.includes('text: event.message'));
-  assert.ok(!/innerHTML|insertAdjacentHTML|outerHTML/.test(block));
-  assert.ok(block.includes('`/runs/${run.id}/messages`'));
 });

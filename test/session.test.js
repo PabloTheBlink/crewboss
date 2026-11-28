@@ -81,9 +81,9 @@ test('presence: the socket wins over the hook JSON (and stdin is not read); with
   assert.ok(store.listPresence().some((r) => r.session === 'claude-3f2a9c1d'));
 });
 
-test('presence inside a foreman agent does nothing even if the socket is in the environment', async () => {
+test('presence inside a crewboss agent does nothing even if the socket is in the environment', async () => {
   const { cli, store } = setup();
-  const result = await cli(['presence', 'busy'], { env: { [MESSAGING_SOCKET_ENV]: SOCKET, FOREMAN_RUN_ID: '7' } });
+  const result = await cli(['presence', 'busy'], { env: { [MESSAGING_SOCKET_ENV]: SOCKET, CREWBOSS_RUN_ID: '7' } });
   assert.deepEqual([result.code, result.out, result.err], [0, '', '']);
   assert.deepEqual(store.listPresence(), []);
 });
@@ -156,17 +156,17 @@ test('migration 7 adds presence.label and upgrades a version 6 database keeping 
 
 // ---- Default --notify ----------------------------------------------------------------------
 
-test('resolveNotify: --notify, then FOREMAN_NOTIFY, then the messaging socket; never the socket inside an agent', () => {
+test('resolveNotify: --notify, then CREWBOSS_NOTIFY, then the messaging socket; never the socket inside an agent', () => {
   const env = { [MESSAGING_SOCKET_ENV]: SOCKET };
-  assert.deepEqual(resolveNotify('flag', { ...env, FOREMAN_NOTIFY: 'var' }), { notify: 'flag', source: '--notify' });
-  assert.deepEqual(resolveNotify(undefined, { ...env, FOREMAN_NOTIFY: 'var' }), { notify: 'var', source: 'FOREMAN_NOTIFY' });
+  assert.deepEqual(resolveNotify('flag', { ...env, CREWBOSS_NOTIFY: 'var' }), { notify: 'flag', source: '--notify' });
+  assert.deepEqual(resolveNotify(undefined, { ...env, CREWBOSS_NOTIFY: 'var' }), { notify: 'var', source: 'CREWBOSS_NOTIFY' });
   assert.deepEqual(resolveNotify(undefined, env), { notify: UDS, source: MESSAGING_SOCKET_ENV });
-  assert.deepEqual(resolveNotify(undefined, { ...env, FOREMAN_RUN_ID: '3' }), { notify: null, source: null });
-  assert.deepEqual(resolveNotify(undefined, { FOREMAN_RUN_ID: '3', FOREMAN_NOTIFY: 'var' }), { notify: 'var', source: 'FOREMAN_NOTIFY' });
+  assert.deepEqual(resolveNotify(undefined, { ...env, CREWBOSS_RUN_ID: '3' }), { notify: null, source: null });
+  assert.deepEqual(resolveNotify(undefined, { CREWBOSS_RUN_ID: '3', CREWBOSS_NOTIFY: 'var' }), { notify: 'var', source: 'CREWBOSS_NOTIFY' });
   assert.deepEqual(resolveNotify(undefined, {}), { notify: null, source: null });
 });
 
-test('foreman agent links to the session of the socket by default, and the claude agent can SendMessage to it', async () => {
+test('crewboss agent links to the session of the socket by default, and the claude agent can SendMessage to it', async () => {
   const ws = makeWorkspace();
   const launcher = fakeLaunch({ answer: answerWith('ok') });
   const code = await main(['--config', ws.configPath, 'agent', 'dev', 'Do it', '--model', 'claude:haiku'], {
@@ -180,11 +180,11 @@ test('foreman agent links to the session of the socket by default, and the claud
   store.close();
 });
 
-test('foreman agent run inside an agent (FOREMAN_RUN_ID) does not take the socket as notify', async () => {
+test('crewboss agent run inside an agent (CREWBOSS_RUN_ID) does not take the socket as notify', async () => {
   const ws = makeWorkspace();
   const launcher = fakeLaunch({ answer: answerWith('ok') });
   const code = await main(['--config', ws.configPath, 'agent', 'dev', 'Do it', '--model', 'claude:haiku'], {
-    env: { [MESSAGING_SOCKET_ENV]: SOCKET, FOREMAN_RUN_ID: '9' }, launch: launcher, stdout: sink(), stderr: sink(),
+    env: { [MESSAGING_SOCKET_ENV]: SOCKET, CREWBOSS_RUN_ID: '9' }, launch: launcher, stdout: sink(), stderr: sink(),
   });
   assert.equal(code, 0);
   assert.equal(launcher.calls[0].opts.notify, null);
@@ -203,18 +203,18 @@ test('agent --dry-run says where the notify came from', async () => {
   };
   assert.ok((await dry({ [MESSAGING_SOCKET_ENV]: SOCKET })).includes(`Notify: ${UDS} (from CLAUDE_CODE_MESSAGING_SOCKET)`));
   assert.match(await dry({}, ['--notify', 'sess']), /Notify: sess \(from --notify\)/);
-  assert.match(await dry({ FOREMAN_NOTIFY: 'sess2' }), /Notify: sess2 \(from FOREMAN_NOTIFY\)/);
+  assert.match(await dry({ CREWBOSS_NOTIFY: 'sess2' }), /Notify: sess2 \(from CREWBOSS_NOTIFY\)/);
   assert.ok(!(await dry({})).includes('Notify:'));
-  assert.ok(!(await dry({ [MESSAGING_SOCKET_ENV]: SOCKET, FOREMAN_RUN_ID: '4' })).includes('Notify:'), 'not inside an agent');
+  assert.ok(!(await dry({ [MESSAGING_SOCKET_ENV]: SOCKET, CREWBOSS_RUN_ID: '4' })).includes('Notify:'), 'not inside an agent');
 });
 
 // ---- The agent's environment -----------------------------------------------------------------
 
 test('withoutSessionCredentials drops the socket and the token and keeps the rest', () => {
   const clean = withoutSessionCredentials({
-    [MESSAGING_SOCKET_ENV]: SOCKET, [MESSAGING_TOKEN_ENV]: 'secret', PATH: '/bin', FOREMAN_RUN_ID: '3',
+    [MESSAGING_SOCKET_ENV]: SOCKET, [MESSAGING_TOKEN_ENV]: 'secret', PATH: '/bin', CREWBOSS_RUN_ID: '3',
   });
-  assert.deepEqual(clean, { PATH: '/bin', FOREMAN_RUN_ID: '3' });
+  assert.deepEqual(clean, { PATH: '/bin', CREWBOSS_RUN_ID: '3' });
 });
 
 test('launch never passes the parent session socket or token to the child, for any runner', async () => {
@@ -225,11 +225,11 @@ test('launch never passes the parent session socket or token to the child, for a
     for (const tool of ['claude', 'codex', 'agy', 'opencode']) {
       const spawn = fakeSpawn({ stdout: 'x' });
       await launch({ tool, model: 'm' }, 'Prompt', tmpDir(), tmpDir(), {
-        spawn, which: () => `/bin/${tool}`, env: { FOREMAN_RUN_ID: '5', [MESSAGING_TOKEN_ENV]: 'also-secret' },
+        spawn, which: () => `/bin/${tool}`, env: { CREWBOSS_RUN_ID: '5', [MESSAGING_TOKEN_ENV]: 'also-secret' },
       });
       const { env } = spawn.calls[0].opts;
       assert.ok(!(MESSAGING_SOCKET_ENV in env) && !(MESSAGING_TOKEN_ENV in env), tool);
-      assert.equal(env.FOREMAN_RUN_ID, '5', `${tool} keeps foreman's own variables`);
+      assert.equal(env.CREWBOSS_RUN_ID, '5', `${tool} keeps crewboss's own variables`);
     }
   } finally {
     for (const [name, value] of [[MESSAGING_SOCKET_ENV, saved[0]], [MESSAGING_TOKEN_ENV, saved[1]]]) {
@@ -239,13 +239,13 @@ test('launch never passes the parent session socket or token to the child, for a
   }
 });
 
-test('an agent run through runAgent gets FOREMAN_RUN_ID, and the notify session stays out of its environment', async () => {
+test('an agent run through runAgent gets CREWBOSS_RUN_ID, and the notify session stays out of its environment', async () => {
   const ws = makeWorkspace();
   const launcher = fakeLaunch({ answer: answerWith('ok') });
   await runAgent(loadConfig(ws.configPath), 'dev', 'Do it', {
     model: 'claude:haiku', notify: UDS, launch: launcher, stdout: sink(), stderr: sink(),
   });
   const { env } = launcher.calls[0].opts;
-  assert.ok(env.FOREMAN_RUN_ID);
+  assert.ok(env.CREWBOSS_RUN_ID);
   assert.ok(!(MESSAGING_SOCKET_ENV in env) && !(MESSAGING_TOKEN_ENV in env));
 });

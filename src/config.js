@@ -1,4 +1,4 @@
-/** Locate, load and validate foreman.json. */
+/** Locate, load and validate crewboss.json. */
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -9,12 +9,12 @@ import { TOOLS } from './runners/index.js';
 export const TIER_SIZES = ['small', 'medium', 'large'];
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const NAME_RE = /^[a-z][a-z0-9_-]*$/;
-export const CONFIG_ENV = 'FOREMAN_CONFIG';
-export const DEFAULT_CONFIG = 'foreman.json';
+export const CONFIG_ENV = 'CREWBOSS_CONFIG';
+export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'tracker', 'quota', 'routines', 'memory_max_bytes',
+  'tiers', 'tracker', 'quota', 'routines', 'memory_max_bytes', 'ui',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid']);
@@ -30,7 +30,7 @@ export function validModel(value) {
   return typeof value === 'string' && value.trim() !== '' && !/[\r\n]/.test(value);
 }
 
-/** Resolve the config path: --config, then $FOREMAN_CONFIG, then ./foreman.json. */
+/** Resolve the config path: --config, then $CREWBOSS_CONFIG, then ./crewboss.json. */
 export function findConfig({ cliPath = null, env = process.env, cwd = process.cwd() } = {}) {
   const file = path.resolve(cwd, cliPath || env[CONFIG_ENV] || DEFAULT_CONFIG);
   if (!isFile(file)) throw new ConfigError(`config file not found: ${file}`);
@@ -225,8 +225,25 @@ export function resolveRoot(data, configPath) {
   return root;
 }
 
+/** Resolve an optional static UI path without checking the filesystem. */
+export function resolveUi(value, base) {
+  if (value === undefined) return null;
+  if (typeof value !== 'string' || !value.trim()) throw new ConfigError(`ui must be a nonempty directory path, got ${show(value)}`);
+  return path.resolve(base, value);
+}
+
+/** Check a UI directory when serve starts or reloads its configuration. */
+export function validateUi(value, base) {
+  const resolved = resolveUi(value, base);
+  if (resolved === null) return null;
+  if (!fs.existsSync(resolved)) throw new ConfigError(`ui ${show(value)} does not exist: ${resolved}`);
+  if (!isDir(resolved)) throw new ConfigError(`ui ${show(value)} is not a directory: ${resolved}`);
+  if (!isFile(path.join(resolved, 'index.html'))) throw new ConfigError(`ui ${show(value)} has no index.html: ${resolved}`);
+  return resolved;
+}
+
 /** Load and validate a config file; relative paths resolve against the root (see resolveRoot). */
-export function loadConfig(file) {
+export function loadConfig(file, { ui = undefined, uiBase = process.cwd() } = {}) {
   const configPath = path.resolve(file);
   let data;
   try {
@@ -242,7 +259,7 @@ export function loadConfig(file) {
   if (!('tiers' in data)) throw new ConfigError('config needs tiers');
 
   const root = resolveRoot(data, configPath);
-  const unitPrefix = optionalString(data, 'unit_prefix', 'foreman-');
+  const unitPrefix = optionalString(data, 'unit_prefix', 'crewboss-');
   if (!/^[A-Za-z0-9_.-]+$/.test(unitPrefix)) throw new ConfigError(`unit_prefix has invalid characters: ${show(unitPrefix)}`);
   const routines = loadRoutines(data.routines ?? [], root);
   const memoryMaxBytes = data.memory_max_bytes ?? 8192;
@@ -253,8 +270,10 @@ export function loadConfig(file) {
   return {
     path: configPath,
     root,
+    uiValue: ui === undefined ? data.ui : ui,
+    uiPath: resolveUi(ui === undefined ? data.ui : ui, ui === undefined ? root : uiBase),
     personasDir: relativeDir(data, 'personas_dir', 'agents', root),
-    logsDir: relativeDir(data, 'logs_dir', 'logs/foreman', root),
+    logsDir: relativeDir(data, 'logs_dir', 'logs/crewboss', root),
     preamble: optionalString(data, 'preamble', ''),
     writeInstructions: optionalString(data, 'write_instructions', ''),
     unitPrefix,

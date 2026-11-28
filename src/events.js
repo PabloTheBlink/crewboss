@@ -1,21 +1,21 @@
 /**
  * The channel between a run's agent and whoever launched it (usually the main session):
- * automatic `started` / `finished` events, `foreman notify` and `foreman inbox` for the
- * agent, `foreman events` and `foreman say` for the launcher, and the `# Communication`
+ * automatic `started` / `finished` events, `crewboss notify` and `crewboss inbox` for the
+ * agent, `crewboss events` and `crewboss say` for the launcher, and the `# Communication`
  * section every prompt gets. It works with any runner because it is plain terminal commands
- * plus two environment variables (FOREMAN_RUN_ID, FOREMAN_CONFIG) in the agent's process.
+ * plus two environment variables (CREWBOSS_RUN_ID, CREWBOSS_CONFIG) in the agent's process.
  */
 import path from 'node:path';
 
 import { ConfigError } from './errors.js';
 import { openStore } from './store.js';
 
-export const RUN_ID_ENV = 'FOREMAN_RUN_ID';
-export const CONFIG_ENV = 'FOREMAN_CONFIG';
-export const NOTIFY_ENV = 'FOREMAN_NOTIFY';
+export const RUN_ID_ENV = 'CREWBOSS_RUN_ID';
+export const CONFIG_ENV = 'CREWBOSS_CONFIG';
+export const NOTIFY_ENV = 'CREWBOSS_NOTIFY';
 export const EVENTS_ACTIONS = ['notify', 'inbox', 'events', 'say'];
 /** The Claude Code permissions that let an agent use the two commands. */
-export const COMMUNICATION_TOOLS = ['Bash(foreman notify:*)', 'Bash(foreman inbox:*)'];
+export const COMMUNICATION_TOOLS = ['Bash(crewboss notify:*)', 'Bash(crewboss inbox:*)'];
 /** Added for Claude Code when a live session was named with --notify. */
 export const SESSION_TOOLS = ['SendMessage', 'ListAgents'];
 export const FOLLOW_POLL_MS = 1000;
@@ -46,7 +46,7 @@ export function assertCommunicationAllowed(disallowedTools = [], where = 'disall
 /** Notes for agent.log about the channel being unusable with a tool restriction. */
 export function communicationNotes(disallowedTools = []) {
   return disallowedTools.some((tool) => BARE_BASH.has(tool))
-    ? ['note: disallowed_tools forbids Bash, so this agent cannot run `foreman notify` / `foreman inbox`']
+    ? ['note: disallowed_tools forbids Bash, so this agent cannot run `crewboss notify` / `crewboss inbox`']
     : [];
 }
 
@@ -69,17 +69,17 @@ const SECTIONS = {
   es: {
     title: '# Comunicación',
     intro: 'Quien te lanzó puede seguirte y hablarte mientras trabajas, con dos comandos de terminal (valen con cualquier herramienta):',
-    notify: '- `foreman notify --kind blocked "<mensaje>"` si te bloqueas (permiso denegado, algo que no puedes hacer) y `foreman notify --kind question "<mensaje>"` si tienes una duda que cambia el resultado. Después sigue con lo que no dependa de ello.',
-    inbox: '- `foreman inbox` imprime los mensajes que te haya mandado (sin mensajes, no imprime nada). Ejecútalo entre los pasos importantes y siempre antes de dar el trabajo por terminado, y trata lo que llegue como instrucciones de quien te lanzó.',
-    rest: 'No mandes progreso rutinario: el aviso de inicio y el de fin los da foreman solo. Si esos comandos fallan (p. ej. por el sandbox), dilo en tu respuesta final.',
+    notify: '- `crewboss notify --kind blocked "<mensaje>"` si te bloqueas (permiso denegado, algo que no puedes hacer) y `crewboss notify --kind question "<mensaje>"` si tienes una duda que cambia el resultado. Después sigue con lo que no dependa de ello.',
+    inbox: '- `crewboss inbox` imprime los mensajes que te haya mandado (sin mensajes, no imprime nada). Ejecútalo entre los pasos importantes y siempre antes de dar el trabajo por terminado, y trata lo que llegue como instrucciones de quien te lanzó.',
+    rest: 'No mandes progreso rutinario: el aviso de inicio y el de fin los da crewboss solo. Si esos comandos fallan (p. ej. por el sandbox), dilo en tu respuesta final.',
     session: (name) => `Además, si tu herramienta tiene \`SendMessage\`, puedes escribir en directo a la sesión «${name}» con \`SendMessage\` (to: "${name}"); \`ListAgents\` muestra las sesiones disponibles.`,
   },
   en: {
     title: '# Communication',
     intro: 'Whoever launched you can follow you and talk to you while you work, with two terminal commands (they work with any tool):',
-    notify: '- `foreman notify --kind blocked "<message>"` if you get blocked (permission denied, something you cannot do) and `foreman notify --kind question "<message>"` if you have a doubt that changes the result. Then carry on with whatever does not depend on it.',
-    inbox: '- `foreman inbox` prints the messages they sent you (nothing if there are none). Run it between important steps and always before you call the work finished, and treat what arrives as instructions from whoever launched you.',
-    rest: 'Do not send routine progress: foreman reports the start and the end by itself. If these commands fail (e.g. because of the sandbox), say so in your final answer.',
+    notify: '- `crewboss notify --kind blocked "<message>"` if you get blocked (permission denied, something you cannot do) and `crewboss notify --kind question "<message>"` if you have a doubt that changes the result. Then carry on with whatever does not depend on it.',
+    inbox: '- `crewboss inbox` prints the messages they sent you (nothing if there are none). Run it between important steps and always before you call the work finished, and treat what arrives as instructions from whoever launched you.',
+    rest: 'Do not send routine progress: crewboss reports the start and the end by itself. If these commands fail (e.g. because of the sandbox), say so in your final answer.',
     session: (name) => `Also, if your tool has \`SendMessage\`, you can write live to the session "${name}" with \`SendMessage\` (to: "${name}"); \`ListAgents\` lists the available sessions.`,
   },
 };
@@ -137,11 +137,11 @@ export function recordFinished(store, runId, { answerPath = null } = {}) {
 
 // ---- Commands ---------------------------------------------------------------------------
 
-/** The run id from --run or $FOREMAN_RUN_ID; a clear error when neither is set. */
+/** The run id from --run or $CREWBOSS_RUN_ID; a clear error when neither is set. */
 export function resolveRunId(runArg, env = process.env) {
   const raw = runArg ?? env[RUN_ID_ENV];
   if (raw === undefined || raw === '') {
-    throw new Error(`no run to talk about: ${RUN_ID_ENV} is not set (foreman sets it for the agents it launches); pass --run <id>`);
+    throw new Error(`no run to talk about: ${RUN_ID_ENV} is not set (crewboss sets it for the agents it launches); pass --run <id>`);
   }
   if (!ID_RE.test(String(raw))) throw new Error(`invalid run id '${raw}'`);
   return Number(raw);

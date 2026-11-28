@@ -9,7 +9,7 @@ import { fakeSpawn, tmpDir } from './helpers.js';
 
 const candidate = { tool: 'claude', model: 'sonnet', paid: false };
 /** The commands agents always get to talk to whoever launched them. */
-const COMM = 'Bash(foreman notify:*),Bash(foreman inbox:*)';
+const COMM = 'Bash(crewboss notify:*),Bash(crewboss inbox:*)';
 
 test('claude read mode uses plan permission mode', () => {
   assert.deepEqual(buildCommand(candidate, 'Audit', { mode: 'read' }), [

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { silenceSqliteExperimentalWarning } from '../src/warnings.js';
 
-// A closed pipe (`foreman … | head -1`) is not an error: stop quietly. Any other stdout error is rethrown.
+// A closed pipe (`crewboss … | head -1`) is not an error: stop quietly. Any other stdout error is rethrown.
 process.stdout.on('error', (error) => {
   if (error.code === 'EPIPE') process.exit(0);
   throw error;

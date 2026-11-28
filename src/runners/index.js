@@ -51,8 +51,8 @@ export function launchWarnings(candidate, { mode = 'write', allowedTools = [], d
 
 /**
  * Run the candidate's CLI with stdin closed. agent.log gets stdout and stderr;
- * answer.md gets the answer. `env` is added to the child's environment (foreman puts
- * FOREMAN_RUN_ID and FOREMAN_CONFIG there for every runner). Resolves with {returncode, duration} (seconds).
+ * answer.md gets the answer. `env` is added to the child's environment (crewboss puts
+ * CREWBOSS_RUN_ID and CREWBOSS_CONFIG there for every runner). Resolves with {returncode, duration} (seconds).
  */
 export async function launch(candidate, prompt, runDir, workDir, {
   mode = 'write',

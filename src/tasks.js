@@ -1,4 +1,4 @@
-/** `foreman task list|show|add|update|done|comment` on the configured tracker. */
+/** `crewboss task list|show|add|update|done|comment` on the configured tracker. */
 import { TrackerError } from './errors.js';
 import { openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';

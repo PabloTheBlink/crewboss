@@ -21,6 +21,6 @@ export function warnings() {
 /** The sandbox keeps the agent from writing the store (outside its working directory), or from running anything at all. */
 export function communicationNote(mode) {
   return mode === 'write'
-    ? 'note: the codex workspace-write sandbox may block `foreman notify` / `foreman inbox` (they write the foreman store, outside the working directory); if they fail, say so in the answer'
-    : 'note: the codex read-only sandbox blocks `foreman notify` / `foreman inbox` (they write the foreman store); the agent cannot talk to whoever launched it';
+    ? 'note: the codex workspace-write sandbox may block `crewboss notify` / `crewboss inbox` (they write the crewboss store, outside the working directory); if they fail, say so in the answer'
+    : 'note: the codex read-only sandbox blocks `crewboss notify` / `crewboss inbox` (they write the crewboss store); the agent cannot talk to whoever launched it';
 }

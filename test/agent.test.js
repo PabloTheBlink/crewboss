@@ -113,7 +113,7 @@ test('dry run prints the command it would launch', async () => {
   assert.equal(await runAgent(config, 'runner', 'Task', { dryRun: true, stdout, stderr }), 0);
   assert.match(stdout.text(), /Choice: claude:sonnet \(tier: medium\)\nMode: write\n/);
   assert.ok(stdout.text().includes("Command: claude -p '<prompt>' --model sonnet --output-format text --permission-mode acceptEdits "
-    + "--allowedTools 'Bash(foreman notify:*),Bash(foreman inbox:*)' --disallowedTools Edit,Write\n"));
+    + "--allowedTools 'Bash(crewboss notify:*),Bash(crewboss inbox:*)' --disallowedTools Edit,Write\n"));
 });
 
 test('an attachment is forwarded and named in the prompt for claude', async () => {

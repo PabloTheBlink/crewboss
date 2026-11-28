@@ -1,22 +1,19 @@
 /**
- * `foreman serve`: a local web UI and JSON API (under /api) over the same SQLite store.
+ * `crewboss serve`: a JSON API (under /api) with optional static UI hosting.
  *
  * Security, even on localhost (other sites in the browser can reach it):
  * - every API request needs the token (cookie set from the printed URL, or a Bearer header);
  * - the Host header must be exactly the configured host and port (DNS rebinding);
  * - a foreign Origin is refused, and writes must send JSON with its Content-Type;
- * - strict security headers (CSP 'self', no framing, no sniffing, no referrer); the only
- *   outside source allowed is the pinned Three.js release on jsDelivr (THREE_SCRIPT_SOURCE),
- *   for the 3D office view.
+ * - strict security headers (CSP 'self', no framing, no sniffing, no referrer).
  */
 import { spawn as nodeSpawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-import { loadConfig } from './config.js';
+import { loadConfig, validateUi } from './config.js';
 import { isDue } from './due.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { nextRunAt } from './launchd.js';
@@ -29,26 +26,20 @@ import { BIN_PATH } from './units.js';
 
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
-export const COOKIE_NAME = 'foreman_token';
-/** The session cookie lasts 30 days; a new token (restart without FOREMAN_TOKEN) invalidates it anyway. */
+export const COOKIE_NAME = 'crewboss_token';
+/** The session cookie lasts 30 days; a new token (restart without CREWBOSS_TOKEN) invalidates it anyway. */
 export const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
-const WEB_DIR = fileURLToPath(new URL('./web/', import.meta.url));
-const STATIC_FILES = {
-  '/': ['index.html', 'text/html; charset=utf-8'],
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/app.css': ['app.css', 'text/css; charset=utf-8'],
-  '/office.js': ['office.js', 'text/javascript; charset=utf-8'],
-  '/logic.js': ['logic.js', 'text/javascript; charset=utf-8'],
-  '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
-};
-/**
- * The only outside script source: the pinned Three.js release on jsDelivr. Both modules the office
- * loads (three@0.160.0/+esm and its OrbitControls.js/+esm, whose `three` import jsDelivr rewrites to
- * /npm/three@0.160.0/+esm) are under this path. It must match THREE_URL in web/office.js.
- */
-export const THREE_SCRIPT_SOURCE = 'https://cdn.jsdelivr.net/npm/three@0.160.0/';
+const STATIC_TYPES = new Map(Object.entries({
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+}));
 const SECURITY_HEADERS = {
-  'Content-Security-Policy': `default-src 'self'; script-src 'self' ${THREE_SCRIPT_SOURCE}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+  'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -62,7 +53,7 @@ const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee'];
 const MAX_ANSWER_BYTES = 200_000;
 const TASK_SUMMARY_CHARS = 300;
 const MAX_LOG_TAIL_BYTES = 20_000;
-/** Longest message the web UI can send to an agent. */
+/** Longest message the API can send to an agent. */
 const MAX_MESSAGE_CHARS = 10_000;
 const RUN_EVENTS_SHOWN = 200;
 const PRESENCE_EVENTS_SHOWN = 20;
@@ -85,7 +76,7 @@ export function isLoopback(host) {
 /** The warning printed when the server listens beyond loopback, or null. */
 export function exposureWarning(host) {
   if (isLoopback(host)) return null;
-  return `warning: foreman serve listens on ${host} and is reachable from the network; `
+  return `warning: crewboss serve listens on ${host} and is reachable from the network; `
     + 'anyone with the token can read and change tasks and memory and run routines';
 }
 
@@ -107,7 +98,7 @@ export function parsePublicUrl(value) {
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`the public URL must be http or https: ${value}`);
   if (url.username || url.password || url.search || url.hash || (url.pathname && url.pathname !== '/')) {
-    throw new Error(`the public URL must be an origin like https://foreman.example.com, without path, query or credentials: ${value}`);
+    throw new Error(`the public URL must be an origin like https://crewboss.example.com, without path, query or credentials: ${value}`);
   }
   return url;
 }
@@ -163,7 +154,7 @@ function cookieValue(header, name) {
   return null;
 }
 
-/** The command that "run now" launches: the same foreman, `routines run <name>`. */
+/** The command that "run now" launches: the same crewboss, `routines run <name>`. */
 export function routineRunCommand(config, name) {
   return [process.execPath, BIN_PATH, '--config', config.path, 'routines', 'run', name];
 }
@@ -536,18 +527,39 @@ function authorized(req, ctx) {
 }
 
 function serveStatic(req, res, url, ctx) {
-  const entry = STATIC_FILES[url.pathname];
-  if (!entry) return sendJson(res, 404, { error: 'not found' });
-  if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
-  const [file, type] = entry;
-  if (url.pathname === '/' && sameSecret(url.searchParams.get('token'), ctx.token)) {
+  ctx.refreshConfig();
+  const rawPath = req.url.split('?', 1)[0];
+  if (rawPath === '/' && (req.method === 'GET' || req.method === 'HEAD') && sameSecret(url.searchParams.get('token'), ctx.token)) {
     const secure = ctx.origin.startsWith('https:') ? '; Secure' : '';
     return send(res, 303, '', {
       Location: '/',
       'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(ctx.token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${COOKIE_MAX_AGE}${secure}`,
     });
   }
-  const body = fs.readFileSync(path.join(WEB_DIR, file));
+  if (!ctx.uiPath) {
+    if (rawPath === '/' && req.method === 'GET') return sendJson(res, 200, { name: 'crewboss', api: '/api/', ui: null });
+    return sendJson(res, 404, { error: 'not found' });
+  }
+  let pathname;
+  try { pathname = decodeURIComponent(rawPath); } catch { return sendJson(res, 404, { error: 'not found' }); }
+  const segments = pathname.split('/').slice(1);
+  if (!pathname.startsWith('/') || pathname.includes('\\') || segments.some((s) => s.startsWith('.') || s === '')) {
+    if (pathname !== '/') return sendJson(res, 404, { error: 'not found' });
+  }
+  const relative = pathname === '/' ? 'index.html' : segments.join('/');
+  const type = STATIC_TYPES.get(path.extname(relative).toLowerCase());
+  if (!type) return sendJson(res, 404, { error: 'not found' });
+  const file = path.resolve(ctx.uiPath, relative);
+  if (!file.startsWith(`${ctx.uiPath}${path.sep}`)) return sendJson(res, 404, { error: 'not found' });
+  let real;
+  try {
+    real = fs.realpathSync(file);
+    if (!real.startsWith(`${ctx.uiRealPath}${path.sep}`) || !fs.statSync(real).isFile()) {
+      return sendJson(res, 404, { error: 'not found' });
+    }
+  } catch { return sendJson(res, 404, { error: 'not found' }); }
+  if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
+  const body = fs.readFileSync(real);
   return send(res, 200, req.method === 'HEAD' ? '' : body, { 'Content-Type': type });
 }
 
@@ -558,9 +570,16 @@ async function handle(req, res, ctx) {
   if (req.headers.origin !== undefined && !ctx.allowedOrigins.has(req.headers.origin)) {
     return sendJson(res, 403, { error: 'cross-origin requests are not allowed' });
   }
-  const url = new URL(req.url, 'http://foreman.invalid');
-  if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url, ctx);
+  const rawPath = req.url.split('?', 1)[0];
+  const url = new URL(req.url, 'http://crewboss.invalid');
+  // Route from the raw path so URL normalization cannot turn traversal into an API call.
+  if (!rawPath.startsWith('/api/')) return serveStatic(req, res, url, ctx);
   if (!authorized(req, ctx)) return sendJson(res, 401, { error: 'missing or invalid token' });
+  let decodedPath;
+  try { decodedPath = decodeURIComponent(rawPath); } catch { return sendJson(res, 404, { error: 'not found' }); }
+  if (decodedPath.includes('\\') || decodedPath.split('/').some((segment) => segment.startsWith('.'))) {
+    return sendJson(res, 404, { error: 'not found' });
+  }
   ctx.refreshConfig();
 
   const candidates = ctx.routes.filter(([, pattern]) => pattern.test(url.pathname));
@@ -599,19 +618,21 @@ function errorResponse(res, err, stderr) {
     sendJson(res, /not found/.test(err.message) ? 404 : 502, { error: err.message });
     return;
   }
-  stderr.write(`foreman serve: ${err.stack ?? err}\n`);
+  stderr.write(`crewboss serve: ${err.stack ?? err}\n`);
   sendJson(res, 500, { error: 'internal error' });
 }
 
 /**
  * Start the server. Resolves with {server, url (with the token), origin, port, token, close()}.
- * The token is `token`, else $FOREMAN_TOKEN, else a random one. `publicUrl` (required with
+ * The token is `token`, else $CREWBOSS_TOKEN, else a random one. `publicUrl` (required with
  * 0.0.0.0 or ::) is the address people open: its Host and Origin become the only valid ones.
  */
 export async function startServer(config, {
   host = DEFAULT_HOST,
   port = DEFAULT_PORT,
   publicUrl = null,
+  ui = undefined,
+  uiBase = process.cwd(),
   token = null,
   env = process.env,
   store = undefined,
@@ -619,7 +640,10 @@ export async function startServer(config, {
   spawnRoutine = spawnRoutineProcess,
   stderr = process.stderr,
 } = {}) {
-  const secret = token || env.FOREMAN_TOKEN || generateToken();
+  const uiPath = ui === undefined
+    ? validateUi(config.uiValue, config.root)
+    : validateUi(ui, uiBase);
+  const secret = token || env.CREWBOSS_TOKEN || generateToken();
   const publicOrigin = publicUrl ? parsePublicUrl(publicUrl) : null;
   if (!publicOrigin && isWildcard(host)) {
     throw new Error(`listening on ${host} needs a public URL (the address people will open)`);
@@ -629,6 +653,8 @@ export async function startServer(config, {
   let configStamp = configMtime(config.path);
   const ctx = {
     config,
+    uiPath,
+    uiRealPath: uiPath ? fs.realpathSync(uiPath) : null,
     store: db,
     token: secret,
     spawnRoutine,
@@ -637,7 +663,7 @@ export async function startServer(config, {
       return activeTracker;
     },
     /**
-     * Reload foreman.json when it changed on disk, so new routines or a new tracker show up
+     * Reload crewboss.json when it changed on disk, so new routines or a new tracker show up
      * without restarting. An invalid file keeps the last good config and is reported once.
      */
     refreshConfig: () => {
@@ -645,14 +671,20 @@ export async function startServer(config, {
       if (stamp === configStamp) return;
       configStamp = stamp;
       try {
-        const next = loadConfig(config.path);
+        const next = loadConfig(config.path, { ui, uiBase });
         if (next.root !== ctx.config.root) {
-          throw new Error(`root changed from ${ctx.config.root} to ${next.root}; restart foreman serve to use it`);
+          throw new Error(`root changed from ${ctx.config.root} to ${next.root}; restart crewboss serve to use it`);
         }
+        const nextUiPath = ui === undefined ? validateUi(next.uiValue, next.root) : validateUi(ui, uiBase);
+        const nextUiRealPath = nextUiPath ? fs.realpathSync(nextUiPath) : null;
         ctx.config = next;
+        if (ui === undefined) {
+          ctx.uiPath = nextUiPath;
+          ctx.uiRealPath = nextUiRealPath;
+        }
         if (!tracker) activeTracker = null;
       } catch (err) {
-        stderr.write(`foreman serve: keeping the previous configuration: ${err.message}\n`);
+        stderr.write(`crewboss serve: keeping the previous configuration: ${err.message}\n`);
       }
     },
   };
@@ -679,6 +711,7 @@ export async function startServer(config, {
     port: actualPort,
     token: secret,
     origin: ctx.origin,
+    uiPath: ctx.uiPath,
     url: `${ctx.origin}/?token=${encodeURIComponent(secret)}`,
     close: () => new Promise((resolve) => {
       server.close(() => {

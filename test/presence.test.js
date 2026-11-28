@@ -28,7 +28,7 @@ function inputOf(text = '') {
   return input;
 }
 
-/** A workspace and `cli(argv, {env, stdin})`, which runs foreman against its store without a real process. */
+/** A workspace and `cli(argv, {env, stdin})`, which runs crewboss against its store without a real process. */
 function setup() {
   const ws = makeWorkspace();
   const store = openStore(ws.root);
@@ -39,7 +39,7 @@ function setup() {
     const code = await main(['--config', ws.configPath, ...argv], { env, cwd, stdin: inputOf(text), stdout, stderr, store });
     return { code, out: stdout.text(), err: stderr.text() };
   };
-  const logFile = path.join(ws.root, 'logs/foreman', LOG_NAME);
+  const logFile = path.join(ws.root, 'logs/crewboss', LOG_NAME);
   return { ...ws, store, cli, logFile };
 }
 
@@ -65,7 +65,7 @@ test('migration 6 adds presence and runs.notify, and upgrades a version 5 databa
   store.close();
 });
 
-// ---- foreman presence -------------------------------------------------------------------
+// ---- crewboss presence -------------------------------------------------------------------
 
 test('presence busy, idle and gone with --session: a row per session, started_at kept, gone deletes it', async () => {
   const ws = setup();
@@ -111,12 +111,12 @@ test('presence: --session wins over the stdin JSON and stdin is not even read', 
   assert.deepEqual(rows(store).map((r) => r.session).sort(), ['from-flag', 'named']);
 });
 
-test('presence does nothing inside a foreman agent (FOREMAN_RUN_ID): agents are Claude sessions but not CEOs', async () => {
+test('presence does nothing inside a crewboss agent (CREWBOSS_RUN_ID): agents are Claude sessions but not CEOs', async () => {
   const { cli, store } = setup();
-  const result = await cli(['presence', 'busy', '--session', 'x'], { env: { FOREMAN_RUN_ID: '7' } });
+  const result = await cli(['presence', 'busy', '--session', 'x'], { env: { CREWBOSS_RUN_ID: '7' } });
   assert.deepEqual([result.code, result.out, result.err], [0, '', '']);
   assert.deepEqual(rows(store), []);
-  await cli(['presence', 'busy'], { env: { FOREMAN_RUN_ID: '7' }, stdin: { session_id: 'abcdefghijkl' } });
+  await cli(['presence', 'busy'], { env: { CREWBOSS_RUN_ID: '7' }, stdin: { session_id: 'abcdefghijkl' } });
   assert.deepEqual(rows(store), []);
 });
 
@@ -169,9 +169,9 @@ test('sessionFromHook, parseHookInput and readStdin', async () => {
   assert.equal(await readStdin(new PassThrough(), 20), ''); // a stream that never ends gives up
 });
 
-test('bin/foreman.js presence in a real process: exit 0, nothing on stdout or stderr, the row is stored; fast enough for a hook', () => {
+test('bin/crewboss.js presence in a real process: exit 0, nothing on stdout or stderr, the row is stored; fast enough for a hook', () => {
   const { configPath, root } = setup();
-  const env = { PATH: process.env.PATH, HOME: process.env.HOME }; // no FOREMAN_RUN_ID, whatever runs the tests
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME }; // no CREWBOSS_RUN_ID, whatever runs the tests
   const started = Date.now();
   const hook = spawnSync(process.execPath, [BIN_PATH, '--config', configPath, 'presence', 'busy'], {
     env, encoding: 'utf8', input: JSON.stringify({ session_id: 'feedface-0000', cwd: '/real/cwd' }),
@@ -221,7 +221,7 @@ function workspaceWithConfig() {
   return { ...ws, config: loadConfig(ws.configPath), store: openStore(ws.root) };
 }
 
-test('foreman agent --notify records the session on the run (runs.notify)', async () => {
+test('crewboss agent --notify records the session on the run (runs.notify)', async () => {
   const { config, store } = workspaceWithConfig();
   const launch = fakeLaunch({ answer: answerWith('done') });
   await runAgent(config, 'dev', 'do it', { launch, notify: 'workspace-fd', store, stdout: sink(), stderr: sink() });

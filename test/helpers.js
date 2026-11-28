@@ -44,18 +44,18 @@ export const DEV_PERSONA = [
 ].join('\n');
 
 export function tmpDir() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'foreman-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crewboss-test-'));
   after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
-/** A workspace root with foreman.json, a persona "dev" and its skill. */
+/** A workspace root with crewboss.json, a persona "dev" and its skill. */
 export function makeWorkspace(config = {}) {
   const root = tmpDir();
   fs.mkdirSync(path.join(root, 'agents/skills'), { recursive: true });
   fs.writeFileSync(path.join(root, 'agents/skills/dummy.md'), '# Dummy Skill\nInstructions here.', 'utf8');
   fs.writeFileSync(path.join(root, 'agents/dev.md'), DEV_PERSONA, 'utf8');
-  const configPath = path.join(root, 'foreman.json');
+  const configPath = path.join(root, 'crewboss.json');
   fs.writeFileSync(configPath, JSON.stringify({ tiers: TIERS, ...config }), 'utf8');
   return { root, configPath };
 }
@@ -120,7 +120,7 @@ export const ROUTINE = {
   assignee: '12',
 };
 
-/** Workspace with agents/routines/a.md and the given routines in foreman.json. */
+/** Workspace with agents/routines/a.md and the given routines in crewboss.json. */
 export function makeRoutineWorkspace(routines = [ROUTINE], config = {}) {
   const ws = makeWorkspace({ routines, ...config });
   fs.mkdirSync(path.join(ws.root, 'agents/routines'), { recursive: true });

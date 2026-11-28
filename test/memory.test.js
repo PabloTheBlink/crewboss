@@ -241,8 +241,8 @@ test('memory usage errors exit 2 with a short message', async () => {
   for (const argv of [[], ['nope'], ['add'], ['add', 'x', '--scope', 'team:x'], ['list', '--limit', '0'], ['rm', 'abc'], ['search', ' ']]) {
     const { code, err } = await cli(root, ...argv);
     assert.equal(code, 2, argv.join(' '));
-    assert.match(err, /^foreman: error: .+\nRun foreman --help for usage\.\n$/);
+    assert.match(err, /^crewboss: error: .+\nRun crewboss --help for usage\.\n$/);
     assert.ok(!err.includes('commands:'), 'the full help is not printed');
   }
-  assert.ok(!fs.existsSync(path.join(root, '.foreman')), 'usage errors do not open the store');
+  assert.ok(!fs.existsSync(path.join(root, '.crewboss')), 'usage errors do not open the store');
 });

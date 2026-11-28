@@ -1,5 +1,5 @@
 /**
- * Node 22 and 24 print an ExperimentalWarning when node:sqlite is loaded. foreman
+ * Node 22 and 24 print an ExperimentalWarning when node:sqlite is loaded. crewboss
  * silences that one warning only; every other warning is still emitted.
  * Must run before node:sqlite is imported.
  */

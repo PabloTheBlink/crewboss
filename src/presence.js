@@ -1,11 +1,11 @@
 /**
- * Presence of the main Claude Code sessions (the "CEOs" of the 3D office). Claude Code hooks call
- * `foreman presence busy|idle|gone` (UserPromptSubmit, Stop, SessionEnd); the office draws one CEO
- * per live presence and the runs launched with `--notify <session>` are the agents it directs.
+ * Presence of main sessions. Claude Code hooks can call
+ * `crewboss presence busy|idle|gone` (UserPromptSubmit, Stop, SessionEnd);
+ * runs launched with `--notify <session>` are linked to that session.
  *
- * A hook must never break the session it hangs from, so `foreman presence` is silent, fast and
- * always exits 0: its errors only go to a log file. foreman's own agents are Claude sessions too,
- * but they are not CEOs: with FOREMAN_RUN_ID in the environment the command does nothing.
+ * A hook must never break the session it hangs from, so `crewboss presence` is silent, fast and
+ * always exits 0: its errors only go to a log file. crewboss's own agents are Claude sessions too,
+ * so with CREWBOSS_RUN_ID in the environment the command does nothing.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -53,7 +53,7 @@ export function identitySuffix(session) {
 }
 
 /**
- * The name shown for a presence: `label` if given; else, for an identity foreman derived (a socket
+ * The name shown for a presence: `label` if given; else, for an identity crewboss derived (a socket
  * address or `claude-<id>`), the name of the folder of `cwd` plus the short suffix of the identity
  * (`Workspace·61164`); a session the user named with `--session` shows that name. Never the socket path.
  */
@@ -71,7 +71,7 @@ export function presenceLabel({ session, cwd = '', label = '' }) {
  * The name of a session when neither `--session` nor the messaging socket is available: `claude-` plus the first 8 characters of the
  * `session_id` that Claude Code sends to hooks on stdin (for example `claude-3f2a9c1d`). The main
  * session can pass a friendlier name with `--session` (the one `ListAgents` shows, e.g. `workspace-fd`),
- * which is also the one to give `foreman agent --notify`.
+ * which is also the one to give `crewboss agent --notify`.
  */
 export function sessionFromHook(input) {
   const id = typeof input?.session_id === 'string' ? input.session_id.replace(/[^A-Za-z0-9_-]/g, '') : '';
@@ -118,7 +118,7 @@ export function logPresenceError(file, message) {
 }
 
 /**
- * Run `foreman presence <action>`. Resolves with 0 always, writing nothing to stdout or stderr.
+ * Run `crewboss presence <action>`. Resolves with 0 always, writing nothing to stdout or stderr.
  * `args`: {action, session?, cwd?, label?}. The session is `--session`, else `uds:<$CLAUDE_CODE_MESSAGING_SOCKET>`,
  * else read from the hook JSON on stdin (the only case where stdin is read).
  */

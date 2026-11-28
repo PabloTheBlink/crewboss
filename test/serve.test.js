@@ -7,13 +7,14 @@ import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
+import { ConfigError } from '../src/errors.js';
 import {
   COOKIE_NAME, allowedAddresses, exposureWarning, generateToken, isLoopback, isWildcard, parsePublicUrl,
   routineRunCommand, startServer, taskFromPrompt,
 } from '../src/server.js';
 import { openStore } from '../src/store.js';
 import { BIN_PATH } from '../src/units.js';
-import { ROUTINE, makeRoutineWorkspace, sink } from './helpers.js';
+import { ROUTINE, makeRoutineWorkspace, sink, tmpDir } from './helpers.js';
 
 const TOKEN = 'test-token-123';
 
@@ -64,26 +65,91 @@ function request(srv, method, pathname, {
   });
 }
 
-test('the page and its assets are served with strict security headers', async (t) => {
+test('without a UI, the root gives a JSON hint and other non-API paths return JSON 404', async (t) => {
   const { srv } = await serve(t);
   const page = await request(srv, 'GET', '/', { auth: 'none' });
   assert.equal(page.status, 200);
-  assert.match(page.headers['content-type'], /text\/html/);
-  assert.match(page.text, /<script type="module" src="\/app.js">/);
-  assert.match(page.headers['content-security-policy'], /default-src 'self'/);
-  assert.match(page.headers['content-security-policy'], /frame-ancestors 'none'/);
+  assert.deepEqual(page.json, { name: 'crewboss', api: '/api/', ui: null });
+  assert.equal((await request(srv, 'GET', '/missing', { auth: 'none' })).status, 404);
+});
+
+test('responses use the exact self-only CSP and other security headers', async (t) => {
+  const { srv } = await serve(t);
+  const page = await request(srv, 'GET', '/', { auth: 'none' });
+  assert.equal(page.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
   assert.equal(page.headers['x-content-type-options'], 'nosniff');
   assert.equal(page.headers['x-frame-options'], 'DENY');
   assert.equal(page.headers['referrer-policy'], 'no-referrer');
-  assert.equal((await request(srv, 'GET', '/app.js', { auth: 'none' })).headers['content-type'], 'text/javascript; charset=utf-8');
-  assert.equal((await request(srv, 'GET', '/app.css', { auth: 'none' })).headers['content-type'], 'text/css; charset=utf-8');
-  assert.equal((await request(srv, 'GET', '/office.js', { auth: 'none' })).headers['content-type'], 'text/javascript; charset=utf-8');
-  assert.equal((await request(srv, 'GET', '/logic.js', { auth: 'none' })).headers['content-type'], 'text/javascript; charset=utf-8');
-  assert.equal((await request(srv, 'GET', '/favicon.svg', { auth: 'none' })).headers['content-type'], 'image/svg+xml');
-  assert.match(page.text, /<link rel="icon" href="\/favicon.svg"/);
-  assert.match(page.headers['content-security-policy'], /script-src 'self' https:\/\/cdn\.jsdelivr\.net\/npm\/three@0\.160\.0\/;/);
-  assert.equal((await request(srv, 'GET', '/../package.json', { auth: 'none' })).status, 404);
+});
+
+function makeUi() {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'index.html'), '<h1>Custom office</h1>');
+  return dir;
+}
+
+test('serve rejects a configured missing UI directory with a ConfigError', async () => {
+  const { root, configPath } = makeRoutineWorkspace([], { ui: 'missing-ui' });
+  const config = loadConfig(configPath);
+  await assert.rejects(startServer(config, { port: 0 }), (err) => err instanceof ConfigError
+    && err.message.includes('missing-ui')
+    && err.message.includes(path.join(root, 'missing-ui'))
+    && err.message.includes('does not exist'));
+});
+
+test('serve rejects a configured UI file or directory without index.html', async () => {
+  const { root, configPath } = makeRoutineWorkspace();
+  const original = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  fs.writeFileSync(path.join(root, 'file-ui'), 'x');
+  fs.mkdirSync(path.join(root, 'empty-ui'));
+  for (const [ui, reason] of [['file-ui', 'not a directory'], ['empty-ui', 'no index.html']]) {
+    fs.writeFileSync(configPath, JSON.stringify({ ...original, ui }));
+    await assert.rejects(startServer(loadConfig(configPath), { port: 0 }), (err) => err instanceof ConfigError
+      && err.message.includes(ui) && err.message.includes(path.join(root, ui)) && err.message.includes(reason));
+  }
+});
+
+test('configured UI serves index, nested files and fixed content types with GET and HEAD', async (t) => {
+  const ui = makeUi();
+  fs.mkdirSync(path.join(ui, 'assets'));
+  fs.writeFileSync(path.join(ui, 'assets', 'app.mjs'), 'export const ok = true;');
+  const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.map': 'application/json; charset=utf-8' };
+  for (const ext of Object.keys(types)) fs.writeFileSync(path.join(ui, `asset${ext}`), ext);
+  const { srv } = await serve(t, { config: { ui } });
+  const page = await request(srv, 'GET', '/', { auth: 'none' });
+  assert.equal(page.status, 200);
+  assert.equal(page.text, '<h1>Custom office</h1>');
+  assert.equal((await request(srv, 'GET', '/assets/app.mjs', { auth: 'none' })).text, 'export const ok = true;');
+  assert.equal((await request(srv, 'HEAD', '/assets/app.mjs', { auth: 'none' })).text, '');
+  for (const [ext, type] of Object.entries(types)) {
+    assert.equal((await request(srv, 'GET', `/asset${ext}`, { auth: 'none' })).headers['content-type'], type, ext);
+  }
+});
+
+test('configured UI rejects unknown extensions, traversal, dotfiles, directories and escaping symlinks', async (t) => {
+  const ui = makeUi();
+  fs.writeFileSync(path.join(ui, 'secret.bin'), 'secret');
+  fs.writeFileSync(path.join(ui, '.hidden.txt'), 'secret');
+  fs.mkdirSync(path.join(ui, 'folder'));
+  fs.writeFileSync(path.join(ui, 'folder', '.hidden.txt'), 'secret');
+  const outside = tmpDir();
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+  fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(ui, 'linked.txt'));
+  fs.symlinkSync(outside, path.join(ui, 'linked-dir'));
+  const { srv } = await serve(t, { config: { ui } });
+  for (const pathname of ['/secret.bin', '/../secret.txt', '/%2e%2e/secret.txt', '/%2e%2e/api/status', '/folder/%2e%2e/%2e%2e/secret.txt', '/.hidden.txt', '/folder/.hidden.txt', '/folder', '/linked.txt', '/linked-dir/secret.txt']) {
+    assert.equal((await request(srv, 'GET', pathname, { auth: 'none' })).status, 404, pathname);
+  }
   assert.equal((await request(srv, 'POST', '/', { auth: 'none', body: {} })).status, 405);
+});
+
+test('token URL redirects and sets the cookie with a configured UI', async (t) => {
+  const { srv } = await serve(t, { config: { ui: makeUi() } });
+  const signed = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none' });
+  assert.equal(signed.status, 303);
+  assert.equal(signed.headers.location, '/');
+  assert.match(signed.headers['set-cookie'][0], /HttpOnly; SameSite=Strict/);
+  assert.equal((await request(srv, 'GET', '/', { auth: 'cookie' })).text, '<h1>Custom office</h1>');
 });
 
 test('the API refuses a missing or wrong token and accepts it by cookie or Bearer header', async (t) => {
@@ -238,7 +304,7 @@ test('routines show their last run and run now starts a separate process unless 
   assert.equal((await request(srv, 'POST', '/api/routines/ghost/run', { body: {} })).status, 404);
 });
 
-test('changes to foreman.json show up without restarting, and a broken file keeps the last good config', async (t) => {
+test('changes to crewboss.json show up without restarting, and a broken file keeps the last good config', async (t) => {
   const stderr = sink();
   const { srv, configPath } = await serve(t, { stderr });
   assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit']);
@@ -257,7 +323,22 @@ test('changes to foreman.json show up without restarting, and a broken file keep
   assert.match(stderr.text(), /keeping the previous configuration/);
 });
 
-test('a reloaded foreman.json that moves the root keeps the last good config', async (t) => {
+test('serve hot reload keeps the last good config when the configured UI disappears', async (t) => {
+  const stderr = sink();
+  const ui = makeUi();
+  const { srv, configPath } = await serve(t, { config: { ui }, stderr });
+  assert.equal((await request(srv, 'GET', '/', { auth: 'none' })).status, 200);
+  fs.rmSync(ui, { recursive: true });
+  const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  data.routines.push({ ...ROUTINE, name: 'second', enabled: false });
+  fs.writeFileSync(configPath, JSON.stringify(data));
+  const later = new Date(Date.now() + 5000);
+  fs.utimesSync(configPath, later, later);
+  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit']);
+  assert.match(stderr.text(), /keeping the previous configuration: ui .* does not exist/);
+});
+
+test('a reloaded crewboss.json that moves the root keeps the last good config', async (t) => {
   const stderr = sink();
   const { srv, root, configPath } = await serve(t, { stderr });
   const elsewhere = path.join(root, 'elsewhere');
@@ -270,10 +351,10 @@ test('a reloaded foreman.json that moves the root keeps the last good config', a
   const later = new Date(Date.now() + 5000);
   fs.utimesSync(configPath, later, later);
   assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit']);
-  assert.match(stderr.text(), /root changed .*restart foreman serve/);
+  assert.match(stderr.text(), /root changed .*restart crewboss serve/);
 });
 
-test('run now launches foreman routines run with the same config', async (t) => {
+test('run now launches crewboss routines run with the same config', async (t) => {
   const { config } = await serve(t);
   assert.deepEqual(routineRunCommand(config, 'audit'),
     [process.execPath, BIN_PATH, '--config', config.path, 'routines', 'run', 'audit']);
@@ -434,8 +515,8 @@ test('unknown API paths are 404 and wrong methods 405', async (t) => {
   assert.equal((await request(srv, 'GET', '/api/routines/audit/run')).status, 405);
 });
 
-test('the token comes from FOREMAN_TOKEN or is generated at random', async (t) => {
-  const fromEnv = await serve(t, { token: null, env: { FOREMAN_TOKEN: 'from-env' } });
+test('the token comes from CREWBOSS_TOKEN or is generated at random', async (t) => {
+  const fromEnv = await serve(t, { token: null, env: { CREWBOSS_TOKEN: 'from-env' } });
   assert.equal(fromEnv.srv.token, 'from-env');
   const generated = await serve(t, { token: null, env: {} });
   assert.match(generated.srv.token, /^[A-Za-z0-9_-]{32}$/);
@@ -454,16 +535,47 @@ test('listening beyond loopback prints a warning', () => {
   }
 });
 
-test('foreman serve prints the URL with the token and stops cleanly', async () => {
+test('crewboss serve prints the URL with the token and stops cleanly', async () => {
   const { root } = makeRoutineWorkspace();
   const stdout = sink();
   const stderr = sink();
   const code = await main(['serve', '--port', '0'], {
-    cwd: root, env: { FOREMAN_TOKEN: 'cli-token' }, stdout, stderr, untilStopped: () => Promise.resolve(),
+    cwd: root, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout, stderr, untilStopped: () => Promise.resolve(),
   });
   assert.equal(code, 0);
-  assert.match(stdout.text(), /^foreman serve: open http:\/\/127\.0\.0\.1:\d+\/\?token=cli-token\n/);
+  assert.match(stdout.text(), /^crewboss serve: open http:\/\/127\.0\.0\.1:\d+\/\?token=cli-token\n/);
+  assert.match(stdout.text(), /No UI configured; serving JSON API only/);
   assert.equal(stderr.text(), '');
+});
+
+test('serve --ui overrides config ui and resolves relative to the current directory', async () => {
+  const { root } = makeRoutineWorkspace();
+  const configured = makeUi();
+  const cwd = tmpDir();
+  const override = path.join(cwd, 'own-office');
+  fs.mkdirSync(override);
+  fs.writeFileSync(path.join(override, 'index.html'), 'override');
+  const file = path.join(root, 'crewboss.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  config.ui = path.join(configured, 'missing');
+  fs.writeFileSync(file, JSON.stringify(config));
+  const stdout = sink();
+  const stderr = sink();
+  const code = await main(['--config', file, 'serve', '--port', '0', '--ui', 'own-office'], {
+    cwd, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout, stderr, untilStopped: () => Promise.resolve(),
+  });
+  assert.equal(code, 0);
+  assert.match(stdout.text(), new RegExp(`Serving UI from ${override.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.equal(stderr.text(), '');
+});
+
+test('serve --ui reports its value and resolved path when invalid', async () => {
+  const { root } = makeRoutineWorkspace();
+  const stderr = sink();
+  const code = await main(['serve', '--ui', 'missing-office'], { cwd: root, env: {}, stdout: sink(), stderr });
+  assert.equal(code, 1);
+  assert.match(stderr.text(), /missing-office/);
+  assert.match(stderr.text(), new RegExp(path.join(root, 'missing-office')));
 });
 
 test('on loopback, 127.0.0.1 and localhost are both valid Hosts and Origins', async (t) => {
@@ -510,9 +622,9 @@ test('with a public URL, only its Host and Origin are valid and it is the printe
 });
 
 test('an https public URL makes the session cookie Secure', async (t) => {
-  const { srv } = await serve(t, { publicUrl: 'https://foreman.example.com' });
-  assert.equal(srv.url, `https://foreman.example.com/?token=${TOKEN}`);
-  const signIn = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none', headers: { Host: 'foreman.example.com' } });
+  const { srv } = await serve(t, { publicUrl: 'https://crewboss.example.com' });
+  assert.equal(srv.url, `https://crewboss.example.com/?token=${TOKEN}`);
+  const signIn = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none', headers: { Host: 'crewboss.example.com' } });
   assert.equal(signIn.status, 303);
   assert.match(signIn.headers['set-cookie'][0], /HttpOnly; SameSite=Strict; Path=\/; Max-Age=2592000; Secure$/);
   const plain = await serve(t);
@@ -536,37 +648,37 @@ test('a wildcard host needs a public URL and then accepts only that address', as
 });
 
 test('public URLs must be plain http or https origins', () => {
-  assert.equal(parsePublicUrl('https://foreman.example.com').origin, 'https://foreman.example.com');
+  assert.equal(parsePublicUrl('https://crewboss.example.com').origin, 'https://crewboss.example.com');
   assert.equal(parsePublicUrl('http://192.168.1.10:4317/').host, '192.168.1.10:4317');
   for (const bad of ['nonsense', 'ftp://host', 'http://host/path', 'http://host/?q=1', 'http://host/#x', 'http://user:pass@host']) {
     assert.throws(() => parsePublicUrl(bad), Error, bad);
   }
 });
 
-test('foreman serve requires --public-url with a wildcard host and prints it when given', async () => {
+test('crewboss serve requires --public-url with a wildcard host and prints it when given', async () => {
   const { root } = makeRoutineWorkspace();
   for (const argv of [['serve', '--host', '0.0.0.0'], ['serve', '--host', '::'], ['serve', '--public-url', 'ftp://x'], ['serve', '--public-url', 'http://x/path']]) {
     const stderr = sink();
     assert.equal(await main(argv, { cwd: root, env: {}, stdout: sink(), stderr }), 2, argv.join(' '));
-    assert.match(stderr.text(), /Run foreman --help for usage/);
+    assert.match(stderr.text(), /Run crewboss --help for usage/);
   }
   const wildcard = sink();
   await main(['serve', '--host', '0.0.0.0'], { cwd: root, env: {}, stdout: sink(), stderr: wildcard });
   assert.match(wildcard.text(), /--host 0\.0\.0\.0 listens on every interface; add --public-url/);
   const stdout = sink();
-  const code = await main(['serve', '--port', '0', '--public-url', 'https://foreman.example.com'], {
-    cwd: root, env: { FOREMAN_TOKEN: 'cli-token' }, stdout, stderr: sink(), untilStopped: () => Promise.resolve(),
+  const code = await main(['serve', '--port', '0', '--public-url', 'https://crewboss.example.com'], {
+    cwd: root, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout, stderr: sink(), untilStopped: () => Promise.resolve(),
   });
   assert.equal(code, 0);
-  assert.match(stdout.text(), /^foreman serve: open https:\/\/foreman\.example\.com\/\?token=cli-token\n/);
+  assert.match(stdout.text(), /^crewboss serve: open https:\/\/crewboss\.example\.com\/\?token=cli-token\n/);
 });
 
-test('foreman serve rejects a bad port or host', async () => {
+test('crewboss serve rejects a bad port or host', async () => {
   const { root } = makeRoutineWorkspace();
   for (const argv of [['serve', '--port', 'abc'], ['serve', '--port', '70000'], ['serve', '--host', ' '], ['serve', 'extra']]) {
     const stderr = sink();
     const code = await main(argv, { cwd: root, env: {}, stdout: sink(), stderr });
     assert.equal(code, 2, argv.join(' '));
-    assert.match(stderr.text(), /Run foreman --help for usage/);
+    assert.match(stderr.text(), /Run crewboss --help for usage/);
   }
 });

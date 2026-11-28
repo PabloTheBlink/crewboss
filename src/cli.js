@@ -1,4 +1,4 @@
-/** Command-line entry point for the `foreman` binary. */
+/** Command-line entry point for the `crewboss` binary. */
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -22,18 +22,18 @@ import { isDueDate } from './due.js';
 import { manageSchedules } from './schedule.js';
 import { NOTIFY_KINDS } from './store.js';
 
-export const USAGE = `usage: foreman [--config PATH] <command> ...
+export const USAGE = `usage: crewboss [--config PATH] <command> ...
 
 commands:
   agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
         [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
         [--notify SESSION]
-        (--notify defaults to $FOREMAN_NOTIFY, else uds:$CLAUDE_CODE_MESSAGING_SOCKET, unless run inside an agent)
+        (--notify defaults to $CREWBOSS_NOTIFY, else uds:$CLAUDE_CODE_MESSAGING_SOCKET, unless run inside an agent)
   notify [--kind blocked|question|note] [--run ID] [--json] "<message>"      (for agents: tell whoever launched you)
   inbox [--run ID] [--json]                                                  (for agents: read their messages)
   events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]     (for the launcher: watch the agents)
   say <run id> "<message>" [--json]                                          (for the launcher: answer an agent)
-  presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for Claude Code hooks: show the main session as CEO)
+  presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for main session hooks)
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
@@ -47,15 +47,15 @@ commands:
   memory list [--scope S] [--limit N] [--json]
   memory search "<query>" [--scope S] [--limit N] [--json]
   memory rm <id> [--json]
-  serve [--port 4317] [--host 127.0.0.1] [--public-url URL]
+  serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR]
         (--public-url is required with --host 0.0.0.0 or ::)
 
 Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>.
 presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
 uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
-the label shown in the office is --label, else <cwd folder>·<short id>; with $FOREMAN_RUN_ID it does nothing.
-notify and inbox use $FOREMAN_RUN_ID and $FOREMAN_CONFIG, which foreman sets for the agents it launches.
-The config is read from --config, then $FOREMAN_CONFIG, then ./foreman.json.
+the main session label is --label, else <cwd folder>·<short id>; with $CREWBOSS_RUN_ID it does nothing.
+notify and inbox use $CREWBOSS_RUN_ID and $CREWBOSS_CONFIG, which crewboss sets for the agents it launches.
+The config is read from --config, then $CREWBOSS_CONFIG, then ./crewboss.json.
 `;
 
 const AGENT_OPTIONS = {
@@ -252,7 +252,7 @@ function parseServe(rest) {
   const { values, positionals } = parseArgs({
     args: rest,
     options: {
-      port: { type: 'string' }, host: { type: 'string' }, 'public-url': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+      port: { type: 'string' }, host: { type: 'string' }, 'public-url': { type: 'string' }, ui: { type: 'string' }, help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
     strict: true,
@@ -274,7 +274,7 @@ function parseServe(rest) {
     throw new UsageError(`--host ${host} listens on every interface; add --public-url with the address people will open, `
       + `e.g. --public-url http://192.168.1.10:${port}`);
   }
-  return { port: Number(port), host, publicUrl };
+  return { port: Number(port), host, publicUrl, ui: values.ui };
 }
 
 /** Resolve on SIGINT or SIGTERM. */
@@ -345,7 +345,7 @@ export async function main(argv, {
   ...deps
 } = {}) {
   const usageError = (err) => {
-    stderr.write(`foreman: error: ${err.message}\nRun foreman --help for usage.\n`);
+    stderr.write(`crewboss: error: ${err.message}\nRun crewboss --help for usage.\n`);
     return 2;
   };
   let parsed;
@@ -375,7 +375,8 @@ export async function main(argv, {
   try {
     // Before the config: an agent without a run should be told that, not about a missing config.
     if (parsed.command === 'notify' || parsed.command === 'inbox') resolveRunId(parsed.eventsArgs.run, env);
-    const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }));
+    const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }),
+      parsed.command === 'serve' ? { ui: parsed.ui, uiBase: cwd } : {});
     if (EVENTS_ACTIONS.includes(parsed.command)) {
       const follow = parsed.command === 'events' && parsed.eventsArgs.follow;
       return await runEventsCommand(config, parsed.command, parsed.eventsArgs, {
@@ -390,11 +391,13 @@ export async function main(argv, {
     }
     if (parsed.command === 'serve') {
       const warning = exposureWarning(parsed.host);
-      if (warning) stderr.write(`foreman: ${warning}\n`);
+      if (warning) stderr.write(`crewboss: ${warning}\n`);
       const server = await startServer(config, {
-        host: parsed.host, port: parsed.port, publicUrl: parsed.publicUrl, env, stderr, ...deps.serve,
+        host: parsed.host, port: parsed.port, publicUrl: parsed.publicUrl,
+        ui: parsed.ui, uiBase: cwd, env, stderr, ...deps.serve,
       });
-      stdout.write(`foreman serve: open ${server.url}\n`);
+      stdout.write(`crewboss serve: open ${server.url}\n`);
+      stdout.write(server.uiPath ? `Serving UI from ${server.uiPath}.\n` : 'No UI configured; serving JSON API only.\n');
       stdout.write('Press Ctrl+C to stop.\n');
       await (deps.untilStopped ?? untilStopped)();
       await server.close();
@@ -427,10 +430,10 @@ export async function main(argv, {
   } catch (err) {
     if (err instanceof UsageError) return usageError(err);
     if (err instanceof UnsupportedError) {
-      stderr.write(`foreman: warning: ${err.message}\n`);
+      stderr.write(`crewboss: warning: ${err.message}\n`);
       return 2;
     }
-    stderr.write(`foreman: error: ${err.message}\n`);
+    stderr.write(`crewboss: error: ${err.message}\n`);
     return 1;
   }
 }

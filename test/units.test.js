@@ -8,7 +8,7 @@ import { manageUnits, renderUnits } from '../src/units.js';
 import { ROUTINE, makeRoutineWorkspace, tmpDir } from './helpers.js';
 
 const ENV = { PATH: '/tools/bin:/usr/bin', HOME: '/home/test' };
-const PATHS = { env: ENV, nodeCommand: ['/usr/bin/node'], binPath: '/opt/foreman/bin/foreman.js' };
+const PATHS = { env: ENV, nodeCommand: ['/usr/bin/node'], binPath: '/opt/crewboss/bin/crewboss.js' };
 
 function setup(routines = [ROUTINE], config = {}) {
   const ws = makeRoutineWorkspace(routines, config);
@@ -25,30 +25,30 @@ function fakeSystemctl() {
 test('renders the service and timer for a routine', () => {
   const { root, configPath, config } = setup();
   const { unit, service, timer } = renderUnits(config, config.routines[0], PATHS);
-  const log = path.join(root, 'logs/foreman/routines/audit.log');
-  assert.equal(unit, 'foreman-audit');
+  const log = path.join(root, 'logs/crewboss/routines/audit.log');
+  assert.equal(unit, 'crewboss-audit');
   assert.equal(service, [
     '[Unit]',
-    'Description=foreman routine audit',
+    'Description=crewboss routine audit',
     '',
     '[Service]',
     'Type=oneshot',
     'Environment=PATH=/tools/bin:/usr/bin',
     'Environment=HOME=/home/test',
     `WorkingDirectory=${root}`,
-    `ExecStart=/usr/bin/node /opt/foreman/bin/foreman.js --config ${configPath} routines run audit`,
+    `ExecStart=/usr/bin/node /opt/crewboss/bin/crewboss.js --config ${configPath} routines run audit`,
     `StandardOutput=append:${log}`,
     `StandardError=append:${log}`,
     '',
   ].join('\n'));
   assert.equal(timer, [
     '[Unit]',
-    'Description=foreman routine audit timer',
+    'Description=crewboss routine audit timer',
     '',
     '[Timer]',
     'OnCalendar=hourly',
     'Persistent=true',
-    'Unit=foreman-audit.service',
+    'Unit=crewboss-audit.service',
     '',
     '[Install]',
     'WantedBy=timers.target',
@@ -58,17 +58,17 @@ test('renders the service and timer for a routine', () => {
 
 test('units quote paths with spaces and escape % specifiers', () => {
   const { config } = setup();
-  const { service } = renderUnits({ ...config, path: '/my ws/foreman.json' }, config.routines[0], {
-    env: { PATH: '/a b:/c%d', HOME: '/h' }, nodeCommand: ['/usr/bin/node'], binPath: '/opt/foreman/bin/foreman.js',
+  const { service } = renderUnits({ ...config, path: '/my ws/crewboss.json' }, config.routines[0], {
+    env: { PATH: '/a b:/c%d', HOME: '/h' }, nodeCommand: ['/usr/bin/node'], binPath: '/opt/crewboss/bin/crewboss.js',
   });
   assert.match(service, /^Environment="PATH=\/a b:\/c%%d"$/m);
-  assert.match(service, /--config "\/my ws\/foreman.json" routines run audit$/m);
+  assert.match(service, /--config "\/my ws\/crewboss.json" routines run audit$/m);
 });
 
 test('without a nodeCommand the unit uses a stable node, never a versioned path', () => {
   const { config } = setup();
-  const { service } = renderUnits(config, config.routines[0], { env: { PATH: '/nonexistent-dir', HOME: '/h' }, binPath: '/opt/foreman/bin/foreman.js' });
-  assert.match(service, /^ExecStart=\/usr\/bin\/env node \/opt\/foreman\/bin\/foreman\.js --config /m);
+  const { service } = renderUnits(config, config.routines[0], { env: { PATH: '/nonexistent-dir', HOME: '/h' }, binPath: '/opt/crewboss/bin/crewboss.js' });
+  assert.match(service, /^ExecStart=\/usr\/bin\/env node \/opt\/crewboss\/bin\/crewboss\.js --config /m);
 });
 
 test('the unit prefix comes from unit_prefix', () => {
@@ -81,20 +81,20 @@ test('the unit prefix comes from unit_prefix', () => {
 test('install writes units for enabled routines, removes stale ones and enables timers', () => {
   const disabled = { ...ROUTINE, name: 'paused', enabled: false };
   const { config, unitDir } = setup([ROUTINE, disabled]);
-  for (const file of ['foreman-paused.service', 'foreman-paused.timer', 'foreman-gone.timer', 'other-unit.timer']) {
+  for (const file of ['crewboss-paused.service', 'crewboss-paused.timer', 'crewboss-gone.timer', 'other-unit.timer']) {
     fs.writeFileSync(path.join(unitDir, file), 'old');
   }
   const systemctl = fakeSystemctl();
   const result = manageUnits(config, { unitDir, systemctl, ...PATHS });
 
   assert.deepEqual(result, { installed: ['audit'], removed: ['gone', 'paused'] });
-  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['foreman-audit.service', 'foreman-audit.timer', 'other-unit.timer']);
-  assert.match(fs.readFileSync(path.join(unitDir, 'foreman-audit.timer'), 'utf8'), /OnCalendar=hourly/);
+  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-audit.service', 'crewboss-audit.timer', 'other-unit.timer']);
+  assert.match(fs.readFileSync(path.join(unitDir, 'crewboss-audit.timer'), 'utf8'), /OnCalendar=hourly/);
   assert.deepEqual(systemctl.calls, [
-    ['--user disable --now foreman-gone.timer', false],
-    ['--user disable --now foreman-paused.timer', false],
+    ['--user disable --now crewboss-gone.timer', false],
+    ['--user disable --now crewboss-paused.timer', false],
     ['--user daemon-reload', true],
-    ['--user enable --now foreman-audit.timer', true],
+    ['--user enable --now crewboss-audit.timer', true],
   ]);
   assert.ok(fs.existsSync(path.join(config.logsDir, 'routines')));
 });
@@ -108,7 +108,7 @@ test('uninstall removes every unit with the prefix', () => {
   assert.deepEqual(result, { installed: [], removed: ['audit'] });
   assert.deepEqual(fs.readdirSync(unitDir), []);
   assert.deepEqual(uninstall.calls, [
-    ['--user disable --now foreman-audit.timer', false],
+    ['--user disable --now crewboss-audit.timer', false],
     ['--user daemon-reload', true],
   ]);
 });

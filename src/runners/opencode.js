@@ -24,5 +24,5 @@ export function warnings(candidate) {
 export function communicationNote(mode) {
   return mode === 'write'
     ? null
-    : 'note: the opencode plan agent may deny `foreman notify` / `foreman inbox`; if they fail, say so in the answer';
+    : 'note: the opencode plan agent may deny `crewboss notify` / `crewboss inbox`; if they fail, say so in the answer';
 }

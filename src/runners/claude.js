@@ -9,7 +9,7 @@ export const SUPPORTS_TOOL_LISTS = true;
 
 /**
  * Build the `claude` command. The working directory is the process cwd. Agents are always
- * allowed `foreman notify` and `foreman inbox` (see events.js), plus SendMessage and ListAgents
+ * allowed `crewboss notify` and `crewboss inbox` (see events.js), plus SendMessage and ListAgents
  * when a live session was named with `notify`.
  */
 export function buildCommand(candidate, prompt, { mode, allowedTools = [], disallowedTools = [], notify = null } = {}) {

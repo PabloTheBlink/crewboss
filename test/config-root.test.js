@@ -13,7 +13,7 @@ import { makeTracker } from '../src/trackers/index.js';
 import { renderUnits } from '../src/units.js';
 import { DEV_PERSONA, ROUTINE, TIERS, sink, tmpDir } from './helpers.js';
 
-/** A workspace in base/ws (persona, skill, routine prompt) and foreman.json in base/conf. */
+/** A workspace in base/ws (persona, skill, routine prompt) and crewboss.json in base/conf. */
 function split(config) {
   const base = tmpDir();
   const ws = path.join(base, 'ws');
@@ -24,7 +24,7 @@ function split(config) {
   fs.writeFileSync(path.join(ws, 'agents/routines/a.md'), 'Audit', 'utf8');
   const confDir = path.join(base, 'conf');
   fs.mkdirSync(confDir);
-  const configPath = path.join(confDir, 'foreman.json');
+  const configPath = path.join(confDir, 'crewboss.json');
   fs.writeFileSync(configPath, JSON.stringify({ tiers: TIERS, ...config(ws) }), 'utf8');
   return { base, ws, confDir, configPath };
 }
@@ -34,7 +34,7 @@ test('without root, the root is the config folder (unchanged)', () => {
   const config = loadConfig(configPath);
   assert.equal(config.root, confDir);
   assert.equal(config.personasDir, path.join(confDir, 'agents'));
-  assert.equal(config.logsDir, path.join(confDir, 'logs/foreman'));
+  assert.equal(config.logsDir, path.join(confDir, 'logs/crewboss'));
 });
 
 test('a relative root resolves against the config folder', () => {
@@ -89,13 +89,13 @@ test('the store, the file tracker, logs and the units resolve against the root',
   });
   assert.equal(code, 0);
   assert.ok(fs.existsSync(storePath(ws)));
-  assert.ok(!fs.existsSync(path.join(confDir, '.foreman')));
+  assert.ok(!fs.existsSync(path.join(confDir, '.crewboss')));
 
   assert.equal(makeTracker({ type: 'file', dir: 'reports' }, config.root).dir, path.join(ws, 'reports'));
 
   const { service } = renderUnits(config, config.routines[0], { env: {} });
   assert.ok(service.includes(`WorkingDirectory=${ws}\n`));
-  assert.ok(service.includes(path.join(ws, 'logs/foreman/routines/audit.log')));
+  assert.ok(service.includes(path.join(ws, 'logs/crewboss/routines/audit.log')));
   assert.ok(service.includes(configPath));
   const plist = renderPlist(config, config.routines[0], { env: {} });
   assert.ok(plist.includes(`<key>WorkingDirectory</key><string>${ws}</string>`));

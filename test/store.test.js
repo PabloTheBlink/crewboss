@@ -18,10 +18,10 @@ test('migrations are numbered 1..n without gaps', () => {
   assert.deepEqual(MIGRATIONS.map((m) => m.version), MIGRATIONS.map((_, i) => i + 1));
 });
 
-test('opening a root creates .foreman/foreman.db with WAL, foreign keys and the latest schema', () => {
+test('opening a root creates .crewboss/crewboss.db with WAL, foreign keys and the latest schema', () => {
   const root = tmpDir();
   const s = openStore(root);
-  assert.equal(s.file, path.join(root, '.foreman', 'foreman.db'));
+  assert.equal(s.file, path.join(root, '.crewboss', 'crewboss.db'));
   assert.equal(storePath(root), s.file);
   assert.ok(fs.existsSync(s.file));
   assert.equal(s.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
@@ -65,7 +65,7 @@ test('a database newer than the code is refused', () => {
   const db = new DatabaseSync(':memory:');
   migrate(db, [{ version: 1, sql: '' }, { version: 2, sql: '' }]);
   assert.throws(() => migrate(db, [{ version: 1, sql: '' }]), (err) => err instanceof StoreError
-    && /schema version 2 is newer than this foreman supports \(1\); upgrade foreman/.test(err.message));
+    && /schema version 2 is newer than this crewboss supports \(1\); upgrade crewboss/.test(err.message));
 });
 
 test('a failing migration rolls back and keeps the previous version', () => {

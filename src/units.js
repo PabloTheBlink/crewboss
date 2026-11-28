@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { stableNodeCommand } from './node-command.js';
 
-export const BIN_PATH = fileURLToPath(new URL('../bin/foreman.js', import.meta.url));
+export const BIN_PATH = fileURLToPath(new URL('../bin/crewboss.js', import.meta.url));
 
 export function defaultUnitDir() {
   return path.join(os.homedir(), '.config/systemd/user');
@@ -36,7 +36,7 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
   const execStart = [...nodeCommand, binPath, '--config', config.path, 'routines', 'run', routine.name].map(quote).join(' ');
   const service = [
     '[Unit]',
-    `Description=foreman routine ${routine.name}`,
+    `Description=crewboss routine ${routine.name}`,
     '',
     '[Service]',
     'Type=oneshot',
@@ -50,7 +50,7 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
   ].join('\n');
   const timer = [
     '[Unit]',
-    `Description=foreman routine ${routine.name} timer`,
+    `Description=crewboss routine ${routine.name} timer`,
     '',
     '[Timer]',
     `OnCalendar=${routine.schedule}`,

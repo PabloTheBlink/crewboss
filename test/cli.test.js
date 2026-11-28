@@ -20,12 +20,12 @@ test('agent --dry-run works through --config', async () => {
   const { code, out } = await run(['--config', configPath, 'agent', 'dev', 'Task', '--dry-run'], { cwd: tmpDir() });
   assert.equal(code, 0);
   assert.match(out, /Choice: claude:sonnet/);
-  assert.ok(fs.existsSync(path.join(root, 'logs/foreman/agents/dev')));
+  assert.ok(fs.existsSync(path.join(root, 'logs/crewboss/agents/dev')));
 });
 
-test('the config is found through FOREMAN_CONFIG and ./foreman.json', async () => {
+test('the config is found through CREWBOSS_CONFIG and ./crewboss.json', async () => {
   const { root, configPath } = makeWorkspace();
-  assert.equal((await run(['agent', 'dev', 'Task', '--dry-run'], { env: { FOREMAN_CONFIG: configPath }, cwd: tmpDir() })).code, 0);
+  assert.equal((await run(['agent', 'dev', 'Task', '--dry-run'], { env: { CREWBOSS_CONFIG: configPath }, cwd: tmpDir() })).code, 0);
   assert.equal((await run(['agent', 'dev', 'Task', '--dry-run'], { cwd: root })).code, 0);
 });
 
@@ -40,10 +40,10 @@ test('agent options reach the launcher', async () => {
   assert.equal(launch.calls[0].opts.attachment, path.join(root, 'ctx.md'));
 });
 
-test('runtime errors print "foreman: error:" and exit 1', async () => {
+test('runtime errors print "crewboss: error:" and exit 1', async () => {
   const { code, err } = await run(['agent', 'dev', 'Task'], { cwd: tmpDir() });
   assert.equal(code, 1);
-  assert.match(err, /^foreman: error: config file not found/);
+  assert.match(err, /^crewboss: error: config file not found/);
   const { root } = makeWorkspace();
   assert.match((await run(['agent', 'ghost', 'Task'], { cwd: root })).err, /persona file not found/);
 });
@@ -53,14 +53,14 @@ test('usage errors exit 2', async () => {
   for (const argv of [[], ['nope'], ['agent', 'dev'], ['agent', 'dev', 'Task', '--size', 'huge'], ['agent', 'dev', 'Task', '--mode', 'plan'], ['agent', 'dev', 'Task', '--bogus'], ['--config']]) {
     const { code, err } = await run(argv, { cwd: root });
     assert.equal(code, 2, argv.join(' '));
-    assert.match(err, /^foreman: error: .+\nRun foreman --help for usage\.\n$/);
+    assert.match(err, /^crewboss: error: .+\nRun crewboss --help for usage\.\n$/);
   }
 });
 
 test('--help prints usage', async () => {
   const { code, out } = await run(['--help']);
   assert.equal(code, 0);
-  assert.match(out, /usage: foreman/);
+  assert.match(out, /usage: crewboss/);
 });
 
 test('routines list prints the configured routines', async () => {
@@ -95,14 +95,14 @@ test('routines install and uninstall manage units without calling systemctl for 
   const systemctl = (args) => { calls.push(args.join(' ')); return 0; };
   const installed = await run(['routines', 'install'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(installed.code, 0);
-  assert.match(installed.out, /installed foreman-audit \(systemd\)/);
-  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['foreman-audit.service', 'foreman-audit.timer']);
+  assert.match(installed.out, /installed crewboss-audit \(systemd\)/);
+  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-audit.service', 'crewboss-audit.timer']);
   const removed = await run(['routines', 'uninstall'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(removed.code, 0);
-  assert.match(removed.out, /removed foreman-audit/);
+  assert.match(removed.out, /removed crewboss-audit/);
   assert.deepEqual(fs.readdirSync(unitDir), []);
-  assert.ok(calls.includes('--user enable --now foreman-audit.timer'));
-  assert.ok(calls.includes('--user disable --now foreman-audit.timer'));
+  assert.ok(calls.includes('--user enable --now crewboss-audit.timer'));
+  assert.ok(calls.includes('--user disable --now crewboss-audit.timer'));
 });
 
 test('routines usage errors exit 2', async () => {
@@ -110,18 +110,18 @@ test('routines usage errors exit 2', async () => {
   for (const argv of [['routines'], ['routines', 'run'], ['routines', 'list', 'extra'], ['routines', 'run', 'ghost'], ['routines', 'install', '--dry-run']]) {
     const { code, err } = await run(argv, { cwd: root });
     assert.equal(code, 2, argv.join(' '));
-    assert.match(err, /^foreman: error: .+\nRun foreman --help for usage\.\n$/);
+    assert.match(err, /^crewboss: error: .+\nRun crewboss --help for usage\.\n$/);
   }
 });
 
-test('bin/foreman.js runs as an executable', () => {
-  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'foreman.js');
+test('bin/crewboss.js runs as an executable', () => {
+  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'crewboss.js');
   const out = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  assert.match(out, /usage: foreman/);
+  assert.match(out, /usage: crewboss/);
 });
 
-test('bin/foreman.js exits 0 and silently when stdout is closed early (EPIPE)', async () => {
-  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'foreman.js');
+test('bin/crewboss.js exits 0 and silently when stdout is closed early (EPIPE)', async () => {
+  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'crewboss.js');
   const { root, configPath } = makeWorkspace();
   // Enough output (about 600 KB) to overflow the pipe buffer, so the writes really hit a closed pipe.
   for (let i = 0; i < 200; i++) {
