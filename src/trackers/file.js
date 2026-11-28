@@ -1,6 +1,6 @@
 /**
  * Built-in tracker that keeps tasks and reports as local files.
- * Tasks: <dir>/tasks.json (open while status is "open"; edit the file to close one).
+ * Tasks: <dir>/tasks.json, updated through task commands or directly in the file.
  * Reports: <dir>/<source>/<YYYYmmdd-HHMM>[-n].md and .json.
  */
 import { randomUUID } from 'node:crypto';
@@ -11,14 +11,16 @@ import { NAME_RE } from '../config.js';
 import { TrackerError } from '../errors.js';
 import { isDue } from '../due.js';
 import { isoNow, stamp, uniquePath } from '../rundir.js';
+import { filterDoneSince } from '../task-time.js';
 
 export const PRIORITIES = ['high', 'medium'];
 const OPEN = 'open';
 
 export class FileTracker {
-  constructor(dir) {
+  constructor(dir, { now = () => new Date() } = {}) {
     this.dir = dir;
     this.tasksPath = path.join(dir, 'tasks.json');
+    this.now = now;
   }
 
   readTasks() {
@@ -50,7 +52,13 @@ export class FileTracker {
     do {
       id = randomUUID().replaceAll('-', '').slice(0, 8);
     } while (ids.has(id));
-    tasks.push({ id, project, title, notes, priority, assignee, due, status: OPEN, created: isoNow() });
+    const now = isoNow(this.now());
+    tasks.push({ id, project, title, notes, priority, assignee, due, status: OPEN, created_at: now, updated_at: now, done_at: null, comments: [] });
+    this.writeTasks(tasks);
+    return id;
+  }
+
+  writeTasks(tasks) {
     try {
       fs.mkdirSync(this.dir, { recursive: true });
       const tmp = `${this.tasksPath}.tmp`;
@@ -59,7 +67,51 @@ export class FileTracker {
     } catch (err) {
       throw new TrackerError(`cannot write ${this.tasksPath}: ${err.message}`);
     }
-    return id;
+  }
+
+  async listTasks({ project = null, status = null, assignee = null, ids = null, doneSince = null } = {}) {
+    let tasks = this.readTasks().filter((task) => (project === null || task.project === project)
+      && (assignee === null || task.assignee === assignee)
+      && (ids === null || ids.includes(task.id))
+      && (status === 'all' || (status === null ? doneSince !== null || task.status !== 'done' : task.status === status)));
+    if (doneSince !== null) tasks = filterDoneSince(tasks, doneSince);
+    return tasks;
+  }
+
+  async getTask(id) {
+    return this.readTasks().find((task) => task.id === id) ?? null;
+  }
+
+  async updateTask(id, changes) {
+    if (changes.due !== undefined && !isDue(changes.due)) throw new TrackerError('invalid due date; expected YYYY-MM-DD or null');
+    const tasks = this.readTasks();
+    const task = tasks.find((row) => row.id === id);
+    if (!task) throw new TrackerError(`task not found: ${id}`);
+    const fields = ['title', 'notes', 'status', 'priority', 'assignee', 'due'];
+    if (changes.status !== undefined && !['open', 'in_progress', 'done'].includes(changes.status)) throw new TrackerError('invalid task status');
+    if (changes.priority !== undefined && !['high', 'medium', 'low'].includes(changes.priority)) throw new TrackerError('invalid task priority');
+    if (fields.some((field) => changes[field] !== undefined)) {
+      const now = isoNow(this.now());
+      if (changes.status === 'done' && task.status !== 'done') task.done_at = now;
+      if (changes.status !== undefined && changes.status !== 'done') task.done_at = null;
+      for (const field of fields) if (changes[field] !== undefined) task[field] = changes[field];
+      task.updated_at = now;
+      this.writeTasks(tasks);
+    }
+    return task;
+  }
+
+  async commentTask(id, author, body) {
+    const tasks = this.readTasks();
+    const task = tasks.find((row) => row.id === id);
+    if (!task) throw new TrackerError(`task not found: ${id}`);
+    const created_at = isoNow(this.now());
+    const comment = { id: (task.comments?.length ?? 0) + 1, task_id: id, author, body, created_at };
+    task.comments ??= [];
+    task.comments.push(comment);
+    task.updated_at = created_at;
+    this.writeTasks(tasks);
+    return comment;
   }
 
   async publishReport(project, source, title, status, summary, body, findings) {

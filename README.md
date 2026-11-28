@@ -366,15 +366,20 @@ The scheduled job runs with the `PATH` you had when you ran `install`, so the ag
 Tasks are kept by the configured tracker: the local database by default.
 
 ```bash
-crewboss task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD]   # default: not done
+crewboss task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD] [--done-since DATE]   # default: not done
 crewboss task show <id>
 crewboss task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD]
 crewboss task update <id> [--title T] [--notes N] [--status open|in_progress|done] [--priority P] [--assignee A] [--due YYYY-MM-DD|none]
 crewboss task done <id>
 crewboss task comment <id> "<text>" [--author A]   # author defaults to $USER
+crewboss task tidy [--stale-days N] [--dry-run] [--json]
 ```
 
 Agents can use these commands too: add `--json` for machine-readable output. Tasks have a `due` date (`YYYY-MM-DD`) or `null`; `--due none` clears it. `--due-before` includes tasks with a due date on or before that day.
+
+Tasks also have `updated_at` (ISO 8601 with an offset) and `done_at` (`null` until done). Changes and comments refresh `updated_at`; marking a task done sets `done_at`, and reopening clears it. `--done-since 2026-11-01` includes open and in-progress tasks plus done tasks completed since local midnight on that date. An ISO datetime also works; one without an offset uses local time. Status filters still apply. Done tasks from a command plugin without `done_at` are excluded under this filter.
+
+`crewboss task tidy --stale-days 14 --dry-run` previews in-progress tasks older than 14 days. Without `--dry-run`, tidy moves them back to open and comments with the last update date. Tasks without `updated_at` are skipped and reported. Set `tasks.stale_after_days` in the config to omit the flag and install a daily 07:00 local tidy schedule with `crewboss routines install`.
 
 ## Memory
 
@@ -519,6 +524,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | `preamble` | `""` | Text added at the start of every prompt (rules of your workspace). |
 | `write_instructions` | `""` | Added to routines that run in write mode. |
 | `tracker` | `{"type": "local"}` | Where tasks go: `local` (the database), `{"type": "file", "dir": "reports"}` (JSON and Markdown files) or a `command` plugin (see below). |
+| `tasks` | unset | Optional `{"stale_after_days": 14}`; integer 1–365. Enables `task tidy` without a flag and a daily 07:00 local tidy schedule when routines are installed. |
 | `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
 | `memory_max_bytes` | `8192` | Size limit of the memory section of each prompt; 0 turns it off. |
 | `unit_prefix` | `crewboss-` | Prefix of the systemd unit and launchd agent names. |
@@ -563,11 +569,12 @@ stdout: {"result": ...}   or   {"error": "message"}
 | `open_tasks` | `{project}` | open tasks: `[{"id", "title", "assignee"}]` |
 | `create_task` | `{project, title, notes, priority, assignee, due?}`; `due` is `YYYY-MM-DD` or `null` | the new task's id |
 | `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
-| `list_tasks` (optional) | `{project?, status?, assignee?, ids?}`; no `status` means not done, `"all"` means all | `[{"id", "title", "project", "notes", "status", "priority", "assignee", "due"?, "comments"?}]` |
-| `update_task` (optional) | `{id, changes: {title?, notes?, status?, priority?, assignee?, due?}}`; `due` is `YYYY-MM-DD` or `null` | the updated task |
+| `list_tasks` (optional) | `{project?, status?, assignee?, ids?}`; no `status` means not done, `"all"` means all | `[{"id", "title", "project", "notes", "status", "priority", "assignee", "due"?, "updated_at"?, "done_at"?, "comments"?}]`; timestamps are ISO 8601 with offset, `done_at` is null until done |
+| `update_task` (optional) | `{id, changes: {title?, notes?, status?, priority?, assignee?, due?}}`; `due` is `YYYY-MM-DD` or `null` | the updated task, optionally with `updated_at` and `done_at` |
 | `comment_task` (optional) | `{id, author, body}` | the comment, or `null` |
 
 Routines need the first three. The optional ones are used by `crewboss task` and API clients; answer `{"error": "unsupported"}` for any you do not implement. Trackers without due date support may ignore `due`. Statuses are `open`, `in_progress` and `done`; priorities `high`, `medium` and `low`.
+For `done_since`, crewboss requests all statuses and filters the results itself; a done task without `done_at` is excluded. `task tidy` needs `list_tasks`, `update_task`, and `comment_task`; tasks without `updated_at` are skipped.
 
 Reports and run history are always kept in the local database too, whatever the tracker.
 

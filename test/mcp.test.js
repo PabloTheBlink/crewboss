@@ -32,6 +32,21 @@ function fixture() {
   return { ...ws, calls, stdin, stdout, stderr, config, done, ask, call };
 }
 
+test('MCP task_list done_since includes open and recently done tasks', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const open = db.createTask({ project: 'p', title: 'Open' });
+  const recent = db.createTask({ project: 'p', title: 'Recent' });
+  const old = db.createTask({ project: 'p', title: 'Old' });
+  db.updateTask(recent, { status: 'done' });
+  db.updateTask(old, { status: 'done' });
+  db.db.prepare('UPDATE tasks SET done_at = ? WHERE id = ?').run('2026-01-03T00:00:00+00:00', recent);
+  db.db.prepare('UPDATE tasks SET done_at = ? WHERE id = ?').run('2026-01-01T00:00:00+00:00', old);
+  db.close();
+  const [res] = await f.ask([f.call('task_list', { done_since: '2026-01-02' })]);
+  assert.deepEqual(res.result.structuredContent.items.map((row) => row.id), [open, recent]);
+});
+
 test('MCP initialize negotiates a supported protocol version', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }]);

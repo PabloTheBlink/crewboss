@@ -15,6 +15,7 @@ import { StoreError } from './errors.js';
 import { isDue } from './due.js';
 import { processAlive } from './lock.js';
 import { isoNow } from './rundir.js';
+import { filterDoneSince } from './task-time.js';
 
 export const STORE_DIR = '.crewboss';
 export const STORE_FILE = 'crewboss.db';
@@ -159,6 +160,14 @@ export const MIGRATIONS = [
   {
     version: 8,
     sql: 'ALTER TABLE tasks ADD COLUMN due TEXT;',
+  },
+  {
+    version: 9,
+    sql: `
+      ALTER TABLE tasks ADD COLUMN done_at TEXT;
+      UPDATE tasks SET done_at = NULLIF(updated_at, '') WHERE status = 'done';
+      UPDATE tasks SET updated_at = COALESCE(NULLIF(updated_at, ''), NULLIF(created_at, ''), strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'));
+    `,
   },
 ];
 
@@ -350,27 +359,28 @@ export class Store {
   }
 
   setTaskStatus(id, status) {
-    this.db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(status, isoNow(), id);
+    this.updateTask(id, { status });
   }
 
   /**
    * Tasks filtered by project, assignee and ids. `status` is one of the task statuses,
    * 'all', or null for every task that is not done. Oldest first.
    */
-  listTasks({ project = null, status = null, assignee = null, ids = null } = {}) {
+  listTasks({ project = null, status = null, assignee = null, ids = null, doneSince = null } = {}) {
     const where = [];
     const params = [];
     if (project !== null) { where.push('project = ?'); params.push(project); }
     if (assignee !== null) { where.push('assignee = ?'); params.push(assignee); }
-    if (status === null) where.push("status <> 'done'");
-    else if (status !== 'all') { where.push('status = ?'); params.push(status); }
+    if (status === null && doneSince === null) where.push("status <> 'done'");
+    else if (status !== null && status !== 'all') { where.push('status = ?'); params.push(status); }
     if (ids !== null) {
       if (!ids.length) return [];
       where.push(`id IN (${ids.map(() => '?').join(', ')})`);
       params.push(...ids);
     }
     const sql = `SELECT * FROM tasks ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at, rowid`;
-    return this.db.prepare(sql).all(...params).map((row) => ({ ...row }));
+    const rows = this.db.prepare(sql).all(...params).map((row) => ({ ...row }));
+    return doneSince === null ? rows : filterDoneSince(rows, doneSince);
   }
 
   /** Change some task fields. Returns the task, or null if missing. */
@@ -378,8 +388,13 @@ export class Store {
     if (changes.due !== undefined && !isDue(changes.due)) throw new StoreError('invalid due date; expected YYYY-MM-DD or null');
     const fields = TASK_FIELDS.filter((field) => changes[field] !== undefined);
     if (fields.length) {
-      this.db.prepare(`UPDATE tasks SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
-        .run(...fields.map((f) => changes[f]), isoNow(), id);
+      const old = this.getTask(id);
+      if (!old) return null;
+      const now = isoNow();
+      const doneAt = changes.status === 'done' && old.status !== 'done' ? now
+        : changes.status !== undefined && changes.status !== 'done' ? null : old.done_at;
+      this.db.prepare(`UPDATE tasks SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ?, done_at = ? WHERE id = ?`)
+        .run(...fields.map((f) => changes[f]), now, doneAt, id);
     }
     return this.getTask(id);
   }

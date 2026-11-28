@@ -23,6 +23,7 @@ import { livePresence, presenceLabel } from './presence.js';
 import { EVENT_DIRECTIONS, openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
+import { filterDoneSince, parseDoneSince } from './task-time.js';
 
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
@@ -369,7 +370,13 @@ function makeRoutes(ctx) {
     ['GET', /^\/api\/tasks$/, async (_, query) => {
       const status = query.get('status');
       if (status !== null && !LIST_STATUSES.includes(status)) throw new HttpError(400, `status must be one of ${LIST_STATUSES.join(', ')}`);
-      return taskTracker().listTasks({ project: query.get('project'), status, assignee: query.get('assignee') });
+      const doneSince = query.get('done_since');
+      if (doneSince !== null) {
+        try { parseDoneSince(doneSince); } catch { throw new HttpError(400, 'done_since must be YYYY-MM-DD or an ISO datetime'); }
+      }
+      const rows = await taskTracker().listTasks({ project: query.get('project'), status: doneSince !== null && status === null ? 'all' : status,
+        assignee: query.get('assignee'), doneSince });
+      return doneSince === null ? rows : filterDoneSince(rows, doneSince);
     }],
     ['POST', /^\/api\/tasks$/, async (_, __, body) => {
       if (!nonEmpty(body.project) || !nonEmpty(body.title)) throw new HttpError(400, 'project and title are required');

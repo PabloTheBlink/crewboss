@@ -22,7 +22,9 @@ test('createTask stores open tasks and openTasks filters by project and status',
   const stored = tasks.find((t) => t.id === id);
   assert.equal(stored.priority, 'high');
   assert.equal(stored.notes, 'Evidence');
-  assert.match(stored.created, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
+  assert.match(stored.created_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
+  assert.equal(stored.updated_at, stored.created_at);
+  assert.equal(stored.done_at, null);
 });
 
 test('openTasks returns an empty list before any task exists', async () => {

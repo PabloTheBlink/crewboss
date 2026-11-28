@@ -33,7 +33,8 @@ crewboss [--config PATH] agent <persona> "<task>" [--size small|medium|large] [-
 crewboss [--config PATH] routines list
 crewboss [--config PATH] routines run <name> [--dry-run]
 crewboss [--config PATH] routines install | uninstall
-crewboss [--config PATH] task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--json]
+crewboss [--config PATH] task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--done-since DATE] [--json]
+crewboss [--config PATH] task tidy [--stale-days N] [--dry-run] [--json]
 crewboss [--config PATH] task show <id> [--json]
 crewboss [--config PATH] task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--json]
 crewboss [--config PATH] task update <id> [--title T] [--notes N] [--status S] [--priority P] [--assignee A] [--json]
@@ -101,6 +102,7 @@ La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por �
 - `root`: opcional; ver arriba. `crewboss serve` recarga `crewboss.json` al cambiar, pero si cambia la raíz conserva la configuración anterior y avisa de que hay que reiniciarlo (el almacén ya está abierto en la raíz antigua).
 - `tiers`: exactamente `small`, `medium` y `large`; cada uno, lista de candidatos `{tool, model, effort?, paid?}` de más barato a más caro. `paid` es opcional y vale `false` por defecto. `tool` tiene que ser un runner existente.
 - `tracker.type`: `local` (por defecto: tareas en el almacén SQLite), `file` (ficheros) o `command` (plugin ejecutable, ver «Plugins»).
+- `tasks.stale_after_days`: opcional, entero de 1 a 365; activa `task tidy` sin flag y su unidad diaria a las 07:00 locales al instalar rutinas. No lanza un agente.
 - `quota`: `null`, o bien un plugin ejecutable `{"command": [...]}`.
 - Una rutina indica `size` (elige de `tiers`) **o** `tool` + `model` (+ `effort`), nunca ambos. `mode` vale `read` (por defecto) o `write`. Opcionales: `allowed_tools` y `disallowed_tools` (listas) y `options` (objeto libre que crewboss ignora, para que lo lean los colectores). Cualquier otra clave es un error.
 - El `prompt` de una rutina debe ser un fichero existente dentro de la raíz.
@@ -135,13 +137,14 @@ stdout: {"result": ...}   o   {"error": "mensaje"}
 | `open_tasks` | `{project}` | lista de tareas **abiertas**: `[{"id", "title", "assignee"}]` |
 | `create_task` | `{project, title, notes, priority, assignee}` | id de la tarea (cadena) |
 | `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
-| `list_tasks` (opcional) | `{project?, status?, assignee?, ids?}`; sin `status`, las que no están hechas; `"all"`, todas | lista de tareas `{id, title, project, notes, status, priority, assignee, comments?}` |
-| `update_task` (opcional) | `{id, changes: {title?, notes?, status?, priority?, assignee?}}` | la tarea actualizada |
+| `list_tasks` (opcional) | `{project?, status?, assignee?, ids?}`; sin `status`, las que no están hechas; `"all"`, todas | lista de tareas `{id, title, project, notes, status, priority, assignee, updated_at?, done_at?, comments?}`; fechas ISO 8601 con offset |
+| `update_task` (opcional) | `{id, changes: {title?, notes?, status?, priority?, assignee?}}` | la tarea actualizada, con `updated_at?` y `done_at?` opcionales |
 | `comment_task` (opcional) | `{id, author, body}` | el comentario o `null` |
 
-`priority` vale `"high"` o `"medium"` en las tareas que crean las rutinas; `crewboss task add` también admite `"low"`. `status` vale `open`, `in_progress` o `done`. `task show` usa `list_tasks` con `{ids: [id], status: "all"}` y `task done` usa `update_task` con `{status: "done"}`. Las tres operaciones opcionales solo las usa `crewboss task`: si el plugin responde `{"error": "unsupported"}`, se avisa y se sale con 2. El tracker `file` no admite `crewboss task`. Cualquier otro fallo del tracker se convierte en `TrackerError`, que define el paquete.
+`priority` vale `"high"` o `"medium"` en las tareas que crean las rutinas; `crewboss task add` también admite `"low"`. `status` vale `open`, `in_progress` o `done`. `task show` usa `list_tasks` con `{ids: [id], status: "all"}` y `task done` usa `update_task` con `{status: "done"}`. Si el plugin responde `{"error": "unsupported"}`, se avisa y se sale con 2. El tracker `file` admite también los comandos de tareas. Cualquier otro fallo del tracker se convierte en `TrackerError`, que define el paquete.
 
-El tracker `file` integrado implementa el mismo contrato en proceso: guarda las tareas en `<dir>/tasks.json` (ids uuid cortos, `status: "open"` mientras estén abiertas; se cierran editando el fichero) y cada informe en `<dir>/<source>/<YYYYmmdd-HHMM>[-n].md` y `.json`. Sirve para probar y para quien no tenga API.
+El tracker `file` integrado implementa el mismo contrato en proceso: guarda las tareas en `<dir>/tasks.json` (ids uuid cortos, `status: "open"` mientras estén abiertas; se pueden actualizar con `crewboss task`) y cada informe en `<dir>/<source>/<YYYYmmdd-HHMM>[-n].md` y `.json`. Sirve para probar y para quien no tenga API.
+`task list --done-since`, `GET /api/tasks?done_since=` y MCP `task_list.done_since` incluyen tareas abiertas y en progreso, más las terminadas desde el instante indicado; una fecha sola usa medianoche local. Las tareas terminadas sin `done_at` quedan fuera. `task tidy` devuelve tareas en progreso sin actividad a `open` mediante `update_task` y añade un comentario mediante `comment_task`; omite y señala las que carecen de `updated_at`.
 
 **Quota (opcional)** (`{"command": [...], "timeout_seconds": 30}`):
 

@@ -62,6 +62,8 @@ test('task show prints the task with notes and comments', async () => {
   assert.match(shown.out, /Comments:\n- \S+ ana: First look\n- \S+ tester: Second look/);
   const data = JSON.parse((await task('show', id, '--json')).out);
   assert.deepEqual(data.comments.map((c) => [c.author, c.body]), [['ana', 'First look'], ['tester', 'Second look']]);
+  assert.match(data.updated_at, /T.*[+-]\d\d:\d\d$/);
+  assert.equal(data.done_at, null);
 });
 
 test('task update changes fields and task done closes the task', async () => {
@@ -126,12 +128,33 @@ test('task usage errors exit 2', async () => {
   }
 });
 
-test('the file tracker does not support the task commands', async () => {
+test('the file tracker supports task commands without a local store', async () => {
   const { root } = makeWorkspace({ tracker: { type: 'file', dir: 'reports' } });
-  const { code, err } = await run(['task', 'list'], { cwd: root });
-  assert.equal(code, 1);
-  assert.match(err, /the file tracker does not support the task commands/);
+  const added = await run(['task', 'add', 'web', 'File task'], { cwd: root });
+  assert.equal(added.code, 0);
+  const { code, out } = await run(['task', 'list', '--json'], { cwd: root });
+  assert.equal(code, 0);
+  assert.equal(JSON.parse(out)[0].id, added.out.trim());
   assert.ok(!fs.existsSync(path.join(root, '.crewboss')));
+});
+
+test('command tracker passes through timestamps and excludes done tasks missing done_at', async () => {
+  const rows = [
+    { id: 'open', title: 'Open', status: 'open', updated_at: '2026-01-01T00:00:00+00:00' },
+    { id: 'done', title: 'Done', status: 'done', updated_at: '2026-01-03T00:00:00+00:00', done_at: '2026-01-03T00:00:00+00:00' },
+    { id: 'missing', title: 'Missing', status: 'done' },
+  ];
+  const { tracker, inputs } = commandTracker(({ op }) => json({ result: op === 'update_task' ? rows[1] : rows }));
+  const listed = await tracker.listTasks({ status: 'all' });
+  assert.equal(listed[0].updated_at, rows[0].updated_at);
+  assert.equal(listed[1].done_at, rows[1].done_at);
+  assert.equal(listed[2].done_at, undefined);
+  assert.equal((await tracker.updateTask('done', { status: 'done' })).done_at, rows[1].done_at);
+  assert.equal(inputs()[1].op, 'update_task');
+  const { root } = makeWorkspace();
+  const result = await run(['task', 'list', '--json', '--done-since', '2026-01-02'], { cwd: root, tracker });
+  assert.deepEqual(JSON.parse(result.out).map((task) => task.id), ['open', 'done']);
+  assert.deepEqual(inputs().at(-1).args, { status: 'all' });
 });
 
 function commandTracker(respond) {

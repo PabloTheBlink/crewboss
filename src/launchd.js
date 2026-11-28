@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { stableNodeCommand } from './node-command.js';
+import { scheduledEntries } from './task-schedule.js';
 import { BIN_PATH, unitName } from './units.js';
 
 const MAX_INTERVALS = 300;
@@ -155,7 +156,8 @@ const xml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&
 export function renderPlist(config, routine, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
   const label = unitName(config, routine.name);
   const logFile = path.join(config.logsDir, 'routines', `${routine.name}.log`);
-  const args = [...nodeCommand, binPath, '--config', config.path, 'routines', 'run', routine.name];
+  const args = [...nodeCommand, binPath, '--config', config.path,
+    ...(routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])];
   const intervals = onCalendarToLaunchd(routine.schedule).map((entry) => [
     '      <dict>',
     ...Object.entries(entry).map(([key, value]) => `        <key>${key}</key><integer>${value}</integer>`),
@@ -216,7 +218,7 @@ export function manageLaunchd(config, {
 } = {}) {
   const prefix = config.unitPrefix;
   const domain = `gui/${uid}`;
-  const desired = uninstall ? [] : config.routines.filter((routine) => routine.enabled);
+  const desired = uninstall ? [] : scheduledEntries(config);
   const plists = desired.map((routine) => [routine, renderPlist(config, routine, { env, nodeCommand, binPath })]);
   fs.mkdirSync(agentsDir, { recursive: true });
   fs.mkdirSync(path.join(config.logsDir, 'routines'), { recursive: true });

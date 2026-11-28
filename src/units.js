@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { stableNodeCommand } from './node-command.js';
+import { scheduledEntries } from './task-schedule.js';
 
 export const BIN_PATH = fileURLToPath(new URL('../bin/crewboss.js', import.meta.url));
 
@@ -33,10 +34,11 @@ export function unitName(config, routineName) {
 export function renderUnits(config, routine, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
   const unit = unitName(config, routine.name);
   const logFile = escapeSpecifiers(path.join(config.logsDir, 'routines', `${routine.name}.log`));
-  const execStart = [...nodeCommand, binPath, '--config', config.path, 'routines', 'run', routine.name].map(quote).join(' ');
+  const execStart = [...nodeCommand, binPath, '--config', config.path,
+    ...(routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])].map(quote).join(' ');
   const service = [
     '[Unit]',
-    `Description=crewboss routine ${routine.name}`,
+    `Description=crewboss ${routine.tidy ? 'task tidy' : `routine ${routine.name}`}`,
     '',
     '[Service]',
     'Type=oneshot',
@@ -50,7 +52,7 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
   ].join('\n');
   const timer = [
     '[Unit]',
-    `Description=crewboss routine ${routine.name} timer`,
+    `Description=crewboss ${routine.tidy ? 'task tidy' : `routine ${routine.name}`} timer`,
     '',
     '[Timer]',
     `OnCalendar=${routine.schedule}`,
@@ -89,7 +91,7 @@ export function manageUnits(config, {
   const prefix = config.unitPrefix;
   fs.mkdirSync(unitDir, { recursive: true });
   fs.mkdirSync(path.join(config.logsDir, 'routines'), { recursive: true });
-  const desired = uninstall ? [] : config.routines.filter((routine) => routine.enabled);
+  const desired = uninstall ? [] : scheduledEntries(config);
   const desiredNames = new Set(desired.map((routine) => routine.name));
   const existing = new Set(
     fs.readdirSync(unitDir)

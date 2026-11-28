@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Task timestamps (`updated_at`, `done_at`) with migration 9; `done_since` filtering in the store, CLI, API, and MCP; and `task tidy` with configurable stale days, dry run, and a daily 07:00 local systemd or launchd schedule.
+
 - Agent selection explains skipped tier candidates in dry-run output and run stderr, records them in `choice.json`, and reports startup failover attempts.
 - `crewboss mod search [query] [--json] [--limit N]` discovers GitHub repositories with the `crewboss-mod` topic, marks installed sources, and supports `GITHUB_TOKEN`.
 - Git-backed `crewboss mod add|list|update|remove|install` with commit pinning, manifest and command review, confirmation, dirty checkout protection, and atomic config updates.

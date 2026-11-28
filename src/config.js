@@ -14,7 +14,7 @@ export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'tracker', 'quota', 'routines', 'memory_max_bytes', 'ui', 'mods',
+  'tiers', 'tracker', 'quota', 'routines', 'memory_max_bytes', 'ui', 'mods', 'tasks',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid']);
@@ -353,6 +353,14 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
   if (!Number.isInteger(memoryMaxBytes) || memoryMaxBytes < 0 || memoryMaxBytes > MAX_MEMORY_BYTES) {
     throw new ConfigError(`memory_max_bytes must be an integer between 0 and ${MAX_MEMORY_BYTES}`);
   }
+  if (data.tasks !== undefined && (!isObject(data.tasks) || unknownKeys(data.tasks, new Set(['stale_after_days'])).length
+    || !Number.isInteger(data.tasks.stale_after_days)
+    || data.tasks.stale_after_days < 1 || data.tasks.stale_after_days > 365)) {
+    throw new ConfigError('tasks must be an object with stale_after_days integer from 1 to 365');
+  }
+  if (data.tasks?.stale_after_days !== undefined && routines.some((routine) => routine.name === 'tidy')) {
+    throw new ConfigError('routine name tidy is reserved when tasks.stale_after_days is configured');
+  }
 
   return {
     path: configPath,
@@ -367,6 +375,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     unitPrefix,
     tiers: loadTiers(data.tiers),
     tracker: loadTracker(data.tracker ?? { type: 'local' }),
+    tasks: data.tasks ?? {},
     quota: loadQuota(data.quota),
     routines,
     mods,

@@ -65,6 +65,25 @@ function request(srv, method, pathname, {
   });
 }
 
+test('API done_since includes open and recent done tasks with status filters', async (t) => {
+  const { root, srv } = await serve(t);
+  const db = openStore(root);
+  const open = db.createTask({ project: 'p', title: 'Open' });
+  const old = db.createTask({ project: 'p', title: 'Old' });
+  const recent = db.createTask({ project: 'p', title: 'Recent' });
+  db.updateTask(old, { status: 'done' });
+  db.updateTask(recent, { status: 'done' });
+  db.db.prepare('UPDATE tasks SET done_at = ? WHERE id = ?').run('2026-01-01T00:00:00+00:00', old);
+  db.db.prepare('UPDATE tasks SET done_at = ? WHERE id = ?').run('2026-01-03T00:00:00+00:00', recent);
+  db.close();
+  const all = await request(srv, 'GET', '/api/tasks?done_since=2026-01-02');
+  assert.equal(all.status, 200);
+  assert.deepEqual(all.json.map((row) => row.id), [open, recent]);
+  const done = await request(srv, 'GET', '/api/tasks?status=done&done_since=2026-01-02');
+  assert.deepEqual(done.json.map((row) => row.id), [recent]);
+  assert.equal((await request(srv, 'GET', '/api/tasks?done_since=2026-02-30')).status, 400);
+});
+
 test('without a UI, the root gives a JSON hint and other non-API paths return JSON 404', async (t) => {
   const { srv } = await serve(t);
   const page = await request(srv, 'GET', '/', { auth: 'none' });
@@ -269,11 +288,13 @@ test('task API accepts, returns and clears due dates', async (t) => {
   assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { due: 12 } })).status, 400);
 });
 
-test('with the file tracker the task endpoints answer 501', async (t) => {
+test('with the file tracker task endpoints support listing and creation', async (t) => {
   const { srv } = await serve(t, { config: { tracker: { type: 'file', dir: 'reports' } } });
+  const added = await request(srv, 'POST', '/api/tasks', { body: { project: 'p', title: 'File task' } });
+  assert.equal(added.status, 201);
   const res = await request(srv, 'GET', '/api/tasks');
-  assert.equal(res.status, 501);
-  assert.match(res.json.error, /file tracker does not support task management/);
+  assert.equal(res.status, 200);
+  assert.equal(res.json[0].id, added.json.id);
 });
 
 test('routines show their last run and run now starts a separate process unless the lock is held', async (t) => {

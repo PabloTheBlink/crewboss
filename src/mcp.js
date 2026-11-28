@@ -15,6 +15,7 @@ import { nextRunAt } from './launchd.js';
 import { openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
+import { filterDoneSince, parseDoneSince } from './task-time.js';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -43,7 +44,7 @@ const TOOLS = [
   ['runs_list', 'List recent runs.', schema({ kind: str('Run kind.', { enum: ['agent', 'routine'] }), name: str('Persona or routine name.'), status: str('Run status.', { enum: ['running', 'ok', 'issues', 'error', 'skipped'] }), limit })],
   ['events', 'List agent and launcher messages.', schema({ run_id: id, since: num('Return events after this event ID.', { minimum: 0 }), limit })],
   ['say', 'Send a reply to a running agent.', schema({ run_id: id, message: text }, ['run_id', 'message'])],
-  ['task_list', 'List tracker tasks.', schema({ project: str('Project ID.'), status: str('Status filter.', { enum: [...TASK_STATUSES, 'all'] }), assignee: str('Assignee.'), due_before: due })],
+  ['task_list', 'List tracker tasks.', schema({ project: str('Project ID.'), status: str('Status filter.', { enum: [...TASK_STATUSES, 'all'] }), assignee: str('Assignee.'), due_before: due, done_since: str('YYYY-MM-DD or ISO datetime; includes open tasks and recently done tasks.') })],
   ['task_show', 'Show a tracker task.', schema({ id: taskId }, ['id'])],
   ['task_add', 'Create a tracker task.', schema({ project: text, title: text, notes: str('Task notes.'), priority, assignee: str('Assignee.'), due }, ['project', 'title'])],
   ['task_update', 'Update tracker task fields.', schema({ id: taskId, ...taskFields }, ['id'])],
@@ -198,7 +199,10 @@ export async function startMcpServer(config, {
         return eventViews(db, [db.addEvent(run.id, { direction: 'in', kind: 'reply', message: a.message.trim() })])[0];
       }
       case 'task_list': {
-        let rows = await t().listTasks({ project: a.project ?? null, status: a.status ?? null, assignee: a.assignee ?? null });
+        if (a.done_since) parseDoneSince(a.done_since);
+        let rows = await t().listTasks({ project: a.project ?? null, status: a.done_since && a.status === undefined ? 'all' : a.status ?? null,
+          assignee: a.assignee ?? null, doneSince: a.done_since ?? null });
+        if (a.done_since) rows = filterDoneSince(rows, a.done_since);
         if (a.due_before) rows = rows.filter((row) => row.due && row.due <= a.due_before);
         return rows;
       }

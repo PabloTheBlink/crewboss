@@ -19,6 +19,7 @@ import {
   LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
 } from './tasks.js';
 import { isDueDate } from './due.js';
+import { parseDoneSince } from './task-time.js';
 import { initWorkspace } from './init.js';
 import { startMcpServer } from './mcp.js';
 import { manageSchedules } from './schedule.js';
@@ -47,7 +48,8 @@ commands:
   mod update <name> [--ref REF] [--yes] [--json]
   mod remove <name> [--yes]
   mod install [--json]
-  task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD] [--json]
+  task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD] [--done-since DATE] [--json]
+  task tidy [--stale-days N] [--dry-run] [--json]
   task show <id> [--json]
   task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD] [--json]
   task update <id> [--title T] [--notes N] [--status S] [--priority P] [--assignee A] [--due YYYY-MM-DD|none] [--json]
@@ -168,7 +170,8 @@ function parseMod(rest) {
 }
 
 const TASK_SPECS = {
-  list: { positionals: [], options: ['project', 'status', 'assignee', 'due-before'] },
+  list: { positionals: [], options: ['project', 'status', 'assignee', 'due-before', 'done-since'] },
+  tidy: { positionals: [], options: ['stale-days', 'dry-run'] },
   show: { positionals: ['id'], options: [] },
   add: { positionals: ['project', 'title'], options: ['notes', 'priority', 'assignee', 'due'] },
   update: { positionals: ['id'], options: ['title', 'notes', 'status', 'priority', 'assignee', 'due'] },
@@ -181,13 +184,25 @@ function parseTask(rest) {
   const spec = TASK_SPECS[action];
   if (!spec) throw new UsageError(`task needs one of: ${TASK_ACTIONS.join(', ')}`);
   const options = { json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } };
-  for (const name of spec.options) options[name] = { type: 'string' };
+  for (const name of spec.options) options[name] = { type: name === 'dry-run' ? 'boolean' : 'string' };
   const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
   if (values.help) return { help: true };
   if (positionals.length !== spec.positionals.length) {
     throw new UsageError(`task ${action} needs ${spec.positionals.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
   }
   const taskArgs = { ...values };
+  if (taskArgs['done-since'] !== undefined) {
+    try { parseDoneSince(taskArgs['done-since']); } catch { throw new UsageError('--done-since must be YYYY-MM-DD or an ISO datetime'); }
+    taskArgs.doneSince = taskArgs['done-since'];
+    delete taskArgs['done-since'];
+  }
+  if (action === 'tidy') {
+    if (taskArgs['stale-days'] !== undefined && (!/^[1-9][0-9]*$/.test(taskArgs['stale-days']) || Number(taskArgs['stale-days']) > 365)) {
+      throw new UsageError('--stale-days must be an integer from 1 to 365');
+    }
+    taskArgs.staleDays = taskArgs['stale-days'] === undefined ? undefined : Number(taskArgs['stale-days']);
+    taskArgs.dryRun = taskArgs['dry-run'] ?? false;
+  }
   if (taskArgs['due-before'] !== undefined) {
     taskArgs.dueBefore = taskArgs['due-before'];
     delete taskArgs['due-before'];
@@ -475,7 +490,7 @@ export async function main(argv, {
     }
     if (parsed.command === 'task') {
       return await runTaskCommand(config, parsed.action, parsed.taskArgs, {
-        tracker: deps.tracker, store: deps.store, stdout, env,
+        tracker: deps.tracker, store: deps.store, stdout, env, now: deps.now,
       });
     }
     const { values } = parsed;

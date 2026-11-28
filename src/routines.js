@@ -384,6 +384,9 @@ async function runWithHistory(config, routine, history, {
 
 /** One line per routine: name, on/off, model choice, schedule, last run time and status. */
 export function listRoutines(config, { stdout = process.stdout } = {}) {
+  if (config.tasks?.stale_after_days !== undefined) {
+    stdout.write(`tidy             on  task tidy  *-*-* 07:00:00  -  -\n`);
+  }
   for (const routine of config.routines) {
     const base = path.join(config.logsDir, 'routines', routine.name);
     let last = {};

@@ -78,7 +78,7 @@ export class CommandTracker {
 
   /** filters: {project?, status?, assignee?, ids?}; status null/absent = every task not done. */
   async listTasks(filters = {}) {
-    const args = Object.fromEntries(Object.entries(filters).filter(([, v]) => v !== null && v !== undefined));
+    const args = Object.fromEntries(Object.entries(filters).filter(([k, v]) => k !== 'doneSince' && v !== null && v !== undefined));
     const result = await this.call('list_tasks', args);
     if (!Array.isArray(result) || !result.every(isTask)) {
       throw new TrackerError('tracker list_tasks failed: result must be a list of tasks with id and title');

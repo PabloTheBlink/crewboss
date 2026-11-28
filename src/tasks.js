@@ -2,12 +2,13 @@
 import { TrackerError } from './errors.js';
 import { openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';
+import { filterDoneSince, parseDoneSince } from './task-time.js';
 
-export const TASK_ACTIONS = ['list', 'show', 'add', 'update', 'done', 'comment'];
+export const TASK_ACTIONS = ['list', 'show', 'add', 'update', 'done', 'comment', 'tidy'];
 export const LIST_STATUSES = [...TASK_STATUSES, 'all'];
 export { TASK_PRIORITIES, TASK_STATUSES };
 
-/** A tracker supports the task CLI if it implements these methods (local and command do). */
+/** A tracker supports the task CLI if it implements these methods. */
 function supportsTaskCli(tracker) {
   return ['listTasks', 'getTask', 'updateTask', 'commentTask'].every((m) => typeof tracker[m] === 'function');
 }
@@ -22,7 +23,7 @@ function formatDetails(task) {
     `${task.id}  ${task.title}`,
     `project: ${task.project}  status: ${task.status || '-'}  priority: ${task.priority || '-'}  assignee: ${task.assignee || '-'}  due: ${task.due || '-'}`,
   ];
-  if (task.created_at || task.updated_at) lines.push(`created: ${task.created_at ?? '-'}  updated: ${task.updated_at ?? '-'}`);
+  if (task.created_at || task.updated_at) lines.push(`created: ${task.created_at ?? '-'}  updated: ${task.updated_at ?? '-'}  done: ${task.done_at ?? '-'}`);
   if (task.notes) lines.push('', task.notes);
   const comments = task.comments ?? [];
   if (comments.length) {
@@ -41,6 +42,7 @@ export async function runTaskCommand(config, action, args, {
   store = undefined,
   stdout = process.stdout,
   env = process.env,
+  now = () => new Date(),
 } = {}) {
   const ownStore = !tracker && store === undefined && config.tracker.type === 'local';
   const localStore = ownStore ? openStore(config.root) : store;
@@ -52,11 +54,42 @@ export async function runTaskCommand(config, action, args, {
     const print = (value, text) => stdout.write(args.json ? `${JSON.stringify(value, null, 2)}\n` : text);
 
     if (action === 'list') {
+      if (args.doneSince !== undefined) parseDoneSince(args.doneSince);
       let tasks = await active.listTasks({
-        project: args.project ?? null, status: args.status ?? null, assignee: args.assignee ?? null,
+        project: args.project ?? null, status: args.doneSince !== undefined && args.status === undefined ? 'all' : args.status ?? null,
+        assignee: args.assignee ?? null, doneSince: args.doneSince ?? null,
       });
+      if (args.doneSince !== undefined) tasks = filterDoneSince(tasks, args.doneSince);
       if (args.dueBefore !== undefined) tasks = tasks.filter((task) => task.due && task.due <= args.dueBefore);
       print(tasks, tasks.length ? `${tasks.map(formatTask).join('\n')}\n` : 'No tasks.\n');
+      return 0;
+    }
+    if (action === 'tidy') {
+      const days = args.staleDays ?? config.tasks?.stale_after_days;
+      if (days === undefined) throw new Error('task tidy needs --stale-days or tasks.stale_after_days in config');
+      const current = now();
+      const cutoff = current.getTime() - days * 86400000;
+      const tasks = await active.listTasks({ status: 'in_progress' });
+      const changed = [];
+      const skipped = [];
+      for (const task of tasks) {
+        if (task.status !== 'in_progress') continue;
+        if (!task.updated_at || Number.isNaN(Date.parse(task.updated_at))) {
+          skipped.push({ id: task.id, reason: 'missing updated_at' });
+          continue;
+        }
+        if (Date.parse(task.updated_at) >= cutoff) continue;
+        const comment = `Moved back to open by crewboss task tidy: no activity for ${days} days (last update ${task.updated_at.slice(0, 10)}).`;
+        if (!args.dryRun) {
+          await active.updateTask(task.id, { status: 'open' });
+          await active.commentTask(task.id, 'crewboss', comment);
+        }
+        changed.push({ id: task.id, updated_at: task.updated_at, comment });
+      }
+      const result = { dry_run: !!args.dryRun, stale_days: days, changed, skipped };
+      print(result, [...changed.map((task) => `${args.dryRun ? 'would move' : 'moved'} ${task.id} to open: ${task.comment}`),
+        ...skipped.map((task) => `skipped ${task.id}: ${task.reason}`),
+        ...(!changed.length && !skipped.length ? ['No stale tasks.'] : [])].join('\n') + '\n');
       return 0;
     }
     if (action === 'show') {
