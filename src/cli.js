@@ -13,7 +13,7 @@ import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from
 import { listRoutines, runRoutine } from './routines.js';
 import { resolveNotify } from './session.js';
 import {
-  DEFAULT_HOST, DEFAULT_PORT, exposureWarning, isWildcard, parsePublicUrl, startServer,
+  DEFAULT_HOST, DEFAULT_PORT, exposureWarning, isLoopback, isWildcard, noTokenWarning, parsePublicUrl, startServer,
 } from './server.js';
 import {
   LIST_STATUSES, runTaskCommand, TASK_ACTIONS, TASK_PRIORITIES, TASK_STATUSES,
@@ -60,7 +60,7 @@ commands:
   memory list [--scope S] [--limit N] [--json]
   memory search "<query>" [--scope S] [--limit N] [--json]
   memory rm <id> [--json]
-  serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR]
+  serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR] [--no-token]
   mcp                                                                   (stdio MCP server)
         (--public-url is required with --host 0.0.0.0 or ::)
 
@@ -319,7 +319,7 @@ function parseServe(rest) {
   const { values, positionals } = parseArgs({
     args: rest,
     options: {
-      port: { type: 'string' }, host: { type: 'string' }, 'public-url': { type: 'string' }, ui: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+      port: { type: 'string' }, host: { type: 'string' }, 'public-url': { type: 'string' }, ui: { type: 'string' }, 'no-token': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
     strict: true,
@@ -341,7 +341,7 @@ function parseServe(rest) {
     throw new UsageError(`--host ${host} listens on every interface; add --public-url with the address people will open, `
       + `e.g. --public-url http://192.168.1.10:${port}`);
   }
-  return { port: Number(port), host, publicUrl, ui: values.ui };
+  return { port: Number(port), host, publicUrl, ui: values.ui, noToken: values['no-token'] ?? false };
 }
 
 /** Resolve on SIGINT or SIGTERM. */
@@ -476,9 +476,16 @@ export async function main(argv, {
     if (parsed.command === 'serve') {
       const warning = exposureWarning(parsed.host);
       if (warning) stderr.write(`crewboss: ${warning}\n`);
+      const noToken = parsed.noToken || env.CREWBOSS_NO_TOKEN === '1';
+      if (noToken && (parsed.publicUrl || !isLoopback(parsed.host))) {
+        stderr.write(`crewboss: ${noTokenWarning()}\n`);
+      }
+      if (noToken && (parsed.noToken || env.CREWBOSS_NO_TOKEN === '1') && env.CREWBOSS_TOKEN) {
+        stderr.write('crewboss: --no-token / CREWBOSS_NO_TOKEN=1 disables the configured CREWBOSS_TOKEN\n');
+      }
       const server = await startServer(config, {
         host: parsed.host, port: parsed.port, publicUrl: parsed.publicUrl,
-        ui: parsed.ui, uiBase: cwd, env, stderr, ...deps.serve,
+        noToken, ui: parsed.ui, uiBase: cwd, env, stderr, ...deps.serve,
       });
       stdout.write(`crewboss serve: open ${server.url}\n`);
       stdout.write(server.uiPath ? `Serving UI from ${server.uiPath}.\n` : 'No UI configured; serving JSON API only.\n');

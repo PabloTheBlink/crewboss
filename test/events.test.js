@@ -526,10 +526,10 @@ function request(srv, method, pathname, { headers = {}, body, auth = true, conte
   });
 }
 
-async function serve(t) {
+async function serve(t, options = {}) {
   const ws = makeRoutineWorkspace([ROUTINE]);
   const config = loadConfig(ws.configPath);
-  const srv = await startServer(config, { port: 0, token: TOKEN, stderr: sink(), spawnRoutine: () => 1 });
+  const srv = await startServer(config, { port: 0, token: TOKEN, stderr: sink(), spawnRoutine: () => 1, ...options });
   t.after(() => srv.close());
   const store = openStore(ws.root);
   t.after(() => store.close());
@@ -558,7 +558,8 @@ test('GET /api/events lists events with run name and repo, filtered by since, ru
   for (const bad of ['since=x', 'run=0', 'direction=up', 'limit=0']) {
     assert.equal((await request(srv, 'GET', `/api/events?${bad}`)).status, 400, bad);
   }
-  assert.equal((await request(srv, 'GET', '/api/events', { auth: false })).status, 401);
+  assert.equal((await request(srv, 'GET', '/api/events', { auth: false })).status, 200, 'loopback does not require a token');
+  assert.equal((await request(srv, 'GET', '/api/events', { auth: false, headers: { Origin: 'http://evil.example' } })).status, 403, 'foreign Origin is still rejected');
 });
 
 test('GET /api/runs/<id> includes the events of the run, both directions', async (t) => {
@@ -596,19 +597,20 @@ test('POST /api/runs/<id>/messages validates the run and the message', async (t)
 });
 
 test('the new write endpoint has the same access control as the rest of the API', async (t) => {
-  const { srv, store, runId } = await serve(t);
+  const { srv, store, runId } = await serve(t, { publicUrl: 'http://api.example.test:4317' });
   const url = `/api/runs/${runId}/messages`;
   const body = { message: 'hi' };
-  assert.equal((await request(srv, 'POST', url, { body, auth: false })).status, 401, 'no token');
-  assert.equal((await request(srv, 'POST', url, { body, headers: { Authorization: 'Bearer nope' }, auth: false })).status, 401, 'wrong token');
-  assert.equal((await request(srv, 'POST', url, { body, headers: { Origin: 'http://evil.example' } })).status, 403, 'foreign Origin (CSRF)');
+  const exposed = { Host: 'api.example.test:4317' };
+  assert.equal((await request(srv, 'POST', url, { body, auth: false, headers: exposed })).status, 401, 'no token');
+  assert.equal((await request(srv, 'POST', url, { body, headers: { ...exposed, Authorization: 'Bearer nope' }, auth: false })).status, 401, 'wrong token');
+  assert.equal((await request(srv, 'POST', url, { body, headers: { ...exposed, Origin: 'http://evil.example' } })).status, 403, 'foreign Origin (CSRF)');
   assert.equal((await request(srv, 'POST', url, { body, headers: { Host: 'evil.example' } })).status, 403, 'foreign Host (DNS rebinding)');
-  assert.equal((await request(srv, 'POST', url, { body: 'message=hi', contentType: 'application/x-www-form-urlencoded' })).status, 415, 'form post');
-  assert.equal((await request(srv, 'POST', url, { body: 'message=hi', contentType: 'text/plain' })).status, 415, 'text/plain');
-  assert.equal((await request(srv, 'POST', url, { body: '[1]' })).status, 400, 'not an object');
-  assert.equal((await request(srv, 'PUT', url, { body })).status, 405);
+  assert.equal((await request(srv, 'POST', url, { body: 'message=hi', headers: exposed, contentType: 'application/x-www-form-urlencoded' })).status, 415, 'form post');
+  assert.equal((await request(srv, 'POST', url, { body: 'message=hi', headers: exposed, contentType: 'text/plain' })).status, 415, 'text/plain');
+  assert.equal((await request(srv, 'POST', url, { body: '[1]', headers: exposed })).status, 400, 'not an object');
+  assert.equal((await request(srv, 'PUT', url, { body, headers: exposed })).status, 405);
   assert.equal(store.listEvents({ direction: 'in' }).length, 0, 'nothing got through');
   // A same-origin request still works.
-  assert.equal((await request(srv, 'POST', url, { body, headers: { Origin: `http://127.0.0.1:${srv.port}` } })).status, 201);
-  assert.equal((await request(srv, 'GET', '/api/events', { headers: { Origin: 'http://evil.example' } })).status, 403);
+  assert.equal((await request(srv, 'POST', url, { body, headers: { ...exposed, Origin: 'http://api.example.test:4317' } })).status, 201);
+  assert.equal((await request(srv, 'GET', '/api/events', { headers: { ...exposed, Origin: 'http://evil.example' } })).status, 403);
 });

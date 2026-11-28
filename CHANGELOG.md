@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `crewboss serve` no longer requires a token on loopback without `--public-url`; `--no-token` and `CREWBOSS_NO_TOKEN=1` disable token authentication for trusted exposed networks, with a startup warning.
+
 - Project names for trackers: `list_projects`, `/api/projects`, MCP `projects_list`, and `crewboss task projects`; task and routine listings include `project_name` with a safe ID fallback.
 
 - Task timestamps (`updated_at`, `done_at`) with migration 9; `done_since` filtering in the store, CLI, API, and MCP; and `task tidy` with configurable stale days, dry run, and a daily 07:00 local systemd or launchd schedule.

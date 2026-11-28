@@ -2,7 +2,7 @@
  * `crewboss serve`: a JSON API (under /api) with optional static UI hosting.
  *
  * Security, even on localhost (other sites in the browser can reach it):
- * - every API request needs the token (cookie set from the printed URL, or a Bearer header);
+ * - API requests need a token when exposed beyond loopback; loopback token auth is optional;
  * - the Host header must be exactly the configured host and port (DNS rebinding);
  * - a foreign Origin is refused, and writes must send JSON with its Content-Type;
  * - strict security headers (CSP 'self', no framing, no sniffing, no referrer).
@@ -81,6 +81,10 @@ export function exposureWarning(host) {
     + 'anyone with the token can read and change tasks and memory and run routines';
 }
 
+export function noTokenWarning() {
+  return 'warning: crewboss serve is running without token authentication; anyone who can reach the URL can control agents, tasks and routines';
+}
+
 /** 0.0.0.0 and :: listen on every interface: no Host can be derived from them. */
 export function isWildcard(host) {
   return host === '0.0.0.0' || host === '::' || host === '[::]';
@@ -135,7 +139,7 @@ export function generateToken() {
 const hostLiteral = (host) => (host.includes(':') ? `[${host}]` : host);
 
 function sameSecret(given, expected) {
-  if (typeof given !== 'string') return false;
+  if (typeof given !== 'string' || typeof expected !== 'string') return false;
   const a = Buffer.from(given);
   const b = Buffer.from(expected);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -559,6 +563,8 @@ function makeRoutes(ctx) {
 }
 
 function authorized(req, ctx) {
+  if (!ctx.tokenRequired) return true;
+  if (!ctx.token) return false;
   const header = req.headers.authorization ?? '';
   if (header.startsWith('Bearer ') && sameSecret(header.slice(7).trim(), ctx.token)) return true;
   return sameSecret(cookieValue(req.headers.cookie, COOKIE_NAME), ctx.token);
@@ -661,8 +667,8 @@ function errorResponse(res, err, stderr) {
 }
 
 /**
- * Start the server. Resolves with {server, url (with the token), origin, port, token, close()}.
- * The token is `token`, else $CREWBOSS_TOKEN, else a random one. `publicUrl` (required with
+ * Start the server. Resolves with {server, url, origin, port, token, close()}.
+ * The token is `token`, else $CREWBOSS_TOKEN, else a random one when required. `publicUrl` (required with
  * 0.0.0.0 or ::) is the address people open: its Host and Origin become the only valid ones.
  */
 export async function startServer(config, {
@@ -672,6 +678,7 @@ export async function startServer(config, {
   ui = undefined,
   uiBase = process.cwd(),
   token = null,
+  noToken = false,
   env = process.env,
   store = undefined,
   tracker = undefined,
@@ -681,7 +688,10 @@ export async function startServer(config, {
   const uiPath = ui === undefined
     ? validateUi(config.uiValue, config.root, config.mods)
     : validateUi(ui, uiBase, config.mods);
-  const secret = token || env.CREWBOSS_TOKEN || generateToken();
+  const tokenDisabled = noToken || env.CREWBOSS_NO_TOKEN === '1';
+  const tokenRequired = !tokenDisabled && (Boolean(publicUrl) || !isLoopback(host));
+  const configuredToken = token || env.CREWBOSS_TOKEN || null;
+  const secret = tokenDisabled ? null : configuredToken || (tokenRequired ? generateToken() : null);
   const publicOrigin = publicUrl ? parsePublicUrl(publicUrl) : null;
   if (!publicOrigin && isWildcard(host)) {
     throw new Error(`listening on ${host} needs a public URL (the address people will open)`);
@@ -695,6 +705,7 @@ export async function startServer(config, {
     uiRealPath: uiPath ? fs.realpathSync(uiPath) : null,
     store: db,
     token: secret,
+    tokenRequired,
     spawnRoutine,
     tracker: () => {
       activeTracker ??= makeTracker(ctx.config.tracker, ctx.config.root, { store: db });
@@ -750,7 +761,7 @@ export async function startServer(config, {
     token: secret,
     origin: ctx.origin,
     uiPath: ctx.uiPath,
-    url: `${ctx.origin}/?token=${encodeURIComponent(secret)}`,
+    url: secret && tokenRequired ? `${ctx.origin}/?token=${encodeURIComponent(secret)}` : ctx.origin,
     close: () => new Promise((resolve) => {
       server.close(() => {
         if (!store) db.close();

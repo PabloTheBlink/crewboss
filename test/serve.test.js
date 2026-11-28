@@ -202,24 +202,43 @@ test('token URL redirects and sets the cookie with a configured UI', async (t) =
   assert.equal((await request(srv, 'GET', '/', { auth: 'cookie' })).text, '<h1>Custom office</h1>');
 });
 
-test('the API refuses a missing or wrong token and accepts it by cookie or Bearer header', async (t) => {
-  const { srv } = await serve(t);
-  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none' })).status, 401);
-  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Cookie: `${COOKIE_NAME}=wrong` } })).status, 401);
-  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Authorization: 'Bearer wrong' } })).status, 401);
-  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Authorization: `Basic ${TOKEN}` } })).status, 401);
-  const missing = await request(srv, 'POST', '/api/memory', { auth: 'none', body: { text: 'x' } });
+test('the API refuses a missing or wrong token and accepts it by cookie or Bearer header when exposed', async (t) => {
+  const { srv } = await serve(t, { publicUrl: 'http://api.example.test:4317' });
+  const host = { Host: 'api.example.test:4317' };
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: host })).status, 401);
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { ...host, Cookie: `${COOKIE_NAME}=wrong` } })).status, 401);
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { ...host, Authorization: 'Bearer wrong' } })).status, 401);
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { ...host, Authorization: `Basic ${TOKEN}` } })).status, 401);
+  const missing = await request(srv, 'POST', '/api/memory', { auth: 'none', body: { text: 'x' }, headers: host });
   assert.equal(missing.status, 401);
   assert.deepEqual(missing.json, { error: 'missing or invalid token' });
-  const byCookie = await request(srv, 'GET', '/api/status', { auth: 'cookie' });
+  const byCookie = await request(srv, 'GET', '/api/status', { auth: 'cookie', headers: host });
   assert.equal(byCookie.status, 200);
   assert.deepEqual(byCookie.json, { tracker: 'local', routines: 1, fullTextSearch: true });
-  assert.equal((await request(srv, 'GET', '/api/status')).status, 200);
+  assert.equal((await request(srv, 'GET', '/api/status', { headers: host })).status, 200);
+});
+
+test('loopback without a configured token allows API requests', async (t) => {
+  const { srv } = await serve(t, { token: null, env: {} });
+  assert.equal(srv.token, null);
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none' })).status, 200);
+});
+
+test('loopback without a token still rejects foreign Origin, wrong Host, and non-JSON writes', async (t) => {
+  const { srv } = await serve(t, { token: null, env: {} });
+  const foreign = await request(srv, 'POST', '/api/memory', {
+    auth: 'none', body: { text: 'x' }, headers: { Origin: 'http://evil.example' },
+  });
+  assert.equal(foreign.status, 403);
+  const wrongHost = await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Host: `evil.example:${srv.port}` } });
+  assert.equal(wrongHost.status, 403);
+  const nonJson = await request(srv, 'POST', '/api/memory', { auth: 'none', body: { text: 'x' }, contentType: 'text/plain' });
+  assert.equal(nonJson.status, 415);
 });
 
 test('opening the printed URL sets an HttpOnly SameSite=Strict cookie and drops the token from the address', async (t) => {
   const { srv } = await serve(t);
-  assert.equal(srv.url, `http://127.0.0.1:${srv.port}/?token=${TOKEN}`);
+  assert.equal(srv.url, `http://127.0.0.1:${srv.port}`);
   const signIn = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none' });
   assert.equal(signIn.status, 303);
   assert.equal(signIn.headers.location, '/');
@@ -567,13 +586,13 @@ test('unknown API paths are 404 and wrong methods 405', async (t) => {
   assert.equal((await request(srv, 'GET', '/api/routines/audit/run')).status, 405);
 });
 
-test('the token comes from CREWBOSS_TOKEN or is generated at random', async (t) => {
+test('loopback accepts CREWBOSS_TOKEN when configured and does not generate a required token', async (t) => {
   const fromEnv = await serve(t, { token: null, env: { CREWBOSS_TOKEN: 'from-env' } });
   assert.equal(fromEnv.srv.token, 'from-env');
   const generated = await serve(t, { token: null, env: {} });
-  assert.match(generated.srv.token, /^[A-Za-z0-9_-]{32}$/);
+  assert.equal(generated.srv.token, null);
   assert.notEqual(generateToken(), generateToken());
-  assert.ok(generated.srv.url.endsWith(`?token=${generated.srv.token}`));
+  assert.equal(generated.srv.url, `http://127.0.0.1:${generated.srv.port}`);
 });
 
 test('listening beyond loopback prints a warning', () => {
@@ -587,7 +606,7 @@ test('listening beyond loopback prints a warning', () => {
   }
 });
 
-test('crewboss serve prints the URL with the token and stops cleanly', async () => {
+test('crewboss serve prints a plain loopback URL and stops cleanly', async () => {
   const { root } = makeRoutineWorkspace();
   const stdout = sink();
   const stderr = sink();
@@ -595,9 +614,46 @@ test('crewboss serve prints the URL with the token and stops cleanly', async () 
     cwd: root, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout, stderr, untilStopped: () => Promise.resolve(),
   });
   assert.equal(code, 0);
-  assert.match(stdout.text(), /^crewboss serve: open http:\/\/127\.0\.0\.1:\d+\/\?token=cli-token\n/);
+  assert.match(stdout.text(), /^crewboss serve: open http:\/\/127\.0\.0\.1:\d+\n/);
   assert.match(stdout.text(), /No UI configured; serving JSON API only/);
   assert.equal(stderr.text(), '');
+});
+
+test('serve --no-token on an exposed URL prints a plain URL and warns even when CREWBOSS_TOKEN is set', async () => {
+  const { root } = makeRoutineWorkspace();
+  const stdout = sink();
+  const stderr = sink();
+  const code = await main(['serve', '--port', '0', '--public-url', 'http://api.example.test:4317', '--no-token'], {
+    cwd: root, env: { CREWBOSS_TOKEN: 'ignored' }, stdout, stderr, untilStopped: () => Promise.resolve(),
+  });
+  assert.equal(code, 0);
+  assert.match(stdout.text(), /^crewboss serve: open http:\/\/api\.example\.test:4317\n/);
+  assert.match(stderr.text(), /without token authentication; anyone who can reach the URL can control agents, tasks and routines/);
+  assert.match(stderr.text(), /disables the configured CREWBOSS_TOKEN/);
+});
+
+test('CREWBOSS_NO_TOKEN=1 disables token auth for an exposed URL and warns at startup', async () => {
+  const { root } = makeRoutineWorkspace();
+  const stdout = sink();
+  const stderr = sink();
+  const code = await main(['serve', '--port', '0', '--public-url', 'http://api.example.test:4317'], {
+    cwd: root, env: { CREWBOSS_NO_TOKEN: '1' }, stdout, stderr, untilStopped: () => Promise.resolve(),
+  });
+  assert.equal(code, 0);
+  assert.match(stdout.text(), /^crewboss serve: open http:\/\/api\.example\.test:4317\n/);
+  assert.match(stderr.text(), /without token authentication; anyone who can reach the URL can control agents, tasks and routines/);
+});
+
+test('no-token modes allow exposed API requests without accepting a configured token', async (t) => {
+  for (const options of [
+    { noToken: true, env: { CREWBOSS_TOKEN: 'ignored' } },
+    { env: { CREWBOSS_NO_TOKEN: '1', CREWBOSS_TOKEN: 'ignored' } },
+  ]) {
+    const { srv } = await serve(t, { publicUrl: 'http://api.example.test:4317', token: null, ...options });
+    assert.equal(srv.token, null);
+    assert.equal(srv.url, 'http://api.example.test:4317');
+    assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Host: 'api.example.test:4317' } })).status, 200);
+  }
 });
 
 test('serve --ui overrides config ui and resolves relative to the current directory', async () => {
@@ -652,7 +708,7 @@ test('listening on ::1 accepts [::1] and localhost as Host', async (t) => {
     return;
   }
   const { srv } = ctx;
-  assert.equal(srv.url, `http://[::1]:${srv.port}/?token=${TOKEN}`);
+  assert.equal(srv.url, `http://[::1]:${srv.port}`);
   assert.equal((await request(srv, 'GET', '/api/status', { connect: '::1' })).status, 200);
   assert.equal((await request(srv, 'GET', '/api/status', { connect: '::1', headers: { Host: `localhost:${srv.port}` } })).status, 200);
   assert.equal((await request(srv, 'POST', '/api/memory', { connect: '::1', body: { text: 'x' }, headers: { Origin: `http://[::1]:${srv.port}` } })).status, 201);

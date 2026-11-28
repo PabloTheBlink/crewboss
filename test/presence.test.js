@@ -231,9 +231,9 @@ test('crewboss agent --notify records the session on the run (runs.notify)', asy
 
 // ---- API --------------------------------------------------------------------------------
 
-function get(srv, pathname, { token = srv.token } = {}) {
+function get(srv, pathname, { token = srv.token, host = `127.0.0.1:${srv.port}` } = {}) {
   return new Promise((resolve, reject) => {
-    const headers = { Host: `127.0.0.1:${srv.port}` };
+    const headers = { Host: host };
     if (token) headers.Authorization = `Bearer ${token}`;
     http.get({ host: '127.0.0.1', port: srv.port, path: pathname, headers }, (res) => {
       let text = '';
@@ -284,7 +284,7 @@ test('GET /api/presence: live presences with the running agents that have them a
 
 test('GET /api/presence needs the token like the rest of the API', async (t) => {
   const { config, store } = workspaceWithConfig();
-  const srv = await startServer(config, { port: 0, token: 'tok', stderr: sink(), store });
+  const srv = await startServer(config, { port: 0, token: 'tok', publicUrl: 'http://api.example.test:4317', stderr: sink(), store });
   t.after(() => srv.close());
-  assert.equal((await get(srv, '/api/presence', { token: null })).status, 401);
+  assert.equal((await get(srv, '/api/presence', { token: null, host: 'api.example.test:4317' })).status, 401);
 });

@@ -479,14 +479,14 @@ Only enable mods you trust: their persona and routine prompts are injected into 
 ## API and offices
 
 ```bash
-crewboss serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR]
+crewboss serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR] [--no-token]
 ```
 
-`serve` prints a URL containing an access token and whether a UI is served. Open the URL once to set a 30-day `HttpOnly; SameSite=Strict` cookie and redirect to `/`; API clients can instead send `Authorization: Bearer <token>`. The token comes from `$CREWBOSS_TOKEN` or is generated on startup. Every `/api/` request requires it. Browser writes require `Content-Type: application/json` with an object body (up to 1 MB). Errors are JSON objects such as `{"error":"not found"}` with an appropriate HTTP status.
+`serve` prints its URL and whether a UI is served. On loopback (`127.0.0.1`, `::1` or `localhost`) without `--public-url`, the URL has no token and API requests do not require one. `$CREWBOSS_TOKEN`, when set, is still accepted as a Bearer token or cookie. With `--public-url` or a non-loopback host, every `/api/` request requires a token from `$CREWBOSS_TOKEN` or one generated on startup. Open the printed token URL once to set a 30-day `HttpOnly; SameSite=Strict` cookie and redirect to `/`; API clients can instead send `Authorization: Bearer <token>`. `--no-token` or `CREWBOSS_NO_TOKEN=1` disables token authentication even when exposed; anyone who can reach that URL can control agents, tasks and routines. Browser writes require `Content-Type: application/json` with an object body (up to 1 MB). Errors are JSON objects such as `{"error":"not found"}` with an appropriate HTTP status.
 
 Set `"ui": "path/to/office"` in `crewboss.json`, relative to `root` (absolute paths work), or `"ui": "mod:<name>"` for an installed mod's UI. Use `--ui DIR` relative to the current directory to override it. The folder must exist and contain `index.html`. Static files are public and served with GET/HEAD only; unknown extensions, dotfiles, directories, traversal and symlinks outside the folder return 404. Without a UI, `GET /` returns `{"name":"crewboss","api":"/api/","ui":null}`. An office is any static HTML/CSS/JS application that calls these endpoints.
 
-By default the server listens on 127.0.0.1. It checks `Host` and `Origin`; on loopback it accepts the listening address and `localhost:<port>`. To reach it from other devices, use `--host 0.0.0.0 --public-url http://192.168.1.10:4317`. A public URL is required for wildcard hosts and becomes the only accepted origin. Use an HTTPS public URL when behind an HTTPS reverse proxy. Anyone with the token can change tasks, memory and start routines.
+By default the server listens on 127.0.0.1. It checks `Host` and `Origin`; on loopback it accepts the listening address and `localhost:<port>`. To reach it from other devices, use `--host 0.0.0.0 --public-url http://192.168.1.10:4317`. A public URL is required for wildcard hosts and becomes the only accepted origin. Use an HTTPS public URL when behind an HTTPS reverse proxy. Host checks, foreign-Origin refusal, JSON-only writes and security headers apply with or without token authentication. Anyone with access to an exposed no-token URL can control agents, tasks and routines.
 
 All endpoint paths below start at `/api`. List responses are JSON arrays; individual responses are JSON objects. `limit` is a positive integer capped at 500. Dates and timestamps are ISO strings unless noted. A task has `id`, `project`, `project_name`, `title`, `notes`, `status`, `priority`, `assignee`, `due` and comments; a run includes stored run fields plus `repo` and `task`.
 
@@ -604,7 +604,7 @@ stdin `{"candidate": {"tool", "model", "effort"?, "paid"}}`, stdout `{"skip": nu
 
 - **Exit codes:** 0 success, 1 error, 2 wrong usage (or a tracker operation the plugin does not support). `crewboss --help` lists every command.
 - **"Required binary 'claude' not found in PATH":** install the agent CLI, or make sure it is in the `PATH` of the shell (scheduled routines use the `PATH` you had when you ran `routines install`; run it again after fixing it).
-- **The API says "missing or invalid token":** open the full link printed by `crewboss serve` or send a Bearer token; the token changes on every start unless you set `CREWBOSS_TOKEN`.
+- **The API says "missing or invalid token":** on an exposed server, open the full link printed by `crewboss serve` or send a Bearer token; the token changes on every start unless you set `CREWBOSS_TOKEN`.
 - **"database schema version N is newer than this crewboss supports":** the workspace was used by a newer crewboss. Upgrade with `npm install -g crewboss`.
 
 ## Development
