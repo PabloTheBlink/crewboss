@@ -45,6 +45,7 @@ crewboss [--config PATH] memory search "<query>" [--scope S] [--limit N] [--json
 crewboss [--config PATH] memory rm <id> [--json]
 crewboss [--config PATH] serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR]
 crewboss [--config PATH] mcp
+crewboss [--config PATH] mod search [query] [--json] [--limit N]
 crewboss [--config PATH] notify [--kind blocked|question|note] [--run ID] [--json] "<message>"
 crewboss [--config PATH] inbox [--run ID] [--json]
 crewboss [--config PATH] events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]
@@ -96,6 +97,7 @@ La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por �
 ```
 
 - `ui`: opcional; ruta no vacía a una carpeta estática con `index.html`, relativa a `root` o absoluta. `loadConfig` solo resuelve la ruta; `serve` comprueba al arrancar y al recargar que exista, sea carpeta y contenga `index.html`. Si no, da un `ConfigError` con el valor y la ruta resuelta. `serve --ui DIR` la sobrescribe, con DIR relativa al directorio actual.
+- `ui: "mod:<nombre>"` selecciona la carpeta UI de un mod configurado; falla si el mod no declara `ui`. La carpeta del mod debe contener `index.html` al cargar el manifiesto.
 - `root`: opcional; ver arriba. `crewboss serve` recarga `crewboss.json` al cambiar, pero si cambia la raíz conserva la configuración anterior y avisa de que hay que reiniciarlo (el almacén ya está abierto en la raíz antigua).
 - `tiers`: exactamente `small`, `medium` y `large`; cada uno, lista de candidatos `{tool, model, effort?, paid?}` de más barato a más caro. `paid` es opcional y vale `false` por defecto. `tool` tiene que ser un runner existente.
 - `tracker.type`: `local` (por defecto: tareas en el almacén SQLite), `file` (ficheros) o `command` (plugin ejecutable, ver «Plugins»).
@@ -104,6 +106,18 @@ La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por �
 - El `prompt` de una rutina debe ser un fichero existente dentro de la raíz.
 - `project` y `assignee` son cadenas opacas no vacías: solo las interpreta el tracker.
 - Valida la configuración al cargarla, con errores claros y rechazando claves desconocidas (ver `loadConfig`, `loadTiers` y `loadRoutines` en `src/config.js`).
+
+## Mods instalados
+
+Un mod es una carpeta instalada en `<root>/.crewboss/mods/<nombre>/`, con `crewboss-mod.json`. El manifiesto admite únicamente `name` obligatorio (debe cumplir `NAME_RE` y coincidir con `<nombre>`), `description` opcional de tipo string, `personas` opcional (carpeta de `.md`), `routines` opcional (misma forma y validación que las rutinas del workspace) y `ui` opcional (carpeta con `index.html`). Las rutas de prompts y skills de mods deben permanecer dentro de la carpeta del mod, incluso mediante symlinks. El `dir` de la persona sigue relativo a la raíz del workspace.
+
+En `crewboss.json`, `mods` es un objeto `{ "<nombre>": { "source": "...", "commit": "...", "routines": ["<rutina>"] } }`. `source` y `commit` son strings opcionales no vacíos; las instalaciones por Git guardan el source original y el SHA completo. Solo las rutinas listadas se activan. Una rutina activada se llama `<mod>-<rutina>`; los nombres duplicados con rutinas del workspace son error. Su colector corre con `cwd` = raíz del workspace y `CREWBOSS_MOD_DIR` = carpeta del mod. Si falta la carpeta o el manifiesto, `loadConfig` da `ConfigError` con la ruta y `crewboss mod install`. La opción `skipMods` de `loadConfig` valida la forma de `mods` pero omite leer sus carpetas para el instalador.
+
+`crewboss mod add <source> [--ref REF] [--yes] [--json]`, `mod list [--json]`, `mod update <nombre> [--ref REF] [--yes] [--json]`, `mod remove <nombre> [--yes]` y `mod install [--json]` gestionan los checkouts. Git se lanza por `spawn` sin shell y se inyecta en tests; ningún test llama a Git real ni a la red. Las operaciones llevan un lock compartido. Add y update piden confirmación tras mostrar comandos y cambios; sin TTY se necesita `--yes`. La escritura de `mods` es atómica y normaliza el JSON a dos espacios y salto final, manteniendo el orden de claves. `crewboss.json` no admite comentarios, ya que es JSON estricto.
+
+`mod search [query] [--json] [--limit N]` consulta la API de GitHub por el topic `crewboss-mod` (20 resultados por defecto, máximo 50), con `fetch` inyectable, timeout de 15 s y `GITHUB_TOKEN` opcional. Señala los repositorios ya instalados. Git cierra stdin, desactiva prompts y mata el grupo de procesos tras 300 s para clone/fetch o 60 s para operaciones locales. Los fallos de autenticación al clonar URLs GitHub/HTTPS sugieren credenciales o una URL SSH.
+
+La búsqueda de personas usa primero `personas_dir`, luego los mods. `<mod>/<persona>` elige siempre la persona del mod; una coincidencia no cualificada en dos mods es error con ambos nombres cualificados. Las listas de personas y rutinas en MCP y la API de rutinas exponen `mod` (`null` para elementos del workspace). `routines list` muestra el mod. `.crewboss/` permanece ignorado por Git; la entrada `mods` de `crewboss.json` se versiona. Los prompts del mod entran en el agente y sus colectores ejecutan comandos: solo se activan mods de confianza.
 
 ## Plugins (contratos)
 

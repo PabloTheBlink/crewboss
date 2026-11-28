@@ -14,10 +14,12 @@ export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'tracker', 'quota', 'routines', 'memory_max_bytes', 'ui',
+  'tiers', 'tracker', 'quota', 'routines', 'memory_max_bytes', 'ui', 'mods',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid']);
+const MOD_KEYS = new Set(['name', 'description', 'personas', 'routines', 'ui']);
+const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'routines']);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v === undefined ? 'undefined' : JSON.stringify(v));
@@ -210,6 +212,85 @@ export function loadRoutines(data, root) {
   return data.map((routine) => validateRoutine(routine, seen, root));
 }
 
+function insideMod(modDir, value, where, { directory = false } = {}) {
+  if (!nonEmptyString(value) || path.isAbsolute(value)) throw new ConfigError(`${where} must be a nonempty relative path`);
+  const resolved = path.resolve(modDir, value);
+  const relative = path.relative(modDir, resolved);
+  if ((!relative && !directory) || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new ConfigError(`${where} must be inside ${modDir}`);
+  }
+  const valid = directory ? isDir(resolved) : isFile(resolved);
+  const realDir = fs.realpathSync(modDir);
+  const realPath = valid ? fs.realpathSync(resolved) : null;
+  if (!valid || !(directory && realPath === realDir || realPath.startsWith(`${realDir}${path.sep}`))) {
+    throw new ConfigError(`${where} must be ${directory ? 'an existing folder' : 'an existing file'} inside ${modDir}`);
+  }
+  return resolved;
+}
+
+/** Load installed mods and activate only the routines named in crewboss.json. */
+export function loadMods(data, root, workspaceRoutines, { skipMods = false } = {}) {
+  if (!isObject(data)) throw new ConfigError('mods must be an object');
+  const mods = {};
+  const routines = [...workspaceRoutines];
+  const names = new Set(routines.map((routine) => routine.name));
+  for (const [name, settings] of Object.entries(data)) {
+    if (!NAME_RE.test(name)) throw new ConfigError(`invalid mod name: ${show(name)}`);
+    if (!isObject(settings)) throw new ConfigError(`mod ${name}: settings must be an object`);
+    const unknownSettings = unknownKeys(settings, MOD_CONFIG_KEYS);
+    if (unknownSettings.length) throw new ConfigError(`mod ${name}: unknown config keys: ${unknownSettings.join(', ')}`);
+    for (const key of ['source', 'commit']) {
+      if (key in settings && !nonEmptyString(settings[key])) throw new ConfigError(`mod ${name}: ${key} must be a nonempty string`);
+    }
+    const selected = 'routines' in settings ? settings.routines : [];
+    if (!Array.isArray(selected) || !selected.every((item) => typeof item === 'string' && NAME_RE.test(item)) || new Set(selected).size !== selected.length) {
+      throw new ConfigError(`mod ${name}: routines must be a list of unique routine names`);
+    }
+    if (skipMods) continue;
+    const dir = path.join(root, '.crewboss', 'mods', name);
+    const manifestPath = path.join(dir, 'crewboss-mod.json');
+    if (!isDir(dir) || !isFile(manifestPath)) {
+      throw new ConfigError(`mod ${name} is not installed at ${dir}; run \`crewboss mod install\``);
+    }
+    const { manifest, personasDir, uiDir, declared } = validateModManifest(dir, name);
+    for (const item of selected) {
+      const routine = declared.find((entry) => entry.name === item);
+      if (!routine) throw new ConfigError(`mod ${name}: unknown routine ${show(item)}`);
+      const qualified = `${name}-${item}`;
+      if (!NAME_RE.test(qualified) || names.has(qualified)) throw new ConfigError(`mod ${name}: routine name clash: ${qualified}`);
+      names.add(qualified);
+      routines.push({ ...routine, name: qualified, mod: name, modDir: dir, promptPath: path.resolve(dir, routine.prompt) });
+    }
+    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, uiDir, routines: declared, source: settings.source ?? null, commit: settings.commit ?? null };
+  }
+  return { mods, routines };
+}
+
+/** Validate one installed checkout with the same rules used by loadConfig. */
+export function validateModManifest(dir, name) {
+    const manifestPath = path.join(dir, 'crewboss-mod.json');
+    let manifest;
+    try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); }
+    catch (err) { throw new ConfigError(`mod ${name}: invalid manifest JSON: ${err.message}`); }
+    if (!isObject(manifest)) throw new ConfigError(`mod ${name}: manifest must be an object`);
+    const unknown = unknownKeys(manifest, MOD_KEYS);
+    if (unknown.length) throw new ConfigError(`mod ${name}: unknown manifest keys: ${unknown.join(', ')}`);
+    if (typeof manifest.name !== 'string' || !NAME_RE.test(manifest.name)) throw new ConfigError(`mod ${name}: invalid manifest name: ${show(manifest.name)}`);
+    if (manifest.name !== name) throw new ConfigError(`mod ${name}: manifest name must match installed name`);
+    if ('description' in manifest && typeof manifest.description !== 'string') throw new ConfigError(`mod ${name}: description must be a string`);
+    const personasDir = 'personas' in manifest ? insideMod(dir, manifest.personas, `mod ${name}: personas`, { directory: true }) : null;
+    const uiDir = 'ui' in manifest ? insideMod(dir, manifest.ui, `mod ${name}: ui`, { directory: true }) : null;
+    if (uiDir) {
+      const index = path.join(uiDir, 'index.html');
+      if (!isFile(index) || !fs.realpathSync(index).startsWith(`${fs.realpathSync(uiDir)}${path.sep}`)) {
+        throw new ConfigError(`mod ${name}: ui has no index.html inside its folder: ${uiDir}`);
+      }
+    }
+    const declared = loadRoutines('routines' in manifest ? manifest.routines : [], dir);
+    for (const routine of declared) insideMod(dir, routine.prompt, `mod ${name}: routine '${routine.name}' prompt`);
+    return { manifest, personasDir, uiDir, declared };
+}
+
 /**
  * The workspace root: the `root` key resolved against the config file's folder, or that folder
  * when `root` is absent. Every other relative path in the config resolves against it.
@@ -226,15 +307,21 @@ export function resolveRoot(data, configPath) {
 }
 
 /** Resolve an optional static UI path without checking the filesystem. */
-export function resolveUi(value, base) {
+export function resolveUi(value, base, mods = {}) {
   if (value === undefined) return null;
   if (typeof value !== 'string' || !value.trim()) throw new ConfigError(`ui must be a nonempty directory path, got ${show(value)}`);
+  if (value.startsWith('mod:')) {
+    const name = value.slice(4);
+    if (!Object.hasOwn(mods, name)) throw new ConfigError(`ui mod ${show(name)} is not configured`);
+    if (!mods[name].uiDir) throw new ConfigError(`ui mod ${show(name)} has no ui folder`);
+    return mods[name].uiDir;
+  }
   return path.resolve(base, value);
 }
 
 /** Check a UI directory when serve starts or reloads its configuration. */
-export function validateUi(value, base) {
-  const resolved = resolveUi(value, base);
+export function validateUi(value, base, mods = {}) {
+  const resolved = resolveUi(value, base, mods);
   if (resolved === null) return null;
   if (!fs.existsSync(resolved)) throw new ConfigError(`ui ${show(value)} does not exist: ${resolved}`);
   if (!isDir(resolved)) throw new ConfigError(`ui ${show(value)} is not a directory: ${resolved}`);
@@ -243,7 +330,7 @@ export function validateUi(value, base) {
 }
 
 /** Load and validate a config file; relative paths resolve against the root (see resolveRoot). */
-export function loadConfig(file, { ui = undefined, uiBase = process.cwd() } = {}) {
+export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipMods = false } = {}) {
   const configPath = path.resolve(file);
   let data;
   try {
@@ -261,7 +348,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd() } = {}
   const root = resolveRoot(data, configPath);
   const unitPrefix = optionalString(data, 'unit_prefix', 'crewboss-');
   if (!/^[A-Za-z0-9_.-]+$/.test(unitPrefix)) throw new ConfigError(`unit_prefix has invalid characters: ${show(unitPrefix)}`);
-  const routines = loadRoutines(data.routines ?? [], root);
+  const { mods, routines } = loadMods(data.mods ?? {}, root, loadRoutines(data.routines ?? [], root), { skipMods });
   const memoryMaxBytes = data.memory_max_bytes ?? 8192;
   if (!Number.isInteger(memoryMaxBytes) || memoryMaxBytes < 0 || memoryMaxBytes > MAX_MEMORY_BYTES) {
     throw new ConfigError(`memory_max_bytes must be an integer between 0 and ${MAX_MEMORY_BYTES}`);
@@ -271,7 +358,8 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd() } = {}
     path: configPath,
     root,
     uiValue: ui === undefined ? data.ui : ui,
-    uiPath: resolveUi(ui === undefined ? data.ui : ui, ui === undefined ? root : uiBase),
+    uiPath: skipMods && String(ui === undefined ? data.ui : ui).startsWith('mod:') ? null
+      : resolveUi(ui === undefined ? data.ui : ui, ui === undefined ? root : uiBase, mods),
     personasDir: relativeDir(data, 'personas_dir', 'agents', root),
     logsDir: relativeDir(data, 'logs_dir', 'logs/crewboss', root),
     preamble: optionalString(data, 'preamble', ''),
@@ -281,6 +369,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd() } = {}
     tracker: loadTracker(data.tracker ?? { type: 'local' }),
     quota: loadQuota(data.quota),
     routines,
+    mods,
     memoryMaxBytes,
   };
 }

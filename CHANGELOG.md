@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `crewboss mod search [query] [--json] [--limit N]` discovers GitHub repositories with the `crewboss-mod` topic, marks installed sources, and supports `GITHUB_TOKEN`.
+- Git-backed `crewboss mod add|list|update|remove|install` with commit pinning, manifest and command review, confirmation, dirty checkout protection, and atomic config updates.
+- Installed mod loading from `<root>/.crewboss/mods/<name>/crewboss-mod.json`: mod personas, opt-in routines with qualified names, collector access to `CREWBOSS_MOD_DIR`, and static UI selection with `ui: "mod:<name>"`. Persona and routine listings expose their mod.
 - GitHub Actions CI on Linux and macOS with Node 22 and 24, package contents validation, and tagged npm releases with provenance.
 - `crewboss mcp` serves MCP over stdio with tools for detached agent and routine runs, run history, events, messages, tasks, memory, and personas. `agent --run-id ID` atomically claims a run reserved by the MCP server, so `agent_start` returns a stable ID immediately.
 - `crewboss init [--dir DIR] [--force] [--json]` detects installed agent CLIs and available models, then creates a validated three-tier config, a `dev` persona and workspace ignore entries. It leaves existing config and persona files untouched unless `--force` is given.
@@ -34,6 +37,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Git mod operations disable interactive credential prompts, close stdin, and time out by killing their process group. Authentication failures when cloning GitHub or HTTPS sources explain how to use credentials or an SSH URL.
 - systemd units and launchd agents no longer store the versioned path of Node (they stopped starting after updating Node with mise, nvm or Homebrew); they store a stable one instead: the `node` on the stored PATH that is the same file as the running Node or lives in a `shims` directory, or `/usr/bin/env node` otherwise.
 - `crewboss … | head -1` no longer fails with "Error: write EPIPE": a closed stdout makes crewboss exit silently with code 0.
 

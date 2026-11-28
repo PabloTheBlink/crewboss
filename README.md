@@ -135,6 +135,8 @@ How the model is chosen: crewboss walks the tier in order, skips paid candidates
 
 The prompt is: your `preamble` (if any), the persona, its skill files, the relevant memory notes, the [communication](#talking-to-your-agents) section, and the task.
 
+Workspace personas take precedence over mod personas for unqualified names. Use `crewboss agent <mod>/<persona> "task"` to select a mod persona explicitly. If two mods provide the same persona name, use a qualified name. A mod persona's skills are relative to its mod folder; its `dir` remains relative to the workspace root.
+
 **Persona files** (`<personas_dir>/<name>.md`, `agents/` by default) start with front matter:
 
 | Key | Meaning |
@@ -359,6 +361,88 @@ crewboss memory rm <id>
 
 The newest notes go first, up to `memory_max_bytes` per prompt (8 KB by default; 0 turns memory off). Search is full-text when your Node.js includes SQLite FTS5 (Node 22.23 and 24 do, 22.13 does not); otherwise it matches every word.
 
+## Mods
+
+A mod is an installed folder at `<root>/.crewboss/mods/<name>/` containing `crewboss-mod.json`. It can provide persona Markdown files, routine definitions and prompts, a static UI, or any combination of them. The manifest name must match the folder name. Mod names and routine names use lowercase letters, digits, `-` and `_`, starting with a letter.
+
+### Finding mods
+
+Use `crewboss mod search [query] [--limit N] [--json]` to find GitHub repositories with the `crewboss-mod` topic. Results are community content. Search lists stars, last update, descriptions, an install command, and whether a source is already installed. For example, `crewboss mod search office` finds office mods. Installing a result with `crewboss mod add github:owner/repo` shows a review before anything is written to the workspace config or installed mod folder.
+
+### Publishing a mod
+
+Put `crewboss-mod.json` at the repository root, add the GitHub topic `crewboss-mod`, and tag releases. Users pin the full commit when they install, so later tags and changes do not silently change their workspaces.
+
+For example, `.crewboss/mods/office-3d/crewboss-mod.json` can contain:
+
+```json
+{
+  "name": "office-3d",
+  "description": "An office UI with review helpers",
+  "personas": "agents",
+  "routines": [
+    {
+      "name": "review",
+      "enabled": true,
+      "schedule": "Mon *-*-* 09:00:00",
+      "size": "small",
+      "prompt": "prompts/review.md",
+      "collect": "node \"$CREWBOSS_MOD_DIR/scripts/collect.mjs\"",
+      "timeout_minutes": 20,
+      "project": "my-project",
+      "assignee": "me"
+    }
+  ],
+  "ui": "web"
+}
+```
+
+`personas` and `ui` are optional folders inside the mod; `ui` must contain `index.html`. Routine prompts and persona skills stay inside the mod folder. A mod persona's working `dir` is relative to the workspace root. Only the routines selected in the workspace config become active. Add this to `crewboss.json`:
+
+```json
+{
+  "mods": {
+    "office-3d": {
+      "source": "https://example.com/office-3d.git",
+      "commit": "0123456789abcdef",
+      "routines": ["review"]
+    }
+  },
+  "ui": "mod:office-3d"
+}
+```
+
+Merge these keys into your existing config, including its required `tiers`. The selected routine is named `office-3d-review` for `routines list`, `routines run`, scheduling, and the API. A collector runs from the workspace root and receives `CREWBOSS_MOD_DIR` pointing to the mod folder. The `ui: "mod:office-3d"` selector serves the mod's `web/` folder; a plain UI path still works.
+
+### Installing and updating mods
+
+```bash
+crewboss mod add github:owner/repo
+crewboss mod add https://example.com/owner/repo.git --ref v1.2.0
+crewboss mod list
+crewboss mod update office-3d
+crewboss mod remove office-3d
+crewboss mod install                 # after cloning a workspace
+```
+
+`mod add` accepts `github:owner/repo`, an HTTPS or SSH Git URL, or a path to a local Git repository. It checks out the selected ref (the remote default branch by default), validates the manifest, and shows the description, personas, routines, exact collector commands, and UI before asking `Install? [y/N]`. `mod update` fetches and shows commits and manifest changes before confirmation. Use `--yes` for non-interactive add, update, and remove; otherwise a TTY is required. Add and update support `--ref REF`; add, list, update, and install support `--json`.
+
+The config records the source as typed and the full commit SHA. `mod install` recreates missing folders and checks out those pinned commits after a workspace clone. A dirty mod folder is left alone. Routines stay disabled on add: list the desired names in `mods.<name>.routines`, then run `crewboss routines install`. Before removing a mod, remove its enabled routines and change any `ui: "mod:<name>"` selection. Config writes preserve other keys and their order, but normalize formatting to two-space indentation with a final newline. `crewboss.json` must be strict JSON; comments are not supported.
+
+Review the displayed commands and code before confirming. Pinning protects a workspace from silently taking newer upstream changes; updating requires another review because mod prompts can affect agents and collectors run commands.
+
+Only enable mods you trust: their persona and routine prompts are injected into agents, and their routine collectors run commands. Keep `.crewboss/` gitignored; commit the `mods` entry in `crewboss.json` to share which mods and routines the workspace uses.
+
+### Offices
+
+An office is a mod with a `ui`. The official office is `office-3d`:
+
+```bash
+crewboss mod add github:PabloTheBlink/crewboss-office-3d
+```
+
+Then set `"ui": "mod:office-3d"` in `crewboss.json` and run `crewboss serve`.
+
 ## API and offices
 
 ```bash
@@ -367,7 +451,7 @@ crewboss serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR]
 
 `serve` prints a URL containing an access token and whether a UI is served. Open the URL once to set a 30-day `HttpOnly; SameSite=Strict` cookie and redirect to `/`; API clients can instead send `Authorization: Bearer <token>`. The token comes from `$CREWBOSS_TOKEN` or is generated on startup. Every `/api/` request requires it. Browser writes require `Content-Type: application/json` with an object body (up to 1 MB). Errors are JSON objects such as `{"error":"not found"}` with an appropriate HTTP status.
 
-Set `"ui": "path/to/office"` in `crewboss.json`, relative to `root` (absolute paths work), or use `--ui DIR` relative to the current directory to override it. The folder must exist and contain `index.html`. Static files are public and served with GET/HEAD only; unknown extensions, dotfiles, directories, traversal and symlinks outside the folder return 404. Without a UI, `GET /` returns `{"name":"crewboss","api":"/api/","ui":null}`. An office is any static HTML/CSS/JS application that calls these endpoints.
+Set `"ui": "path/to/office"` in `crewboss.json`, relative to `root` (absolute paths work), or `"ui": "mod:<name>"` for an installed mod's UI. Use `--ui DIR` relative to the current directory to override it. The folder must exist and contain `index.html`. Static files are public and served with GET/HEAD only; unknown extensions, dotfiles, directories, traversal and symlinks outside the folder return 404. Without a UI, `GET /` returns `{"name":"crewboss","api":"/api/","ui":null}`. An office is any static HTML/CSS/JS application that calls these endpoints.
 
 By default the server listens on 127.0.0.1. It checks `Host` and `Origin`; on loopback it accepts the listening address and `localhost:<port>`. To reach it from other devices, use `--host 0.0.0.0 --public-url http://192.168.1.10:4317`. A public URL is required for wildcard hosts and becomes the only accepted origin. Use an HTTPS public URL when behind an HTTPS reverse proxy. Anyone with the token can change tasks, memory and start routines.
 
@@ -381,7 +465,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | GET | `/tasks/:id` | — | Task object, or 404. |
 | PATCH | `/tasks/:id` | One or more of `{title?, notes?, status?, priority?, assignee?, due?}` | Updated task. Status: `open`, `in_progress`, `done`; priority: `high`, `medium`, `low`. |
 | POST | `/tasks/:id/comments` | `{body, author?}`; author defaults to `web` | 201 comment object. |
-| GET | `/routines` | — | Array of `{name, enabled, schedule, mode, project, choice, running, last, next_run}`. |
+| GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, project, choice, running, last, next_run}` (`mod` is null for workspace routines). |
 | POST | `/routines/:name/run` | `{}` | 202 `{started:true, routine, pid}`; 409 if locked. |
 | GET | `/runs` | `kind?` (`agent` or `routine`), `name?`, `limit?` (default 50) | Run array, newest first; `task` is shortened to 300 characters. |
 | GET | `/runs/:id` | — | Run with full `task`, `answer_path`, `answer`, `answer_truncated`, `prompt`, `log_tail`, `events`. Missing files return null. |

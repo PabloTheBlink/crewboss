@@ -7,8 +7,8 @@ import { waitForExit } from './process.js';
 const STDERR_TAIL = 2000;
 
 /** Resolve with the collector's stdout, annotated when it times out or exits non-zero. */
-export async function collectData(command, timeoutSeconds, { cwd, spawn = nodeSpawn, kill } = {}) {
-  const child = spawn('/bin/sh', ['-c', command], { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+export async function collectData(command, timeoutSeconds, { cwd, env = process.env, spawn = nodeSpawn, kill } = {}) {
+  const child = spawn('/bin/sh', ['-c', command], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
   let stdout = '';
   let stderr = '';
   child.stdout.setEncoding('utf8');

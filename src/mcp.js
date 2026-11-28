@@ -5,10 +5,10 @@ import path from 'node:path';
 import readline from 'node:readline';
 
 import { parseModelArg } from './candidates.js';
-import { loadConfig, NAME_RE, TIER_SIZES } from './config.js';
+import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
 import { isValidScope } from './memory.js';
-import { loadPersona, PERSONA_MODES } from './personas.js';
+import { listConfiguredPersonas, loadConfiguredPersona, PERSONA_MODES } from './personas.js';
 import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './server.js';
 import { isLockHeld } from './lock.js';
 import { nextRunAt } from './launchd.js';
@@ -158,7 +158,7 @@ export async function startMcpServer(config, {
     const t = taskTracker;
     switch (name) {
       case 'agent_start': {
-        const persona = loadPersona(a.persona, current.personasDir, current.root);
+        const persona = loadConfiguredPersona(current, a.persona);
         const workDir = path.resolve(current.root, a.dir ?? persona.dir);
         if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) throw new Error(`working directory not found: ${workDir}`);
         const runId = db.startRun({ kind: 'agent', name: persona.name, dryRun: a.dry_run ?? false, workDir, reserved: true });
@@ -222,7 +222,7 @@ export async function startMcpServer(config, {
         if (r.enabled) {
           try { nextRun = nextRunAt(r.schedule, new Date())?.toISOString() ?? null; } catch { /* Some schedules cannot be expressed on this platform. */ }
         }
-        return { name: r.name, enabled: r.enabled, schedule: r.schedule, mode: r.mode, project: r.project,
+        return { name: r.name, mod: r.mod ?? null, enabled: r.enabled, schedule: r.schedule, mode: r.mode, project: r.project,
           choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
           running: isLockHeld(path.join(current.logsDir, 'routines', `${r.name}.lock`)),
           last: db.listRuns({ kind: 'routine', name: r.name, limit: 1 })[0] ?? null, next_run: nextRun };
@@ -233,10 +233,9 @@ export async function startMcpServer(config, {
         const pid = detached(spawn, ['routines', 'run', a.name, ...(a.dry_run ? ['--dry-run'] : [])], current, env);
         return { started: true, routine: a.name, pid };
       }
-      case 'personas_list': return fs.readdirSync(current.personasDir).filter((file) => file.endsWith('.md') && NAME_RE.test(file.slice(0, -3))).map((file) => {
-        const p = loadPersona(file.slice(0, -3), current.personasDir, current.root);
-        return { name: p.name, size: p.size, mode: p.mode, dir: p.dir, description: p.body.split(/\r?\n/)[0] };
-      });
+      case 'personas_list': return listConfiguredPersonas(current).map((p) => ({
+        name: p.name, mod: p.mod, size: p.size, mode: p.mode, dir: p.dir, description: p.body.split(/\r?\n/)[0],
+      }));
       default: throw new ParamsError(`unknown tool: ${name}`);
     }
   };

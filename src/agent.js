@@ -9,7 +9,7 @@ import {
 } from './events.js';
 import { isDir, isFile, writeJson } from './fsutil.js';
 import { agentScopes, memorySection } from './memory.js';
-import { buildPrompt, loadPersona, PERSONA_MODES } from './personas.js';
+import { buildPrompt, loadConfiguredPersona, PERSONA_MODES } from './personas.js';
 import { makeQuotaChecker } from './quota.js';
 import { newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
@@ -50,7 +50,7 @@ export async function runAgent(config, personaName, task, {
   stdout = process.stdout,
   stderr = process.stderr,
 } = {}) {
-  const persona = loadPersona(personaName, config.personasDir, config.root);
+  const persona = loadConfiguredPersona(config, personaName);
   const workDir = path.resolve(config.root, dir || persona.dir);
   if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
   const runMode = mode || persona.mode;

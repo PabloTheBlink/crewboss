@@ -22,6 +22,7 @@ import { isDueDate } from './due.js';
 import { initWorkspace } from './init.js';
 import { startMcpServer } from './mcp.js';
 import { manageSchedules } from './schedule.js';
+import { runModCommand } from './mods.js';
 import { NOTIFY_KINDS } from './store.js';
 
 export const USAGE = `usage: crewboss [--config PATH] <command> ...
@@ -40,6 +41,12 @@ commands:
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
+  mod add <source> [--ref REF] [--yes] [--json]
+  mod search [query] [--json] [--limit N]
+  mod list [--json]
+  mod update <name> [--ref REF] [--yes] [--json]
+  mod remove <name> [--yes]
+  mod install [--json]
   task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD] [--json]
   task show <id> [--json]
   task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD] [--json]
@@ -133,6 +140,31 @@ function parseRoutines(rest) {
   if (action === 'run' && positionals.length !== 1) throw new UsageError('routines run needs <name>');
   if (action !== 'run' && positionals.length) throw new UsageError(`routines ${action} takes no arguments`);
   return { action, name: positionals[0], dryRun: values['dry-run'] ?? false };
+}
+
+function parseMod(rest) {
+  const [action, ...remaining] = rest;
+  const positions = { add: ['source'], search: [], list: [], update: ['name'], remove: ['name'], install: [] };
+  if (!Object.hasOwn(positions, action)) throw new UsageError('mod needs one of: add, search, list, update, remove, install');
+  const options = { help: { type: 'boolean', short: 'h' } };
+  if (action === 'add' || action === 'update') options.ref = { type: 'string' };
+  if (action === 'search') options.limit = { type: 'string' };
+  if (['add', 'update', 'remove'].includes(action)) options.yes = { type: 'boolean' };
+  if (action !== 'remove') options.json = { type: 'boolean' };
+  const { values, positionals } = parseArgs({ args: remaining, options, allowPositionals: true, strict: true });
+  if (values.help) return { help: true };
+  if (action === 'search' ? positionals.length > 1 : positionals.length !== positions[action].length) {
+    throw new UsageError(action === 'search' ? 'mod search accepts at most one query' :
+      `mod ${action} needs ${positions[action].map((x) => `<${x}>`).join(' ') || 'no arguments'}`);
+  }
+  if (values.ref !== undefined && !values.ref.trim()) throw new UsageError('--ref must not be empty');
+  if (values.limit !== undefined && (!/^[1-9][0-9]*$/.test(values.limit) || Number(values.limit) > 50)) {
+    throw new UsageError('--limit must be an integer from 1 to 50');
+  }
+  const modArgs = { ...values };
+  if (action === 'search') { modArgs.query = positionals[0] ?? ''; modArgs.limit = values.limit === undefined ? 20 : Number(values.limit); }
+  positions[action].forEach((key, i) => { modArgs[key] = positionals[i]; });
+  return { modAction: action, modArgs };
 }
 
 const TASK_SPECS = {
@@ -310,6 +342,7 @@ function parseCommand(argv) {
   if (global.command === 'init') return { ...global, ...parseInit(global.rest) };
   if (global.command === 'agent') return { ...global, ...parseAgent(global.rest) };
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
+  if (global.command === 'mod') return { ...global, ...parseMod(global.rest) };
   if (global.command === 'task') return { ...global, ...parseTask(global.rest) };
   if (global.command === 'memory') return { ...global, ...parseMemory(global.rest) };
   if (global.command === 'serve') return { ...global, ...parseServe(global.rest) };
@@ -402,7 +435,11 @@ export async function main(argv, {
     // Before the config: an agent without a run should be told that, not about a missing config.
     if (parsed.command === 'notify' || parsed.command === 'inbox') resolveRunId(parsed.eventsArgs.run, env);
     const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }),
-      parsed.command === 'serve' ? { ui: parsed.ui, uiBase: cwd } : {});
+      parsed.command === 'serve' ? { ui: parsed.ui, uiBase: cwd } : { skipMods: parsed.command === 'mod' });
+    if (parsed.command === 'mod') {
+      return await runModCommand(config, parsed.modAction, parsed.modArgs,
+        { cwd, stdin, stdout, stderr, spawn: deps.spawn, git: deps.git, lock: deps.lock, fetch: deps.fetch, env });
+    }
     if (parsed.command === 'mcp') {
       await startMcpServer(config, { stdin, stdout, stderr, env, spawn: deps.spawn, store: deps.store, tracker: deps.tracker });
       return 0;

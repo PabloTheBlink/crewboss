@@ -155,7 +155,7 @@ export function buildRoutinePrompt(config, routine, {
   openTasks = [], collected = '', collectPath = null, memory = '', communication = '',
 } = {}) {
   let prompt = config.preamble.trim() ? `${config.preamble.trim()}\n\n` : '';
-  prompt += fs.readFileSync(path.resolve(config.root, routine.prompt), 'utf8');
+  prompt += fs.readFileSync(routine.promptPath ?? path.resolve(config.root, routine.prompt), 'utf8');
   prompt += formatOpenTasks(openTasks);
   if (memory.trim()) prompt += `\n\n${memory.trim()}\n`;
   if (communication.trim()) prompt += `\n\n${communication.trim()}\n`;
@@ -305,7 +305,10 @@ async function runWithHistory(config, routine, history, {
       } else {
         if (routine.collect) {
           const timeout = (routine.collect_timeout_minutes ?? 10) * 60;
-          collected = await collect(routine.collect, timeout, { cwd: config.root });
+          collected = await collect(routine.collect, timeout, {
+            cwd: config.root,
+            env: routine.modDir ? { ...process.env, CREWBOSS_MOD_DIR: routine.modDir } : process.env,
+          });
           fs.writeFileSync(collectPath, collected, 'utf8');
         }
         if (candidates.some((c) => c.tool === 'claude')) {
@@ -389,7 +392,7 @@ export function listRoutines(config, { stdout = process.stdout } = {}) {
       if (runs.length) last = JSON.parse(fs.readFileSync(path.join(base, runs[0], 'status.json'), 'utf8'));
     }
     const choice = 'size' in routine ? `size=${routine.size}` : `tool=${routine.tool} model=${routine.model}`;
-    stdout.write(`${routine.name.padEnd(16)} ${(routine.enabled ? 'on' : 'off').padEnd(3)} ${choice}  `
+    stdout.write(`${routine.name.padEnd(16)} ${(routine.enabled ? 'on' : 'off').padEnd(3)} ${choice}  ${routine.mod ? `mod=${routine.mod}  ` : ''}`
       + `${routine.schedule}  ${last.time ?? '-'}  ${last.status ?? '-'}\n`);
   }
 }

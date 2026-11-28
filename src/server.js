@@ -411,6 +411,7 @@ function makeRoutes(ctx) {
 
     ['GET', /^\/api\/routines$/, () => ctx.config.routines.map((r) => ({
       name: r.name,
+      mod: r.mod ?? null,
       enabled: r.enabled,
       schedule: r.schedule,
       mode: r.mode,
@@ -641,8 +642,8 @@ export async function startServer(config, {
   stderr = process.stderr,
 } = {}) {
   const uiPath = ui === undefined
-    ? validateUi(config.uiValue, config.root)
-    : validateUi(ui, uiBase);
+    ? validateUi(config.uiValue, config.root, config.mods)
+    : validateUi(ui, uiBase, config.mods);
   const secret = token || env.CREWBOSS_TOKEN || generateToken();
   const publicOrigin = publicUrl ? parsePublicUrl(publicUrl) : null;
   if (!publicOrigin && isWildcard(host)) {
@@ -675,7 +676,7 @@ export async function startServer(config, {
         if (next.root !== ctx.config.root) {
           throw new Error(`root changed from ${ctx.config.root} to ${next.root}; restart crewboss serve to use it`);
         }
-        const nextUiPath = ui === undefined ? validateUi(next.uiValue, next.root) : validateUi(ui, uiBase);
+        const nextUiPath = ui === undefined ? validateUi(next.uiValue, next.root, next.mods) : validateUi(ui, uiBase, next.mods);
         const nextUiRealPath = nextUiPath ? fs.realpathSync(nextUiPath) : null;
         ctx.config = next;
         if (ui === undefined) {

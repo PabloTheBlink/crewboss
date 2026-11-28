@@ -51,10 +51,13 @@ export function parseFrontMatter(text) {
 }
 
 /** Load <personasDir>/<name>.md and validate its front matter and body. */
-export function loadPersona(name, personasDir, root) {
+export function loadPersona(name, personasDir, root, { mod = null, skillsRoot = root } = {}) {
   if (!NAME_RE.test(name)) throw new Error(`invalid persona name: '${name}'`);
   const file = path.resolve(personasDir, `${name}.md`);
   if (!isFile(file)) throw new Error(`persona file not found: ${file}`);
+  if (mod && !fs.realpathSync(file).startsWith(`${fs.realpathSync(skillsRoot)}${path.sep}`)) {
+    throw new Error(`persona '${name}' file must stay inside mod ${mod}`);
+  }
 
   let parsed;
   try {
@@ -77,7 +80,15 @@ export function loadPersona(name, personasDir, root) {
   if (!Array.isArray(skills)) throw new Error(`persona '${name}' front matter skills must be a list`);
   for (const skill of skills) {
     if (typeof skill !== 'string' || !skill.trim()) throw new Error(`persona '${name}' invalid skill path: ${JSON.stringify(skill)}`);
-    if (!isFile(path.resolve(root, skill))) throw new Error(`persona '${name}' skill file not found: ${skill}`);
+    const skillPath = path.resolve(skillsRoot, skill);
+    if (!isFile(skillPath)) throw new Error(`persona '${name}' skill file not found: ${skill}`);
+    if (mod) {
+      const relative = path.relative(skillsRoot, skillPath);
+      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+          || !fs.realpathSync(skillPath).startsWith(`${fs.realpathSync(skillsRoot)}${path.sep}`)) {
+        throw new Error(`persona '${name}' skill must stay inside mod ${mod}: ${skill}`);
+      }
+    }
   }
 
   const dir = metadata.dir ?? '.';
@@ -98,14 +109,44 @@ export function loadPersona(name, personasDir, root) {
   const allowedTools = toolList('allowed_tools');
   const disallowedTools = toolList('disallowed_tools');
 
-  return { name: personaName, size: metadata.size, mode, skills, dir, allowedTools, disallowedTools, body };
+  return { name: mod ? `${mod}/${name}` : personaName, mod, skillsRoot, size: metadata.size, mode, skills, dir, allowedTools, disallowedTools, body };
+}
+
+/** Workspace personas win unqualified lookups; mod personas can always be qualified. */
+export function loadConfiguredPersona(config, name) {
+  const parts = name.split('/');
+  if (parts.length === 2) {
+    const [mod, persona] = parts;
+    const entry = Object.hasOwn(config.mods ?? {}, mod) ? config.mods[mod] : null;
+    if (!entry?.personasDir) throw new Error(`mod persona not found: ${name}`);
+    return loadPersona(persona, entry.personasDir, config.root, { mod, skillsRoot: entry.dir });
+  }
+  if (!NAME_RE.test(name)) throw new Error(`invalid persona name: '${name}'`);
+  if (isFile(path.join(config.personasDir, `${name}.md`))) return loadPersona(name, config.personasDir, config.root);
+  const matches = Object.values(config.mods ?? {}).filter((entry) => entry.personasDir && isFile(path.join(entry.personasDir, `${name}.md`)));
+  if (matches.length > 1) throw new Error(`ambiguous persona '${name}': ${matches.map((entry) => `${entry.name}/${name}`).join(', ')}`);
+  if (matches.length) return loadPersona(name, matches[0].personasDir, config.root, { mod: matches[0].name, skillsRoot: matches[0].dir });
+  return loadPersona(name, config.personasDir, config.root);
+}
+
+/** List each mod persona by its qualified name, including shadowed ones. */
+export function listConfiguredPersonas(config) {
+  const files = (dir) => fs.readdirSync(dir).filter((file) => file.endsWith('.md') && NAME_RE.test(file.slice(0, -3)));
+  const result = files(config.personasDir).map((file) => loadPersona(file.slice(0, -3), config.personasDir, config.root));
+  for (const entry of Object.values(config.mods ?? {})) {
+    if (!entry.personasDir) continue;
+    for (const file of files(entry.personasDir)) {
+      result.push(loadPersona(file.slice(0, -3), entry.personasDir, config.root, { mod: entry.name, skillsRoot: entry.dir }));
+    }
+  }
+  return result;
 }
 
 /** Prompt = preamble + persona body + each skill file + memory section (if any) + communication section (if any) + the task. */
 export function buildPrompt(persona, task, root, preamble = '', memory = '', communication = '') {
   const parts = preamble.trim() ? [preamble.trim()] : [];
   parts.push(persona.body);
-  for (const skill of persona.skills) parts.push(fs.readFileSync(path.resolve(root, skill), 'utf8'));
+  for (const skill of persona.skills) parts.push(fs.readFileSync(path.resolve(persona.skillsRoot ?? root, skill), 'utf8'));
   if (memory.trim()) parts.push(memory.trim());
   if (communication.trim()) parts.push(communication.trim());
   parts.push(`# Task\n\n${task}`);
