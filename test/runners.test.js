@@ -178,7 +178,7 @@ test('startup failure falls back within the same tier, never to another', async 
   assert.equal(choice.chosen.tool, 'codex');
   assert.equal(choice.skipped.length, 1);
   assert.match(choice.skipped[0].reason, /startup failure/);
-  assert.match(stderr.text(), /Candidate agy:flash-high failed at startup/);
+  assert.match(stderr.text(), /Failed at startup: agy:flash-high \(non-zero exit 1 within 60 s \(5\.0s\)\) -> trying codex:gpt-luna@medium/);
 });
 
 test('all candidates unusable exits 1 with reasons', async () => {
@@ -204,6 +204,7 @@ test('the agent skips candidates over quota and records them in choice.json', as
   assert.equal(await runAgent(config, 'dev', 'Task', { size: 'medium', launch: launcher, quota, stdout, stderr }), 0);
   assert.deepEqual(tried, ['codex']);
   assert.equal(choiceOf(config).skipped[0].reason, 'quota limit exceeded: weekly 95%');
+  assert.match(stderr.text(), /^Skipped: agy:flash-high \(quota limit exceeded: weekly 95%\)$/m);
 });
 
 test('a forced model warns about quota and is never retried', async () => {

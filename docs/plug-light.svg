@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 420" width="900" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">crewboss plug points</title>
+  <desc id="desc">crewboss connects to agent CLIs, task trackers, quota checks, clients, and offices and mods.</desc>
+  <style>
+    text { font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+    .hub { fill: #eaf4ff; stroke: #2563eb; stroke-width: 2; }
+    .wire { fill: none; stroke: #94a3b8; stroke-width: 2; stroke-linecap: round; }
+    .dot { fill: #2563eb; }
+    .heading { fill: #172033; font-size: 17px; font-weight: 700; }
+    .body { fill: #475569; font-size: 13px; }
+    .hubtitle { fill: #173d85; font-size: 27px; font-weight: 750; letter-spacing: -0.7px; }
+    .hubsub { fill: #365c9b; font-size: 13px; }
+  </style>
+  <path class="wire" d="M295 91 L355 184 M605 91 L545 184 M295 242 L355 228 M605 242 L545 228 M450 255 L450 319"/>
+  <circle class="dot" cx="355" cy="184" r="4"/><circle class="dot" cx="545" cy="184" r="4"/>
+  <circle class="dot" cx="355" cy="228" r="4"/><circle class="dot" cx="545" cy="228" r="4"/>
+  <circle class="dot" cx="450" cy="255" r="4"/>
+
+  <rect class="card" x="20" y="24" width="275" height="122" rx="16"/>
+  <text class="heading" x="40" y="55">Agent CLIs</text>
+  <text class="body" x="40" y="80">Claude Code · Codex</text>
+  <text class="body" x="40" y="101">opencode · agy</text>
+  <text class="body" x="40" y="124">Choose by persona and tier</text>
+
+  <rect class="card" x="605" y="24" width="275" height="122" rx="16"/>
+  <text class="heading" x="625" y="55">Task trackers</text>
+  <text class="body" x="625" y="80">Built-in SQLite · files</text>
+  <text class="body" x="625" y="101">Any command: Jira, Linear, yours</text>
+  <text class="body" x="625" y="124">Tasks and routine findings</text>
+
+  <rect class="card" x="20" y="180" width="275" height="116" rx="16"/>
+  <text class="heading" x="40" y="212">Quota</text>
+  <text class="body" x="40" y="238">Any script that says “skip”</text>
+  <text class="body" x="40" y="260">Avoid exhausted models</text>
+
+  <rect class="card" x="605" y="180" width="275" height="116" rx="16"/>
+  <text class="heading" x="625" y="212">Clients</text>
+  <text class="body" x="625" y="238">CLI · HTTP API</text>
+  <text class="body" x="625" y="260">MCP: Claude Code, Cursor, Codex</text>
+
+  <rect class="hub" x="355" y="165" width="190" height="90" rx="22"/>
+  <text class="hubtitle" x="450" y="205" text-anchor="middle">crewboss</text>
+  <text class="hubsub" x="450" y="230" text-anchor="middle">local crew control</text>
+
+  <rect class="card" x="260" y="319" width="380" height="80" rx="16"/>
+  <text class="heading" x="280" y="350">Offices &amp; mods</text>
+  <text class="body" x="280" y="373">office-3d · your UI · personas and routines from Git</text>
+</svg>

@@ -166,7 +166,7 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 
 - En `claude`, `effort` no aplica: si llega, se ignora y se avisa en `agent.log`. La respuesta es stdout, que va a `answer.md` (y se copia también a `agent.log`).
 - Con `--attachment` se añade siempre al prompt `Read the attached context file: <ruta>`; `opencode` además lo recibe con `-f`. `allowed_tools` y `disallowed_tools` solo los aplica `claude` (los demás runners los ignoran y lo avisan en `agent.log`); `effort` lo ignoran `claude` y `opencode` (avisando en `agent.log`).
-- Se conserva el **fallback**, en `agent` y en las rutinas: si un candidato falla al arrancar (`isStartupFailure`: en menos de 60 s, salida distinta de 0 o 429, quota, model_not_found… en su parte de `agent.log`), se prueba el siguiente del nivel. Una excepción al lanzar (binario ausente, timeout) cuenta como salida 1 con su duración real, así que un timeout tras una ejecución larga no se reintenta. Con `--model` no hay reintentos.
+- Se conserva el **fallback**, en `agent` y en las rutinas: si un candidato falla al arrancar (`isStartupFailure`: en menos de 60 s, salida distinta de 0 o 429, quota, model_not_found… en su parte de `agent.log`), se prueba el siguiente del nivel. Se informa como `Failed at startup: herramienta:model (motivo) -> trying herramienta:model`. Una excepción al lanzar (binario ausente, timeout) cuenta como salida 1 con su duración real, así que un timeout tras una ejecución larga no se reintenta. Con `--model` no hay reintentos.
 - Los candidatos con `paid: true` se excluyen salvo `--allow-paid`. Las rutinas nunca usan candidatos de pago.
 
 ## Comportamiento de rutinas

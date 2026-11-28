@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Agent selection explains skipped tier candidates in dry-run output and run stderr, records them in `choice.json`, and reports startup failover attempts.
 - `crewboss mod search [query] [--json] [--limit N]` discovers GitHub repositories with the `crewboss-mod` topic, marks installed sources, and supports `GITHUB_TOKEN`.
 - Git-backed `crewboss mod add|list|update|remove|install` with commit pinning, manifest and command review, confirmation, dirty checkout protection, and atomic config updates.
 - Installed mod loading from `<root>/.crewboss/mods/<name>/crewboss-mod.json`: mod personas, opt-in routines with qualified names, collector access to `CREWBOSS_MOD_DIR`, and static UI selection with `ui: "mod:<name>"`. Persona and routine listings expose their mod.

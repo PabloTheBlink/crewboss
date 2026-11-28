@@ -175,7 +175,8 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
       const [failed, reason] = isStartupFailure(returncode, duration, readLogFrom(logPath, offset));
       if (failed) {
         skipped.push({ candidate, reason: `startup failure: ${reason}` });
-        stderr.write(`Candidate ${label} failed at startup (${reason}); trying next candidate in tier...\n`);
+        const next = candidates[candidates.indexOf(candidate) + 1];
+        if (next) stderr.write(`Failed at startup: ${label} (${reason}) -> trying ${formatCandidateLabel(next)}\n`);
         continue;
       }
     }

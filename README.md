@@ -1,15 +1,59 @@
-[![CI](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml)
-
 # crewboss
 
-crewboss runs AI coding agents from the command line (Claude Code, Codex, agy and opencode) and keeps track of what they did.
+Run a crew of AI coding agents — Claude Code, Codex, opencode, agy — on the cheapest model that still has quota.
 
-crewboss was previously called foreman.
+[![CI](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/crewboss)](https://www.npmjs.com/package/crewboss) [![License: MIT](https://img.shields.io/github/license/PabloTheBlink/crewboss)](#license)
 
-- **Agents:** describe a "persona" once in a Markdown file, then hand it tasks with `crewboss agent dev "fix the failing test"`. crewboss builds the prompt, picks the cheapest model that is available, retries with the next one if it fails to start, and keeps the prompt, the log and the answer of every run.
-- **Routines:** scheduled jobs (for example "audit outdated dependencies every Monday") that collect data, ask an agent for a report, turn important findings into tasks without duplicates, and keep every report.
-- **Everything included:** tasks, run history, a memory of notes that is added to prompts, and a JSON API backed by a local SQLite file. No account or external database is needed.
-- **Pluggable:** to send tasks to your own task manager, or to skip models that ran out of quota, write a small program in any language that speaks JSON.
+![Terminal demo: initialize crewboss, skip a Codex model over quota, launch an agent, follow its question, and answer it](docs/demo.gif)
+
+- **Spend less:** Personas choose a model tier. crewboss tries candidates cheapest first, skips paid models unless you pass `--allow-paid`, skips models your quota plugin marks exhausted, and tries the next candidate if one fails at startup. Use the subscriptions you already pay for and mix in free models for small tasks.
+- **Talk while agents work:** Agents send questions with `notify`; follow them with `events --follow` and reply with `say`, from the terminal or an MCP client.
+- **Schedule routines:** Collect findings on a schedule and turn them into tasks in your own tracker.
+- **Keep it local:** Run history, tasks, reports and memory live in one SQLite file. No account or server is required.
+- **Plug in your tools:** Use different agent CLIs, trackers, quota checks, offices (UIs), and mods.
+
+## Quick start
+
+Requires [Node.js 22.13+ and an installed agent CLI](#requirements). In your project folder:
+
+```bash
+npx crewboss init
+npx crewboss agent dev "Add a test for the login flow" --dry-run
+npx crewboss agent dev "Add a test for the login flow"
+npx crewboss events
+```
+
+## Contents
+
+- [Plug anything](#plug-anything) · [Offices](#offices)
+- [Requirements](#requirements) · [Install](#install) · [Manual setup](#manual-setup)
+- [Agents](#agents) · [Talking to your agents](#talking-to-your-agents) · [MCP clients](#use-crewboss-from-claude-code-cursor-or-codex-mcp) · [Main sessions](#main-sessions-presence)
+- [Routines](#routines) · [Tasks](#tasks) · [Memory](#memory)
+- [Mods](#mods) · [API](#api-and-offices) · [Configuration](#configuration-reference) · [Plugins](#plugins)
+- [Files crewboss writes](#files-crewboss-writes) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Releasing](#releasing) · [License](#license)
+
+## Plug anything
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/plug-dark.svg">
+  <img src="docs/plug-light.svg" alt="crewboss connects to agent CLIs, task trackers, quota checks, clients, and offices and mods">
+</picture>
+
+| Plug point | Built-in options | Use it |
+|---|---|---|
+| [Agent CLIs](#agents) | Claude Code, Codex, opencode, agy | Set `"tiers": {"small": [{"tool": "claude", "model": "haiku"}], "medium": [], "large": []}` in `crewboss.json`. |
+| [Task trackers](#tasks) | Local SQLite, files, any tracker through a command (Jira, Linear or your own) | Set `"tracker": {"type": "file", "dir": "reports"}`; see [command trackers](#tracker). |
+| [Quota](#quota) | Any command that tells crewboss to skip a candidate | Set `"quota": {"command": ["tools/check_quota.sh"]}`. |
+| [Clients](#talking-to-your-agents) | CLI, [MCP](#use-crewboss-from-claude-code-cursor-or-codex-mcp), [HTTP API](#api-and-offices) | Run `crewboss mcp` for an MCP client. |
+| [Offices and mods](#mods) | [office-3d](#offices), your own UI, personas and routines from Git | Run `crewboss mod add github:PabloTheBlink/crewboss-office-3d`. |
+
+## Offices
+
+Offices are mods with a UI served by `crewboss serve`. The official office is [office-3d](https://github.com/PabloTheBlink/crewboss-office-3d):
+
+<a href="https://github.com/PabloTheBlink/crewboss-office-3d"><img src="docs/offices/office-3d.png" alt="office-3d preview" width="480"></a>
+
+Install it with `crewboss mod add github:PabloTheBlink/crewboss-office-3d`, set `"ui": "mod:office-3d"` in `crewboss.json`, then run `crewboss serve`. To build your own, serve a static UI that uses the [API](#api-and-offices) and package it as a [mod](#mods).
 
 ## Requirements
 
@@ -24,26 +68,9 @@ npm install -g crewboss
 npx crewboss --help
 ```
 
-## First steps
-
-In the repository you want agents to work on, run:
-
-```bash
-cd ~/my-project
-npx crewboss init
-```
-
-`init` detects installed agent CLIs, creates `crewboss.json` and `agents/dev.md`, and adds `.crewboss/` and `logs/crewboss/` to `.gitignore`. It reads the top-level `model` from `~/.codex/config.toml` for Codex and runs `opencode models` or `agy models` to find their listed models. It prefers an opencode model whose ID ends in `-free`; any other opencode model is marked `paid: true`. Subscription CLIs (Claude and Codex) precede agy and paid opencode candidates within each tier; a free opencode model may lead `small`. If a detected CLI has no discoverable model, it tells you to add one to `crewboss.json` by hand. Review the generated tiers for your pricing and plan. Use `--dir DIR` for another workspace, `--json` for structured output, or `--force` to replace an existing config and persona.
-
-Next, preview an agent run, run it, and view the results:
-
-```bash
-crewboss agent dev "Add a section about running the tests to the README" --dry-run
-crewboss agent dev "Add a section about running the tests to the README"
-crewboss serve
-```
-
 ## Manual setup
+
+`crewboss init` detects installed agent CLIs, creates `crewboss.json` and `agents/dev.md`, and adds `.crewboss/` and `logs/crewboss/` to `.gitignore`. It reads the top-level `model` from `~/.codex/config.toml` for Codex and runs `opencode models` or `agy models` to find their listed models. It prefers an opencode model whose ID ends in `-free`; any other opencode model is marked `paid: true`. Subscription CLIs (Claude and Codex) precede agy and paid opencode candidates within each tier; a free opencode model may lead `small`. If a detected CLI has no discoverable model, it tells you to add one to `crewboss.json` by hand. Review the generated tiers for your pricing and plan. Use `--dir DIR` for another workspace, `--json` for structured output, or `--force` to replace an existing config and persona.
 
 These steps use Claude Code. Replace the models with the ones your CLI offers.
 
@@ -131,7 +158,15 @@ crewboss agent <persona> "<task>" [--size small|medium|large] [--mode read|write
 - `--model claude:opus` (or `codex:gpt-5@high`) forces one candidate: no tier, no fallback.
 - `--attachment FILE` gives the agent a file to read (its path is added to the prompt).
 
-How the model is chosen: crewboss walks the tier in order, skips paid candidates (unless `--allow-paid`) and those your quota plugin rejects, and launches the first one left. If it fails at startup (it exits with an error within 60 seconds, or its log mentions 429, quota, `model_not_found` or "Free usage limit"), the next candidate of the same tier is tried. It never moves to another tier.
+How the model is chosen: crewboss walks the tier in order, skips paid candidates (unless `--allow-paid`) and those your quota plugin rejects, and launches the first one left. Skips are shown before the choice; real runs write these lines to stderr:
+
+```text
+Skipped: codex:gpt-6-luna (quota limit exceeded: codex 5h window at 97%)
+Skipped: claude:opus (paid; use --allow-paid)
+Choice: agy:gemini-4-neon-high (tier: medium)
+```
+
+If the choice fails at startup (it exits with an error within 60 seconds, or its log mentions 429, quota, `model_not_found` or "Free usage limit"), the next candidate of the same tier is tried and reported as `Failed at startup: tool:model (reason) -> trying tool:model`. It never moves to another tier.
 
 The prompt is: your `preamble` (if any), the persona, its skill files, the relevant memory notes, the [communication](#talking-to-your-agents) section, and the task.
 
@@ -433,16 +468,6 @@ Review the displayed commands and code before confirming. Pinning protects a wor
 
 Only enable mods you trust: their persona and routine prompts are injected into agents, and their routine collectors run commands. Keep `.crewboss/` gitignored; commit the `mods` entry in `crewboss.json` to share which mods and routines the workspace uses.
 
-### Offices
-
-An office is a mod with a `ui`. The official office is `office-3d`:
-
-```bash
-crewboss mod add github:PabloTheBlink/crewboss-office-3d
-```
-
-Then set `"ui": "mod:office-3d"` in `crewboss.json` and run `crewboss serve`.
-
 ## API and offices
 
 ```bash
@@ -579,6 +604,8 @@ npm test
 ```
 
 No dependencies to install. GitHub Actions runs the suite on Ubuntu and macOS with Node 22 and 24. Linux runs `timeout 300 node --test`; macOS runs the suite under Perl's 120-second alarm. CI also checks that `npm pack` contains only the intended package files.
+
+crewboss was previously called foreman.
 
 ## Releasing
 

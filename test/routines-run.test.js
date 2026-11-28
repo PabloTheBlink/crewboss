@@ -360,7 +360,7 @@ test('a routine falls back to the next candidate when the first fails at startup
   assert.equal(await run(ctx, { launch }), 0);
   assert.deepEqual(tried, ['sonnet', 'opus']);
   assert.equal(ctx.tracker.reports()[0].status, 'ok');
-  assert.match(ctx.stderr.text(), /Candidate claude:sonnet failed at startup/);
+  assert.match(ctx.stderr.text(), /Failed at startup: claude:sonnet \(log contains '429'\) -> trying claude:opus@high/);
 });
 
 test('dry run of a write routine launches the agent in read mode', async () => {

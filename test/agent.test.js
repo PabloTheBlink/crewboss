@@ -21,6 +21,7 @@ test('dry run writes prompt.txt and choice.json without launching', async () => 
   assert.equal(code, 0);
   assert.equal(launch.calls.length, 0);
   assert.match(stdout.text(), /Choice: claude:sonnet \(tier: medium\)/);
+  assert.doesNotMatch(stdout.text(), /^Skipped:/m);
   assert.match(stdout.text(), /Prompt: /);
   const runDir = onlyRunDir(path.join(config.logsDir, 'agents', 'dev'));
   assert.match(fs.readFileSync(path.join(runDir, 'prompt.txt'), 'utf8'), /^Rules\.\n\nExecuting dev soul\./);
@@ -28,6 +29,30 @@ test('dry run writes prompt.txt and choice.json without launching', async () => 
   assert.equal(choice.dry_run, true);
   assert.equal(choice.tier, 'medium');
   assert.equal(choice.forced, false);
+  assert.deepEqual(choice.skipped, []);
+});
+
+test('dry-run output explains quota and paid skips before the choice', async () => {
+  const tiers = {
+    small: [{ tool: 'claude', model: 'haiku' }],
+    medium: [
+      { tool: 'codex', model: 'gpt-luna' },
+      { tool: 'claude', model: 'sonnet' },
+      { tool: 'claude', model: 'opus', paid: true },
+    ],
+    large: [{ tool: 'claude', model: 'opus', paid: true }],
+  };
+  const { config, stdout, stderr } = setup({ tiers });
+  const quota = async (candidate) => candidate.tool === 'codex' ? 'codex 5h window at 97%' : null;
+  assert.equal(await runAgent(config, 'dev', 'Task', { dryRun: true, quota, stdout, stderr }), 0);
+  assert.match(stdout.text(), /^Skipped: codex:gpt-luna \(quota limit exceeded: codex 5h window at 97%\)\nSkipped: claude:opus \(paid; use --allow-paid\)\nChoice: claude:sonnet \(tier: medium\)/);
+  const runDir = onlyRunDir(path.join(config.logsDir, 'agents', 'dev'));
+  assert.deepEqual(readJson(path.join(runDir, 'choice.json')).skipped.map(({ candidate, reason }) => ({
+    tool: candidate.tool, model: candidate.model, reason,
+  })), [
+    { tool: 'codex', model: 'gpt-luna', reason: 'quota limit exceeded: codex 5h window at 97%' },
+    { tool: 'claude', model: 'opus', reason: 'paid model not allowed without --allow-paid' },
+  ]);
 });
 
 test('logs go under <logs_dir>/agents/<persona>/<stamp>', async () => {

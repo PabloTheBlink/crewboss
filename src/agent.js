@@ -24,6 +24,10 @@ function printSkipped(stderr, header, skipped) {
 const shellQuote = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`);
 
 const reasonsOf = (skipped) => skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ');
+const skippedLine = (item) => {
+  const reason = item.reason === 'paid model not allowed without --allow-paid' ? 'paid; use --allow-paid' : item.reason;
+  return `Skipped: ${formatCandidateLabel(item.candidate)} (${reason})\n`;
+};
 
 /**
  * Load the persona, choose candidates (paid filter, quota), launch in the persona's mode
@@ -107,6 +111,7 @@ export async function runAgent(config, personaName, task, {
       writeJson(choiceFile, { ...base, chosen: usable[0], skipped, dry_run: true });
       history.finishRun(id, { status: 'ok', tool: usable[0].tool, model: usable[0].model, exitCode: 0, summary: 'dry run' });
       const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, mode: runMode, attachment, ...toolLists });
+      for (const item of skipped) stdout.write(skippedLine(item));
       stdout.write(`Choice: ${formatCandidateLabel(usable[0])} (tier: ${tier})\n`);
       stdout.write(`Mode: ${runMode}\n`);
       if (notify) stdout.write(`Notify: ${notify}${notifySource ? ` (from ${notifySource})` : ''}\n`);
@@ -116,6 +121,7 @@ export async function runAgent(config, personaName, task, {
     }
 
     recordStarted(history, id, task);
+    for (const item of skipped) stderr.write(skippedLine(item));
     let result;
     try {
       result = await runners.launchWithFallback(usable, prompt, runDir, workDir, {
