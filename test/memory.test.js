@@ -124,6 +124,15 @@ test('memory_max_bytes defaults to 8 KB and is validated', () => {
   assert.equal(loadConfig(makeWorkspace({ memory_max_bytes: 0 }).configPath).memoryMaxBytes, 0);
 });
 
+test('memory.remember_answers defaults to true and requires a boolean', () => {
+  assert.equal(loadConfig(makeWorkspace().configPath).rememberAnswers, true);
+  assert.equal(loadConfig(makeWorkspace({ memory: { remember_answers: false } }).configPath).rememberAnswers, false);
+  for (const value of [null, 'false', 0]) {
+    assert.throws(() => loadConfig(makeWorkspace({ memory: { remember_answers: value } }).configPath), /remember_answers/);
+  }
+  assert.throws(() => loadConfig(makeWorkspace({ memory: { unknown: true } }).configPath), /remember_answers/);
+});
+
 test('an agent prompt gets global and persona notes before the task, and nothing else', async () => {
   const { root, configPath } = makeWorkspace();
   const config = loadConfig(configPath);

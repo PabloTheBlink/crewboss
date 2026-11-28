@@ -7,6 +7,7 @@ import readline from 'node:readline';
 import { parseModelArg } from './candidates.js';
 import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
+import { sayToRun } from './events.js';
 import { isValidScope } from './memory.js';
 import { listConfiguredPersonas, loadConfiguredPersona, PERSONA_MODES } from './personas.js';
 import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './server.js';
@@ -43,7 +44,7 @@ const TOOLS = [
   ['run_show', 'Show a run and its capped answer.', schema({ run_id: id }, ['run_id'])],
   ['runs_list', 'List recent runs.', schema({ kind: str('Run kind.', { enum: ['agent', 'routine'] }), name: str('Persona or routine name.'), status: str('Run status.', { enum: ['running', 'ok', 'issues', 'error', 'skipped'] }), limit })],
   ['events', 'List agent and launcher messages.', schema({ run_id: id, since: num('Return events after this event ID.', { minimum: 0 }), limit })],
-  ['say', 'Send a reply to a running agent.', schema({ run_id: id, message: text }, ['run_id', 'message'])],
+  ['say', 'Reply to a running agent or routine; remember the answer by default.', schema({ run_id: id, message: text, remember: bool('Remember this answer in the run scope.') }, ['run_id', 'message'])],
   ['projects_list', 'List tracker projects and their display names.', schema({})],
   ['task_list', 'List tracker tasks.', schema({ project: str('Project ID.'), status: str('Status filter.', { enum: [...TASK_STATUSES, 'all'] }), assignee: str('Assignee.'), due_before: due, done_since: str('YYYY-MM-DD or ISO datetime; includes open tasks and recently done tasks.') })],
   ['task_show', 'Show a tracker task.', schema({ id: taskId }, ['id'])],
@@ -201,7 +202,13 @@ export async function startMcpServer(config, {
         const run = db.getRun(a.run_id);
         if (!run) throw new Error(`run not found: ${a.run_id}`);
         if (run.status !== 'running') throw new Error(`run ${run.id} already finished (${run.status}); nobody will read it`);
-        return eventViews(db, [db.addEvent(run.id, { direction: 'in', kind: 'reply', message: a.message.trim() })])[0];
+        let warning = null;
+        const result = sayToRun(db, run, a.message.trim(), {
+          remember: a.remember !== false && current.rememberAnswers,
+          memoryMaxBytes: current.memoryMaxBytes,
+          warn: (message) => { warning = message; stderr.write(`Warning: ${message}\n`); },
+        });
+        return { ...eventViews(db, [result])[0], ...(warning ? { warning } : {}) };
       }
       case 'task_list': {
         if (a.done_since) parseDoneSince(a.done_since);

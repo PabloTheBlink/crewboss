@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `say` now remembers answers by default in the run's persona or routine scope, including the latest question or blocked message when present. CLI `--no-remember`, API/MCP `remember: false`, and `memory.remember_answers: false` opt out. Say results report `remembered` and the memory ID when saved; memory write failures warn without failing delivery.
+
 ## [0.3.0] — 2026-11-28
 
 ### Added

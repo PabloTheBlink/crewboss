@@ -8,6 +8,7 @@
 import path from 'node:path';
 
 import { ConfigError } from './errors.js';
+import { isValidScope } from './memory.js';
 import { openStore } from './store.js';
 
 export const RUN_ID_ENV = 'CREWBOSS_RUN_ID';
@@ -23,6 +24,28 @@ const TASK_CHARS = 200;
 const ID_RE = /^[1-9][0-9]*$/;
 
 const oneLine = (text) => String(text).replace(/\s*\n\s*/g, ' ').trim();
+
+/** Reply to a run and retain the answer in that run's persona or routine memory. */
+export function sayToRun(store, run, message, { remember = true, memoryMaxBytes = 8192, warn = () => {} } = {}) {
+  const event = store.addEvent(run.id, { direction: 'in', kind: 'reply', message });
+  let remembered = false;
+  let memoryId;
+  if (remember && memoryMaxBytes > 0) {
+    try {
+      const scope = run.kind === 'routine' ? `routine:${run.name}` : `persona:${run.name}`;
+      if (!isValidScope(scope)) throw new Error(`invalid memory scope '${scope}'`);
+      const previous = store.listEvents({ runId: run.id, direction: 'out' })
+        .reverse().find((item) => item.kind === 'question' || item.kind === 'blocked');
+      const text = `${previous ? `Q: ${previous.message} ` : ''}A: ${message}`;
+      const note = store.addMemory({ scope, text, author: 'say' });
+      remembered = true;
+      memoryId = note.id;
+    } catch (err) {
+      try { warn(`could not remember answer for run ${run.id}: ${err.message}`); } catch { /* A failed warning channel must not undo the reply. */ }
+    }
+  }
+  return { ...event, remembered, ...(remembered ? { memory_id: memoryId } : {}) };
+}
 
 // ---- Environment of the agent process ---------------------------------------------------
 
@@ -171,7 +194,7 @@ function pause(ms, stopped) {
  * `stopped` (for events --follow) is a promise that resolves on SIGINT/SIGTERM.
  */
 export async function runEventsCommand(config, action, args, {
-  store = undefined, stdout = process.stdout, env = process.env, stopped = new Promise(() => {}), pollMs = FOLLOW_POLL_MS,
+  store = undefined, stdout = process.stdout, stderr = process.stderr, env = process.env, stopped = new Promise(() => {}), pollMs = FOLLOW_POLL_MS,
 } = {}) {
   const db = store ?? openStore(config.root);
   try {
@@ -201,7 +224,11 @@ export async function runEventsCommand(config, action, args, {
     if (action === 'say') {
       const run = needRun(Number(args.run));
       if (run.status !== 'running') throw new Error(`run ${run.id} already finished (${run.status}); nobody will read it`);
-      const event = db.addEvent(run.id, { direction: 'in', kind: 'reply', message: args.message });
+      const event = sayToRun(db, run, args.message, {
+        remember: !args['no-remember'] && config.rememberAnswers,
+        memoryMaxBytes: config.memoryMaxBytes,
+        warn: (message) => stderr.write(`Warning: ${message}\n`),
+      });
       stdout.write(args.json ? `${JSON.stringify(event)}\n` : `sent to run ${run.id} (event #${event.id})\n`);
       return 0;
     }

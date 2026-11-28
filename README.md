@@ -220,7 +220,7 @@ Agents are not black boxes: they can tell whoever launched them that they are st
 | `crewboss notify [--kind blocked\|question\|note] "<message>"` | the agent | Tells you something. Fails with a clear message (exit 1) if there is no `CREWBOSS_RUN_ID` and no `--run <id>`. |
 | `crewboss inbox [--json]` | the agent | Prints the messages you sent that it has not read yet and marks them read; prints nothing if there are none. |
 | `crewboss events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]` | you | Lists what the agents sent, one line per event: `#<id> <hh:mm:ss> run <id> <persona>@<repo> <kind>: <message>`. With `--follow` it keeps listening (polling every second, starting from now unless you pass `--since`) and stops cleanly on Ctrl+C, SIGTERM or a closed pipe. `--all` also shows your own messages; `--json` prints one JSON object per line. |
-| `crewboss say <run id> "<message>"` | you | Sends a message to a running run (an error if it does not exist or has finished). |
+| `crewboss say <run id> "<message>" [--no-remember]` | you | Sends a message to a running run (an error if it does not exist or has finished). By default, crewboss also saves the answer in that agent's persona memory, or that routine's memory. |
 
 crewboss also records `started` (persona, repository and task) when a run begins and `finished` (status, exit code, duration, path of `answer.md`) when it ends, for agents and routines alike, so you hear about every run even if the agent never calls `notify`. A dry run of an agent launches nothing and records nothing.
 
@@ -239,6 +239,8 @@ Launch agents as usual (add `--notify <this session's name>` if you want them to
 ```bash
 crewboss --config <your crewboss.json> say <run id> "use the staging database"
 ```
+
+Answers are remembered by default as `Q: <latest question or blocked message> A: <answer>` (or `A: <answer>` if the run did not ask anything), with author `say`. Agent answers go to `persona:<name>` and routine answers to `routine:<name>`. Persona memory is added to that persona's future prompts, subject to the `memory_max_bytes` prompt limit. Pass `--no-remember` to skip one CLI answer, send `{"message":"...","remember":false}` to `POST /api/runs/<id>/messages`, or set `"memory":{"remember_answers":false}` to disable answer memory globally. A failed memory write does not prevent delivery of the answer; crewboss reports a warning.
 
 The API exposes both event directions in run details and accepts messages while an agent is running.
 
@@ -404,6 +406,8 @@ crewboss memory rm <id>
 
 The newest notes go first, up to `memory_max_bytes` per prompt (8 KB by default; 0 turns memory off). Search is full-text when your Node.js includes SQLite FTS5 (Node 22.23 and 24 do, 22.13 does not); otherwise it matches every word.
 
+By default, `say` also saves each answer in the run's own scope: `persona:<name>` for agent runs and `routine:<name>` for routine runs. It includes the latest preceding question or blocked message as `Q: … A: …`; if there is no such message, it saves `A: …`. Persona answers appear in that persona's future prompts under `# Memory`, within the same `memory_max_bytes` limit. Disable this for one CLI reply with `--no-remember`, for one API or MCP call with `remember: false`, or globally with `"memory":{"remember_answers":false}`. The global setting defaults to `true`.
+
 ## Mods
 
 A mod is an installed folder at `<root>/.crewboss/mods/<name>/` containing `crewboss-mod.json`. It can provide persona Markdown files, routine definitions and prompts, a static UI, or any combination of them. The manifest name must match the folder name. Mod names and routine names use lowercase letters, digits, `-` and `_`, starting with a letter.
@@ -531,6 +535,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | `tasks` | unset | Optional `{"stale_after_days": 14}`; integer 1–365. Enables `task tidy` without a flag and a daily 07:00 local tidy schedule when routines are installed. |
 | `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
 | `memory_max_bytes` | `8192` | Size limit of the memory section of each prompt; 0 turns it off. |
+| `memory` | `{"remember_answers":true}` | Set `remember_answers` to `false` to stop `say` from saving answers by default. |
 | `unit_prefix` | `crewboss-` | Prefix of the systemd unit and launchd agent names. |
 | `routines` | `[]` | List of routines. |
 

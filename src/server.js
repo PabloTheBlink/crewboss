@@ -15,6 +15,7 @@ import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
 import { isDue } from './due.js';
+import { sayToRun } from './events.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { nextRunAt } from './launchd.js';
 import { isLockHeld } from './lock.js';
@@ -499,8 +500,15 @@ function makeRoutes(ctx) {
       if (!run) throw new HttpError(404, `run not found: ${id}`);
       if (typeof body.message !== 'string' || !body.message.trim()) throw new HttpError(400, 'message is required');
       if (body.message.length > MAX_MESSAGE_CHARS) throw new HttpError(400, `message is longer than ${MAX_MESSAGE_CHARS} characters`);
+      if (body.remember !== undefined && typeof body.remember !== 'boolean') throw new HttpError(400, 'remember must be a boolean');
       if (run.status !== 'running') throw new HttpError(409, `run ${id} already finished (${run.status}); nobody will read it`);
-      return [201, eventViews([store.addEvent(run.id, { direction: 'in', kind: 'reply', message: body.message.trim() })])[0]];
+      let warning = null;
+      const result = sayToRun(store, run, body.message.trim(), {
+        remember: body.remember !== false && ctx.config.rememberAnswers,
+        memoryMaxBytes: ctx.config.memoryMaxBytes,
+        warn: (message) => { warning = message; },
+      });
+      return [201, { ...eventViews([result])[0], ...(warning ? { warning } : {}) }];
     }],
     ['GET', /^\/api\/events$/, (_, query) => {
       const direction = query.get('direction');

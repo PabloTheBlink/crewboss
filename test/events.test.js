@@ -157,7 +157,82 @@ test('say sends a reply to a running run, which the agent then reads with inbox'
   assert.match(said.out, new RegExp(`^sent to run ${runId} \\(event #\\d+\\)\\n$`));
   const [event] = events(store, { runId });
   assert.deepEqual([event.direction, event.kind, event.read_at], ['in', 'reply', null]);
+  assert.deepEqual(store.listMemory({ scopes: ['persona:dev'] }).map(({ scope, text, author }) => ({ scope, text, author })), [
+    { scope: 'persona:dev', text: 'A: go ahead with option B', author: 'say' },
+  ]);
   assert.match((await cli(['inbox'], { env: agentEnv })).out, /go ahead with option B/);
+  store.close();
+});
+
+test('say stores Q/A in persona scope for agent runs', async () => {
+  const { cli, agentEnv, store, runId } = setup();
+  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'progress' });
+  store.addEvent(runId, { direction: 'out', kind: 'question', message: 'Which branch?' });
+  const result = await cli(['say', String(runId), 'main', '--json'], { env: { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG } });
+  const payload = JSON.parse(result.out);
+  assert.equal(payload.remembered, true);
+  assert.ok(payload.memory_id);
+  assert.deepEqual(store.listMemory({ scopes: ['persona:dev'] }).map((note) => [note.text, note.author]), [['Q: Which branch? A: main', 'say']]);
+  store.close();
+});
+
+test('say stores Q/A in routine scope for routine runs', async () => {
+  const ws = makeWorkspace();
+  const config = loadConfig(ws.configPath);
+  const store = openStore(ws.root);
+  const runId = store.startRun({ kind: 'routine', name: 'audit' });
+  store.addEvent(runId, { direction: 'out', kind: 'blocked', message: 'Need credentials' });
+  const out = sink();
+  await runEventsCommand(config, 'say', { run: String(runId), message: 'Use the test account' }, { store, stdout: out, stderr: sink() });
+  assert.deepEqual(store.listMemory({ scopes: ['routine:audit'] }).map((note) => note.text), ['Q: Need credentials A: Use the test account']);
+  store.close();
+});
+
+test('say --no-remember and memory.remember_answers false opt out', async () => {
+  const { cli, agentEnv, store, runId } = setup();
+  const env = { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG };
+  const noRemember = await cli(['say', String(runId), 'do not save', '--no-remember', '--json'], { env });
+  assert.equal(JSON.parse(noRemember.out).remembered, false);
+  const disabled = makeWorkspace({ memory: { remember_answers: false } });
+  const disabledStore = openStore(disabled.root);
+  const disabledRun = disabledStore.startRun({ kind: 'agent', name: 'dev' });
+  const eventOutput = sink();
+  await runEventsCommand(loadConfig(disabled.configPath), 'say', { run: String(disabledRun), message: 'no save' }, { store: disabledStore, stdout: eventOutput, stderr: sink() });
+  assert.equal(disabledStore.listMemory().length, 0);
+  assert.equal(store.listMemory().length, 0);
+  const capped = makeWorkspace({ memory_max_bytes: 0 });
+  const cappedStore = openStore(capped.root);
+  const cappedRun = cappedStore.startRun({ kind: 'agent', name: 'dev' });
+  const cappedOutput = sink();
+  await runEventsCommand(loadConfig(capped.configPath), 'say', { run: String(cappedRun), message: 'disabled by cap' },
+    { store: cappedStore, stdout: cappedOutput, stderr: sink() });
+  assert.equal(cappedStore.listMemory().length, 0);
+  cappedStore.close();
+  disabledStore.close();
+  store.close();
+});
+
+test('say memory storage failure does not fail the reply', async () => {
+  const { config, store, runId } = setup();
+  const addMemory = store.addMemory.bind(store);
+  store.addMemory = () => { throw new Error('disk full'); };
+  const stderr = sink();
+  const stdout = sink();
+  assert.equal(await runEventsCommand(config, 'say', { run: String(runId), message: 'continue' }, { store, stdout, stderr }), 0);
+  assert.match(stderr.text(), /could not remember answer.*disk full/);
+  assert.match(stdout.text(), /sent to run/);
+  assert.equal(events(store, { runId, direction: 'in' }).length, 1);
+  store.addMemory = addMemory;
+  store.close();
+});
+
+test('memory appears in the next prompt of that persona', async () => {
+  const { cli, agentEnv, store, runId, config } = setup();
+  store.addEvent(runId, { direction: 'out', kind: 'question', message: 'Which branch?' });
+  await cli(['say', String(runId), 'main'], { env: { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG } });
+  const launch = fakeLaunch();
+  await runAgent(config, 'dev', 'Next task', { launch, store, stdout: sink(), stderr: sink() });
+  assert.match(launch.calls[0].prompt, /# Memory\n\n- \[persona:dev\] Q: Which branch\? A: main/);
   store.close();
 });
 

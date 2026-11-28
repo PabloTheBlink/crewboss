@@ -37,7 +37,7 @@ commands:
   notify [--kind blocked|question|note] [--run ID] [--json] "<message>"      (for agents: tell whoever launched you)
   inbox [--run ID] [--json]                                                  (for agents: read their messages)
   events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]     (for the launcher: watch the agents)
-  say <run id> "<message>" [--json]                                          (for the launcher: answer an agent)
+  say <run id> "<message>" [--no-remember] [--json]                          (for the launcher: answer an agent)
   presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for main session hooks)
   routines list
   routines run <name> [--dry-run]
@@ -268,7 +268,7 @@ const EVENTS_SPECS = {
   notify: { positionals: ['message'], options: ['kind', 'run'], flags: ['json'] },
   inbox: { positionals: [], options: ['run'], flags: ['json'] },
   events: { positionals: [], options: ['since', 'run', 'limit'], flags: ['follow', 'all', 'json'] },
-  say: { positionals: ['run', 'message'], options: [], flags: ['json'] },
+  say: { positionals: ['run', 'message'], options: [], flags: ['json', 'no-remember'] },
 };
 
 /** notify, inbox, events and say: the channel between an agent and whoever launched it. */
@@ -466,6 +466,7 @@ export async function main(argv, {
       return await runEventsCommand(config, parsed.command, parsed.eventsArgs, {
         store: deps.store,
         stdout,
+        stderr,
         env,
         ...(follow ? { stopped: (deps.untilStopped ?? untilStopped)(), pollMs: deps.pollMs } : {}),
       });

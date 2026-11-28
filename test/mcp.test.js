@@ -125,6 +125,23 @@ test('MCP run_show, runs_list, events, and say use the reserved run', async () =
   assert.equal(rows[1].result.structuredContent.items[0].id, id);
   assert.equal(rows[2].result.structuredContent.items[0].message, 'Which branch?');
   assert.equal(rows[3].result.structuredContent.message, 'main');
+  assert.equal(rows[3].result.structuredContent.remembered, true);
+  assert.ok(rows[3].result.structuredContent.memory_id);
+  const notes = openStore(f.root);
+  assert.deepEqual(notes.listMemory({ scopes: ['persona:dev'] }).map((note) => note.text), ['Q: Which branch? A: main']);
+  notes.close();
+});
+
+test('MCP say remember:false opts out of answer memory', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const id = db.startRun({ kind: 'routine', name: 'audit' });
+  db.close();
+  const [res] = await f.ask([f.call('say', { run_id: id, message: 'skip this', remember: false })]);
+  assert.equal(res.result.structuredContent.remembered, false);
+  const store = openStore(f.root);
+  assert.equal(store.listMemory().length, 0);
+  store.close();
 });
 
 test('MCP run_show caps answers at the API byte limit', async () => {

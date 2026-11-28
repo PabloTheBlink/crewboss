@@ -460,6 +460,27 @@ test('agent runs show their repository and task, and their detail the answer, pr
   assert.equal(refused.prompt, null);
 });
 
+test('API say returns remembered metadata and remember:false opts out', async (t) => {
+  const { srv, root } = await serve(t);
+  const store = openStore(root);
+  const id = store.startRun({ kind: 'agent', name: 'dev' });
+  store.addEvent(id, { direction: 'out', kind: 'question', message: 'Which branch?' });
+  store.close();
+  const said = await request(srv, 'POST', `/api/runs/${id}/messages`, { body: { message: 'main' } });
+  assert.equal(said.status, 201);
+  assert.equal(said.json.remembered, true);
+  assert.ok(said.json.memory_id);
+  const db = openStore(root);
+  assert.deepEqual(db.listMemory({ scopes: ['persona:dev'] }).map((note) => note.text), ['Q: Which branch? A: main']);
+  const second = db.startRun({ kind: 'routine', name: 'audit' });
+  db.close();
+  const skipped = await request(srv, 'POST', `/api/runs/${second}/messages`, { body: { message: 'ephemeral', remember: false } });
+  assert.equal(skipped.json.remembered, false);
+  const after = openStore(root);
+  assert.equal(after.listMemory().length, 1);
+  after.close();
+});
+
 test('run files are read only as regular files inside the real logs directory', async (t) => {
   const { srv, root, config } = await serve(t);
   const secretDir = path.join(root, 'secret');
