@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { main } from '../src/cli.js';
 import { openStore } from '../src/store.js';
 import { CommandTracker } from '../src/trackers/command.js';
+import { LocalTracker } from '../src/trackers/local.js';
 import { json, makeWorkspace, pluginSpawn, sink } from './helpers.js';
 
 async function run(argv, opts = {}) {
@@ -48,6 +49,28 @@ test('task list filters by project, status and assignee, and prints JSON', async
   assert.deepEqual(await ids('--status', 'all', '--project', 'web'), [a, b]);
   assert.deepEqual(await ids('--assignee', 'ana'), [a]);
   assert.equal((await task('list', '--project', 'none')).out, 'No tasks.\n');
+});
+
+test('local tracker lists distinct project IDs and names', async () => {
+  const { root } = makeWorkspace();
+  const store = openStore(root);
+  store.createTask({ project: 'alpha', title: 'One' });
+  store.createTask({ project: 'alpha', title: 'Two' });
+  store.createTask({ project: 'beta', title: 'Three' });
+  assert.deepEqual(await new LocalTracker(store).listProjects(), [
+    { id: 'alpha', name: 'alpha' }, { id: 'beta', name: 'beta' },
+  ]);
+  store.close();
+});
+
+test('task projects prints project names and JSON', async () => {
+  const { task } = local();
+  await task('add', 'web', 'One');
+  await task('add', 'api', 'Two');
+  assert.equal((await task('projects')).out, 'web  web\napi  api\n');
+  assert.deepEqual(JSON.parse((await task('projects', '--json')).out), [
+    { id: 'web', name: 'web' }, { id: 'api', name: 'api' },
+  ]);
 });
 
 test('task show prints the task with notes and comments', async () => {

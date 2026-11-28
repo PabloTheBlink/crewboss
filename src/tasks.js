@@ -4,7 +4,7 @@ import { openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { filterDoneSince, parseDoneSince } from './task-time.js';
 
-export const TASK_ACTIONS = ['list', 'show', 'add', 'update', 'done', 'comment', 'tidy'];
+export const TASK_ACTIONS = ['list', 'projects', 'show', 'add', 'update', 'done', 'comment', 'tidy'];
 export const LIST_STATUSES = [...TASK_STATUSES, 'all'];
 export { TASK_PRIORITIES, TASK_STATUSES };
 
@@ -48,11 +48,15 @@ export async function runTaskCommand(config, action, args, {
   const localStore = ownStore ? openStore(config.root) : store;
   try {
     const active = tracker ?? makeTracker(config.tracker, config.root, { store: localStore });
+    const print = (value, text) => stdout.write(args.json ? `${JSON.stringify(value, null, 2)}\n` : text);
+    if (action === 'projects') {
+      const projects = typeof active.listProjects === 'function' ? await active.listProjects() : [];
+      print(projects, projects.length ? `${projects.map(({ id, name }) => `${id}  ${name}`).join('\n')}\n` : 'No projects.\n');
+      return 0;
+    }
     if (!supportsTaskCli(active)) {
       throw new TrackerError(`the ${config.tracker.type} tracker does not support the task commands; use the local tracker or a command plugin`);
     }
-    const print = (value, text) => stdout.write(args.json ? `${JSON.stringify(value, null, 2)}\n` : text);
-
     if (action === 'list') {
       if (args.doneSince !== undefined) parseDoneSince(args.doneSince);
       let tasks = await active.listTasks({

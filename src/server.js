@@ -270,6 +270,25 @@ function nextRunOf(routine, now = new Date()) {
 function makeRoutes(ctx) {
   const { store } = ctx;
 
+  // The handler supplies a fresh cache for each HTTP request. A failed optional lookup
+  // must not make task or routine listings unavailable.
+  const projectsFor = async (request) => {
+    if (!request.projectNames) {
+      request.projectNames = Promise.resolve().then(async () => {
+        const tracker = ctx.tracker();
+        if (typeof tracker.listProjects !== 'function') return new Map();
+        const projects = await tracker.listProjects();
+        return new Map(projects.map((project) => [String(project.id), String(project.name)]));
+      }).catch(() => new Map());
+    }
+    return request.projectNames;
+  };
+  const withProjectName = async (value, request) => {
+    if (!value) return value;
+    const projects = await projectsFor(request);
+    return { ...value, project_name: projects.get(String(value.project ?? '')) ?? String(value.project ?? '') };
+  };
+
   const taskTracker = () => {
     const tracker = ctx.tracker();
     if (typeof tracker.listTasks !== 'function') {
@@ -367,16 +386,23 @@ function makeRoutes(ctx) {
       tracker: ctx.config.tracker.type, routines: ctx.config.routines.length, fullTextSearch: store.fts,
     })],
 
-    ['GET', /^\/api\/tasks$/, async (_, query) => {
+    ['GET', /^\/api\/projects$/, async () => {
+      const tracker = ctx.tracker();
+      if (typeof tracker.listProjects !== 'function') return [];
+      return tracker.listProjects();
+    }],
+    ['GET', /^\/api\/tasks$/, async (_, query, __, request) => {
       const status = query.get('status');
       if (status !== null && !LIST_STATUSES.includes(status)) throw new HttpError(400, `status must be one of ${LIST_STATUSES.join(', ')}`);
       const doneSince = query.get('done_since');
       if (doneSince !== null) {
         try { parseDoneSince(doneSince); } catch { throw new HttpError(400, 'done_since must be YYYY-MM-DD or an ISO datetime'); }
       }
-      const rows = await taskTracker().listTasks({ project: query.get('project'), status: doneSince !== null && status === null ? 'all' : status,
+      let rows = await taskTracker().listTasks({ project: query.get('project'), status: doneSince !== null && status === null ? 'all' : status,
         assignee: query.get('assignee'), doneSince });
-      return doneSince === null ? rows : filterDoneSince(rows, doneSince);
+      rows = doneSince === null ? rows : filterDoneSince(rows, doneSince);
+      const projects = await projectsFor(request);
+      return rows.map((task) => ({ ...task, project_name: projects.get(String(task.project ?? '')) ?? String(task.project ?? '') }));
     }],
     ['POST', /^\/api\/tasks$/, async (_, __, body) => {
       if (!nonEmpty(body.project) || !nonEmpty(body.title)) throw new HttpError(400, 'project and title are required');
@@ -387,12 +413,12 @@ function makeRoutes(ctx) {
         optionalString(body, 'notes') ?? '', priority, optionalString(body, 'assignee') ?? '', due);
       return [201, { id }];
     }],
-    ['GET', /^\/api\/tasks\/([^/]+)$/, async ([id]) => {
+    ['GET', /^\/api\/tasks\/([^/]+)$/, async ([id], __, ___, request) => {
       const task = await taskTracker().getTask(id);
       if (!task) throw new HttpError(404, `task not found: ${id}`);
-      return task;
+      return withProjectName(task, request);
     }],
-    ['PATCH', /^\/api\/tasks\/([^/]+)$/, async ([id], __, body) => {
+    ['PATCH', /^\/api\/tasks\/([^/]+)$/, async ([id], __, body, request) => {
       const changes = {};
       for (const field of TASK_FIELDS) {
         const value = optionalString(body, field);
@@ -408,7 +434,7 @@ function makeRoutes(ctx) {
       if (changes.priority !== undefined && !TASK_PRIORITIES.includes(changes.priority)) {
         throw new HttpError(400, `priority must be one of ${TASK_PRIORITIES.join(', ')}`);
       }
-      return taskTracker().updateTask(id, changes);
+      return withProjectName(await taskTracker().updateTask(id, changes), request);
     }],
     ['POST', /^\/api\/tasks\/([^/]+)\/comments$/, async ([id], __, body) => {
       if (!nonEmpty(body.body)) throw new HttpError(400, 'body is required');
@@ -416,18 +442,22 @@ function makeRoutes(ctx) {
       return [201, await taskTracker().commentTask(id, author, body.body)];
     }],
 
-    ['GET', /^\/api\/routines$/, () => ctx.config.routines.map((r) => ({
-      name: r.name,
-      mod: r.mod ?? null,
-      enabled: r.enabled,
-      schedule: r.schedule,
-      mode: r.mode,
-      project: r.project,
-      choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
-      running: isLockHeld(lockFile(r.name)),
-      last: store.listRuns({ kind: 'routine', name: r.name, limit: 1 })[0] ?? null,
-      next_run: nextRunOf(r),
-    }))],
+    ['GET', /^\/api\/routines$/, async (_, __, ___, request) => {
+      const projects = await projectsFor(request);
+      return ctx.config.routines.map((r) => ({
+        name: r.name,
+        mod: r.mod ?? null,
+        enabled: r.enabled,
+        schedule: r.schedule,
+        mode: r.mode,
+        project: r.project,
+        project_name: projects.get(String(r.project)) ?? String(r.project),
+        choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
+        running: isLockHeld(lockFile(r.name)),
+        last: store.listRuns({ kind: 'routine', name: r.name, limit: 1 })[0] ?? null,
+        next_run: nextRunOf(r),
+      }));
+    }],
     ['POST', /^\/api\/routines\/([^/]+)\/run$/, ([name]) => {
       routine(name);
       if (isLockHeld(lockFile(name))) throw new HttpError(409, `routine ${name} is already running`);
@@ -596,7 +626,7 @@ async function handle(req, res, ctx) {
   if (!route) return sendJson(res, 405, { error: 'method not allowed' });
   const body = req.method === 'GET' ? {} : await readJson(req);
   const params = route[1].exec(url.pathname).slice(1).map(decodeURIComponent);
-  const result = await route[2](params, url.searchParams, body);
+  const result = await route[2](params, url.searchParams, body, {});
   const [status, value] = Array.isArray(result) && typeof result[0] === 'number' ? result : [200, result];
   return sendJson(res, status, value);
 }

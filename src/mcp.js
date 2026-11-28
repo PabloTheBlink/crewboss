@@ -44,6 +44,7 @@ const TOOLS = [
   ['runs_list', 'List recent runs.', schema({ kind: str('Run kind.', { enum: ['agent', 'routine'] }), name: str('Persona or routine name.'), status: str('Run status.', { enum: ['running', 'ok', 'issues', 'error', 'skipped'] }), limit })],
   ['events', 'List agent and launcher messages.', schema({ run_id: id, since: num('Return events after this event ID.', { minimum: 0 }), limit })],
   ['say', 'Send a reply to a running agent.', schema({ run_id: id, message: text }, ['run_id', 'message'])],
+  ['projects_list', 'List tracker projects and their display names.', schema({})],
   ['task_list', 'List tracker tasks.', schema({ project: str('Project ID.'), status: str('Status filter.', { enum: [...TASK_STATUSES, 'all'] }), assignee: str('Assignee.'), due_before: due, done_since: str('YYYY-MM-DD or ISO datetime; includes open tasks and recently done tasks.') })],
   ['task_show', 'Show a tracker task.', schema({ id: taskId }, ['id'])],
   ['task_add', 'Create a tracker task.', schema({ project: text, title: text, notes: str('Task notes.'), priority, assignee: str('Assignee.'), due }, ['project', 'title'])],
@@ -155,6 +156,10 @@ export async function startMcpServer(config, {
     }
     return activeTracker;
   };
+  const listProjects = async () => {
+    const active = taskTracker();
+    return typeof active.listProjects === 'function' ? active.listProjects() : [];
+  };
   const call = async (name, a) => {
     const t = taskTracker;
     switch (name) {
@@ -206,6 +211,7 @@ export async function startMcpServer(config, {
         if (a.due_before) rows = rows.filter((row) => row.due && row.due <= a.due_before);
         return rows;
       }
+      case 'projects_list': return listProjects();
       case 'task_show': {
         const row = await t().getTask(a.id);
         if (!row) throw new Error(`task not found: ${a.id}`);
@@ -221,16 +227,22 @@ export async function startMcpServer(config, {
       case 'memory_remove':
         if (!db.removeMemory(a.id)) throw new Error(`memory note not found: ${a.id}`);
         return { id: a.id, removed: true };
-      case 'routines_list': return current.routines.map((r) => {
+      case 'routines_list': {
+        let projects = [];
+        try { projects = await listProjects(); } catch { /* Routines remain available without project names. */ }
+        const projectNames = new Map(projects.map((project) => [String(project.id), String(project.name)]));
+        return current.routines.map((r) => {
         let nextRun = null;
         if (r.enabled) {
           try { nextRun = nextRunAt(r.schedule, new Date())?.toISOString() ?? null; } catch { /* Some schedules cannot be expressed on this platform. */ }
         }
         return { name: r.name, mod: r.mod ?? null, enabled: r.enabled, schedule: r.schedule, mode: r.mode, project: r.project,
+          project_name: projectNames.get(String(r.project)) ?? String(r.project),
           choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
           running: isLockHeld(path.join(current.logsDir, 'routines', `${r.name}.lock`)),
           last: db.listRuns({ kind: 'routine', name: r.name, limit: 1 })[0] ?? null, next_run: nextRun };
-      });
+        });
+      }
       case 'routine_run': {
         if (!current.routines.some((r) => r.name === a.name)) throw new Error(`unknown routine: ${a.name}`);
         if (isLockHeld(path.join(current.logsDir, 'routines', `${a.name}.lock`))) throw new Error(`routine ${a.name} is already running`);

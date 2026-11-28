@@ -95,6 +95,27 @@ test('the command tracker reports {"error"} responses and bad results', async ()
   await assert.rejects(commandTracker(() => json({ result: '' })).tracker.createTask('P', 't', 'n', 'high', 'a'), /task id/);
 });
 
+test('command tracker lists named projects from the plugin', async () => {
+  const { tracker, spawn } = commandTracker(() => json({ result: [{ id: 'P-1', name: 'Planning' }] }));
+  assert.deepEqual(await tracker.listProjects(), [{ id: 'P-1', name: 'Planning' }]);
+  assert.deepEqual(JSON.parse(spawn.calls[0].input), { op: 'list_projects', options: { url: 'u' }, args: {} });
+});
+
+test('command tracker falls back to distinct task projects when list_projects is unsupported', async () => {
+  const { tracker, spawn } = commandTracker(({ op }) => op === 'list_projects'
+    ? json({ error: 'unsupported' })
+    : json({ result: [{ id: '1', title: 'One', project: 'P' }, { id: '2', title: 'Two', project: 'P' }, { id: '3', title: 'Three', project: 'Q' }] }));
+  assert.deepEqual(await tracker.listProjects(), [{ id: 'P', name: 'P' }, { id: 'Q', name: 'Q' }]);
+  assert.deepEqual(spawn.calls.map((call) => JSON.parse(call.input).op), ['list_projects', 'list_tasks']);
+});
+
+test('command tracker falls back to task projects when list_projects fails', async () => {
+  const { tracker } = commandTracker(({ op }) => op === 'list_projects'
+    ? { stderr: 'temporary failure', code: 1 }
+    : json({ result: [{ id: '1', title: 'One', project: 'P' }] }));
+  assert.deepEqual(await tracker.listProjects(), [{ id: 'P', name: 'P' }]);
+});
+
 test('makeTracker builds file and command trackers', () => {
   const root = tmpDir();
   assert.ok(makeTracker({ type: 'file', dir: 'r' }, root) instanceof FileTracker);

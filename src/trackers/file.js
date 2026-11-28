@@ -78,6 +78,11 @@ export class FileTracker {
     return tasks;
   }
 
+  async listProjects() {
+    return [...new Set(this.readTasks().map((task) => String(task.project ?? '')).filter(Boolean))]
+      .map((project) => ({ id: project, name: project }));
+  }
+
   async getTask(id) {
     return this.readTasks().find((task) => task.id === id) ?? null;
   }

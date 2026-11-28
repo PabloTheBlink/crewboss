@@ -31,6 +31,14 @@ test('openTasks returns an empty list before any task exists', async () => {
   assert.deepEqual(await new FileTracker(tmpDir()).openTasks('proj'), []);
 });
 
+test('listProjects returns distinct project IDs and uses each ID as its name', async () => {
+  const tracker = new FileTracker(tmpDir());
+  await tracker.createTask('alpha', 'One', '', 'medium', '');
+  await tracker.createTask('alpha', 'Two', '', 'medium', '');
+  await tracker.createTask('beta', 'Three', '', 'medium', '');
+  assert.deepEqual(await tracker.listProjects(), [{ id: 'alpha', name: 'alpha' }, { id: 'beta', name: 'beta' }]);
+});
+
 test('createTask rejects priorities other than high and medium', async () => {
   await assert.rejects(new FileTracker(tmpDir()).createTask('p', 't', 'n', 'low', 'a'), TrackerError);
 });

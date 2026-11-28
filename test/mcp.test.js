@@ -64,7 +64,7 @@ test('MCP initialize defaults unsupported protocol versions to the latest', asyn
 test('MCP tools/list exposes complete strict input schemas', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
-  assert.equal(res.result.tools.length, 18);
+  assert.equal(res.result.tools.length, 19);
   for (const tool of res.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.ok(Array.isArray(tool.inputSchema.required), tool.name);
@@ -157,6 +157,17 @@ test('MCP task tools cover list, show, add, update, done, and comment', async ()
   assert.equal(rows[3].result.structuredContent.title, 'Renamed');
   assert.equal(rows[4].result.structuredContent.body, 'Good');
   assert.equal(rows[5].result.structuredContent.status, 'done');
+});
+
+test('MCP projects_list and routines_list expose tracker projects and display names', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  db.createTask({ project: 'project-20', title: 'One' });
+  db.createTask({ project: 'project-20', title: 'Two' });
+  db.close();
+  const [projects, routines] = await f.ask([f.call('projects_list', {}, 1), f.call('routines_list', {}, 2)]);
+  assert.deepEqual(projects.result.structuredContent.items, [{ id: 'project-20', name: 'project-20' }]);
+  assert.equal(routines.result.structuredContent.items[0].project_name, 'project-20');
 });
 
 test('MCP memory tools cover add, list, search, and remove', async () => {

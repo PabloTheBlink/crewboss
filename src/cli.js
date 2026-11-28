@@ -49,6 +49,7 @@ commands:
   mod remove <name> [--yes]
   mod install [--json]
   task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD] [--done-since DATE] [--json]
+  task projects [--json]
   task tidy [--stale-days N] [--dry-run] [--json]
   task show <id> [--json]
   task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD] [--json]
@@ -171,6 +172,7 @@ function parseMod(rest) {
 
 const TASK_SPECS = {
   list: { positionals: [], options: ['project', 'status', 'assignee', 'due-before', 'done-since'] },
+  projects: { positionals: [], options: [] },
   tidy: { positionals: [], options: ['stale-days', 'dry-run'] },
   show: { positionals: ['id'], options: [] },
   add: { positionals: ['project', 'title'], options: ['notes', 'priority', 'assignee', 'due'] },

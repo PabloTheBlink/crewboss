@@ -84,6 +84,37 @@ test('API done_since includes open and recent done tasks with status filters', a
   assert.equal((await request(srv, 'GET', '/api/tasks?done_since=2026-02-30')).status, 400);
 });
 
+test('API lists projects and adds project_name to tasks and routines', async (t) => {
+  let projectLookups = 0;
+  const tracker = {
+    async listProjects() { projectLookups += 1; return [{ id: '01m7x20s0mgk68grscr1vtf6ar', name: 'Planning' }]; },
+    async listTasks() { return [{ id: 'T-1', project: '01m7x20s0mgk68grscr1vtf6ar', title: 'One' }]; },
+    async getTask() { return null; }, async updateTask() {}, async commentTask() {},
+  };
+  const projectId = '01m7x20s0mgk68grscr1vtf6ar';
+  const { srv } = await serve(t, { tracker, config: { routines: [{ ...ROUTINE, project: projectId }] } });
+  const projects = await request(srv, 'GET', '/api/projects');
+  assert.deepEqual(projects.json, [{ id: projectId, name: 'Planning' }]);
+  const tasks = await request(srv, 'GET', '/api/tasks');
+  assert.equal(tasks.json[0].project_name, 'Planning');
+  assert.equal(projectLookups, 2);
+  const routines = await request(srv, 'GET', '/api/routines');
+  assert.equal(routines.json[0].project_name, 'Planning');
+  assert.equal(projectLookups, 3);
+});
+
+test('API task listing falls back to project IDs when project names fail', async (t) => {
+  const tracker = {
+    async listProjects() { throw new Error('offline'); },
+    async listTasks() { return [{ id: 'T-1', project: 'external-id', title: 'One' }]; },
+    async getTask() { return null; }, async updateTask() {}, async commentTask() {},
+  };
+  const { srv } = await serve(t, { tracker });
+  const tasks = await request(srv, 'GET', '/api/tasks');
+  assert.equal(tasks.status, 200);
+  assert.equal(tasks.json[0].project_name, 'external-id');
+});
+
 test('without a UI, the root gives a JSON hint and other non-API paths return JSON 404', async (t) => {
   const { srv } = await serve(t);
   const page = await request(srv, 'GET', '/', { auth: 'none' });

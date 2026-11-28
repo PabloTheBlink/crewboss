@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Project names for trackers: `list_projects`, `/api/projects`, MCP `projects_list`, and `crewboss task projects`; task and routine listings include `project_name` with a safe ID fallback.
+
 - Task timestamps (`updated_at`, `done_at`) with migration 9; `done_since` filtering in the store, CLI, API, and MCP; and `task tidy` with configurable stale days, dry run, and a daily 07:00 local systemd or launchd schedule.
 
 - Agent selection explains skipped tier candidates in dry-run output and run stderr, records them in `choice.json`, and reports startup failover attempts.

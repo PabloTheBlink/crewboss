@@ -263,7 +263,7 @@ For clients that use an `mcpServers` configuration:
 }
 ```
 
-Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, and `personas_list`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
+Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, and `personas_list`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
 
 ## Main sessions (presence)
 
@@ -365,7 +365,10 @@ The scheduled job runs with the `PATH` you had when you ran `install`, so the ag
 
 Tasks are kept by the configured tracker: the local database by default.
 
+Use `crewboss task projects [--json]` to list project IDs and display names. Local and file trackers use each distinct project value as both ID and name. A command tracker can provide names with its optional `list_projects` operation; older plugins fall back to project IDs.
+
 ```bash
+crewboss task projects [--json]
 crewboss task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD] [--done-since DATE]   # default: not done
 crewboss task show <id>
 crewboss task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD]
@@ -485,17 +488,18 @@ Set `"ui": "path/to/office"` in `crewboss.json`, relative to `root` (absolute pa
 
 By default the server listens on 127.0.0.1. It checks `Host` and `Origin`; on loopback it accepts the listening address and `localhost:<port>`. To reach it from other devices, use `--host 0.0.0.0 --public-url http://192.168.1.10:4317`. A public URL is required for wildcard hosts and becomes the only accepted origin. Use an HTTPS public URL when behind an HTTPS reverse proxy. Anyone with the token can change tasks, memory and start routines.
 
-All endpoint paths below start at `/api`. List responses are JSON arrays; individual responses are JSON objects. `limit` is a positive integer capped at 500. Dates and timestamps are ISO strings unless noted. A task has `id`, `project`, `title`, `notes`, `status`, `priority`, `assignee`, `due` and comments; a run includes stored run fields plus `repo` and `task`.
+All endpoint paths below start at `/api`. List responses are JSON arrays; individual responses are JSON objects. `limit` is a positive integer capped at 500. Dates and timestamps are ISO strings unless noted. A task has `id`, `project`, `project_name`, `title`, `notes`, `status`, `priority`, `assignee`, `due` and comments; a run includes stored run fields plus `repo` and `task`.
 
 | Method | Path | Query or JSON body | Response |
 |---|---|---|---|
 | GET | `/status` | — | `{tracker, routines, fullTextSearch}` |
-| GET | `/tasks` | `project?`, `status?` (`open`, `in_progress`, `done`, `all`), `assignee?` | Task array; default excludes done tasks. Requires a task-capable tracker. |
+| GET | `/projects` | — | Project array: `[{id, name}]`. |
+| GET | `/tasks` | `project?`, `status?` (`open`, `in_progress`, `done`, `all`), `assignee?` | Task array with `project_name`; default excludes done tasks. Requires a task-capable tracker. |
 | POST | `/tasks` | `{project, title, notes?, priority?, assignee?, due?}`; priority defaults to `medium`, due is `YYYY-MM-DD` or null | 201 `{id}`. |
-| GET | `/tasks/:id` | — | Task object, or 404. |
-| PATCH | `/tasks/:id` | One or more of `{title?, notes?, status?, priority?, assignee?, due?}` | Updated task. Status: `open`, `in_progress`, `done`; priority: `high`, `medium`, `low`. |
+| GET | `/tasks/:id` | — | Task object with `project_name`, or 404. |
+| PATCH | `/tasks/:id` | One or more of `{title?, notes?, status?, priority?, assignee?, due?}` | Updated task with `project_name`. Status: `open`, `in_progress`, `done`; priority: `high`, `medium`, `low`. |
 | POST | `/tasks/:id/comments` | `{body, author?}`; author defaults to `web` | 201 comment object. |
-| GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, project, choice, running, last, next_run}` (`mod` is null for workspace routines). |
+| GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, project, project_name, choice, running, last, next_run}` (`mod` is null for workspace routines). |
 | POST | `/routines/:name/run` | `{}` | 202 `{started:true, routine, pid}`; 409 if locked. |
 | GET | `/runs` | `kind?` (`agent` or `routine`), `name?`, `limit?` (default 50) | Run array, newest first; `task` is shortened to 300 characters. |
 | GET | `/runs/:id` | — | Run with full `task`, `answer_path`, `answer`, `answer_truncated`, `prompt`, `log_tail`, `events`. Missing files return null. |
@@ -569,6 +573,7 @@ stdout: {"result": ...}   or   {"error": "message"}
 | `open_tasks` | `{project}` | open tasks: `[{"id", "title", "assignee"}]` |
 | `create_task` | `{project, title, notes, priority, assignee, due?}`; `due` is `YYYY-MM-DD` or `null` | the new task's id |
 | `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
+| `list_projects` (optional) | `{}` | `[ {"id": "...", "name": "..."} ]`; older plugins may omit it and crewboss falls back to distinct task project IDs |
 | `list_tasks` (optional) | `{project?, status?, assignee?, ids?}`; no `status` means not done, `"all"` means all | `[{"id", "title", "project", "notes", "status", "priority", "assignee", "due"?, "updated_at"?, "done_at"?, "comments"?}]`; timestamps are ISO 8601 with offset, `done_at` is null until done |
 | `update_task` (optional) | `{id, changes: {title?, notes?, status?, priority?, assignee?, due?}}`; `due` is `YYYY-MM-DD` or `null` | the updated task, optionally with `updated_at` and `done_at` |
 | `comment_task` (optional) | `{id, author, body}` | the comment, or `null` |

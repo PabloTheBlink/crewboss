@@ -31,6 +31,12 @@ export class LocalTracker {
     return this.store.listTasks(filters);
   }
 
+  async listProjects() {
+    const tasks = this.store.listTasks({ status: 'all' });
+    return [...new Set(tasks.map((task) => String(task.project ?? '')).filter(Boolean))]
+      .map((project) => ({ id: project, name: project }));
+  }
+
   /** The task with its comments, or null. */
   async getTask(id) {
     const task = this.store.getTask(id);

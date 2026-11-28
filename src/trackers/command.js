@@ -86,6 +86,27 @@ export class CommandTracker {
     return result.map(normalizeTask);
   }
 
+  async listProjects() {
+    try {
+      const result = await this.call('list_projects', {});
+      if (!Array.isArray(result) || !result.every((project) => isObject(project)
+        && (typeof project.id === 'string' || typeof project.id === 'number')
+        && typeof project.name === 'string')) {
+        throw new TrackerError('tracker list_projects failed: result must be a list of {id, name}');
+      }
+      return result.map(({ id, name }) => ({ id: String(id), name }));
+    } catch {
+      // Older plugins do not implement list_projects. Derive names from tasks when possible.
+      try {
+        const tasks = await this.listTasks({ status: 'all' });
+        return [...new Set(tasks.map((task) => task.project).filter(Boolean))]
+          .map((project) => ({ id: project, name: project }));
+      } catch {
+        return [];
+      }
+    }
+  }
+
   async getTask(id) {
     const [task] = await this.listTasks({ ids: [id], status: 'all' });
     return task ?? null;

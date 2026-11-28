@@ -34,6 +34,7 @@ crewboss [--config PATH] routines list
 crewboss [--config PATH] routines run <name> [--dry-run]
 crewboss [--config PATH] routines install | uninstall
 crewboss [--config PATH] task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--done-since DATE] [--json]
+crewboss [--config PATH] task projects [--json]
 crewboss [--config PATH] task tidy [--stale-days N] [--dry-run] [--json]
 crewboss [--config PATH] task show <id> [--json]
 crewboss [--config PATH] task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--json]
@@ -56,7 +57,7 @@ crewboss [--config PATH] presence busy|idle|gone [--session NAME] [--label TEXT]
 
 (`agent` también acepta `--notify <sesión>`, o `CREWBOSS_NOTIFY`; ver «Canal agente ↔ lanzador».)
 
-`mcp` sirve JSON-RPC 2.0 por stdin/stdout (un JSON por línea, solo protocolo en stdout). Expone `agent_start`, `run_show`, `runs_list`, `events`, `say`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run` y `personas_list`. Recarga la configuración cuando cambia el fichero, conservando la anterior si es inválida o cambia `root`. `agent_start` reserva una fila `runs` con PID nulo antes de lanzar un proceso separado y devuelve su ID inmediatamente. El hijo recibe `agent --run-id ID`, que reclama atómicamente esa fila y falla si el ID no corresponde a una ejecución de agente pendiente con esa persona; este flag es interno y no crea un segundo run. `routine_run` lanza otro proceso separado y devuelve su PID.
+`mcp` sirve JSON-RPC 2.0 por stdin/stdout (un JSON por línea, solo protocolo en stdout). Expone `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run` y `personas_list`. Recarga la configuración cuando cambia el fichero, conservando la anterior si es inválida o cambia `root`. `agent_start` reserva una fila `runs` con PID nulo antes de lanzar un proceso separado y devuelve su ID inmediatamente. El hijo recibe `agent --run-id ID`, que reclama atómicamente esa fila y falla si el ID no corresponde a una ejecución de agente pendiente con esa persona; este flag es interno y no crea un segundo run. `routine_run` lanza otro proceso separado y devuelve su PID.
 
 La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por último en `./crewboss.json`. La **raíz** del workspace usuario es la clave opcional `root` (relativa a la carpeta del fichero de configuración, o absoluta; debe existir y ser una carpeta, si no es un `ConfigError` con el valor y la ruta resuelta) o, sin ella, la carpeta del fichero de configuración. Todas las rutas relativas se resuelven contra la raíz (`resolveRoot` en `src/config.js`, que deja el resultado en `config.root`), y es también el `cwd` de colectores y plugins, el `WorkingDirectory` de las unidades de systemd y launchd y la base de `agent --dir`. Los logs, el almacén `.crewboss/` y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
 
@@ -137,6 +138,7 @@ stdout: {"result": ...}   o   {"error": "mensaje"}
 | `open_tasks` | `{project}` | lista de tareas **abiertas**: `[{"id", "title", "assignee"}]` |
 | `create_task` | `{project, title, notes, priority, assignee}` | id de la tarea (cadena) |
 | `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
+| `list_projects` (opcional) | `{}` | `[ {"id": "...", "name": "..."} ]`; si falta o no está implementado, crewboss deriva los IDs de proyecto de `list_tasks` |
 | `list_tasks` (opcional) | `{project?, status?, assignee?, ids?}`; sin `status`, las que no están hechas; `"all"`, todas | lista de tareas `{id, title, project, notes, status, priority, assignee, updated_at?, done_at?, comments?}`; fechas ISO 8601 con offset |
 | `update_task` (opcional) | `{id, changes: {title?, notes?, status?, priority?, assignee?}}` | la tarea actualizada, con `updated_at?` y `done_at?` opcionales |
 | `comment_task` (opcional) | `{id, author, body}` | el comentario o `null` |
