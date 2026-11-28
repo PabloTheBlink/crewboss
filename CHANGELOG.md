@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-11-28
+
 ### Added
 
 - `crewboss serve` no longer requires a token on loopback without `--public-url`; `--no-token` and `CREWBOSS_NO_TOKEN=1` disable token authentication for trusted exposed networks, with a startup warning.

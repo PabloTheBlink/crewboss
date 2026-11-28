@@ -9,6 +9,8 @@ import { main } from '../src/cli.js';
 import { spawnGit } from '../src/mods.js';
 import { makeWorkspace, sink } from './helpers.js';
 
+const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
 const OLD = 'a'.repeat(40);
 const NEW = 'b'.repeat(40);
 const routine = (name = 'audit', collect = 'echo exact command') => ({
@@ -316,7 +318,7 @@ test('mod search encodes query and applies GitHub headers without a token', asyn
   assert.equal(url.searchParams.get('order'), 'desc');
   assert.equal(url.searchParams.get('per_page'), '20');
   assert.equal(options.headers.Accept, 'application/vnd.github+json');
-  assert.equal(options.headers['User-Agent'], 'crewboss/0.2.0');
+  assert.equal(options.headers['User-Agent'], `crewboss/${VERSION}`);
   assert.equal(options.headers.Authorization, undefined);
   assert.ok(options.signal instanceof AbortSignal);
   assert.match(result.out, /crewboss mod add github:owner\/office/);
