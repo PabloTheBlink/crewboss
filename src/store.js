@@ -169,6 +169,10 @@ export const MIGRATIONS = [
       UPDATE tasks SET updated_at = COALESCE(NULLIF(updated_at, ''), NULLIF(created_at, ''), strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'));
     `,
   },
+  {
+    version: 10,
+    sql: 'ALTER TABLE runs ADD COLUMN preflight_required INTEGER NOT NULL DEFAULT 0;',
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -461,27 +465,29 @@ export class Store {
 
   // History of runs and reports.
 
-  startRun({ kind, name, dryRun = false, logDir = null, workDir = null, notify = null, reserved = false }) {
+  startRun({ kind, name, dryRun = false, logDir = null, workDir = null, notify = null, preflightRequired = false, reserved = false }) {
     // `notify` needs migration 6; a database opened with older migrations (tests) simply lacks it.
     const withNotify = this.version >= 6;
-    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''})
-      VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''})`)
-      .run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, reserved ? null : this.pid, workDir, ...(withNotify ? [notify] : []));
+    const withPreflight = this.version >= 10;
+    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''}${withPreflight ? ', preflight_required' : ''})
+      VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''}${withPreflight ? ', ?' : ''})`)
+      .run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, reserved ? null : this.pid, workDir, ...(withNotify ? [notify] : []), ...(withPreflight ? [preflightRequired ? 1 : 0] : []));
     const id = Number(lastInsertRowid);
     this.runStarts.set(id, Date.now());
     return id;
   }
 
   /** Atomically attach this agent process to an MCP-reserved run. */
-  claimAgentRun(id, name, { dryRun = false, logDir = null, workDir = null, notify = null } = {}) {
+  claimAgentRun(id, name, { dryRun = false, logDir = null, workDir = null, notify = null, preflightRequired = false } = {}) {
     const row = this.getRun(id);
     if (!row || row.kind !== 'agent' || row.name !== name || row.status !== 'running' || row.pid !== null) {
       throw new StoreError(`run ${id} is not an unclaimed agent run for ${name}`);
     }
     const withNotify = this.version >= 6;
-    const result = this.db.prepare(`UPDATE runs SET pid = ?, dry_run = ?, log_dir = ?, work_dir = ?${withNotify ? ', notify = ?' : ''}
+    const withPreflight = this.version >= 10;
+    const result = this.db.prepare(`UPDATE runs SET pid = ?, dry_run = ?, log_dir = ?, work_dir = ?${withNotify ? ', notify = ?' : ''}${withPreflight ? ', preflight_required = ?' : ''}
       WHERE id = ? AND kind = 'agent' AND name = ? AND status = 'running' AND pid IS NULL`)
-      .run(this.pid, dryRun ? 1 : 0, logDir, workDir, ...(withNotify ? [notify] : []), id, name);
+      .run(this.pid, dryRun ? 1 : 0, logDir, workDir, ...(withNotify ? [notify] : []), ...(withPreflight ? [preflightRequired ? 1 : 0] : []), id, name);
     if (result.changes !== 1) throw new StoreError(`run ${id} was already claimed`);
     this.runStarts.set(id, Date.now());
     return id;
@@ -498,12 +504,21 @@ export class Store {
 
   listRuns({ kind = null, name = null, limit = 50 } = {}) {
     return this.db.prepare(`SELECT * FROM runs WHERE (? IS NULL OR kind = ?) AND (? IS NULL OR name = ?)
-      ORDER BY id DESC LIMIT ?`).all(kind, kind, name, name, limit).map((row) => ({ ...row }));
+      ORDER BY id DESC LIMIT ?`).all(kind, kind, name, name, limit).map((row) => this.runView(row));
   }
 
   getRun(id) {
     const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
-    return row ? { ...row } : null;
+    return row ? this.runView(row) : null;
+  }
+
+  runView(row) {
+    const required = Boolean(row.preflight_required);
+    const planned = this.version >= 5 && Boolean(this.db.prepare(`SELECT EXISTS(
+      SELECT 1 FROM run_events WHERE run_id = ? AND direction = 'out' AND kind = 'note' AND lower(message) LIKE 'plan:%'
+    ) AS planned`).get(row.id).planned);
+    const { preflight_required: _stored, ...run } = row;
+    return { ...run, preflight: { required, planned } };
   }
 
   // Events between a run's agent and whoever launched it.

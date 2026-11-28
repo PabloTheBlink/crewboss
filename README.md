@@ -180,11 +180,35 @@ Workspace personas take precedence over mod personas for unqualified names. Use 
 | `size` | `small`, `medium` or `large`. |
 | `dir` | Working folder, relative to the workspace (default `.`). |
 | `skills` | Optional list of Markdown files (relative to the workspace) added to the prompt. |
+| `preflight` | Optional list of rule files (relative to the workspace) included before the task in write mode. Mod persona paths resolve inside the mod. |
 | `mode` | `write` (default: the agent may edit files) or `read` (Claude Code runs in plan mode and does not edit). |
 | `allowed_tools` | Optional list of Claude Code tools to allow without asking, e.g. `[Read, Edit, "Bash(npm test:*)"]`. Passed as `--allowedTools` in both modes. |
 | `disallowed_tools` | Optional list of Claude Code tools the agent may never use, e.g. `[Edit, Write, NotebookEdit]`. Passed as `--disallowedTools` in both modes. |
 
 `allowed_tools` and `disallowed_tools` only apply to `claude`; the other CLIs ignore them and note it in `agent.log`.
+
+#### Pre-flight
+
+Add `preflight` rules when an agent should check repository conventions before editing. For example:
+
+```yaml
+preflight:
+  - docs/engineering-rules.md
+```
+
+The file can say:
+
+```markdown
+Extend the existing module and its tests. Keep public APIs backward compatible.
+```
+
+In write mode, the prompt includes the rule file under **Before you edit** and asks for a note naming the exact files and functions the agent plans to extend. A typical event is:
+
+```text
+PLAN: extend src/auth.js authenticate() and test/auth.test.js
+```
+
+The run's `preflight` status reports whether a plan note was sent. Read mode ignores `preflight`.
 
 A read-only reviewer (`agents/reviewer.md`): it reads and answers, never edits.
 

@@ -165,10 +165,12 @@ export async function startMcpServer(config, {
     const t = taskTracker;
     switch (name) {
       case 'agent_start': {
-        const persona = loadConfiguredPersona(current, a.persona);
+        const persona = loadConfiguredPersona(current, a.persona, { runMode: a.mode ?? null });
         const workDir = path.resolve(current.root, a.dir ?? persona.dir);
         if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) throw new Error(`working directory not found: ${workDir}`);
-        const runId = db.startRun({ kind: 'agent', name: persona.name, dryRun: a.dry_run ?? false, workDir, reserved: true });
+        const runMode = a.mode ?? persona.mode;
+        const runId = db.startRun({ kind: 'agent', name: persona.name, dryRun: a.dry_run ?? false, workDir,
+          preflightRequired: runMode === 'write' && persona.preflight.length > 0, reserved: true });
         const args = ['agent', a.persona, a.task, '--run-id', String(runId)];
         for (const [key, flag] of [['size', '--size'], ['mode', '--mode'], ['model', '--model'], ['dir', '--dir']]) if (a[key] !== undefined) args.push(flag, a[key]);
         if (a.allow_paid) args.push('--allow-paid');

@@ -54,11 +54,12 @@ export async function runAgent(config, personaName, task, {
   stdout = process.stdout,
   stderr = process.stderr,
 } = {}) {
-  const persona = loadConfiguredPersona(config, personaName);
+  const persona = loadConfiguredPersona(config, personaName, { runMode: mode });
   const workDir = path.resolve(config.root, dir || persona.dir);
   if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
   const runMode = mode || persona.mode;
   if (!PERSONA_MODES.includes(runMode)) throw new Error(`invalid mode: '${runMode}'`);
+  const preflightRequired = runMode === 'write' && persona.preflight.length > 0;
   const tier = size || persona.size;
   if (!TIER_SIZES.includes(tier)) throw new Error(`invalid size: '${tier}'`);
   if (attachment && !isFile(attachment)) throw new Error(`attachment not found: ${attachment}`);
@@ -72,8 +73,8 @@ export async function runAgent(config, personaName, task, {
     });
     if (!usable.length) {
       const id = runId === null
-        ? history.startRun({ kind: 'agent', name: persona.name, dryRun, workDir, notify })
-        : history.claimAgentRun(runId, persona.name, { dryRun, workDir, notify });
+        ? history.startRun({ kind: 'agent', name: persona.name, dryRun, workDir, notify, preflightRequired })
+        : history.claimAgentRun(runId, persona.name, { dryRun, workDir, notify, preflightRequired });
       history.finishRun(id, { status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${reasonsOf(skipped)}` });
       recordFinished(history, id);
       printSkipped(stderr, `No usable agent candidate in tier '${tier}':`, skipped);
@@ -82,11 +83,11 @@ export async function runAgent(config, personaName, task, {
 
     const runDir = newRunDir(path.join(config.logsDir, 'agents', persona.name));
     const id = runId === null
-      ? history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir, workDir, notify })
-      : history.claimAgentRun(runId, persona.name, { dryRun, logDir: runDir, workDir, notify });
+      ? history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir, workDir, notify, preflightRequired })
+      : history.claimAgentRun(runId, persona.name, { dryRun, logDir: runDir, workDir, notify, preflightRequired });
     const memory = memorySection(history, agentScopes(persona.name), config.memoryMaxBytes);
     const communication = communicationSection(config.preamble, { notify, claude: usable[0].tool === 'claude' });
-    let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication);
+    let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication, runMode);
     if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
     const promptPath = path.join(runDir, 'prompt.txt');
     fs.writeFileSync(promptPath, prompt, 'utf8');

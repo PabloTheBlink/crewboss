@@ -111,18 +111,21 @@ test('agent --run-id rejects an already claimed or mismatched reservation', asyn
   db.close();
 });
 
-test('MCP run_show, runs_list, events, and say use the reserved run', async () => {
+test('MCP run_show and runs_list expose preflight status with events and say', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const id = db.startRun({ kind: 'agent', name: 'dev', reserved: true });
+  const id = db.startRun({ kind: 'agent', name: 'dev', reserved: true, preflightRequired: true });
   db.addEvent(id, { direction: 'out', kind: 'question', message: 'Which branch?' });
+  db.addEvent(id, { direction: 'out', kind: 'note', message: 'plan: extend runView()' });
   db.close();
   const rows = await f.ask([
     f.call('run_show', { run_id: id }, 1), f.call('runs_list', { kind: 'agent', status: 'running' }, 2),
     f.call('events', { run_id: id }, 3), f.call('say', { run_id: id, message: 'main' }, 4),
   ]);
   assert.equal(rows[0].result.structuredContent.id, id);
+  assert.deepEqual(rows[0].result.structuredContent.preflight, { required: true, planned: true });
   assert.equal(rows[1].result.structuredContent.items[0].id, id);
+  assert.deepEqual(rows[1].result.structuredContent.items[0].preflight, { required: true, planned: true });
   assert.equal(rows[2].result.structuredContent.items[0].message, 'Which branch?');
   assert.equal(rows[3].result.structuredContent.message, 'main');
   assert.equal(rows[3].result.structuredContent.remembered, true);

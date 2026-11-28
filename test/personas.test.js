@@ -94,3 +94,42 @@ test('loadPersona reads mode and disallowed_tools and rejects invalid values', (
   writePersona(root, 'badlist', DEV_PERSONA.replace('name: dev', 'name: badlist\ndisallowed_tools: Edit'));
   assert.throws(() => load(root, 'badlist'), /disallowed_tools must be a list/);
 });
+
+test('preflight front matter validates existing files and requires a list in write mode', () => {
+  const { root } = makeWorkspace();
+  writePersona(root, 'missingrule', '---\nname: missingrule\nsize: small\npreflight: [missing.md]\n---\nBody');
+  assert.throws(() => load(root, 'missingrule'), /preflight file not found: missing.md/);
+  writePersona(root, 'badpreflight', '---\nname: badpreflight\nsize: small\npreflight: rules.md\n---\nBody');
+  assert.throws(() => load(root, 'badpreflight'), /preflight must be a list/);
+  writePersona(root, 'readpreflight', '---\nname: readpreflight\nsize: small\nmode: read\npreflight: [rules.md]\n---\nBody');
+  assert.deepEqual(load(root, 'readpreflight').preflight, []);
+  fs.writeFileSync(path.join(root, 'rules.md'), 'Rules');
+  assert.deepEqual(loadPersona('readpreflight', path.join(root, 'agents'), root, { runMode: 'write' }).preflight, ['rules.md']);
+});
+
+test('preflight rules resolve inside the mod for mod personas', () => {
+  const { root } = makeWorkspace();
+  const modDir = path.join(root, '.crewboss/mods/alpha');
+  fs.mkdirSync(path.join(modDir, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(modDir, 'rules.md'), 'Mod rules');
+  fs.writeFileSync(path.join(modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\npreflight: [rules.md]\n---\nMod dev');
+  const persona = loadPersona('dev', path.join(modDir, 'agents'), root, { mod: 'alpha', skillsRoot: modDir });
+  assert.deepEqual(persona.preflight, ['rules.md']);
+  fs.writeFileSync(path.join(modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\npreflight: [../outside.md]\n---\nMod dev');
+  fs.writeFileSync(path.join(root, '.crewboss/mods/outside.md'), 'Outside');
+  assert.throws(() => loadPersona('dev', path.join(modDir, 'agents'), root, { mod: 'alpha', skillsRoot: modDir }), /preflight file must stay inside mod/);
+});
+
+test('buildPrompt includes preflight rules only in write mode before the task', () => {
+  const { root } = makeWorkspace();
+  fs.writeFileSync(path.join(root, 'agents/rules.md'), 'Extend existing handlers.');
+  writePersona(root, 'planned', '---\nname: planned\nsize: small\npreflight: [agents/rules.md]\n---\nPersona body');
+  const persona = load(root, 'planned');
+  const prompt = buildPrompt(persona, 'Change behavior', root);
+  assert.ok(prompt.indexOf('Persona body') < prompt.indexOf('# Before you edit'));
+  assert.ok(prompt.indexOf('# Before you edit') < prompt.indexOf('# Task'));
+  assert.match(prompt, /Extend existing handlers\./);
+  assert.match(prompt, /PLAN: \.\.\./);
+  assert.match(prompt, /wait for the answer via `crewboss inbox`/);
+  assert.doesNotMatch(buildPrompt(persona, 'Inspect behavior', root, '', '', '', 'read'), /# Before you edit/);
+});

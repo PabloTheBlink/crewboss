@@ -51,7 +51,7 @@ export function parseFrontMatter(text) {
 }
 
 /** Load <personasDir>/<name>.md and validate its front matter and body. */
-export function loadPersona(name, personasDir, root, { mod = null, skillsRoot = root } = {}) {
+export function loadPersona(name, personasDir, root, { mod = null, skillsRoot = root, runMode = null } = {}) {
   if (!NAME_RE.test(name)) throw new Error(`invalid persona name: '${name}'`);
   const file = path.resolve(personasDir, `${name}.md`);
   if (!isFile(file)) throw new Error(`persona file not found: ${file}`);
@@ -91,13 +91,32 @@ export function loadPersona(name, personasDir, root, { mod = null, skillsRoot = 
     }
   }
 
-  const dir = metadata.dir ?? '.';
-  if (typeof dir !== 'string' || !dir.trim()) throw new Error(`persona '${name}' invalid dir: ${JSON.stringify(dir)}`);
-
   const mode = metadata.mode ?? 'write';
   if (!PERSONA_MODES.includes(mode)) {
     throw new Error(`persona '${name}' front matter invalid mode: ${JSON.stringify(mode)} (expected read or write)`);
   }
+
+  // Read-only personas ignore preflight entirely, including malformed declarations.
+  const preflightMode = runMode ?? mode;
+  const preflight = preflightMode === 'read' ? [] : metadata.preflight ?? [];
+  if (preflightMode !== 'read') {
+    if (!Array.isArray(preflight)) throw new Error(`persona '${name}' front matter preflight must be a list`);
+    for (const rule of preflight) {
+      if (typeof rule !== 'string' || !rule.trim()) throw new Error(`persona '${name}' invalid preflight path: ${JSON.stringify(rule)}`);
+      const rulePath = path.resolve(skillsRoot, rule);
+      if (!isFile(rulePath)) throw new Error(`persona '${name}' preflight file not found: ${rule}`);
+      if (mod) {
+        const relative = path.relative(skillsRoot, rulePath);
+        if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+            || !fs.realpathSync(rulePath).startsWith(`${fs.realpathSync(skillsRoot)}${path.sep}`)) {
+          throw new Error(`persona '${name}' preflight file must stay inside mod ${mod}: ${rule}`);
+        }
+      }
+    }
+  }
+
+  const dir = metadata.dir ?? '.';
+  if (typeof dir !== 'string' || !dir.trim()) throw new Error(`persona '${name}' invalid dir: ${JSON.stringify(dir)}`);
 
   const toolList = (key) => {
     const list = metadata[key] ?? [];
@@ -109,24 +128,24 @@ export function loadPersona(name, personasDir, root, { mod = null, skillsRoot = 
   const allowedTools = toolList('allowed_tools');
   const disallowedTools = toolList('disallowed_tools');
 
-  return { name: mod ? `${mod}/${name}` : personaName, mod, skillsRoot, size: metadata.size, mode, skills, dir, allowedTools, disallowedTools, body };
+  return { name: mod ? `${mod}/${name}` : personaName, mod, skillsRoot, size: metadata.size, mode, skills, preflight, dir, allowedTools, disallowedTools, body };
 }
 
 /** Workspace personas win unqualified lookups; mod personas can always be qualified. */
-export function loadConfiguredPersona(config, name) {
+export function loadConfiguredPersona(config, name, { runMode = null } = {}) {
   const parts = name.split('/');
   if (parts.length === 2) {
     const [mod, persona] = parts;
     const entry = Object.hasOwn(config.mods ?? {}, mod) ? config.mods[mod] : null;
     if (!entry?.personasDir) throw new Error(`mod persona not found: ${name}`);
-    return loadPersona(persona, entry.personasDir, config.root, { mod, skillsRoot: entry.dir });
+    return loadPersona(persona, entry.personasDir, config.root, { mod, skillsRoot: entry.dir, runMode });
   }
   if (!NAME_RE.test(name)) throw new Error(`invalid persona name: '${name}'`);
-  if (isFile(path.join(config.personasDir, `${name}.md`))) return loadPersona(name, config.personasDir, config.root);
+  if (isFile(path.join(config.personasDir, `${name}.md`))) return loadPersona(name, config.personasDir, config.root, { runMode });
   const matches = Object.values(config.mods ?? {}).filter((entry) => entry.personasDir && isFile(path.join(entry.personasDir, `${name}.md`)));
   if (matches.length > 1) throw new Error(`ambiguous persona '${name}': ${matches.map((entry) => `${entry.name}/${name}`).join(', ')}`);
-  if (matches.length) return loadPersona(name, matches[0].personasDir, config.root, { mod: matches[0].name, skillsRoot: matches[0].dir });
-  return loadPersona(name, config.personasDir, config.root);
+  if (matches.length) return loadPersona(name, matches[0].personasDir, config.root, { mod: matches[0].name, skillsRoot: matches[0].dir, runMode });
+  return loadPersona(name, config.personasDir, config.root, { runMode });
 }
 
 /** List each mod persona by its qualified name, including shadowed ones. */
@@ -143,9 +162,13 @@ export function listConfiguredPersonas(config) {
 }
 
 /** Prompt = preamble + persona body + each skill file + memory section (if any) + communication section (if any) + the task. */
-export function buildPrompt(persona, task, root, preamble = '', memory = '', communication = '') {
+export function buildPrompt(persona, task, root, preamble = '', memory = '', communication = '', mode = persona.mode) {
   const parts = preamble.trim() ? [preamble.trim()] : [];
   parts.push(persona.body);
+  if (mode === 'write' && persona.preflight?.length) {
+    const rules = persona.preflight.map((rule) => `## ${rule}\n\n${fs.readFileSync(path.resolve(persona.skillsRoot ?? root, rule), 'utf8').trim()}`);
+    parts.push(`# Before you edit\n\nRead and follow these rules before changing files:\n\n${rules.join('\n\n')}\n\nBefore changing any file, send \`crewboss notify --kind note "PLAN: ..."\` naming the exact existing files and functions you will extend, or the new file and why nothing existing fits. If a rule conflicts with the task, or you cannot name what your change extends, send \`crewboss notify --kind question\` and wait for the answer via \`crewboss inbox\` instead of guessing.`);
+  }
   for (const skill of persona.skills) parts.push(fs.readFileSync(path.resolve(persona.skillsRoot ?? root, skill), 'utf8'));
   if (memory.trim()) parts.push(memory.trim());
   if (communication.trim()) parts.push(communication.trim());

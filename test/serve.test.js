@@ -431,7 +431,7 @@ test('run now launches crewboss routines run with the same config', async (t) =>
     [process.execPath, BIN_PATH, '--config', config.path, 'routines', 'run', 'audit']);
 });
 
-test('agent runs show their repository and task, and their detail the answer, prompt and log', async (t) => {
+test('agent runs expose preflight status with repository, task, answer, prompt and log', async (t) => {
   const { srv, root, config } = await serve(t);
   const store = openStore(root);
   const logDir = path.join(config.logsDir, 'agents', 'dev', '20260101-0000');
@@ -439,7 +439,8 @@ test('agent runs show their repository and task, and their detail the answer, pr
   fs.writeFileSync(path.join(logDir, 'prompt.txt'), 'Rules\n\n# Task\n\nFix the login page\n');
   fs.writeFileSync(path.join(logDir, 'answer.md'), 'Done: fixed it.\n');
   fs.writeFileSync(path.join(logDir, 'agent.log'), `${'x'.repeat(30000)}END`);
-  const runId = store.startRun({ kind: 'agent', name: 'dev', logDir, workDir: path.join(root, 'repos', 'shop') });
+  const runId = store.startRun({ kind: 'agent', name: 'dev', logDir, workDir: path.join(root, 'repos', 'shop'), preflightRequired: true });
+  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'PLAN: extend login() in auth.js' });
   const outside = store.startRun({ kind: 'agent', name: 'dev', logDir: root });
   store.close();
   const [other, run] = (await request(srv, 'GET', '/api/runs?kind=agent')).json;
@@ -448,8 +449,10 @@ test('agent runs show their repository and task, and their detail the answer, pr
   assert.equal(run.repo, 'shop');
   assert.equal(run.task, 'Fix the login page');
   assert.equal(run.status, 'running');
+  assert.deepEqual(run.preflight, { required: true, planned: true });
   const detail = (await request(srv, 'GET', `/api/runs/${runId}`)).json;
   assert.equal(detail.answer, 'Done: fixed it.\n');
+  assert.deepEqual(detail.preflight, { required: true, planned: true });
   assert.equal(detail.answer_path, path.join(fs.realpathSync(logDir), 'answer.md'));
   assert.match(detail.prompt, /^Rules/);
   assert.equal(detail.log_tail.length, 20000);

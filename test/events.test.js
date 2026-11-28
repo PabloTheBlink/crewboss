@@ -86,6 +86,19 @@ test('notify writes an out event of the run in CREWBOSS_RUN_ID, finding the conf
   store.close();
 });
 
+test('run preflight planned becomes true for any note event starting with PLAN, case-insensitively', () => {
+  const { root } = makeWorkspace();
+  const store = openStore(root);
+  const id = store.startRun({ kind: 'agent', name: 'dev', preflightRequired: true });
+  assert.deepEqual(store.getRun(id).preflight, { required: true, planned: false });
+  store.addEvent(id, { direction: 'out', kind: 'note', message: 'planning files' });
+  assert.equal(store.getRun(id).preflight.planned, false);
+  store.addEvent(id, { direction: 'out', kind: 'note', message: 'pLaN: extend handler' });
+  assert.equal(store.getRun(id).preflight.planned, true);
+  assert.equal(store.listRuns()[0].preflight.planned, true);
+  store.close();
+});
+
 test('notify and inbox fail with a clear message and code 1 without CREWBOSS_RUN_ID or --run', async () => {
   const { cli, configPath, store, runId } = setup();
   for (const argv of [['notify', 'hi'], ['inbox']]) {
