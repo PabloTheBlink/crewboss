@@ -2,6 +2,8 @@
 
 Run a crew of AI coding agents — Claude Code, Codex, opencode, agy — on the cheapest model that still has quota.
 
+![crewboss: orchestrate several AI coding agents, route each task to the cheapest available model, extend it with mods such as the 3D office](docs/banner.webp)
+
 [![CI](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/crewboss)](https://www.npmjs.com/package/crewboss) [![License: MIT](https://img.shields.io/github/license/PabloTheBlink/crewboss)](#license)
 
 ![Terminal demo: initialize crewboss, skip a Codex model over quota, launch an agent, follow its question, and answer it](docs/demo.gif)
