@@ -13,7 +13,7 @@ import { memorySection, routineReportScopes, routineScopes } from './memory.js';
 import { makeQuotaChecker, quotaReason } from './quota.js';
 import { humanStamp, isoNow, newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
-import { openStore } from './store.js';
+import { openStore, storePath } from './store.js';
 import { makeTracker } from './trackers/index.js';
 
 export const JSON_BLOCK_RE = /```json\s*([\s\S]*?)\s*```/gi;
@@ -324,6 +324,7 @@ async function runWithHistory(config, routine, history, {
 
         const result = await runners.launchWithFallback(candidates, prompt, runDir, config.root, {
           mode,
+          storeDir: path.dirname(storePath(config.root)),
           attachment,
           allowedTools: routine.allowed_tools,
           disallowedTools: routine.disallowed_tools,

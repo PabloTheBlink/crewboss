@@ -14,9 +14,15 @@ const cmd = (candidate, mode, extra = {}) => buildCommand(candidate, 'My Prompt'
 
 test('codex write mode command', () => {
   assert.deepEqual(cmd({ tool: 'codex', model: 'gpt-sol', effort: 'high' }, 'write'), [
-    'codex', 'exec', '-C', root, '-s', 'workspace-write', '-m', 'gpt-sol', '-c', 'features.apps=false',
+    'codex', 'exec', '-C', root, '-s', 'workspace-write', '-m', 'gpt-sol', '-c', 'features.apps=false', '--add-dir', path.join(root, '.crewboss'),
     '-c', 'model_reasoning_effort=high', '-o', path.join(run, 'answer.md'), 'My Prompt',
   ]);
+});
+
+test('codex read mode omits store access', () => {
+  const command = cmd({ tool: 'codex', model: 'gpt-luna' }, 'read');
+  assert.ok(command.includes('read-only'));
+  assert.ok(!command.includes('--add-dir'));
 });
 
 test('agy write mode command', () => {
@@ -70,7 +76,7 @@ test('codex launch sends stdout and stderr to agent.log and leaves answer.md to 
   assert.ok(!fs.existsSync(path.join(runDir, 'answer.md')));
   const log = fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8');
   assert.ok(log.endsWith('progresswarn'));
-  assert.match(log, /^note: the codex workspace-write sandbox may block `crewboss notify`/);
+  assert.ok(!log.includes('workspace-write sandbox may block `crewboss notify`'));
 });
 
 test('agy and opencode launches close stdin and capture stdout as the answer', async () => {

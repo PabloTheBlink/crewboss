@@ -40,6 +40,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Codex write mode grants its sandbox access to the crewboss store directory, enabling agents to use `crewboss notify` and `crewboss inbox`; read mode remains read-only.
+
 - `crewboss init` prefers opencode models ending in `-free`, marks other opencode models paid, and orders subscription CLIs before agy and paid opencode candidates within each tier.
 - Renamed to crewboss: npm package and CLI `@pablotheblink/foreman` / `foreman` → `crewboss`; `bin/foreman.js` → `bin/crewboss.js`; `foreman.json` → `crewboss.json`; `.foreman/foreman.db` → `.crewboss/crewboss.db`; `logs/foreman/` → `logs/crewboss/`; `foreman_token` → `crewboss_token`; default systemd unit prefix and launchd labels `foreman-` → `crewboss-`. Environment variables: `FOREMAN_CONFIG` → `CREWBOSS_CONFIG`, `FOREMAN_TOKEN` → `CREWBOSS_TOKEN`, `FOREMAN_NOTIFY` → `CREWBOSS_NOTIFY`, and `FOREMAN_RUN_ID` → `CREWBOSS_RUN_ID`. Existing workspaces should move their config, store and log files by hand, update `.gitignore`, and remove old `foreman-*` scheduled units or agents before reinstalling. No automatic migration is provided.
 - `loadConfig` resolves the optional `ui` path without requiring the directory to exist. `crewboss serve` validates the directory and `index.html` on startup and hot reload.

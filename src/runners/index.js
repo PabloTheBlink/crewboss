@@ -9,6 +9,7 @@ import { formatCandidateLabel } from '../label.js';
 import { waitForExit } from '../process.js';
 import { isoNow } from '../rundir.js';
 import { withoutSessionCredentials } from '../session.js';
+import { storePath } from '../store.js';
 import * as agy from './agy.js';
 import * as claude from './claude.js';
 import * as codex from './codex.js';
@@ -27,11 +28,14 @@ export function getRunner(tool) {
 }
 
 export function buildCommand(candidate, prompt, {
-  runDir, workDir, mode = 'write', attachment = null, allowedTools = [], disallowedTools = [], notify = null,
+  runDir, workDir, storeDir = null, mode = 'write', attachment = null, allowedTools = [], disallowedTools = [], notify = null,
 } = {}) {
   if (!MODES.has(mode)) throw new Error(`invalid mode '${mode}'`);
+  const resolvedStoreDir = storeDir ?? (
+    candidate.tool === 'codex' && mode === 'write' && workDir ? path.dirname(storePath(workDir)) : null
+  );
   return getRunner(candidate.tool).buildCommand(candidate, prompt, {
-    runDir, workDir, mode, attachment, allowedTools, disallowedTools, notify,
+    runDir, workDir, storeDir: resolvedStoreDir, mode, attachment, allowedTools, disallowedTools, notify,
   });
 }
 
@@ -60,6 +64,7 @@ export async function launch(candidate, prompt, runDir, workDir, {
   allowedTools = [],
   disallowedTools = [],
   notify = null,
+  storeDir = null,
   env = {},
   timeoutSeconds = null,
   spawn = nodeSpawn,
@@ -71,7 +76,7 @@ export async function launch(candidate, prompt, runDir, workDir, {
   if (!binary) {
     throw new Error(`Required binary '${candidate.tool}' not found in PATH: ${process.env.PATH ?? ''}`);
   }
-  const cmd = buildCommand(candidate, prompt, { runDir, workDir, mode, attachment, allowedTools, disallowedTools, notify });
+  const cmd = buildCommand(candidate, prompt, { runDir, workDir, storeDir, mode, attachment, allowedTools, disallowedTools, notify });
   cmd[0] = binary;
 
   const answerPath = path.join(runDir, 'answer.md');
@@ -143,6 +148,7 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
   allowedTools = [],
   disallowedTools = [],
   notify = null,
+  storeDir = null,
   env = {},
   timeoutSeconds = null,
   checkStartup = true,
@@ -163,7 +169,7 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     let error = null;
     try {
       proc = await launcher(candidate, prompt, runDir, workDir, {
-        mode, attachment, allowedTools, disallowedTools, notify, env, timeoutSeconds,
+        mode, attachment, allowedTools, disallowedTools, notify, storeDir, env, timeoutSeconds,
       });
     } catch (err) {
       error = err;

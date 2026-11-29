@@ -13,7 +13,7 @@ import { buildPrompt, loadConfiguredPersona, PERSONA_MODES } from './personas.js
 import { makeQuotaChecker } from './quota.js';
 import { newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
-import { openStore } from './store.js';
+import { openStore, storePath } from './store.js';
 
 function printSkipped(stderr, header, skipped) {
   stderr.write(`${header}\n`);
@@ -111,7 +111,8 @@ export async function runAgent(config, personaName, task, {
     if (dryRun) {
       writeJson(choiceFile, { ...base, chosen: usable[0], skipped, dry_run: true });
       history.finishRun(id, { status: 'ok', tool: usable[0].tool, model: usable[0].model, exitCode: 0, summary: 'dry run' });
-      const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, mode: runMode, attachment, ...toolLists });
+      const storeDir = path.dirname(storePath(config.root));
+      const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, storeDir, mode: runMode, attachment, ...toolLists });
       for (const item of skipped) stdout.write(skippedLine(item));
       stdout.write(`Choice: ${formatCandidateLabel(usable[0])} (tier: ${tier})\n`);
       stdout.write(`Mode: ${runMode}\n`);
@@ -127,6 +128,7 @@ export async function runAgent(config, personaName, task, {
     try {
       result = await runners.launchWithFallback(usable, prompt, runDir, workDir, {
         mode: runMode,
+        storeDir: path.dirname(storePath(config.root)),
         attachment,
         ...toolLists,
         env: runEnv(id, config),

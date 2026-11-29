@@ -560,7 +560,7 @@ test('runners that cannot run the commands say so in agent.log', async () => {
     return fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8');
   };
   assert.match(await noteFor('codex', 'read'), /codex read-only sandbox blocks `crewboss notify`/);
-  assert.match(await noteFor('codex', 'write'), /workspace-write sandbox may block/);
+  assert.doesNotMatch(await noteFor('codex', 'write'), /workspace-write sandbox may block/);
   assert.match(await noteFor('agy', 'read'), /agy read-mode sandbox may block/);
   assert.match(await noteFor('opencode', 'read'), /opencode plan agent may deny/);
   assert.ok(!/crewboss notify/.test(await noteFor('agy', 'write')));
