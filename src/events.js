@@ -9,6 +9,7 @@ import path from 'node:path';
 
 import { ConfigError } from './errors.js';
 import { isValidScope } from './memory.js';
+import { sessionFromEnv } from './session.js';
 import { openStore } from './store.js';
 
 export const RUN_ID_ENV = 'CREWBOSS_RUN_ID';
@@ -234,7 +235,11 @@ export async function runEventsCommand(config, action, args, {
     }
 
     if (action === 'events') {
-      const filter = { runId: args.run === undefined ? null : Number(args.run), direction: args.all ? null : 'out' };
+      // By default only the runs launched from this session; an explicit --run or --all-sessions lifts that.
+      let notify = null;
+      if (args.session) notify = args.session;
+      else if (!args['all-sessions'] && args.run === undefined && !env[RUN_ID_ENV]) notify = sessionFromEnv(env);
+      const filter = { runId: args.run === undefined ? null : Number(args.run), direction: args.all ? null : 'out', notify };
       const runs = new Map();
       const print = (event) => {
         if (!runs.has(event.run_id)) runs.set(event.run_id, db.getRun(event.run_id));

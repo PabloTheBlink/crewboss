@@ -14,6 +14,7 @@ import {
 } from '../src/events.js';
 import { runRoutine } from '../src/routines.js';
 import { buildCommand, launch } from '../src/runners/index.js';
+import { withoutSessionCredentials } from '../src/session.js';
 import { startServer } from '../src/server.js';
 import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
 import { BIN_PATH } from '../src/units.js';
@@ -295,13 +296,39 @@ test('events lists out events as one short line each, with --since, --run, --all
   store.close();
 });
 
+test('events filters by the calling session by default, with --session, --all-sessions and --run', async () => {
+  const { cli, agentEnv, store } = setup();
+  const mine = store.startRun({ kind: 'agent', name: 'dev', workDir: '/work/a', notify: 'uds:/tmp/mine.sock' });
+  const theirs = store.startRun({ kind: 'agent', name: 'dev', workDir: '/work/b', notify: 'uds:/tmp/theirs.sock' });
+  store.addEvent(mine, { direction: 'out', kind: 'note', message: 'from mine' });
+  store.addEvent(theirs, { direction: 'out', kind: 'note', message: 'from theirs' });
+  const base = { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG };
+  const inSession = { ...base, CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/mine.sock' };
+  const messages = async (argv, env) => (await cli(argv, { env })).out.trimEnd().split('\n').filter(Boolean).map((l) => l.split(': ').pop());
+
+  assert.deepEqual(await messages(['events'], inSession), ['from mine']);
+  assert.deepEqual(await messages(['events', '--all-sessions'], inSession), ['from theirs', 'from mine'].reverse());
+  assert.deepEqual(await messages(['events', '--session', 'uds:/tmp/theirs.sock'], inSession), ['from theirs']);
+  assert.deepEqual(await messages(['events', '--run', String(theirs)], inSession), ['from theirs']);
+  assert.deepEqual(await messages(['events'], base), ['from mine', 'from theirs'], 'no session: no filter');
+  assert.deepEqual(await messages(['events'], { ...inSession, CREWBOSS_RUN_ID: '1' }), ['from mine', 'from theirs'], 'inside an agent the socket is ignored');
+  const json = JSON.parse((await cli(['events', '--json'], { env: inSession })).out.trimEnd());
+  assert.equal(json.message, 'from mine');
+  assert.equal(json.repo, 'a');
+
+  const both = await cli(['events', '--session', 'uds:/x', '--all-sessions'], { env: inSession });
+  assert.equal(both.code, 2);
+  assert.match(both.err, /cannot be combined/);
+  store.close();
+});
+
 test('events --follow starts from now, prints new events as they arrive and stops on its signal', async () => {
   const { config, store, runId } = setup();
   store.addEvent(runId, { direction: 'out', kind: 'note', message: 'old news' });
   const stdout = sink();
   let stop;
   const stopped = new Promise((resolve) => { stop = resolve; });
-  const running = runEventsCommand(config, 'events', { follow: true }, { stdout, stopped, pollMs: 5 });
+  const running = runEventsCommand(config, 'events', { follow: true }, { stdout, stopped, pollMs: 5, env: {} });
   store.addEvent(runId, { direction: 'out', kind: 'question', message: 'new news' });
   store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'not for the watcher' });
   await new Promise((resolve) => {
@@ -331,8 +358,9 @@ const exited = (child) => new Promise((resolve) => { child.once('exit', (code, s
 test('events --follow in a real process prints a new event and exits 0 on SIGTERM and on SIGINT', async () => {
   for (const signal of ['SIGTERM', 'SIGINT']) {
     const { configPath, store, runId } = setup();
+    // Without the session credentials: a Claude Code session's socket would filter these events out.
     const child = spawn(process.execPath, [BIN_PATH, '--config', configPath, 'events', '--follow', '--since', String(store.lastEventId())], {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'], env: withoutSessionCredentials(process.env),
     });
     const done = exited(child);
     store.addEvent(runId, { direction: 'out', kind: 'blocked', message: `stuck ${signal}` });
@@ -347,7 +375,7 @@ test('events --follow in a real process prints a new event and exits 0 on SIGTER
 test('events --follow exits quietly with 0 when its stdout is closed (EPIPE)', async () => {
   const { configPath, store, runId } = setup();
   const child = spawn(process.execPath, [BIN_PATH, '--config', configPath, 'events', '--follow', '--since', '0'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'], env: withoutSessionCredentials(process.env),
   });
   let stderr = '';
   child.stderr.on('data', (chunk) => { stderr += chunk; });

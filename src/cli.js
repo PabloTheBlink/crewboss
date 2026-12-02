@@ -36,7 +36,8 @@ commands:
         (--notify defaults to $CREWBOSS_NOTIFY, else uds:$CLAUDE_CODE_MESSAGING_SOCKET, unless run inside an agent)
   notify [--kind blocked|question|note] [--run ID] [--json] "<message>"      (for agents: tell whoever launched you)
   inbox [--run ID] [--json]                                                  (for agents: read their messages)
-  events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]     (for the launcher: watch the agents)
+  events [--follow] [--since ID] [--run ID] [--session ADDR | --all-sessions] [--all] [--limit N] [--json]
+                                                                              (for the launcher: watch the agents of this session)
   say <run id> "<message>" [--no-remember] [--json]                          (for the launcher: answer an agent)
   presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for main session hooks)
   routines list
@@ -267,7 +268,7 @@ function parseMemory(rest) {
 const EVENTS_SPECS = {
   notify: { positionals: ['message'], options: ['kind', 'run'], flags: ['json'] },
   inbox: { positionals: [], options: ['run'], flags: ['json'] },
-  events: { positionals: [], options: ['since', 'run', 'limit'], flags: ['follow', 'all', 'json'] },
+  events: { positionals: [], options: ['since', 'run', 'limit', 'session'], flags: ['follow', 'all', 'all-sessions', 'json'] },
   say: { positionals: ['run', 'message'], options: [], flags: ['json', 'no-remember'] },
 };
 
@@ -294,6 +295,8 @@ function parseEvents(action, rest) {
       throw new UsageError(`${name === 'run' ? '--run' : '--since'} must be ${name === 'run' ? 'a positive' : 'a non-negative'} integer`);
     }
   }
+  if (eventsArgs['all-sessions'] && eventsArgs.session !== undefined) throw new UsageError('--session and --all-sessions cannot be combined');
+  if (eventsArgs.session !== undefined && !eventsArgs.session.trim()) throw new UsageError('--session must not be empty');
   if (action === 'say' && !/^[1-9][0-9]*$/.test(eventsArgs.run)) throw new UsageError('say needs a numeric <run id>');
   if (eventsArgs.limit !== undefined && !/^[1-9][0-9]*$/.test(eventsArgs.limit)) throw new UsageError('--limit must be a positive integer');
   return { eventsAction: action, eventsArgs };
