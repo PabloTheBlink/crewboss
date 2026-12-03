@@ -77,6 +77,29 @@ test('the plist runs crewboss routines run with the config, PATH, HOME, logs and
   assert.match(plist, /<key>RunAtLoad<\/key><false\/>/);
 });
 
+test('mod service plist keeps the process alive and starts at load', () => {
+  const ws = makeRoutineWorkspace();
+  const config = loadConfig(ws.configPath);
+  const modDir = path.join(ws.root, '.crewboss/mods/alpha');
+  const service = { name: 'service-alpha-listen', service: true, modDir, command: ['node', path.join(modDir, 'listen.mjs')] };
+  const plist = renderPlist(config, service, PATHS);
+  assert.match(plist, /<key>KeepAlive<\/key><true\/>/);
+  assert.match(plist, /<key>RunAtLoad<\/key><true\/>/);
+  assert.doesNotMatch(plist, /StartCalendarInterval|StartInterval/);
+  assert.ok(plist.includes(`<key>CREWBOSS_CONFIG</key><string>${config.path}</string>`));
+  assert.ok(plist.includes(`<key>CREWBOSS_MOD_DIR</key><string>${modDir}</string>`));
+  assert.ok(plist.includes(`<string>${path.join(modDir, 'listen.mjs')}</string>`));
+  const agentsDir = tmpDir();
+  const launchctl = fakeLaunchctl();
+  assert.ok(manageLaunchd({ ...config, services: [{ ...service, name: 'alpha-listen' }] }, { agentsDir, launchctl, uid: 501, ...PATHS }).installed.includes('service-alpha-listen'));
+  assert.ok(fs.existsSync(path.join(agentsDir, 'crewboss-service-alpha-listen.plist')));
+  const removal = fakeLaunchctl();
+  assert.ok(manageLaunchd(config, { agentsDir, launchctl: removal, uid: 501, ...PATHS }).removed.includes('service-alpha-listen'));
+  assert.ok(removal.calls.some(([call]) => call === 'bootout gui/501/crewboss-service-alpha-listen'));
+  manageLaunchd({ ...config, services: [{ ...service, name: 'alpha-listen' }] }, { agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS });
+  assert.ok(manageLaunchd(config, { uninstall: true, agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS }).removed.includes('service-alpha-listen'));
+});
+
 test('plist values are XML-escaped', () => {
   const ws = makeRoutineWorkspace();
   const config = loadConfig(ws.configPath);

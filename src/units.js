@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { stableNodeCommand } from './node-command.js';
-import { scheduledEntries } from './task-schedule.js';
+import { scheduledEntries, serviceEntries } from './task-schedule.js';
 
 export const BIN_PATH = fileURLToPath(new URL('../bin/crewboss.js', import.meta.url));
 
@@ -33,6 +33,31 @@ export function unitName(config, routineName) {
 /** Render the .service and .timer for one routine. */
 export function renderUnits(config, routine, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
   const unit = unitName(config, routine.name);
+  if (routine.service) {
+    const logFile = escapeSpecifiers(path.join(config.logsDir, 'services', `${routine.name}.log`));
+    const service = [
+      '[Unit]',
+      `Description=crewboss service ${routine.name}`,
+      '',
+      '[Service]',
+      'Type=simple',
+      'Restart=always',
+      'RestartSec=10',
+      `Environment=${quote(`PATH=${env.PATH ?? ''}`)}`,
+      `Environment=${quote(`HOME=${env.HOME ?? os.homedir()}`)}`,
+      `Environment=${quote(`CREWBOSS_CONFIG=${config.path}`)}`,
+      `Environment=${quote(`CREWBOSS_MOD_DIR=${routine.modDir}`)}`,
+      `WorkingDirectory=${escapeSpecifiers(config.root)}`,
+      `ExecStart=${routine.command.map(quote).join(' ')}`,
+      `StandardOutput=append:${logFile}`,
+      `StandardError=append:${logFile}`,
+      '',
+      '[Install]',
+      'WantedBy=default.target',
+      '',
+    ].join('\n');
+    return { unit, service, timer: null };
+  }
   const logFile = escapeSpecifiers(path.join(config.logsDir, 'routines', `${routine.name}.log`));
   const execStart = [...nodeCommand, binPath, '--config', config.path,
     ...(routine.tick ? ['tick'] : routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])].map(quote).join(' ');
@@ -91,7 +116,8 @@ export function manageUnits(config, {
   const prefix = config.unitPrefix;
   fs.mkdirSync(unitDir, { recursive: true });
   fs.mkdirSync(path.join(config.logsDir, 'routines'), { recursive: true });
-  const desired = uninstall ? [] : scheduledEntries(config);
+  if (!uninstall && config.services?.length) fs.mkdirSync(path.join(config.logsDir, 'services'), { recursive: true });
+  const desired = uninstall ? [] : [...scheduledEntries(config), ...serviceEntries(config)];
   const desiredNames = new Set(desired.map((routine) => routine.name));
   const existing = new Set(
     fs.readdirSync(unitDir)
@@ -101,17 +127,19 @@ export function manageUnits(config, {
 
   const removed = [...existing].filter((name) => !desiredNames.has(name)).sort();
   for (const name of removed) {
-    systemctl(['--user', 'disable', '--now', `${prefix}${name}.timer`], { check: false });
+    systemctl(['--user', 'disable', '--now', `${prefix}${name}.${name.startsWith('service-') ? 'service' : 'timer'}`], { check: false });
     for (const ext of ['service', 'timer']) fs.rmSync(path.join(unitDir, `${prefix}${name}.${ext}`), { force: true });
   }
   for (const routine of desired) {
     const { unit, service, timer } = renderUnits(config, routine, { env, nodeCommand, binPath });
     fs.writeFileSync(path.join(unitDir, `${unit}.service`), service, 'utf8');
-    fs.writeFileSync(path.join(unitDir, `${unit}.timer`), timer, 'utf8');
+    if (timer !== null) fs.writeFileSync(path.join(unitDir, `${unit}.timer`), timer, 'utf8');
   }
   systemctl(['--user', 'daemon-reload'], { check: true });
   for (const routine of desired) {
-    systemctl(['--user', 'enable', '--now', `${unitName(config, routine.name)}.timer`], { check: true });
+    const unit = `${unitName(config, routine.name)}.${routine.service ? 'service' : 'timer'}`;
+    systemctl(['--user', 'enable', '--now', unit], { check: true });
+    if (routine.service) systemctl(['--user', 'restart', unit], { check: true });
   }
   return { installed: [...desiredNames], removed };
 }

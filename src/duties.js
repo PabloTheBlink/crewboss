@@ -18,6 +18,9 @@ import { writeJson } from './fsutil.js';
 export const DUTY_STATUSES = ['active', 'paused', 'done'];
 const MINUTES = 60_000;
 const DAY = 24 * 60;
+const RECENT_MESSAGE_LIMIT = 30;
+const CONVERSATION_BYTES = 8192;
+const TRUNCATED = ' [truncated]';
 const FRAME = `# Ongoing duty
 
 You own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes.
@@ -30,6 +33,43 @@ Actions, memory, findings, messages, and question are optional. Omit them when e
 
 function nowDate(clock) { return new Date(clock()); }
 function validText(value) { return typeof value === 'string' && value.trim() !== ''; }
+
+function clipUtf8(value, bytes) {
+  if (Buffer.byteLength(value) <= bytes) return value;
+  const limit = Math.max(0, bytes - Buffer.byteLength(TRUNCATED));
+  let result = '';
+  for (const char of value) {
+    if (Buffer.byteLength(result + char) > limit) break;
+    result += char;
+  }
+  return result + TRUNCATED;
+}
+
+function conversationLines(messages, unread) {
+  const headingBytes = Buffer.byteLength('# Conversation\n\nRecent messages:\n\nUnread user messages (newest last):\n');
+  const budget = CONVERSATION_BYTES - headingBytes;
+  const recent = messages.slice(-RECENT_MESSAGE_LIMIT).map((m) =>
+    clipUtf8(`- #${m.id} ${m.at} ${m.direction === 'in' ? 'User' : 'Duty'} (${m.kind}): ${m.text}`, budget));
+  const fresh = unread.map((m) => clipUtf8(`- #${m.id} ${m.text}`, budget));
+  const size = () => Buffer.byteLength(`${recent.join('\n')}\n${fresh.join('\n')}`);
+  while (size() > budget && recent.length > 1) recent.shift();
+  if (size() > budget && recent.length) {
+    recent[0] = clipUtf8(recent[0], Math.max(40, budget - Buffer.byteLength(fresh.join('\n')) - 1));
+    if (size() > budget) recent.shift();
+  }
+  // Every unread message remains present, even when its text needs shortening.
+  while (size() > budget && fresh.length) {
+    const index = fresh.reduce((best, line, i) => Buffer.byteLength(line) > Buffer.byteLength(fresh[best]) ? i : best, 0);
+    const current = fresh[index];
+    const marker = current.endsWith(TRUNCATED) ? '' : TRUNCATED;
+    const prefix = current.match(/^- #\d+ /)?.[0] ?? '';
+    const minimum = Buffer.byteLength(prefix + TRUNCATED);
+    if (Buffer.byteLength(current) <= minimum) break;
+    fresh[index] = clipUtf8(marker ? current : current.slice(0, -TRUNCATED.length),
+      Math.max(minimum, Math.floor(Buffer.byteLength(current) / 2)));
+  }
+  return { recent: recent.join('\n'), fresh: fresh.join('\n') };
+}
 
 export function validateDuty(input) {
   if (!validText(input.goal)) throw new Error('duty goal must not be empty');
@@ -62,8 +102,7 @@ export function buildDutyPrompt(config, duty, { persona = null, memory = '', run
   if (memory.trim()) parts.push(memory.trim());
   if (runs.length) parts.push(`# Previous runs\n\n${runs.map((r) => `- ${r.started_at} [${r.status}]: ${r.summary}; actions: ${r.actions.join('; ')}`).join('\n')}`);
   if (messages.length || unread.length) {
-    const recent = messages.map((m) => `- #${m.id} ${m.at} ${m.direction === 'in' ? 'User' : 'Duty'} (${m.kind}): ${m.text}`).join('\n');
-    const fresh = unread.map((m) => `- #${m.id} ${m.text}`).join('\n');
+    const { recent, fresh } = conversationLines(messages, unread);
     parts.push(`# Conversation\n\nRecent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
   }
   if (openTasks.length) parts.push(formatOpenTasks(openTasks).trim());
@@ -148,7 +187,7 @@ export async function runDuty(config, duty, {
       const unread = db.unreadDutyMessages(duty.id);
       const prompt = buildDutyPrompt(config, duty, { persona, memory: memorySection(db, scopes, config.memoryMaxBytes),
         runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId).slice(0, 5), openTasks,
-        messages: db.listDutyMessages(duty.id, 10), unread, now: nowDate(clock) });
+        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, now: nowDate(clock) });
       unreadIds = unread.map((m) => m.id);
       if (dryRun) {
         stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, skipped, prompt }, null, 2)}\n`);

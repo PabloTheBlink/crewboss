@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { stableNodeCommand } from './node-command.js';
-import { scheduledEntries } from './task-schedule.js';
+import { scheduledEntries, serviceEntries } from './task-schedule.js';
 import { BIN_PATH, unitName } from './units.js';
 
 const MAX_INTERVALS = 300;
@@ -155,10 +155,10 @@ const xml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&
 /** The plist of one routine. */
 export function renderPlist(config, routine, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
   const label = unitName(config, routine.name);
-  const logFile = path.join(config.logsDir, 'routines', `${routine.name}.log`);
-  const args = [...nodeCommand, binPath, '--config', config.path,
+  const logFile = path.join(config.logsDir, routine.service ? 'services' : 'routines', `${routine.name}.log`);
+  const args = routine.service ? routine.command : [...nodeCommand, binPath, '--config', config.path,
     ...(routine.tick ? ['tick'] : routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])];
-  const intervals = (routine.tick ? [] : onCalendarToLaunchd(routine.schedule)).map((entry) => [
+  const intervals = (routine.service || routine.tick ? [] : onCalendarToLaunchd(routine.schedule)).map((entry) => [
     '      <dict>',
     ...Object.entries(entry).map(([key, value]) => `        <key>${key}</key><integer>${value}</integer>`),
     '      </dict>',
@@ -178,12 +178,16 @@ export function renderPlist(config, routine, { env = process.env, nodeCommand = 
     '  <dict>',
     `    <key>PATH</key><string>${xml(env.PATH ?? '')}</string>`,
     `    <key>HOME</key><string>${xml(env.HOME ?? os.homedir())}</string>`,
+    ...(routine.service ? [
+      `    <key>CREWBOSS_CONFIG</key><string>${xml(config.path)}</string>`,
+      `    <key>CREWBOSS_MOD_DIR</key><string>${xml(routine.modDir)}</string>`,
+    ] : []),
     '  </dict>',
     `  <key>StandardOutPath</key><string>${xml(logFile)}</string>`,
     `  <key>StandardErrorPath</key><string>${xml(logFile)}</string>`,
-    ...(routine.tick ? ['  <key>StartInterval</key><integer>300</integer>'] : [
+    ...(routine.service ? ['  <key>KeepAlive</key><true/>'] : routine.tick ? ['  <key>StartInterval</key><integer>300</integer>'] : [
       '  <key>StartCalendarInterval</key>', '  <array>', ...intervals, '  </array>']),
-    '  <key>RunAtLoad</key><false/>',
+    `  <key>RunAtLoad</key><${routine.service ? 'true' : 'false'}/>`,
     '</dict>',
     '</plist>',
     '',
@@ -216,10 +220,11 @@ export function manageLaunchd(config, {
 } = {}) {
   const prefix = config.unitPrefix;
   const domain = `gui/${uid}`;
-  const desired = uninstall ? [] : scheduledEntries(config);
+  const desired = uninstall ? [] : [...scheduledEntries(config), ...serviceEntries(config)];
   const plists = desired.map((routine) => [routine, renderPlist(config, routine, { env, nodeCommand, binPath })]);
   fs.mkdirSync(agentsDir, { recursive: true });
   fs.mkdirSync(path.join(config.logsDir, 'routines'), { recursive: true });
+  if (!uninstall && config.services?.length) fs.mkdirSync(path.join(config.logsDir, 'services'), { recursive: true });
 
   const desiredNames = new Set(desired.map((routine) => routine.name));
   const existing = fs.readdirSync(agentsDir)

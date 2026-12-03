@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Opt-in mod services with validated argv commands, command review, and managed long running systemd or launchd units.
+- Duty prompts now include up to 30 recent messages within an approximate 8 KB conversation budget while retaining unread messages.
 - Duty conversations and approvals (migration 12): incoming and outgoing messages, question-based waiting, replies that wake or reopen duties, CLI/MCP/HTTP read and reply operations, and an optional channel plugin with delivery refs and retries.
 - `events` now shows by default only the runs launched from the calling session (its `uds:<socket>` address, never inside an agent), so two Claude Code sessions no longer see each other's events. New `--session ADDR` and `--all-sessions` options; an explicit `--run` skips the default filter.
 - Ongoing duties with a local goal and run history (migration 11), scoped memory, due checks via a five-minute tick unit, CLI, MCP tools, and HTTP endpoints.

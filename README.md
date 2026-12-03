@@ -457,7 +457,7 @@ By default, `say` also saves each answer in the run's own scope: `persona:<name>
 
 ## Mods
 
-A mod is an installed folder at `<root>/.crewboss/mods/<name>/` containing `crewboss-mod.json`. It can provide persona Markdown files, routine definitions and prompts, a static UI, or any combination of them. The manifest name must match the folder name. Mod names and routine names use lowercase letters, digits, `-` and `_`, starting with a letter.
+A mod is an installed folder at `<root>/.crewboss/mods/<name>/` containing `crewboss-mod.json`. It can provide persona Markdown files, routine definitions and prompts, long running services, a static UI, or any combination of them. The manifest name must match the folder name. Mod, routine, and service names use lowercase letters, digits, `-` and `_`, starting with a letter.
 
 ### Finding mods
 
@@ -487,11 +487,14 @@ For example, `.crewboss/mods/office-3d/crewboss-mod.json` can contain:
       "assignee": "me"
     }
   ],
+  "services": [
+    { "name": "listen", "description": "Watch for replies", "command": ["node", "./listen.mjs"] }
+  ],
   "ui": "web"
 }
 ```
 
-`personas` and `ui` are optional folders inside the mod; `ui` must contain `index.html`. Routine prompts and persona skills stay inside the mod folder. A mod persona's working `dir` is relative to the workspace root. Only the routines selected in the workspace config become active. Add this to `crewboss.json`:
+`personas` and `ui` are optional folders inside the mod; `ui` must contain `index.html`. Routine prompts, persona skills, and service command arguments starting with `./` stay inside the mod folder, including through symlinks. Other command arguments pass through unchanged. Service definitions accept only `name`, optional `description`, and a nonempty `command` argv. A mod persona's working `dir` is relative to the workspace root. Only the routines and services selected in the workspace config become active. Add this to `crewboss.json`:
 
 ```json
 {
@@ -499,14 +502,15 @@ For example, `.crewboss/mods/office-3d/crewboss-mod.json` can contain:
     "office-3d": {
       "source": "https://example.com/office-3d.git",
       "commit": "0123456789abcdef",
-      "routines": ["review"]
+      "routines": ["review"],
+      "services": ["listen"]
     }
   },
   "ui": "mod:office-3d"
 }
 ```
 
-Merge these keys into your existing config, including its required `tiers`. The selected routine is named `office-3d-review` for `routines list`, `routines run`, scheduling, and the API. A collector runs from the workspace root and receives `CREWBOSS_MOD_DIR` pointing to the mod folder. The `ui: "mod:office-3d"` selector serves the mod's `web/` folder; a plain UI path still works.
+Merge these keys into your existing config, including its required `tiers`. The selected routine is named `office-3d-review` for `routines list`, `routines run`, scheduling, and the API. A collector runs from the workspace root and receives `CREWBOSS_MOD_DIR` pointing to the mod folder. Run `crewboss routines install` to install the selected service as `<unit_prefix>service-office-3d-listen`. On Linux it is a user service with automatic restart and no timer; on macOS it is a LaunchAgent kept alive from login. It receives `CREWBOSS_CONFIG` and `CREWBOSS_MOD_DIR`; reinstall after code changes to restart it. Deactivating a service and rerunning install stops and removes it. `routines uninstall` removes all managed services and schedules. The `ui: "mod:office-3d"` selector serves the mod's `web/` folder; a plain UI path still works.
 
 ### Installing and updating mods
 
@@ -519,9 +523,9 @@ crewboss mod remove office-3d
 crewboss mod install                 # after cloning a workspace
 ```
 
-`mod add` accepts `github:owner/repo`, an HTTPS or SSH Git URL, or a path to a local Git repository. It checks out the selected ref (the remote default branch by default), validates the manifest, and shows the description, personas, routines, exact collector commands, and UI before asking `Install? [y/N]`. `mod update` fetches and shows commits and manifest changes before confirmation. Use `--yes` for non-interactive add, update, and remove; otherwise a TTY is required. Add and update support `--ref REF`; add, list, update, and install support `--json`.
+`mod add` accepts `github:owner/repo`, an HTTPS or SSH Git URL, or a path to a local Git repository. It checks out the selected ref (the remote default branch by default), validates the manifest, and shows the description, personas, routines, exact collector and service commands, and UI before asking `Install? [y/N]`. `mod update` fetches and shows commits, manifest changes, and service commands before confirmation. Use `--yes` for non-interactive add, update, and remove; otherwise a TTY is required. Add and update support `--ref REF`; add, list, update, and install support `--json`.
 
-The config records the source as typed and the full commit SHA. `mod install` recreates missing folders and checks out those pinned commits after a workspace clone. A dirty mod folder is left alone. Routines stay disabled on add: list the desired names in `mods.<name>.routines`, then run `crewboss routines install`. Before removing a mod, remove its enabled routines and change any `ui: "mod:<name>"` selection. Config writes preserve other keys and their order, but normalize formatting to two-space indentation with a final newline. `crewboss.json` must be strict JSON; comments are not supported.
+The config records the source as typed and the full commit SHA. `mod install` recreates missing folders and checks out those pinned commits after a workspace clone. A dirty mod folder is left alone. Routines and services stay disabled on add: list the desired names in `mods.<name>.routines` or `mods.<name>.services`, then run `crewboss routines install`. Before removing a mod, remove its enabled routines and services and change any `ui: "mod:<name>"` selection. Config writes preserve other keys and their order, but normalize formatting to two-space indentation with a final newline. `crewboss.json` must be strict JSON; comments are not supported.
 
 Review the displayed commands and code before confirming. Pinning protects a workspace from silently taking newer upstream changes; updating requires another review because mod prompts can affect agents and collectors run commands.
 

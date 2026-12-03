@@ -34,6 +34,46 @@ function fixture(configMods = { alpha: { routines: ['audit'] } }) {
   return { ...ws, modDir, manifest, saveManifest, saveConfig };
 }
 
+test('mod services validate names, keys, commands and containment', () => {
+  const f = fixture();
+  fs.writeFileSync(path.join(f.modDir, 'listen.mjs'), '');
+  const service = { name: 'listen', description: 'Listen for events', command: ['node', './listen.mjs'] };
+  f.saveManifest({ ...f.manifest, services: [service] });
+  assert.deepEqual(loadConfig(f.configPath).mods.alpha.services[0].command, ['node', path.join(f.modDir, 'listen.mjs')]);
+  for (const services of [[{ ...service, name: 'Bad' }], [service, service], [{ ...service, extra: true }],
+    [{ ...service, command: [] }], [{ ...service, command: ['./../../../outside.mjs'] }]]) {
+    f.saveManifest({ ...f.manifest, services });
+    assert.throws(() => loadConfig(f.configPath), /service|command/);
+  }
+  f.saveManifest({ ...f.manifest, services: null });
+  assert.throws(() => loadConfig(f.configPath), /services must be a list/);
+  fs.writeFileSync(path.join(f.root, 'outside.mjs'), '');
+  fs.symlinkSync(path.join(f.root, 'outside.mjs'), path.join(f.modDir, 'escape.mjs'));
+  f.saveManifest({ ...f.manifest, services: [{ ...service, command: ['./escape.mjs'] }] });
+  assert.throws(() => loadConfig(f.configPath), /inside/);
+});
+
+test('mod services activate only by selection and reject unknown names', () => {
+  const f = fixture();
+  fs.writeFileSync(path.join(f.modDir, 'listen.mjs'), '');
+  f.saveManifest({ ...f.manifest, services: [{ name: 'listen', command: ['node', './listen.mjs'] }] });
+  const inactive = loadConfig(f.configPath);
+  assert.deepEqual(inactive.services, []);
+  const unitDir = tmpDir();
+  manageUnits(inactive, { unitDir, systemctl: () => 0, env: { PATH: '/bin', HOME: '/tmp' }, nodeCommand: ['node'], binPath: '/bin/crewboss' });
+  assert.equal(fs.existsSync(path.join(unitDir, 'crewboss-service-alpha-listen.service')), false);
+  f.saveConfig({ mods: { alpha: { services: ['listen'] } } });
+  const config = loadConfig(f.configPath);
+  assert.equal(config.services[0].name, 'alpha-listen');
+  assert.equal(config.services[0].modDir, f.modDir);
+  f.saveConfig({ mods: { alpha: { services: ['listen'] } }, routines: [{ ...ROUTINE, name: 'service-alpha-listen', prompt: 'agents/dev.md' }] });
+  assert.throws(() => loadConfig(f.configPath), /service unit name clash/);
+  f.saveConfig({ mods: { alpha: { services: ['missing'] } } });
+  assert.throws(() => loadConfig(f.configPath), /unknown service "missing"/);
+  f.saveConfig({ mods: { alpha: { services: null } } });
+  assert.throws(() => loadConfig(f.configPath), /services must be a list/);
+});
+
 test('mod manifest rejects missing and invalid names, mismatch, and unknown keys', () => {
   const f = fixture();
   for (const value of [undefined, '../bad', 'Bad']) {

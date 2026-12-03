@@ -56,6 +56,36 @@ test('renders the service and timer for a routine', () => {
   ].join('\n'));
 });
 
+test('renders a mod service with resolved argv, restart policy and no timer', () => {
+  const { config, root, configPath } = setup();
+  const modDir = path.join(root, '.crewboss/mods/alpha');
+  const entry = { name: 'service-alpha-listen', service: true, modDir, command: ['node', path.join(modDir, 'listen.mjs')] };
+  const rendered = renderUnits(config, entry, PATHS);
+  assert.equal(rendered.timer, null);
+  for (const line of ['Type=simple', 'Restart=always', 'RestartSec=10', `Environment=CREWBOSS_CONFIG=${configPath}`,
+    `Environment=CREWBOSS_MOD_DIR=${modDir}`, `WorkingDirectory=${root}`,
+    `ExecStart=node ${path.join(modDir, 'listen.mjs')}`, 'WantedBy=default.target']) assert.ok(rendered.service.includes(line));
+});
+
+test('mod service install enables and restarts, then removes stale service and uninstalls', () => {
+  const f = setup();
+  const modDir = path.join(f.root, '.crewboss/mods/alpha');
+  const config = { ...f.config, services: [{ name: 'alpha-listen', modDir, command: ['node', path.join(modDir, 'listen.mjs')] }] };
+  const systemctl = fakeSystemctl();
+  const installed = manageUnits(config, { unitDir: f.unitDir, systemctl, ...PATHS });
+  assert.deepEqual(installed.installed, ['audit', 'tick', 'service-alpha-listen']);
+  assert.equal(fs.existsSync(path.join(f.unitDir, 'crewboss-service-alpha-listen.timer')), false);
+  assert.ok(systemctl.calls.some(([call]) => call === '--user enable --now crewboss-service-alpha-listen.service'));
+  assert.ok(systemctl.calls.some(([call]) => call === '--user restart crewboss-service-alpha-listen.service'));
+  const removed = fakeSystemctl();
+  assert.deepEqual(manageUnits({ ...config, services: [] }, { unitDir: f.unitDir, systemctl: removed, ...PATHS }).removed, ['service-alpha-listen']);
+  assert.ok(removed.calls.some(([call]) => call === '--user disable --now crewboss-service-alpha-listen.service'));
+  manageUnits(config, { unitDir: f.unitDir, systemctl: fakeSystemctl(), ...PATHS });
+  const uninstall = fakeSystemctl();
+  assert.ok(manageUnits(config, { uninstall: true, unitDir: f.unitDir, systemctl: uninstall, ...PATHS }).removed.includes('service-alpha-listen'));
+  assert.ok(uninstall.calls.some(([call]) => call === '--user disable --now crewboss-service-alpha-listen.service'));
+});
+
 test('units quote paths with spaces and escape % specifiers', () => {
   const { config } = setup();
   const { service } = renderUnits({ ...config, path: '/my ws/crewboss.json' }, config.routines[0], {

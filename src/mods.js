@@ -143,12 +143,16 @@ function personas(dir, manifest) {
 function summary(dir, manifest, sha, source) {
   return { name: manifest.name, description: manifest.description ?? '', source, commit: sha,
     personas: personas(dir, manifest), routines: (manifest.routines ?? []).map((r) => ({ name: r.name, schedule: r.schedule,
-      mode: r.mode ?? 'read', ...(r.collect ? { collect: r.collect, runsCommands: true } : {}) })), ui: manifest.ui ?? null };
+      mode: r.mode ?? 'read', ...(r.collect ? { collect: r.collect, runsCommands: true } : {}) })),
+    services: (manifest.services ?? []).map((s) => ({ name: s.name, description: s.description ?? '', command: s.command, runsCommands: true })),
+    ui: manifest.ui ?? null };
 }
 function displaySummary(item, stdout) {
   stdout.write(`Name: ${item.name}\nDescription: ${item.description}\nSource: ${item.source}\nCommit: ${item.commit}\n`);
   stdout.write(`Personas: ${item.personas.join(', ') || 'none'}\nRoutines:\n`);
   for (const r of item.routines) stdout.write(`  ${r.name}: ${r.schedule} (${r.mode})${r.collect ? `\n    runs commands: ${r.collect}` : ''}\n`);
+  stdout.write('Services:\n');
+  for (const service of item.services) stdout.write(`  ${service.name}: ${service.description}\n    runs commands: ${JSON.stringify(service.command)}\n`);
   stdout.write(`UI: ${item.ui ?? 'none'}\n`);
 }
 async function confirm({ yes, stdin, stderr, action = 'Install' }) {
@@ -209,7 +213,13 @@ function diffManifest(oldManifest, next) {
     (oldManifest.routines.find((r) => r.name === name).collect ?? null) !== (next.routines.find((r) => r.name === name).collect ?? null))
     .map((name) => ({ name, from: oldManifest.routines.find((r) => r.name === name).collect ?? null,
       to: next.routines.find((r) => r.name === name).collect ?? null }));
-  return { personas: diff(oldManifest._personas ?? [], next._personas ?? []), routines: diff(oldNames, newNames), changedCollect };
+  const oldServices = (oldManifest.services ?? []).map((s) => s.name);
+  const newServices = (next.services ?? []).map((s) => s.name);
+  const changedServices = (next.services ?? []).filter((service) => oldServices.includes(service.name) &&
+    JSON.stringify(oldManifest.services.find((old) => old.name === service.name).command) !== JSON.stringify(service.command))
+    .map((service) => ({ name: service.name, from: oldManifest.services.find((old) => old.name === service.name).command, to: service.command, runsCommands: true }));
+  return { personas: diff(oldManifest._personas ?? [], next._personas ?? []), routines: diff(oldNames, newNames),
+    services: diff(oldServices, newServices), changedCollect, changedServices };
 }
 
 export async function runModCommand(config, action, args, {
@@ -232,10 +242,10 @@ export async function runModCommand(config, action, args, {
         const dir = path.join(base, name);
         const installed = isFile(path.join(dir, 'crewboss-mod.json'));
         return { name, source: entry.source ?? null, commit: entry.commit?.slice(0, 12) ?? null,
-          installed, description: installed ? manifestAt(dir).description ?? '' : '', enabledRoutines: entry.routines ?? [] };
+          installed, description: installed ? manifestAt(dir).description ?? '' : '', enabledRoutines: entry.routines ?? [], enabledServices: entry.services ?? [] };
       });
       if (args.json) emit(items);
-      else for (const item of items) emit(`${item.name}  ${item.commit ?? '-'}  ${item.installed ? 'installed' : 'missing'}  ${item.source ?? '-'}  ${item.description}  routines: ${item.enabledRoutines.join(', ') || 'none'}`);
+      else for (const item of items) emit(`${item.name}  ${item.commit ?? '-'}  ${item.installed ? 'installed' : 'missing'}  ${item.source ?? '-'}  ${item.description}  routines: ${item.enabledRoutines.join(', ') || 'none'}  services: ${item.enabledServices.join(', ') || 'none'}`);
       return 0;
     }
     if (action === 'add') {
@@ -256,7 +266,7 @@ export async function runModCommand(config, action, args, {
         fs.renameSync(temp, target);
         try { writeMods(configFile, { ...mods, [name]: { source: args.source, commit: sha } }); }
         catch (err) { fs.renameSync(target, temp); throw err; }
-        emit(args.json ? { status: 'installed', ...review } : `Installed ${name} at ${sha}. Routines are disabled. To enable them, add names to mods.${name}.routines in crewboss.json, then run crewboss routines install.`);
+        emit(args.json ? { status: 'installed', ...review } : `Installed ${name} at ${sha}. Routines and services are disabled. To enable them, add names to mods.${name}.routines or mods.${name}.services in crewboss.json, then run crewboss routines install.`);
         return 0;
       } finally { fs.rmSync(temp, { recursive: true, force: true }); }
     }
@@ -300,6 +310,7 @@ export async function runModCommand(config, action, args, {
     if (action === 'remove') {
       if (data.ui === `mod:${name}`) throw new Error(`mod ${name} is used by ui; change ui first`);
       if (mods[name].routines?.length) throw new Error(`mod ${name} has enabled routines; remove mods.${name}.routines first`);
+      if (mods[name].services?.length) throw new Error(`mod ${name} has enabled services; remove mods.${name}.services first`);
       if (!await confirm({ ...args, stdin, stderr, action: 'Remove' })) { emit('Cancelled.'); return 0; }
       const retired = path.join(base, `.remove-${name}-${process.pid}`);
       if (fs.existsSync(dir)) fs.renameSync(dir, retired);
@@ -335,11 +346,15 @@ export async function runModCommand(config, action, args, {
       : [];
     const changes = diffManifest(oldManifest, nextManifest);
     const commits = await git(['log', '--oneline', `${old}..${sha}`], dir);
-    const review = { name, source: mods[name].source, from: old, to: sha, commits, changes };
+    const review = { name, source: mods[name].source, from: old, to: sha, commits, changes,
+      services: (nextManifest.services ?? []).map((service) => ({ name: service.name, description: service.description ?? '', command: service.command, runsCommands: true })) };
     if (args.json) emit({ review }); else {
       stdout.write(`Update ${name}: ${old} -> ${sha}\n${commits}\n`);
       stdout.write(`Personas: +${changes.personas.added.join(', ')} -${changes.personas.removed.join(', ')}\n`);
       stdout.write(`Routines: +${changes.routines.added.join(', ')} -${changes.routines.removed.join(', ')}\n`);
+      stdout.write(`Services: +${changes.services.added.join(', ')} -${changes.services.removed.join(', ')}\n`);
+      for (const service of review.services) stdout.write(`  ${service.name}: runs commands: ${JSON.stringify(service.command)}\n`);
+      for (const service of changes.changedServices) stdout.write(`Changed service ${service.name}: ${JSON.stringify(service.from)} -> ${JSON.stringify(service.to)} (runs commands)\n`);
       for (const item of changes.changedCollect) stdout.write(`Changed collect ${item.name}: ${item.from ?? '(none)'} -> ${item.to ?? '(none)'} (runs commands)\n`);
     }
     if (!await confirm({ ...args, stdin, stdout, stderr })) { emit(args.json ? { status: 'cancelled' } : 'Cancelled.'); return 0; }

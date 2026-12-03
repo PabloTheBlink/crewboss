@@ -111,6 +111,37 @@ test('duty prompt includes goal previous actions and duty memory', () => {
   f.db.close();
 });
 
+test('duty prompt keeps the last 30 recent messages', () => {
+  const f = fixture(); const duty = add(f.db);
+  const messages = Array.from({ length: 35 }, (_, i) => ({ id: i + 1, at, direction: 'out', kind: 'message', text: `message ${i + 1}` }));
+  const prompt = buildDutyPrompt(f.config, duty, { messages });
+  assert.doesNotMatch(prompt, /#5 /);
+  assert.match(prompt, /#6 .*message 6/);
+  assert.match(prompt, /#35 .*message 35/);
+  f.db.close();
+});
+
+test('duty prompt caps conversation bytes and truncates a huge message', () => {
+  const f = fixture(); const duty = add(f.db);
+  const messages = [{ id: 1, at, direction: 'out', kind: 'message', text: 'é'.repeat(10_000) }];
+  const prompt = buildDutyPrompt(f.config, duty, { messages });
+  const section = prompt.split('# Conversation\n\n')[1].split('\n\nCurrent local time:')[0];
+  assert.ok(Buffer.byteLength(section) <= 8192);
+  assert.match(section, /\[truncated\]/);
+  f.db.close();
+});
+
+test('duty prompt preserves unread user messages when dropping old context', () => {
+  const f = fixture(); const duty = add(f.db);
+  const messages = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, at, direction: 'out', kind: 'message', text: 'x'.repeat(400) }));
+  const unread = [{ id: 31, text: 'Important reply' }, { id: 32, text: 'z'.repeat(12_000) }];
+  const prompt = buildDutyPrompt(f.config, duty, { messages, unread });
+  assert.match(prompt, /#31 Important reply/);
+  assert.match(prompt, /#32 .*\[truncated\]/);
+  assert.doesNotMatch(prompt, /#1 2026/);
+  f.db.close();
+});
+
 test('duty explicit size overrides persona size and write instructions shape the run prompt', async () => {
   const ws = makeWorkspace({ write_instructions: 'Record edits before finishing.' });
   const config = loadConfig(ws.configPath);

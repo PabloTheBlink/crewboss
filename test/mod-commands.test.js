@@ -88,7 +88,7 @@ test('mod add expands github source and pins the full commit', async () => {
   assert.equal(result.code, 0);
   assert.equal(f.calls[0].args[2], 'https://github.com/owner/repo.git');
   assert.deepEqual(config(f).mods.alpha, { source: 'github:owner/repo', commit: OLD });
-  assert.match(result.out, /Routines are disabled/);
+  assert.match(result.out, /Routines and services are disabled/);
 });
 
 test('mod add accepts HTTPS and local path sources', async () => {
@@ -106,6 +106,14 @@ test('mod add selects --ref and shows exact collect command in review', async ()
   assert.equal(config(f).mods.alpha.commit, NEW);
   assert.match(result.out, /runs commands: echo exact command/);
   assert.match(result.out, /Mon \*-\*-\* 09:00:00 \(read\)/);
+});
+
+test('mod add review lists service commands and activation hint', async () => {
+  const f = setup({ initialManifest: manifest('alpha', { services: [{ name: 'listen', command: ['node', 'listen.mjs'] }] }) });
+  const result = await f.run(['add', 'github:owner/repo', '--yes']);
+  assert.equal(result.code, 0);
+  assert.match(result.out, /Services:\n  listen:.*runs commands: \["node","listen.mjs"\]/s);
+  assert.match(result.out, /mods\.alpha\.services/);
 });
 
 test('mod add accepts TTY yes and cancels TTY no', async () => {
@@ -170,6 +178,25 @@ test('mod list reports installed and missing mods with enabled routines', async 
   assert.equal(items[1].installed, false); assert.equal(items[0].commit, OLD.slice(0, 12));
 });
 
+test('mod list reports enabled services in human and JSON output', async () => {
+  const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, services: ['listen'] } } });
+  assert.deepEqual(JSON.parse((await f.run(['list', '--json'])).out)[0].enabledServices, ['listen']);
+  assert.match((await f.run(['list'])).out, /services: listen/);
+});
+
+test('mod update review lists added and changed service commands', async () => {
+  const initial = manifest('alpha', { services: [{ name: 'listen', command: ['node', 'old.mjs'] }] });
+  const next = manifest('alpha', { services: [{ name: 'listen', command: ['node', 'new.mjs'] },
+    { name: 'worker', command: ['node', 'worker.mjs'] }] });
+  const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, initialManifest: initial, nextManifest: next });
+  const result = await f.run(['update', 'alpha', '--yes']);
+  assert.equal(result.code, 0);
+  assert.match(result.out, /Services: \+worker/);
+  assert.match(result.out, /Changed service listen:.*old\.mjs.*new\.mjs.*runs commands/);
+  const review = JSON.parse((await setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, initialManifest: initial, nextManifest: next }).run(['update', 'alpha', '--yes', '--json'])).out.split('\n')[0]).review;
+  assert.equal(review.services[0].runsCommands, true);
+});
+
 test('mod update reports unchanged commit', async () => {
   const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } } });
   const result = await f.run(['update', 'alpha', '--ref', OLD, '--yes']);
@@ -197,6 +224,13 @@ test('mod remove refuses selected UI and enabled routines', async () => {
   assert.match((await ui.run(['remove', 'alpha', '--yes'])).err, /change ui first/);
   const routines = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, routines: ['audit'] } } });
   assert.match((await routines.run(['remove', 'alpha', '--yes'])).err, /remove mods.alpha.routines first/);
+});
+
+test('mod remove refuses enabled services', async () => {
+  const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, services: ['listen'] } } });
+  const result = await f.run(['remove', 'alpha', '--yes']);
+  assert.equal(result.code, 1);
+  assert.match(result.err, /remove mods\.alpha\.services first/);
 });
 
 test('mod remove confirms and deletes folder and config entry', async () => {

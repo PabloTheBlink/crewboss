@@ -18,8 +18,8 @@ const TOP_LEVEL_KEYS = new Set([
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid']);
-const MOD_KEYS = new Set(['name', 'description', 'personas', 'routines', 'ui']);
-const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'routines']);
+const MOD_KEYS = new Set(['name', 'description', 'personas', 'routines', 'services', 'ui']);
+const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'routines', 'services']);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v === undefined ? 'undefined' : JSON.stringify(v));
@@ -244,6 +244,8 @@ export function loadMods(data, root, workspaceRoutines, { skipMods = false } = {
   if (!isObject(data)) throw new ConfigError('mods must be an object');
   const mods = {};
   const routines = [...workspaceRoutines];
+  const services = [];
+  const serviceUnits = new Set();
   const names = new Set(routines.map((routine) => routine.name));
   for (const [name, settings] of Object.entries(data)) {
     if (!NAME_RE.test(name)) throw new ConfigError(`invalid mod name: ${show(name)}`);
@@ -253,17 +255,22 @@ export function loadMods(data, root, workspaceRoutines, { skipMods = false } = {
     for (const key of ['source', 'commit']) {
       if (key in settings && !nonEmptyString(settings[key])) throw new ConfigError(`mod ${name}: ${key} must be a nonempty string`);
     }
-    const selected = 'routines' in settings ? settings.routines : [];
-    if (!Array.isArray(selected) || !selected.every((item) => typeof item === 'string' && NAME_RE.test(item)) || new Set(selected).size !== selected.length) {
-      throw new ConfigError(`mod ${name}: routines must be a list of unique routine names`);
-    }
+    const selection = (key) => {
+      const selected = key in settings ? settings[key] : [];
+      if (!Array.isArray(selected) || !selected.every((item) => typeof item === 'string' && NAME_RE.test(item)) || new Set(selected).size !== selected.length) {
+        throw new ConfigError(`mod ${name}: ${key} must be a list of unique ${key === 'routines' ? 'routine' : 'service'} names`);
+      }
+      return selected;
+    };
+    const selected = selection('routines');
+    const selectedServices = selection('services');
     if (skipMods) continue;
     const dir = path.join(root, '.crewboss', 'mods', name);
     const manifestPath = path.join(dir, 'crewboss-mod.json');
     if (!isDir(dir) || !isFile(manifestPath)) {
       throw new ConfigError(`mod ${name} is not installed at ${dir}; run \`crewboss mod install\``);
     }
-    const { manifest, personasDir, uiDir, declared } = validateModManifest(dir, name);
+    const { manifest, personasDir, uiDir, declared, declaredServices } = validateModManifest(dir, name);
     for (const item of selected) {
       const routine = declared.find((entry) => entry.name === item);
       if (!routine) throw new ConfigError(`mod ${name}: unknown routine ${show(item)}`);
@@ -272,9 +279,18 @@ export function loadMods(data, root, workspaceRoutines, { skipMods = false } = {
       names.add(qualified);
       routines.push({ ...routine, name: qualified, mod: name, modDir: dir, promptPath: path.resolve(dir, routine.prompt) });
     }
-    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, uiDir, routines: declared, source: settings.source ?? null, commit: settings.commit ?? null };
+    for (const item of selectedServices) {
+      const service = declaredServices.find((entry) => entry.name === item);
+      if (!service) throw new ConfigError(`mod ${name}: unknown service ${show(item)}`);
+      const qualified = `${name}-${item}`;
+      if (serviceUnits.has(qualified)) throw new ConfigError(`mod ${name}: service name clash: ${qualified}`);
+      serviceUnits.add(qualified);
+      services.push({ ...service, name: qualified, mod: name, modDir: dir });
+    }
+    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, uiDir, routines: declared,
+      services: declaredServices, source: settings.source ?? null, commit: settings.commit ?? null };
   }
-  return { mods, routines };
+  return { mods, routines, services };
 }
 
 /** Validate one installed checkout with the same rules used by loadConfig. */
@@ -299,7 +315,23 @@ export function validateModManifest(dir, name) {
     }
     const declared = loadRoutines('routines' in manifest ? manifest.routines : [], dir);
     for (const routine of declared) insideMod(dir, routine.prompt, `mod ${name}: routine '${routine.name}' prompt`);
-    return { manifest, personasDir, uiDir, declared };
+    const rawServices = 'services' in manifest ? manifest.services : [];
+    if (!Array.isArray(rawServices)) throw new ConfigError(`mod ${name}: services must be a list`);
+    const serviceNames = new Set();
+    const declaredServices = rawServices.map((service) => {
+      if (!isObject(service)) throw new ConfigError(`mod ${name}: service must be an object`);
+      const unknownService = unknownKeys(service, new Set(['name', 'description', 'command']));
+      if (unknownService.length) throw new ConfigError(`mod ${name}: unknown service keys: ${unknownService.join(', ')}`);
+      if (typeof service.name !== 'string' || !NAME_RE.test(service.name) || serviceNames.has(service.name)) {
+        throw new ConfigError(`mod ${name}: invalid or duplicate service name: ${show(service.name)}`);
+      }
+      serviceNames.add(service.name);
+      if ('description' in service && typeof service.description !== 'string') throw new ConfigError(`mod ${name}: service ${service.name}: description must be a string`);
+      const command = validateCommand(service.command, `mod ${name}: service ${service.name}`).map((arg) =>
+        arg.startsWith('./') ? insideMod(dir, arg, `mod ${name}: service ${service.name} command`) : arg);
+      return { ...service, command };
+    });
+    return { manifest, personasDir, uiDir, declared, declaredServices };
 }
 
 /**
@@ -359,7 +391,11 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
   const root = resolveRoot(data, configPath);
   const unitPrefix = optionalString(data, 'unit_prefix', 'crewboss-');
   if (!/^[A-Za-z0-9_.-]+$/.test(unitPrefix)) throw new ConfigError(`unit_prefix has invalid characters: ${show(unitPrefix)}`);
-  const { mods, routines } = loadMods(data.mods ?? {}, root, loadRoutines(data.routines ?? [], root), { skipMods });
+  const { mods, routines, services } = loadMods(data.mods ?? {}, root, loadRoutines(data.routines ?? [], root), { skipMods });
+  const routineNames = new Set(routines.map((routine) => routine.name));
+  for (const service of services) {
+    if (routineNames.has(`service-${service.name}`)) throw new ConfigError(`service unit name clash: service-${service.name}`);
+  }
   const memoryMaxBytes = data.memory_max_bytes ?? 8192;
   if (!Number.isInteger(memoryMaxBytes) || memoryMaxBytes < 0 || memoryMaxBytes > MAX_MEMORY_BYTES) {
     throw new ConfigError(`memory_max_bytes must be an integer between 0 and ${MAX_MEMORY_BYTES}`);
@@ -394,6 +430,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     quota: loadQuota(data.quota),
     channel: loadChannel(data.channel),
     routines,
+    services,
     mods,
     memoryMaxBytes,
     rememberAnswers: data.memory?.remember_answers ?? true,
