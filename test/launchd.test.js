@@ -88,6 +88,8 @@ test('mod service plist keeps the process alive and starts at load', () => {
   assert.doesNotMatch(plist, /StartCalendarInterval|StartInterval/);
   assert.ok(plist.includes(`<key>CREWBOSS_CONFIG</key><string>${config.path}</string>`));
   assert.ok(plist.includes(`<key>CREWBOSS_MOD_DIR</key><string>${modDir}</string>`));
+  assert.match(plist, /<key>Label<\/key><string>crewboss-service-alpha-listen<\/string>/);
+  assert.match(plist, /<key>ProgramArguments<\/key>\n  <array>\n    <string>\/opt\/homebrew\/bin\/node<\/string>/);
   assert.ok(plist.includes(`<string>${path.join(modDir, 'listen.mjs')}</string>`));
   const agentsDir = tmpDir();
   const launchctl = fakeLaunchctl();
@@ -98,6 +100,46 @@ test('mod service plist keeps the process alive and starts at load', () => {
   assert.ok(removal.calls.some(([call]) => call === 'bootout gui/501/crewboss-service-alpha-listen'));
   manageLaunchd({ ...config, services: [{ ...service, name: 'alpha-listen' }] }, { agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS });
   assert.ok(manageLaunchd(config, { uninstall: true, agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS }).removed.includes('service-alpha-listen'));
+});
+
+test('service node uses stableNodeCommand fallback in a plist', () => {
+  const ws = makeRoutineWorkspace();
+  const config = loadConfig(ws.configPath);
+  const service = { name: 'service-alpha-listen', service: true, modDir: ws.root, command: ['node', '/mod/listen.js'] };
+  const plist = renderPlist(config, service, { env: { PATH: '/missing' } });
+  assert.match(plist, /<key>ProgramArguments<\/key>\n  <array>\n    <string>\/usr\/bin\/env<\/string>\n    <string>node<\/string>\n    <string>\/mod\/listen\.js<\/string>/);
+});
+
+test('service bare executable uses the first executable on the stored PATH in a plist', () => {
+  const ws = makeRoutineWorkspace();
+  const config = loadConfig(ws.configPath);
+  const first = tmpDir();
+  const second = tmpDir();
+  fs.writeFileSync(path.join(first, 'worker'), 'no');
+  fs.writeFileSync(path.join(second, 'worker'), 'yes', { mode: 0o755 });
+  const service = { name: 'service-alpha-listen', service: true, modDir: ws.root, command: ['worker', '--go'] };
+  const plist = renderPlist(config, service, { env: { PATH: `${first}:${second}` }, nodeCommand: ['/node'] });
+  assert.ok(plist.includes(`<key>ProgramArguments</key>\n  <array>\n    <string>${second}/worker</string>\n    <string>--go</string>`));
+});
+
+test('unknown service executable aborts launchd install before writing plists', () => {
+  const ws = makeRoutineWorkspace();
+  const config = loadConfig(ws.configPath);
+  const agentsDir = path.join(tmpDir(), 'LaunchAgents');
+  const launchctl = fakeLaunchctl();
+  const services = [{ name: 'alpha-listen', modDir: ws.root, command: ['absent-worker'] }];
+  assert.throws(() => manageLaunchd({ ...config, services }, { agentsDir, launchctl, uid: 501, env: { PATH: tmpDir() }, nodeCommand: ['/node'] }),
+    /service 'alpha-listen': executable 'absent-worker' not found in PATH/);
+  assert.equal(fs.existsSync(agentsDir), false);
+  assert.deepEqual(launchctl.calls, []);
+});
+
+test('absolute service executable stays unchanged in a plist', () => {
+  const ws = makeRoutineWorkspace();
+  const config = loadConfig(ws.configPath);
+  const service = { name: 'service-alpha-listen', service: true, modDir: ws.root, command: ['/opt/worker', '--go'] };
+  const plist = renderPlist(config, service, { env: { PATH: '/missing' }, nodeCommand: ['/node'] });
+  assert.match(plist, /<key>ProgramArguments<\/key>\n  <array>\n    <string>\/opt\/worker<\/string>\n    <string>--go<\/string>/);
 });
 
 test('plist values are XML-escaped', () => {

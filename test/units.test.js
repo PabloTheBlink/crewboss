@@ -64,7 +64,43 @@ test('renders a mod service with resolved argv, restart policy and no timer', ()
   assert.equal(rendered.timer, null);
   for (const line of ['Type=simple', 'Restart=always', 'RestartSec=10', `Environment=CREWBOSS_CONFIG=${configPath}`,
     `Environment=CREWBOSS_MOD_DIR=${modDir}`, `WorkingDirectory=${root}`,
-    `ExecStart=node ${path.join(modDir, 'listen.mjs')}`, 'WantedBy=default.target']) assert.ok(rendered.service.includes(line));
+    `ExecStart=/usr/bin/node ${path.join(modDir, 'listen.mjs')}`, 'WantedBy=default.target',
+    'Description=crewboss service alpha-listen']) assert.ok(rendered.service.includes(line));
+});
+
+test('service node uses stableNodeCommand fallback in a unit', () => {
+  const { config } = setup();
+  const entry = { name: 'service-alpha-listen', service: true, modDir: config.root, command: ['node', '/mod/listen.js'] };
+  const { service } = renderUnits(config, entry, { env: { PATH: '/missing' } });
+  assert.match(service, /^ExecStart=\/usr\/bin\/env node \/mod\/listen\.js$/m);
+});
+
+test('service bare executable uses the first executable on the stored PATH in a unit', () => {
+  const { config } = setup();
+  const first = tmpDir();
+  const second = tmpDir();
+  fs.writeFileSync(path.join(first, 'worker'), 'no');
+  fs.writeFileSync(path.join(second, 'worker'), 'yes', { mode: 0o755 });
+  const entry = { name: 'service-alpha-listen', service: true, modDir: config.root, command: ['worker', '--go'] };
+  const { service } = renderUnits(config, entry, { env: { PATH: `${first}:${second}` }, nodeCommand: ['/node'] });
+  assert.match(service, new RegExp(`^ExecStart=${second}/worker --go$`, 'm'));
+});
+
+test('unknown service executable aborts systemd install before writing units', () => {
+  const { config, unitDir } = setup();
+  const systemctl = fakeSystemctl();
+  const services = [{ name: 'alpha-listen', modDir: config.root, command: ['absent-worker'] }];
+  assert.throws(() => manageUnits({ ...config, services }, { unitDir, systemctl, env: { PATH: tmpDir() }, nodeCommand: ['/node'] }),
+    /service 'alpha-listen': executable 'absent-worker' not found in PATH/);
+  assert.deepEqual(fs.readdirSync(unitDir), []);
+  assert.deepEqual(systemctl.calls, []);
+});
+
+test('absolute service executable stays unchanged in a unit', () => {
+  const { config } = setup();
+  const entry = { name: 'service-alpha-listen', service: true, modDir: config.root, command: ['/opt/worker', '--go'] };
+  assert.match(renderUnits(config, entry, { env: { PATH: '/missing' }, nodeCommand: ['/node'] }).service,
+    /^ExecStart=\/opt\/worker --go$/m);
 });
 
 test('mod service install enables and restarts, then removes stale service and uninstalls', () => {

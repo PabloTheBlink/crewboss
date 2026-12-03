@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { stableNodeCommand } from './node-command.js';
+import { serviceCommand } from './service-command.js';
 import { scheduledEntries, serviceEntries } from './task-schedule.js';
 import { BIN_PATH, unitName } from './units.js';
 
@@ -156,7 +157,7 @@ const xml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&
 export function renderPlist(config, routine, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
   const label = unitName(config, routine.name);
   const logFile = path.join(config.logsDir, routine.service ? 'services' : 'routines', `${routine.name}.log`);
-  const args = routine.service ? routine.command : [...nodeCommand, binPath, '--config', config.path,
+  const args = routine.service ? serviceCommand(routine, { env, nodeCommand }) : [...nodeCommand, binPath, '--config', config.path,
     ...(routine.tick ? ['tick'] : routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])];
   const intervals = (routine.service || routine.tick ? [] : onCalendarToLaunchd(routine.schedule)).map((entry) => [
     '      <dict>',

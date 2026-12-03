@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { stableNodeCommand } from './node-command.js';
+import { serviceCommand } from './service-command.js';
 import { scheduledEntries, serviceEntries } from './task-schedule.js';
 
 export const BIN_PATH = fileURLToPath(new URL('../bin/crewboss.js', import.meta.url));
@@ -37,7 +38,7 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
     const logFile = escapeSpecifiers(path.join(config.logsDir, 'services', `${routine.name}.log`));
     const service = [
       '[Unit]',
-      `Description=crewboss service ${routine.name}`,
+      `Description=crewboss service ${routine.name.replace(/^service-/, '')}`,
       '',
       '[Service]',
       'Type=simple',
@@ -48,7 +49,7 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
       `Environment=${quote(`CREWBOSS_CONFIG=${config.path}`)}`,
       `Environment=${quote(`CREWBOSS_MOD_DIR=${routine.modDir}`)}`,
       `WorkingDirectory=${escapeSpecifiers(config.root)}`,
-      `ExecStart=${routine.command.map(quote).join(' ')}`,
+      `ExecStart=${serviceCommand(routine, { env, nodeCommand }).map(quote).join(' ')}`,
       `StandardOutput=append:${logFile}`,
       `StandardError=append:${logFile}`,
       '',
@@ -114,10 +115,11 @@ export function manageUnits(config, {
   binPath = BIN_PATH,
 } = {}) {
   const prefix = config.unitPrefix;
+  const desired = uninstall ? [] : [...scheduledEntries(config), ...serviceEntries(config)];
+  const rendered = desired.map((routine) => [routine, renderUnits(config, routine, { env, nodeCommand, binPath })]);
   fs.mkdirSync(unitDir, { recursive: true });
   fs.mkdirSync(path.join(config.logsDir, 'routines'), { recursive: true });
   if (!uninstall && config.services?.length) fs.mkdirSync(path.join(config.logsDir, 'services'), { recursive: true });
-  const desired = uninstall ? [] : [...scheduledEntries(config), ...serviceEntries(config)];
   const desiredNames = new Set(desired.map((routine) => routine.name));
   const existing = new Set(
     fs.readdirSync(unitDir)
@@ -130,8 +132,7 @@ export function manageUnits(config, {
     systemctl(['--user', 'disable', '--now', `${prefix}${name}.${name.startsWith('service-') ? 'service' : 'timer'}`], { check: false });
     for (const ext of ['service', 'timer']) fs.rmSync(path.join(unitDir, `${prefix}${name}.${ext}`), { force: true });
   }
-  for (const routine of desired) {
-    const { unit, service, timer } = renderUnits(config, routine, { env, nodeCommand, binPath });
+  for (const [, { unit, service, timer }] of rendered) {
     fs.writeFileSync(path.join(unitDir, `${unit}.service`), service, 'utf8');
     if (timer !== null) fs.writeFileSync(path.join(unitDir, `${unit}.timer`), timer, 'utf8');
   }
