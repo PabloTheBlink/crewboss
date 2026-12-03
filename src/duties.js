@@ -7,6 +7,7 @@ import { acquireLock } from './lock.js';
 import { memorySection } from './memory.js';
 import { loadConfiguredPersona } from './personas.js';
 import { makeQuotaChecker } from './quota.js';
+import { runPlugin } from './plugin.js';
 import { newRunDir } from './rundir.js';
 import { agentMarkdown, formatOpenTasks, JSON_BLOCK_RE, parseReport, publishRoutineReport } from './routines.js';
 import * as runners from './runners/index.js';
@@ -20,9 +21,11 @@ const DAY = 24 * 60;
 const FRAME = `# Ongoing duty
 
 You own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes.
+Use messages sparingly for information worth the user's attention; do not send routine status updates. Before a significant or irreversible action that has not been approved (sending to third parties, spending money, deleting, publishing), use question and wait for the user's answer. Record granted permission in memory with a note starting APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.
 End your answer with ONE fenced \`\`\`json block containing:
-{"summary":"...","actions":["..."],"next_check_in_minutes":1440,"status":"active","memory":["durable lesson or preference"],"findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
+{"summary":"...","actions":["..."],"next_check_in_minutes":1440,"status":"active","memory":["durable lesson or preference"],"messages":["optional message"],"question":"optional question","findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
 Use status done only when the goal is complete. Choose when to check again based on what you expect to change.
+Actions, memory, findings, messages, and question are optional. Omit them when empty or when there is nothing to send or ask.
 `;
 
 function nowDate(clock) { return new Date(clock()); }
@@ -47,16 +50,22 @@ export function validateDutyPersona(config, duty) {
 
 export function dutyView(db, id) {
   const duty = db.getDuty(id);
-  return duty ? { ...duty, runs: db.listDutyRuns(id, 5) } : null;
+  return duty ? { ...duty, runs: db.listDutyRuns(id, 5), messages: db.listDutyMessages(id, 5) } : null;
 }
 
-export function buildDutyPrompt(config, duty, { persona = null, memory = '', runs = [], openTasks = [], now = new Date() } = {}) {
+export function buildDutyPrompt(config, duty, { persona = null, memory = '', runs = [], openTasks = [],
+  messages = [], unread = [], now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
   parts.push(FRAME, `# Goal\n\n${duty.goal}`);
   if (memory.trim()) parts.push(memory.trim());
   if (runs.length) parts.push(`# Previous runs\n\n${runs.map((r) => `- ${r.started_at} [${r.status}]: ${r.summary}; actions: ${r.actions.join('; ')}`).join('\n')}`);
+  if (messages.length || unread.length) {
+    const recent = messages.map((m) => `- #${m.id} ${m.at} ${m.direction === 'in' ? 'User' : 'Duty'} (${m.kind}): ${m.text}`).join('\n');
+    const fresh = unread.map((m) => `- #${m.id} ${m.text}`).join('\n');
+    parts.push(`# Conversation\n\nRecent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
+  }
   if (openTasks.length) parts.push(formatOpenTasks(openTasks).trim());
   if (duty.mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
   parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
@@ -69,20 +78,50 @@ export function parseDutyReport(answer, now = new Date()) {
   let raw;
   try { raw = JSON.parse(blocks.at(-1)[1]); } catch (err) { throw new Error(`malformed JSON report: ${err.message}`); }
   if (!raw || typeof raw !== 'object' || !['active', 'done'].includes(raw.status)) throw new Error('duty report needs status active|done');
-  if (!Array.isArray(raw.actions) || !raw.actions.every(validText)) throw new Error('duty report needs actions array');
-  if (!Array.isArray(raw.memory) || !raw.memory.every(validText)) throw new Error('duty report needs memory array');
-  const findings = raw.findings;
+  if (raw.actions !== undefined && (!Array.isArray(raw.actions) || !raw.actions.every(validText))) throw new Error('duty report needs actions array');
+  if (raw.memory !== undefined && (!Array.isArray(raw.memory) || !raw.memory.every(validText))) throw new Error('duty report needs memory array');
+  if (raw.messages !== undefined && (!Array.isArray(raw.messages) || !raw.messages.every(validText))) throw new Error('duty report needs messages array');
+  if (raw.question !== undefined && !validText(raw.question)) throw new Error('duty report question must not be empty');
+  if (raw.question && raw.status === 'done') throw new Error('duty cannot be done while asking a question');
+  const findings = raw.findings === undefined ? [] : raw.findings;
   parseReport(`\`\`\`json\n${JSON.stringify({ status: findings?.length ? 'issues' : 'ok', summary: raw.summary, findings })}\n\`\`\``);
   const value = raw.next_check_in_minutes;
   const warning = !Number.isFinite(value) || value <= 0 ? 'Invalid or missing next_check_in_minutes; using 24 hours.' : null;
   const minutes = warning ? DAY : Math.max(15, Math.min(7 * DAY, value));
-  return { ...raw, status: raw.status, nextCheckAt: new Date(now.getTime() + minutes * MINUTES).toISOString(), warning };
+  return { ...raw, actions: raw.actions ?? [], memory: raw.memory ?? [], findings,
+    status: raw.status, nextCheckAt: new Date(now.getTime() + minutes * MINUTES).toISOString(), warning };
+}
+
+export function validateDutyMessage(text) {
+  if (!validText(text)) throw new Error('duty message must not be empty');
+  if (text.length > 10_000) throw new Error('duty message is longer than 10000 characters');
+  return text.trim();
+}
+
+export async function deliverDutyMessages(config, db, { clock = Date.now, stderr = process.stderr,
+  channelSpawn = undefined } = {}) {
+  if (!config.channel) return;
+  for (const message of db.undeliveredDutyMessages()) {
+    try {
+      const response = await runPlugin(config.channel.command, {
+        op: 'send', options: config.channel.options,
+        args: { duty: { id: message.duty_id, title: message.duty_title }, kind: message.kind,
+          text: message.text, message_id: message.id },
+      }, { cwd: config.root, timeoutSeconds: config.channel.timeout_seconds,
+        ...(channelSpawn ? { spawn: channelSpawn } : {}) });
+      if (typeof response?.error === 'string') throw new Error(response.error);
+      if (!response || !response.result || !(response.result.ref === null || typeof response.result.ref === 'string')) {
+        throw new Error('invalid channel result');
+      }
+      db.markDutyMessageDelivered(message.id, response.result.ref, nowDate(clock).toISOString());
+    } catch (err) { stderr.write(`duty ${message.duty_id}: channel warning: ${err.message}\n`); }
+  }
 }
 
 /** Execute one duty. A held lock creates no run, so tick remains cheap and safe. */
 export async function runDuty(config, duty, {
   store = undefined, tracker = undefined, launch = runners.launch, quota = undefined, clock = Date.now,
-  lock = {}, stdout = process.stdout, stderr = process.stderr, dryRun = false,
+  lock = {}, stdout = process.stdout, stderr = process.stderr, dryRun = false, channelSpawn = undefined,
 } = {}) {
   const db = store ?? openStore(config.root);
   const base = path.join(config.logsDir, 'duties');
@@ -98,7 +137,7 @@ export async function runDuty(config, duty, {
     }
     const runId = dryRun ? null : db.startDutyRun(duty.id, runDir, nowDate(clock).toISOString());
     let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
-    let report = { findings: [] }; let body = ''; let warning = null;
+    let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = [];
     try {
       const persona = duty.persona ? loadConfiguredPersona(config, duty.persona, { runMode: duty.mode }) : null;
       const size = duty.size ?? persona?.size ?? 'medium';
@@ -106,8 +145,11 @@ export async function runDuty(config, duty, {
       const { usable, skipped } = await selectCandidates(size, config.tiers, { allowPaid: false, quota: check });
       const scopes = ['global', `duty:${duty.id}`, ...(duty.persona ? [`persona:${duty.persona}`] : []), ...(duty.project ? [`project:${duty.project}`] : [])];
       const openTasks = duty.project ? await activeTracker.openTasks(duty.project) : [];
+      const unread = db.unreadDutyMessages(duty.id);
       const prompt = buildDutyPrompt(config, duty, { persona, memory: memorySection(db, scopes, config.memoryMaxBytes),
-        runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId).slice(0, 5), openTasks, now: nowDate(clock) });
+        runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId).slice(0, 5), openTasks,
+        messages: db.listDutyMessages(duty.id, 10), unread, now: nowDate(clock) });
+      unreadIds = unread.map((m) => m.id);
       if (dryRun) {
         stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, skipped, prompt }, null, 2)}\n`);
         return 0;
@@ -147,9 +189,21 @@ export async function runDuty(config, duty, {
       } catch (err) { stderr.write(`duty ${duty.id}: reporting error: ${err.message}\n`); }
     }
     for (const note of report.memory ?? []) db.addMemory({ scope: `duty:${duty.id}`, text: note, author: `duty:${duty.id}` });
-    db.finishDutyRun(runId, { status: runStatus, summary, actions, nextCheckAt }, nowDate(clock).toISOString());
-    if (status === 'done') db.setDutyStatus(duty.id, 'done', nowDate(clock).toISOString());
-    writeJson(path.join(runDir, 'status.json'), { status: runStatus, summary, actions, next_check_at: nextCheckAt, warning });
+    const previous = db.listDutyRuns(duty.id, 2).find((r) => r.id !== runId);
+    db.finishDutyRun(runId, { status: runStatus, summary, actions, nextCheckAt, readMessageIds: unreadIds }, nowDate(clock).toISOString());
+    const pendingReply = db.unreadDutyMessages(duty.id).length > 0;
+    for (const message of report.messages ?? []) db.addDutyMessage(duty.id, 'out', 'message', message, nowDate(clock).toISOString());
+    if (report.question) {
+      db.addDutyMessage(duty.id, 'out', 'question', report.question, nowDate(clock).toISOString());
+      if (!pendingReply) db.setDutyAwaitingReply(duty.id, true, nowDate(clock).toISOString());
+    }
+    if (status === 'error' && previous?.status !== 'error') {
+      db.addDutyMessage(duty.id, 'out', 'error', summary, nowDate(clock).toISOString());
+    }
+    if (status === 'done' && !pendingReply) db.setDutyStatus(duty.id, 'done', nowDate(clock).toISOString());
+    await deliverDutyMessages(config, db, { clock, stderr, channelSpawn });
+    writeJson(path.join(runDir, 'status.json'), { status: runStatus, summary, actions,
+      next_check_at: db.getDuty(duty.id).next_check_at, warning });
     return status === 'error' ? 1 : 0;
   } finally {
     release?.();
@@ -162,6 +216,7 @@ export async function tick(config, options = {}) {
   const release = acquireLock(path.join(config.logsDir, 'duties', 'tick.lock'), options.lock ?? {});
   try {
     if (!release) return 0;
+    await deliverDutyMessages(config, db, options);
     const due = db.listDuties({ status: 'active', due: new Date((options.clock ?? Date.now)()).toISOString() });
     let code = 0;
     for (const duty of due) {

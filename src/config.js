@@ -14,7 +14,7 @@ export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'tracker', 'quota', 'routines', 'memory', 'memory_max_bytes', 'ui', 'mods', 'tasks',
+  'tiers', 'tracker', 'quota', 'channel', 'routines', 'memory', 'memory_max_bytes', 'ui', 'mods', 'tasks',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid']);
@@ -136,6 +136,17 @@ export function loadQuota(data) {
     command: validateCommand(data.command, 'quota'),
     timeout_seconds: validateTimeout(data.timeout_seconds, 30, 'quota'),
   };
+}
+
+export function loadChannel(data) {
+  if (data == null) return null;
+  if (!isObject(data)) throw new ConfigError('channel must be null or an object');
+  const unknown = unknownKeys(data, new Set(['command', 'options', 'timeout_seconds']));
+  if (unknown.length) throw new ConfigError(`channel: unknown keys: ${unknown.join(', ')}`);
+  const options = data.options ?? {};
+  if (!isObject(options)) throw new ConfigError('channel: options must be an object');
+  return { command: validateCommand(data.command, 'channel'), options,
+    timeout_seconds: validateTimeout(data.timeout_seconds, 30, 'channel') };
 }
 
 const ROUTINE_KEYS = new Set([
@@ -381,6 +392,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     tracker: loadTracker(data.tracker ?? { type: 'local' }),
     tasks: data.tasks ?? {},
     quota: loadQuota(data.quota),
+    channel: loadChannel(data.channel),
     routines,
     mods,
     memoryMaxBytes,

@@ -291,7 +291,7 @@ For clients that use an `mcpServers` configuration:
 }
 ```
 
-Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, `duty_add`, `duty_list`, `duty_show`, `duty_pause`, `duty_resume`, `duty_remove`, `duty_run`, and `personas_list`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
+Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, `duty_add`, `duty_list`, `duty_show`, `duty_messages`, `duty_say`, `duty_pause`, `duty_resume`, `duty_remove`, `duty_run`, and `personas_list`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
 
 ## Main sessions (presence)
 
@@ -400,9 +400,14 @@ crewboss duty show <id>
 crewboss duty pause <id>
 crewboss duty resume <id>
 crewboss duty run <id> --dry-run
+crewboss duty messages <id> --limit 20
+crewboss duty say <id> "Yes, you may proceed"
+crewboss duty say --ref <external-message-id> "No, stop there"
 ```
 
-New duties are due immediately. A persona given with `--persona` must exist and be valid when the duty is created, including through MCP and HTTP. An explicit `--size` takes precedence over the persona's size; without it, the duty stores `null` and uses the persona's size, or `medium` if there is no persona. `duty show` displays the goal, settings, next check, last run, and recent outcomes in local time; add `--json` for structured output. `crewboss tick` runs due active duties in sequence; `routines install` also installs a tick timer every five minutes. Each run reviews the last five outcomes, scoped memory, and open project tasks when `--project` is set. Its answer chooses a next check between 15 minutes and seven days. Without a valid choice, crewboss uses 24 hours. An error is retried in one hour. `status: done` stops future checks. A duty can save durable notes in `duty:<id>` memory and publishes findings and one report per run when it has a project. Read mode investigates and proposes; write mode may act. Duty prompts omit communication commands until duties have a conversation channel. `duty run` ignores the next check time; `--dry-run` prints its candidate and full prompt without launching an agent or recording a run. Logs are in `logs/crewboss/duties/<id>/<date>/`.
+New duties are due immediately. A persona given with `--persona` must exist and be valid when the duty is created, including through MCP and HTTP. An explicit `--size` takes precedence over the persona's size; without it, the duty stores `null` and uses the persona's size, or `medium` if there is no persona. `duty show` displays the goal, settings, next check, last run, and recent outcomes in local time; add `--json` for structured output. `crewboss tick` runs due active duties in sequence; `routines install` also installs a tick timer every five minutes. Each run reviews the last five outcomes, scoped memory, recent messages, and open project tasks when `--project` is set. Its answer chooses a next check between 15 minutes and seven days. Without a valid choice, crewboss uses 24 hours. An error is retried in one hour. `status: done` stops future checks. A duty can save durable notes in `duty:<id>` memory and publishes findings and one report per run when it has a project. Read mode investigates and proposes; write mode may act. `duty run` ignores the next check time; `--dry-run` prints its candidate and full prompt without launching an agent or recording a run. Logs are in `logs/crewboss/duties/<id>/<date>/`.
+
+A duty can send `messages` and one `question` in its JSON report. Questions suspend scheduled checks until you answer. `duty list` and `duty show` show **waiting for reply**; `duty show` also includes recent messages. Your answer wakes the duty immediately and can reopen a completed duty. Answers are limited to 10,000 characters. The prompt includes unread answers and asks the agent to seek permission before significant or irreversible actions, then remember your decision as an `APPROVED:` or `DENIED:` note. Errors produce one outgoing message at the start of an error streak. Without a channel plugin, outgoing messages remain in the local store for CLI, MCP, or API readers.
 
 ## Tasks
 
@@ -548,7 +553,9 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, project, project_name, choice, running, last, next_run}` (`mod` is null for workspace routines). |
 | GET | `/duties` | `status?` (`active`, `paused`, `done`, `all`) | Duty array. |
 | POST | `/duties` | `{goal, title?, persona?, size?, mode?, project?, assignee?}` | 201 duty object. |
-| GET | `/duties/:id` | — | Duty with its five recent runs. |
+| GET | `/duties/:id` | — | Duty with its five recent runs and messages. |
+| GET | `/duties/:id/messages` | `limit?` (1–500) | Recent duty messages, oldest first. |
+| POST | `/duties/:id/messages` | `{text}` (nonempty, at most 10,000 characters) | 201 incoming message; wakes the duty. |
 | POST | `/duties/:id/pause` or `/duties/:id/resume` | `{}` | Updated duty. |
 | DELETE | `/duties/:id` | `{}` | `{id, removed:true}`. |
 | POST | `/duties/:id/run` | `{dry_run?}` | 202 detached run PID; 409 if locked. |
@@ -582,6 +589,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | `tracker` | `{"type": "local"}` | Where tasks go: `local` (the database), `{"type": "file", "dir": "reports"}` (JSON and Markdown files) or a `command` plugin (see below). |
 | `tasks` | unset | Optional `{"stale_after_days": 14}`; integer 1–365. Enables `task tidy` without a flag and a daily 07:00 local tidy schedule when routines are installed. |
 | `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
+| `channel` | `null` | `{"command": [...], "options": {}, "timeout_seconds": 30}`: delivers duty messages. |
 | `memory_max_bytes` | `8192` | Size limit of the memory section of each prompt; 0 turns it off. |
 | `memory` | `{"remember_answers":true}` | Set `remember_answers` to `false` to stop `say` from saving answers by default. |
 | `unit_prefix` | `crewboss-` | Prefix of the systemd unit and launchd agent names. |
@@ -607,6 +615,26 @@ Routine keys:
 ## Plugins
 
 Plugins let crewboss talk to your own systems. A plugin is any executable: crewboss runs it (without a shell, in the workspace), writes one JSON object to its stdin and reads one JSON object from its stdout. A non-zero exit, a timeout (`timeout_seconds`, 60 by default) or invalid JSON counts as an error, reported with the end of its stderr.
+
+### Channel
+
+An optional `channel` plugin delivers a duty's outgoing messages. It runs once for each pending message and returns an external `ref` that can be used with `duty say --ref`. Its default timeout is 30 seconds; failed deliveries stay pending and `tick` retries them, even when no duty is due.
+
+```json
+"channel": {"command": ["python3", "tools/channel.py"], "options": {"file": "duty-outbox.jsonl"}, "timeout_seconds": 30}
+```
+
+The contract is `stdin: {"op":"send","options":{...},"args":{"duty":{"id":"...","title":"..."},"kind":"message|question|error","text":"...","message_id":1}}` and `stdout: {"result":{"ref":"external-id"}}` (or `{"result":{"ref":null}}` / `{"error":"reason"}`). A minimal file channel is:
+
+```python
+import json, sys
+request = json.load(sys.stdin)
+with open(request["options"]["file"], "a", encoding="utf-8") as out:
+    out.write(json.dumps(request["args"]) + "\n")
+print(json.dumps({"result": {"ref": str(request["args"]["message_id"])}}))
+```
+
+The file is relative to the workspace root. A separate channel plugin can deliver the same payload elsewhere and route user replies back through `duty say --ref`.
 
 ### Tracker
 

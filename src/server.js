@@ -14,7 +14,7 @@ import http from 'node:http';
 import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
-import { DUTY_STATUSES, dutyView, validateDuty, validateDutyPersona } from './duties.js';
+import { DUTY_STATUSES, dutyView, validateDuty, validateDutyMessage, validateDutyPersona } from './duties.js';
 import { isDue } from './due.js';
 import { sayToRun } from './events.js';
 import { TrackerError, UnsupportedError } from './errors.js';
@@ -416,6 +416,17 @@ export function makeRoutes(ctx) {
       const duty = dutyView(store, id);
       if (!duty) throw new HttpError(404, `duty not found: ${id}`);
       return duty;
+    }],
+    ['GET', /^\/api\/duties\/([^/]+)\/messages$/, ([id], query) => {
+      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
+      const raw = query.get('limit');
+      if (raw !== null && (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > 500)) throw new HttpError(400, 'limit must be from 1 to 500');
+      return store.listDutyMessages(id, Number(raw ?? 50));
+    }],
+    ['POST', /^\/api\/duties\/([^/]+)\/messages$/, ([id], __, body) => {
+      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
+      try { return [201, store.sayToDuty(id, validateDutyMessage(body.text))]; }
+      catch (err) { throw new HttpError(400, err.message); }
     }],
     ['POST', /^\/api\/duties\/([^/]+)\/(pause|resume)$/, ([id, action]) => {
       if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);

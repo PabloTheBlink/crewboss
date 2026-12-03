@@ -5,7 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 
 import { parseModelArg } from './candidates.js';
-import { DUTY_STATUSES, dutyView, validateDuty, validateDutyPersona } from './duties.js';
+import { DUTY_STATUSES, dutyView, validateDuty, validateDutyMessage, validateDutyPersona } from './duties.js';
 import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
 import { sayToRun } from './events.js';
@@ -62,6 +62,8 @@ const TOOLS = [
   ['duty_add', 'Create an ongoing duty.', schema({ goal: text, title: text, persona: text, size: str('Tier.', { enum: TIER_SIZES }), mode: str('Mode.', { enum: PERSONA_MODES }), project: text, assignee: text }, ['goal'])],
   ['duty_list', 'List duties.', schema({ status: str('Duty status.', { enum: [...DUTY_STATUSES, 'all'] }) })],
   ['duty_show', 'Show a duty and recent runs.', schema({ id: taskId }, ['id'])],
+  ['duty_messages', 'List a duty conversation.', schema({ id: taskId, limit }, ['id'])],
+  ['duty_say', 'Send a message to a duty.', schema({ id: taskId, text }, ['id', 'text'])],
   ['duty_pause', 'Pause a duty.', schema({ id: taskId }, ['id'])],
   ['duty_resume', 'Resume a duty now.', schema({ id: taskId }, ['id'])],
   ['duty_remove', 'Remove a duty.', schema({ id: taskId }, ['id'])],
@@ -277,6 +279,12 @@ export async function startMcpServer(config, {
         if (!duty) throw new Error(`duty not found: ${a.id}`);
         return duty;
       }
+      case 'duty_messages':
+        if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
+        return db.listDutyMessages(a.id, a.limit ?? 50);
+      case 'duty_say':
+        if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
+        return db.sayToDuty(a.id, validateDutyMessage(a.text));
       case 'duty_pause':
       case 'duty_resume': {
         if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);

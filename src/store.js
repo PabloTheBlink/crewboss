@@ -206,6 +206,52 @@ export const MIGRATIONS = [
       CREATE INDEX duty_runs_duty ON duty_runs (duty_id, id);
     `,
   },
+  {
+    version: 12,
+    sql: `
+      CREATE TABLE duties_v12 (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        persona TEXT,
+        size TEXT CHECK (size IN ('small', 'medium', 'large')),
+        mode TEXT NOT NULL DEFAULT 'read' CHECK (mode IN ('read', 'write')),
+        project TEXT,
+        assignee TEXT,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'done')),
+        next_check_at TEXT,
+        last_run_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        awaiting_reply INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO duties_v12 (id, title, goal, persona, size, mode, project, assignee, status,
+        next_check_at, last_run_at, created_at, updated_at)
+        SELECT id, title, goal, persona, size, mode, project, assignee, status,
+          next_check_at, last_run_at, created_at, updated_at FROM duties;
+      CREATE TABLE duty_runs_v12 AS SELECT * FROM duty_runs;
+      DROP TABLE duties;
+      ALTER TABLE duties_v12 RENAME TO duties;
+      CREATE INDEX duties_due ON duties (status, next_check_at);
+      INSERT INTO duty_runs (id, duty_id, started_at, finished_at, status, summary, actions, next_check_at, log_dir)
+        SELECT id, duty_id, started_at, finished_at, status, summary, actions, next_check_at, log_dir FROM duty_runs_v12;
+      DROP TABLE duty_runs_v12;
+      CREATE TABLE duty_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        duty_id TEXT NOT NULL REFERENCES duties (id) ON DELETE CASCADE,
+        at TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+        kind TEXT NOT NULL CHECK (kind IN ('message', 'question', 'error')),
+        text TEXT NOT NULL,
+        ref TEXT,
+        delivered_at TEXT,
+        read_at TEXT
+      );
+      CREATE INDEX duty_messages_duty ON duty_messages (duty_id, id);
+      CREATE INDEX duty_messages_ref ON duty_messages (ref);
+      CREATE INDEX duty_messages_pending ON duty_messages (direction, delivered_at, id);
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -387,7 +433,7 @@ export class Store {
 
   listDuties({ status = 'all', due = null } = {}) {
     return this.db.prepare(`SELECT * FROM duties WHERE (? = 'all' OR status = ?)
-      AND (? IS NULL OR julianday(next_check_at) <= julianday(?)) ORDER BY next_check_at, created_at, id`)
+      AND (? IS NULL OR (awaiting_reply = 0 AND julianday(next_check_at) <= julianday(?))) ORDER BY next_check_at, created_at, id`)
       .all(status, status, due, due).map((row) => ({ ...row }));
   }
 
@@ -408,19 +454,74 @@ export class Store {
     return Number(result.lastInsertRowid);
   }
 
-  finishDutyRun(runId, { status, summary, actions = [], nextCheckAt }, now = new Date().toISOString()) {
+  finishDutyRun(runId, { status, summary, actions = [], nextCheckAt, readMessageIds = [] }, now = new Date().toISOString()) {
     return inTransaction(this.db, () => {
       const row = this.db.prepare('SELECT duty_id FROM duty_runs WHERE id = ?').get(runId);
       this.db.prepare(`UPDATE duty_runs SET finished_at = ?, status = ?, summary = ?, actions = ?, next_check_at = ? WHERE id = ?`)
         .run(now, status, summary, JSON.stringify(actions), nextCheckAt, runId);
-      this.db.prepare(`UPDATE duties SET last_run_at = ?, next_check_at = ?, status = CASE WHEN ? = 'done' THEN 'done' ELSE status END,
-        updated_at = ? WHERE id = ?`).run(now, nextCheckAt, status, now, row.duty_id);
+      const markRead = this.db.prepare("UPDATE duty_messages SET read_at = ? WHERE id = ? AND duty_id = ? AND direction = 'in' AND read_at IS NULL");
+      for (const id of readMessageIds) markRead.run(now, id, row.duty_id);
+      this.db.prepare(`UPDATE duties SET last_run_at = ?,
+        next_check_at = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
+          THEN ? ELSE ? END,
+        awaiting_reply = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
+          THEN 0 ELSE awaiting_reply END,
+        status = CASE WHEN ? = 'done' THEN 'done' ELSE status END,
+        updated_at = ? WHERE id = ?`).run(now, row.duty_id, now, nextCheckAt, row.duty_id, status, now, row.duty_id);
     });
   }
 
   listDutyRuns(id, limit = 5) {
     return this.db.prepare('SELECT * FROM duty_runs WHERE duty_id = ? ORDER BY id DESC LIMIT ?').all(id, limit)
       .map((row) => ({ ...row, actions: JSON.parse(row.actions) }));
+  }
+
+  addDutyMessage(id, direction, kind, message, now = new Date().toISOString()) {
+    const result = this.db.prepare('INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES (?, ?, ?, ?, ?)')
+      .run(id, now, direction, kind, message);
+    return this.db.prepare('SELECT * FROM duty_messages WHERE id = ?').get(Number(result.lastInsertRowid));
+  }
+
+  listDutyMessages(id, limit = 50) {
+    return this.db.prepare('SELECT * FROM (SELECT * FROM duty_messages WHERE duty_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id')
+      .all(id, limit);
+  }
+
+  unreadDutyMessages(id) {
+    return this.db.prepare("SELECT * FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL ORDER BY id").all(id);
+  }
+
+  markDutyMessagesRead(ids, now = new Date().toISOString()) {
+    const mark = this.db.prepare("UPDATE duty_messages SET read_at = ? WHERE id = ? AND direction = 'in' AND read_at IS NULL");
+    inTransaction(this.db, () => { for (const id of ids) mark.run(now, id); });
+  }
+
+  sayToDuty(id, text, now = new Date().toISOString()) {
+    if (!this.getDuty(id)) throw new StoreError(`duty not found: ${id}`);
+    return inTransaction(this.db, () => {
+      const message = this.addDutyMessage(id, 'in', 'message', text, now);
+      this.db.prepare("UPDATE duties SET awaiting_reply = 0, status = 'active', next_check_at = ?, updated_at = ? WHERE id = ?")
+        .run(now, now, id);
+      return message;
+    });
+  }
+
+  dutyIdForRef(ref) {
+    return this.db.prepare("SELECT duty_id FROM duty_messages WHERE direction = 'out' AND ref = ? ORDER BY id DESC LIMIT 1").get(ref)?.duty_id ?? null;
+  }
+
+  setDutyAwaitingReply(id, awaiting, now = new Date().toISOString()) {
+    this.db.prepare('UPDATE duties SET awaiting_reply = ?, next_check_at = CASE WHEN ? THEN NULL ELSE ? END, updated_at = ? WHERE id = ?')
+      .run(awaiting ? 1 : 0, awaiting ? 1 : 0, now, now, id);
+  }
+
+  undeliveredDutyMessages() {
+    return this.db.prepare("SELECT m.*, d.title AS duty_title FROM duty_messages m JOIN duties d ON d.id = m.duty_id WHERE m.direction = 'out' AND m.delivered_at IS NULL ORDER BY m.id").all();
+  }
+
+  markDutyMessageDelivered(id, ref, now = new Date().toISOString()) {
+    this.db.prepare("UPDATE duty_messages SET delivered_at = ?, ref = ? WHERE id = ? AND direction = 'out' AND delivered_at IS NULL")
+      .run(now, ref, id);
   }
 
   // Tasks of the local tracker.

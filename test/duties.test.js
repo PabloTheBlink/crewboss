@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 import { main } from '../src/cli.js';
-import { loadConfig } from '../src/config.js';
+import { loadChannel, loadConfig } from '../src/config.js';
 import { buildDutyPrompt, parseDutyReport, runDuty, tick } from '../src/duties.js';
+import { startMcpServer } from '../src/mcp.js';
+import { makeRoutes } from '../src/server.js';
 import { renderPlist } from '../src/launchd.js';
 import { isValidScope } from '../src/memory.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
 import { renderUnits } from '../src/units.js';
-import { answerWith, fakeLaunch, fakeTracker, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { answerWith, fakeLaunch, fakeTracker, json, makeWorkspace, pluginSpawn, sink, tmpDir } from './helpers.js';
 
 const at = '2026-12-03T10:00:00.000Z';
 const clock = () => Date.parse(at);
@@ -23,20 +26,32 @@ function fixture() {
 }
 function add(db, extra = {}) { return db.createDuty({ goal: 'Keep queue short', title: 'Queue', ...extra }, at); }
 
-test('duty migration applies to a current database and a fresh database', () => {
+test('duty migrations 11 and 12 apply to a phase-1 database and a fresh database', () => {
   for (const prior of [true, false]) {
     const file = path.join(tmpDir(), 'duty.db');
     const db = new DatabaseSync(file);
+    db.exec('PRAGMA foreign_keys = ON');
     if (prior) {
-      assert.equal(migrate(db, MIGRATIONS.slice(0, -1)), 10);
+      assert.equal(migrate(db, MIGRATIONS.slice(0, -1)), 11);
       db.prepare("INSERT INTO tasks (id, project, title, created_at, updated_at) VALUES ('old', 'p', 'Old', ?, ?)").run(at, at);
+      db.prepare("INSERT INTO duties (id, title, goal, next_check_at, created_at, updated_at) VALUES ('old-duty', 'Old duty', 'Goal', ?, ?, ?)").run(at, at, at);
+      db.prepare("INSERT INTO duty_runs (duty_id, started_at, status) VALUES ('old-duty', ?, 'ok')").run(at);
     }
-    assert.equal(migrate(db), 11);
+    assert.equal(migrate(db), 12);
     assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name = 'duties'").get());
     assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name = 'duty_runs'").get());
+    assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name = 'duty_messages'").get());
     db.prepare("INSERT INTO duties (id, title, goal, next_check_at, created_at, updated_at) VALUES ('nullable', 'Nullable', 'Goal', ?, ?, ?)").run(at, at, at);
     assert.equal(db.prepare("SELECT size FROM duties WHERE id = 'nullable'").get().size, null);
-    if (prior) assert.equal(db.prepare("SELECT title FROM tasks WHERE id = 'old'").get().title, 'Old');
+    assert.equal(db.prepare("SELECT awaiting_reply FROM duties WHERE id = 'nullable'").get().awaiting_reply, 0);
+    db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES ('nullable', ?, 'out', 'message', 'Hello')").run(at);
+    db.prepare("DELETE FROM duties WHERE id = 'nullable'").run();
+    assert.equal(db.prepare("SELECT count(*) AS n FROM duty_messages WHERE duty_id = 'nullable'").get().n, 0);
+    if (prior) {
+      assert.equal(db.prepare("SELECT title FROM tasks WHERE id = 'old'").get().title, 'Old');
+      assert.equal(db.prepare("SELECT duty_id FROM duty_runs WHERE duty_id = 'old-duty'").get().duty_id, 'old-duty');
+      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+    }
     db.close();
   }
 });
@@ -141,6 +156,34 @@ test('duty report clamps short and long checks and defaults missing checks', () 
   assert.equal(read(20_000).nextCheckAt, new Date(now.getTime() + 7 * 24 * 60 * 60_000).toISOString());
   assert.equal(read(undefined).nextCheckAt, new Date(now.getTime() + 24 * 60 * 60_000).toISOString());
   assert.match(read(undefined).warning, /Invalid or missing/);
+});
+
+test('duty report defaults omitted findings memory and actions to empty arrays', () => {
+  const parsed = parseDutyReport(answerWith({ summary: 'Nothing new', status: 'active', next_check_in_minutes: 60 }), new Date(at));
+  assert.deepEqual(parsed.findings, []);
+  assert.deepEqual(parsed.memory, []);
+  assert.deepEqual(parsed.actions, []);
+});
+
+test('duty run accepts a report without findings memory or actions', async () => {
+  const f = fixture(); const duty = add(f.db);
+  const answer = answerWith({ summary: 'Nothing new', status: 'active', next_check_in_minutes: 60 });
+  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer }), stdout: sink() }), 0);
+  assert.equal(f.db.listDutyRuns(duty.id)[0].status, 'ok');
+  assert.deepEqual(f.db.listDutyRuns(duty.id)[0].actions, []);
+  f.db.close();
+});
+
+test('duty report rejects invalid optional findings memory and actions', () => {
+  const base = { summary: 'Checked progress', status: 'active', next_check_in_minutes: 60 };
+  for (const [key, value, message] of [
+    ['findings', null, /report needs findings array/],
+    ['findings', [{}], /invalid finding/],
+    ['memory', 'remember', /duty report needs memory array/],
+    ['actions', [null], /duty report needs actions array/],
+  ]) {
+    assert.throws(() => parseDutyReport(answerWith({ ...base, [key]: value }), new Date(at)), message);
+  }
 });
 
 test('duty invalid next check leaves a warning in the run log', async () => {
@@ -290,5 +333,190 @@ test('tick units render every five minutes on systemd and launchd', () => {
   const plist = renderPlist(f.config, entry, opts);
   assert.match(plist, /<key>StartInterval<\/key><integer>300<\/integer>/);
   assert.match(plist, /<string>tick<\/string>/);
+  f.db.close();
+});
+
+test('duty say and messages CLI use a real store and wake a waiting or done duty', async () => {
+  const f = fixture(); const duty = add(f.db);
+  f.db.setDutyAwaitingReply(duty.id, true, at);
+  f.db.setDutyStatus(duty.id, 'done', at);
+  f.db.close();
+  const call = async (...argv) => {
+    const stdout = sink(); const stderr = sink();
+    const code = await main(['duty', ...argv, '--json'], { cwd: f.root, stdout, stderr, now: clock });
+    assert.equal(code, 0, stderr.text());
+    return JSON.parse(stdout.text());
+  };
+  const message = await call('say', duty.id, 'Proceed with the approved step');
+  assert.equal(message.direction, 'in');
+  assert.equal(message.text, 'Proceed with the approved step');
+  assert.equal((await call('messages', duty.id, '--limit', '1'))[0].id, message.id);
+  const db = openStore(f.root);
+  assert.equal(db.getDuty(duty.id).status, 'active');
+  assert.equal(db.getDuty(duty.id).awaiting_reply, 0);
+  assert.equal(db.getDuty(duty.id).next_check_at, at);
+  db.close();
+});
+
+test('duty say --ref routes replies and rejects unknown refs', async () => {
+  const f = fixture(); const first = add(f.db); const second = add(f.db);
+  const outbound = f.db.addDutyMessage(second.id, 'out', 'question', 'Continue?', at);
+  f.db.markDutyMessageDelivered(outbound.id, 'external-2', at);
+  f.db.close();
+  const stdout = sink(); const stderr = sink();
+  assert.equal(await main(['duty', 'say', '--ref', 'external-2', 'Yes', '--json'],
+    { cwd: f.root, stdout, stderr, now: clock }), 0, stderr.text());
+  assert.equal(JSON.parse(stdout.text()).duty_id, second.id);
+  const bad = sink();
+  assert.equal(await main(['duty', 'say', '--ref', 'missing', 'No'], { cwd: f.root, stdout: sink(), stderr: bad }), 1);
+  assert.match(bad.text(), /ref not found/);
+  const db = openStore(f.root);
+  assert.equal(db.listDutyMessages(first.id).length, 0);
+  db.close();
+});
+
+test('duty reports create outbound messages and questions suspend tick until say', async () => {
+  const f = fixture(); const duty = add(f.db);
+  const launch = fakeLaunch({ answer: response({ messages: ['A useful finding'], question: 'May I publish?' }) });
+  assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);
+  assert.deepEqual(f.db.listDutyMessages(duty.id).map((m) => m.kind), ['message', 'question']);
+  assert.equal(f.db.getDuty(duty.id).awaiting_reply, 1);
+  assert.equal(f.db.getDuty(duty.id).next_check_at, null);
+  const shown = sink();
+  assert.equal(await main(['duty', 'show', duty.id], { cwd: f.root, store: f.db, stdout: shown, stderr: sink() }), 0);
+  assert.match(shown.text(), /Status: waiting for reply/);
+  assert.match(shown.text(), /May I publish\?/);
+  assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);
+  assert.equal(launch.calls.length, 1);
+  f.db.sayToDuty(duty.id, 'Yes', at);
+  assert.equal(await tick(f.config, { store: f.db, clock, launch: fakeLaunch({ answer: response() }), stdout: sink() }), 0);
+  assert.equal(f.db.listDutyRuns(duty.id).length, 2);
+  f.db.close();
+});
+
+test('duty error notification occurs once per error streak', async () => {
+  const f = fixture(); const duty = add(f.db);
+  const failed = fakeLaunch({ error: new Error('runner unavailable') });
+  await runDuty(f.config, duty, { store: f.db, clock, launch: failed, stderr: sink(), stdout: sink() });
+  await runDuty(f.config, duty, { store: f.db, clock, launch: failed, stderr: sink(), stdout: sink() });
+  assert.equal(f.db.listDutyMessages(duty.id).filter((m) => m.kind === 'error').length, 1);
+  await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer: response() }), stdout: sink() });
+  await runDuty(f.config, duty, { store: f.db, clock, launch: failed, stderr: sink(), stdout: sink() });
+  assert.equal(f.db.listDutyMessages(duty.id).filter((m) => m.kind === 'error').length, 2);
+  f.db.close();
+});
+
+test('duty prompt includes unread messages and only a real run marks them read', async () => {
+  const f = fixture(); const duty = add(f.db);
+  f.db.sayToDuty(duty.id, 'Remember this answer', at);
+  const dry = sink();
+  await runDuty(f.config, duty, { store: f.db, clock, dryRun: true, stdout: dry });
+  assert.match(dry.text(), /# Conversation/);
+  assert.match(dry.text(), /Unread user messages.*Remember this answer/s);
+  assert.equal(f.db.unreadDutyMessages(duty.id).length, 1);
+  const launch = fakeLaunch({ answer: response() });
+  await runDuty(f.config, duty, { store: f.db, clock, launch, stdout: sink() });
+  assert.match(launch.calls[0].prompt, /Remember this answer/);
+  assert.equal(f.db.unreadDutyMessages(duty.id).length, 0);
+  assert.equal(f.db.getDuty(duty.id).next_check_at, new Date(clock() + 60 * 60_000).toISOString());
+  f.db.close();
+});
+
+test('duty reply during a run stays due and appears in the next tick prompt', async () => {
+  const f = fixture(); const duty = add(f.db);
+  const first = async (candidate, prompt, dir) => {
+    assert.doesNotMatch(prompt, /Reply during run/);
+    f.db.sayToDuty(duty.id, 'Reply during run', at);
+    fs.writeFileSync(path.join(dir, 'answer.md'), response({ next_check_in_minutes: 7 * 24 * 60, question: 'Continue?' }));
+    return { returncode: 0, duration: 1 };
+  };
+  assert.equal(await tick(f.config, { store: f.db, clock, launch: first, stdout: sink() }), 0);
+  assert.equal(f.db.getDuty(duty.id).next_check_at, at);
+  assert.equal(f.db.getDuty(duty.id).awaiting_reply, 0);
+  assert.equal(f.db.unreadDutyMessages(duty.id).length, 1);
+  const next = fakeLaunch({ answer: response() });
+  assert.equal(await tick(f.config, { store: f.db, clock, launch: next, stdout: sink() }), 0);
+  assert.equal(next.calls.length, 1);
+  assert.match(next.calls[0].prompt, /Unread user messages \(newest last\):\n- #[0-9]+ Reply during run/);
+  assert.equal(f.db.unreadDutyMessages(duty.id).length, 0);
+  f.db.close();
+});
+
+test('duty channel sends, stores refs, retries failures, and stays idle when absent', async () => {
+  const f = fixture(); const duty = add(f.db);
+  f.db.setDutyStatus(duty.id, 'paused', at);
+  f.config.channel = { command: ['channel'], options: { room: 'test' }, timeout_seconds: 30 };
+  const message = f.db.addDutyMessage(duty.id, 'out', 'message', 'Hello', at);
+  let fails = true;
+  const spawn = pluginSpawn((input) => fails ? json({ error: 'unavailable' }) : json({ result: { ref: 'ref-1' } }));
+  const warning = sink();
+  await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stderr: warning, stdout: sink() });
+  assert.match(warning.text(), /channel warning: unavailable/);
+  assert.equal(f.db.listDutyMessages(duty.id)[0].delivered_at, null);
+  fails = false;
+  await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
+  const delivered = f.db.listDutyMessages(duty.id)[0];
+  assert.equal(delivered.ref, 'ref-1');
+  assert.equal(delivered.delivered_at, at);
+  assert.deepEqual(JSON.parse(spawn.calls[0].input), { op: 'send', options: { room: 'test' },
+    args: { duty: { id: duty.id, title: duty.title }, kind: 'message', text: 'Hello', message_id: message.id } });
+  f.config.channel = null;
+  f.db.addDutyMessage(duty.id, 'out', 'message', 'Stored only', at);
+  await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
+  assert.equal(spawn.calls.length, 2);
+  assert.equal(f.db.undeliveredDutyMessages().length, 1);
+  f.db.close();
+});
+
+test('duty run delivers newly reported messages through the channel', async () => {
+  const f = fixture(); const duty = add(f.db);
+  f.config.channel = { command: ['channel'], options: {}, timeout_seconds: 30 };
+  const spawn = pluginSpawn(({ args }) => json({ result: { ref: `ref-${args.message_id}` } }));
+  await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer: response({ messages: ['A finding'] }) }),
+    channelSpawn: spawn, stdout: sink() });
+  assert.equal(spawn.calls.length, 1);
+  const message = f.db.listDutyMessages(duty.id)[0];
+  assert.equal(message.ref, `ref-${message.id}`);
+  assert.equal(message.delivered_at, at);
+  f.db.close();
+});
+
+test('channel config validates command options timeout and unknown keys', () => {
+  assert.deepEqual(loadChannel({ command: ['channel'] }), { command: ['channel'], options: {}, timeout_seconds: 30 });
+  assert.throws(() => loadChannel({ command: ['channel'], extra: true }), /unknown keys/);
+  assert.throws(() => loadChannel({ command: ['channel'], options: [] }), /options must be an object/);
+  assert.throws(() => loadChannel({ command: [] }), /command must be a nonempty/);
+  assert.throws(() => loadChannel({ command: ['channel'], timeout_seconds: 0 }), /positive integer/);
+  const ws = makeWorkspace({ channel: { command: ['channel'], options: { room: 'x' } } });
+  assert.deepEqual(loadConfig(ws.configPath).channel.options, { room: 'x' });
+});
+
+test('duty MCP say and messages expose the stored conversation', async () => {
+  const f = fixture(); const duty = add(f.db); f.db.close();
+  const stdin = new PassThrough(); const stdout = sink();
+  const done = startMcpServer(f.config, { stdin, stdout, stderr: sink() });
+  for (const [id, name, args] of [[1, 'duty_say', { id: duty.id, text: 'Go ahead' }],
+    [2, 'duty_messages', { id: duty.id }]]) {
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+  }
+  stdin.end(); await done;
+  const [said, listed] = stdout.text().trim().split('\n').map(JSON.parse);
+  assert.equal(said.result.structuredContent.direction, 'in');
+  assert.equal(listed.result.structuredContent.items[0].text, 'Go ahead');
+});
+
+test('duty API say and messages routes validate and store replies', async () => {
+  const f = fixture(); const duty = add(f.db);
+  const routes = makeRoutes({ config: f.config, store: f.db, tracker: () => fakeTracker() });
+  const invoke = (method, url, body = {}, query = new URLSearchParams()) => {
+    const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
+    const match = route[1].exec(url);
+    return route[2](match.slice(1), query, body, {});
+  };
+  const [status, message] = invoke('POST', `/api/duties/${duty.id}/messages`, { text: 'Proceed' });
+  assert.equal(status, 201);
+  assert.equal(message.direction, 'in');
+  assert.equal(invoke('GET', `/api/duties/${duty.id}/messages`)[0].text, 'Proceed');
+  assert.throws(() => invoke('POST', `/api/duties/${duty.id}/messages`, { text: 'x'.repeat(10_001) }), /10000/);
   f.db.close();
 });

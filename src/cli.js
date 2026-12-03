@@ -4,7 +4,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
-import { DUTY_STATUSES, dutyView, runDuty, tick, validateDuty, validateDutyPersona } from './duties.js';
+import { DUTY_STATUSES, dutyView, runDuty, tick, validateDuty, validateDutyMessage, validateDutyPersona } from './duties.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
 import { EVENTS_ACTIONS, resolveRunId, runEventsCommand } from './events.js';
@@ -48,6 +48,8 @@ commands:
   duty list [--status active|paused|done|all] [--json]
   duty show|pause|resume|rm <id> [--json]
   duty run <id> [--dry-run] [--json]
+  duty say <id> "<text>" [--json] | duty say --ref <ref> "<text>" [--json]
+  duty messages <id> [--limit N] [--json]
   tick
   mod add <source> [--ref REF] [--yes] [--json]
   mod search [query] [--json] [--limit N]
@@ -98,13 +100,15 @@ const DUTY_SPECS = {
   show: { positions: ['id'], options: [] }, pause: { positions: ['id'], options: [] },
   resume: { positions: ['id'], options: [] }, rm: { positions: ['id'], options: [] },
   run: { positions: ['id'], options: ['dry-run'] },
+  say: { positions: ['id', 'text'], options: ['ref'] },
+  messages: { positions: ['id'], options: ['limit'] },
 };
 
 function formatDuty(duty) {
   const local = (value) => value ? new Date(value).toLocaleString() : 'never';
   const lines = [
     `${duty.title} (${duty.id})`,
-    `Status: ${duty.status}`,
+    `Status: ${duty.awaiting_reply ? 'waiting for reply' : duty.status}`,
     `Mode: ${duty.mode}`,
     `Size: ${duty.size ?? 'automatic'}`,
     `Persona: ${duty.persona ?? 'none'}`,
@@ -119,6 +123,9 @@ function formatDuty(duty) {
     lines.push(`  ${local(run.started_at)} [${run.status}] ${run.summary || '(no summary)'}`);
     lines.push(`    Actions: ${run.actions.length ? run.actions.join('; ') : 'none'}`);
   }
+  lines.push('Recent messages:');
+  if (!duty.messages.length) lines.push('  none');
+  for (const message of duty.messages) lines.push(`  ${local(message.at)} ${message.direction} ${message.kind}: ${message.text}`);
   return lines.join('\n');
 }
 
@@ -129,11 +136,14 @@ function parseDuty(rest) {
   const options = { json: { type: 'boolean' } };
   for (const name of spec.options) options[name] = { type: name === 'dry-run' ? 'boolean' : 'string' };
   const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
-  if (positionals.length !== spec.positions.length) throw new UsageError(`duty ${action} needs ${spec.positions.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
+  const expected = action === 'say' && values.ref ? 1 : spec.positions.length;
+  if (positionals.length !== expected) throw new UsageError(`duty ${action} needs ${values.ref ? '<text>' : spec.positions.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
   const dutyArgs = { ...values };
-  spec.positions.forEach((key, index) => { dutyArgs[key] = positionals[index]; });
+  (action === 'say' && values.ref ? ['text'] : spec.positions).forEach((key, index) => { dutyArgs[key] = positionals[index]; });
   if (action === 'add') validateDuty(dutyArgs);
   if (action === 'list' && dutyArgs.status && ![...DUTY_STATUSES, 'all'].includes(dutyArgs.status)) throw new UsageError('invalid duty status');
+  if (action === 'messages' && dutyArgs.limit !== undefined && (!/^[1-9][0-9]*$/.test(dutyArgs.limit) || Number(dutyArgs.limit) > 500)) throw new UsageError('limit must be from 1 to 500');
+  if (action === 'say') validateDutyMessage(dutyArgs.text);
   return { action, dutyArgs };
 }
 
@@ -537,7 +547,7 @@ export async function main(argv, {
       const db = deps.store ?? openStore(config.root);
       try {
         const { action, dutyArgs: args } = parsed;
-        const print = (value) => stdout.write(`${args.json ? JSON.stringify(value, null, 2) : Array.isArray(value) ? value.map((d) => `${d.id} ${d.status} ${d.title}`).join('\n') : action === 'show' ? formatDuty(value) : action === 'rm' ? `${value.id} removed` : `${value.id} ${value.status} ${value.title}`}\n`);
+        const print = (value) => stdout.write(`${args.json ? JSON.stringify(value, null, 2) : Array.isArray(value) ? value.map((d) => `${d.id} ${d.awaiting_reply ? 'waiting for reply' : d.status} ${d.title}`).join('\n') : action === 'show' ? formatDuty(value) : action === 'rm' ? `${value.id} removed` : `${value.id} ${value.status} ${value.title}`}\n`);
         if (action === 'add') {
           const value = validateDuty(args);
           validateDutyPersona(config, value);
@@ -545,8 +555,20 @@ export async function main(argv, {
           return 0;
         }
         if (action === 'list') { print(db.listDuties({ status: args.status ?? 'all' })); return 0; }
-        const duty = db.getDuty(args.id);
-        if (!duty) throw new Error(`duty not found: ${args.id}`);
+        const dutyId = action === 'say' && args.ref ? db.dutyIdForRef(args.ref) : args.id;
+        if (action === 'say' && args.ref && !dutyId) throw new Error(`duty message ref not found: ${args.ref}`);
+        const duty = db.getDuty(dutyId);
+        if (!duty) throw new Error(`duty not found: ${dutyId}`);
+        if (action === 'say') {
+          const message = db.sayToDuty(duty.id, validateDutyMessage(args.text), new Date((deps.now ?? Date.now)()).toISOString());
+          stdout.write(`${args.json ? JSON.stringify(message, null, 2) : `Message #${message.id} sent to duty ${duty.id}`}\n`);
+          return 0;
+        }
+        if (action === 'messages') {
+          const messages = db.listDutyMessages(duty.id, Number(args.limit ?? 50));
+          stdout.write(`${args.json ? JSON.stringify(messages, null, 2) : messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind}: ${m.text}`).join('\n')}\n`);
+          return 0;
+        }
         if (action === 'show') { print(dutyView(db, duty.id)); return 0; }
         if (action === 'pause' || action === 'resume') { print(db.setDutyStatus(duty.id, action === 'pause' ? 'paused' : 'active', new Date((deps.now ?? Date.now)()).toISOString())); return 0; }
         if (action === 'rm') { db.removeDuty(duty.id); print({ id: duty.id, removed: true }); return 0; }
