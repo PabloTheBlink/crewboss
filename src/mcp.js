@@ -5,7 +5,10 @@ import path from 'node:path';
 import readline from 'node:readline';
 
 import { parseModelArg } from './candidates.js';
-import { DUTY_STATUSES, dutyView, validateDuty, validateDutyMessage, validateDutyPersona, validateDutyUpdate } from './duties.js';
+import {
+  dotView, DUTY_STATUSES, dutyView, resolveDot, sayToDuty, validateDot, validateDotPersona, validateDotUpdate,
+  validateDuty, validateDutyPersona, validateDutyUpdate,
+} from './duties.js';
 import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
 import { sayToRun } from './events.js';
@@ -31,7 +34,7 @@ const id = num('Positive run or memory note ID.', { minimum: 1 });
 const limit = num('Maximum results, from 1 to 500.', { minimum: 1, maximum: 500 });
 const text = str('Nonempty text.');
 const taskId = str('Task ID.');
-const scope = str('Memory scope: global, persona:<name>, project:<id>, or routine:<name>.');
+const scope = str('Memory scope: global, persona:<name>, project:<id>, routine:<name>, duty:<id>, or dot:<id>.');
 const status = str('Task status.', { enum: TASK_STATUSES });
 const priority = str('Task priority.', { enum: TASK_PRIORITIES });
 const due = str('Due date as YYYY-MM-DD.');
@@ -60,16 +63,36 @@ const TOOLS = [
   ['memory_remove', 'Delete a memory note.', schema({ id }, ['id'])],
   ['routines_list', 'List configured routines.', schema({})],
   ['routine_run', 'Start a detached routine run.', schema({ name: str('Routine name.'), dry_run: bool('Run without tracker writes.') }, ['name'])],
-  ['duty_add', 'Create an ongoing duty.', schema({ goal: text, title: text, persona: text, size: str('Tier.', { enum: TIER_SIZES }), mode: str('Mode.', { enum: PERSONA_MODES }), project: text, assignee: text }, ['goal'])],
-  ['duty_update', 'Update ongoing duty fields; pass null to clear persona, size, project, or assignee.', schema({
+  ['dot_add', 'Create a personal assistant dot and its home conversation.', schema({
+    name: text, persona: text, size: str('Tier.', { enum: TIER_SIZES }),
+    mode: str('Mode.', { enum: PERSONA_MODES }), brief_at: str('Daily brief local time as HH:MM.'),
+    rules: str('Dot rules text.'),
+  }, ['name'])],
+  ['dot_list', 'List dots.', schema({})],
+  ['dot_show', 'Show a dot activity view with responsibilities and recent messages.', schema({ id: str('Dot ID or name.') }, ['id'])],
+  ['dot_update', 'Update dot fields; pass null to clear persona, size, brief_at, or rules.', schema({
+    id: str('Dot ID or name.'), name: text,
+    persona: nullableStr('Persona name, or null to clear.'),
+    size: nullableStr('Tier, or null to inherit.', { enum: [...TIER_SIZES, null] }),
+    mode: str('Mode.', { enum: PERSONA_MODES }),
+    brief_at: nullableStr('Daily brief local time as HH:MM, or null to clear.'),
+    rules: nullableStr('Dot rules text, or null to clear.'),
+  }, ['id'])],
+  ['dot_remove', 'Remove a dot (refuses while it owns active responsibilities unless with_duties is true).', schema({
+    id: str('Dot ID or name.'), with_duties: bool('Also remove all responsibilities owned by this dot.'),
+  }, ['id'])],
+  ['dot_say', 'Send a message to a dot and trigger an immediate turn.', schema({ id: str('Dot ID or name.'), text }, ['id', 'text'])],
+  ['duty_add', 'Create an ongoing duty.', schema({ goal: text, title: text, persona: text, size: str('Tier.', { enum: TIER_SIZES }), mode: str('Mode.', { enum: PERSONA_MODES }), project: text, assignee: text, dot: str('Dot ID or name.') }, ['goal'])],
+  ['duty_update', 'Update ongoing duty fields; pass null to clear persona, size, project, assignee, or dot.', schema({
     id: taskId, title: text, goal: text,
     persona: nullableStr('Persona name, or null to clear.'),
     size: nullableStr('Tier, or null to inherit.', { enum: [...TIER_SIZES, null] }),
     mode: str('Mode.', { enum: PERSONA_MODES }),
     project: nullableStr('Project ID, or null to clear.'),
     assignee: nullableStr('Assignee, or null to clear.'),
+    dot: nullableStr('Dot ID or name, or null to clear.'),
   }, ['id'])],
-  ['duty_list', 'List duties.', schema({ status: str('Duty status.', { enum: [...DUTY_STATUSES, 'all'] }) })],
+  ['duty_list', 'List duties.', schema({ status: str('Duty status.', { enum: [...DUTY_STATUSES, 'all'] }), dot: str('Filter by dot ID or name.') })],
   ['duty_show', 'Show a duty and recent runs.', schema({ id: taskId }, ['id'])],
   ['duty_messages', 'List a duty conversation.', schema({ id: taskId, limit }, ['id'])],
   ['duty_say', 'Send a message to a duty.', schema({ id: taskId, text }, ['id', 'text'])],
@@ -97,7 +120,7 @@ function validateInput(input, inputSchema, toolName) {
     if (rule.minimum !== undefined && value < rule.minimum || rule.maximum !== undefined && value > rule.maximum) throw new ParamsError(`${key} is out of range`);
   }
   for (const key of inputSchema.required) if (!(key in input)) throw new ParamsError(`missing argument: ${key}`);
-  for (const key of ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal']) {
+  for (const key of ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal', 'dot']) {
     if (key in input && typeof input[key] === 'string' && !input[key].trim()) throw new ParamsError(`${key} must not be empty`);
   }
   if ((toolName === 'duty_add' || toolName === 'duty_update') && typeof input.assignee === 'string' && !input.assignee.trim()) {
@@ -110,7 +133,7 @@ function validateInput(input, inputSchema, toolName) {
   if (input.model !== undefined) {
     try { parseModelArg(input.model); } catch (err) { throw new ParamsError(err.message); }
   }
-  if ((toolName === 'task_update' || toolName === 'duty_update') && Object.keys(input).length === 1) throw new ParamsError(`${toolName} needs at least one field`);
+  if ((toolName === 'task_update' || toolName === 'duty_update' || toolName === 'dot_update') && Object.keys(input).length === 1) throw new ParamsError(`${toolName} needs at least one field`);
   return input;
 }
 
@@ -282,22 +305,59 @@ export async function startMcpServer(config, {
         const pid = detached(spawn, ['routines', 'run', a.name, ...(a.dry_run ? ['--dry-run'] : [])], current, env);
         return { started: true, routine: a.name, pid };
       }
+      case 'dot_add': {
+        const dot = validateDot(a);
+        validateDotPersona(current, dot);
+        return db.createDot(dot);
+      }
+      case 'dot_list': return db.listDots();
+      case 'dot_show': {
+        const dot = dotView(db, a.id);
+        if (!dot) throw new Error(`dot not found: ${a.id}`);
+        return dot;
+      }
+      case 'dot_update': {
+        const existing = resolveDot(db, a.id);
+        const { id: _id, ...rawChanges } = a;
+        const changes = validateDotUpdate(rawChanges);
+        if (changes.persona !== undefined || changes.mode !== undefined) {
+          validateDotPersona(current, { ...existing, ...changes });
+        }
+        return db.updateDot(existing.id, changes);
+      }
+      case 'dot_remove': {
+        const removed = db.removeDot(a.id, { withDuties: a.with_duties === true });
+        if (!removed) throw new Error(`dot not found: ${a.id}`);
+        return { id: removed.id, name: removed.name, removed: true };
+      }
+      case 'dot_say': {
+        const dot = resolveDot(db, a.id);
+        return sayToDuty(current, db, dot.home_duty_id, a.text, { spawn, env });
+      }
       case 'duty_add': {
         const duty = validateDuty(a);
         validateDutyPersona(current, duty);
-        return db.createDuty(duty);
+        const dot_id = duty.dot !== undefined ? resolveDot(db, duty.dot).id : null;
+        return db.createDuty({ ...duty, dot_id });
       }
       case 'duty_update': {
         const existing = db.getDuty(a.id);
         if (!existing) throw new Error(`duty not found: ${a.id}`);
         const { id: _id, ...rawChanges } = a;
         const changes = validateDutyUpdate(rawChanges);
+        if (changes.dot !== undefined) {
+          changes.dot_id = changes.dot === null ? null : resolveDot(db, changes.dot).id;
+          delete changes.dot;
+        }
         if (changes.persona !== undefined || changes.mode !== undefined) {
           validateDutyPersona(current, { ...existing, ...changes });
         }
         return db.updateDuty(a.id, changes);
       }
-      case 'duty_list': return db.listDuties({ status: a.status ?? 'all' });
+      case 'duty_list': {
+        const dotId = a.dot !== undefined ? resolveDot(db, a.dot).id : null;
+        return db.listDuties({ status: a.status ?? 'all', dotId });
+      }
       case 'duty_show': {
         const duty = dutyView(db, a.id);
         if (!duty) throw new Error(`duty not found: ${a.id}`);
@@ -307,8 +367,7 @@ export async function startMcpServer(config, {
         if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
         return db.listDutyMessages(a.id, a.limit ?? 50);
       case 'duty_say':
-        if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
-        return db.sayToDuty(a.id, validateDutyMessage(a.text));
+        return sayToDuty(current, db, a.id, a.text, { spawn, env });
       case 'duty_pause':
       case 'duty_resume': {
         if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);

@@ -14,7 +14,10 @@ import http from 'node:http';
 import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
-import { DUTY_STATUSES, dutyView, validateDuty, validateDutyMessage, validateDutyPersona, validateDutyUpdate } from './duties.js';
+import {
+  dotView, DUTY_STATUSES, dutyView, resolveDot, sayToDuty, spawnDutyRun, validateDot, validateDotPersona,
+  validateDotUpdate, validateDuty, validateDutyPersona, validateDutyUpdate,
+} from './duties.js';
 import { isDue } from './due.js';
 import { sayToRun } from './events.js';
 import { TrackerError, UnsupportedError } from './errors.js';
@@ -176,11 +179,7 @@ function spawnRoutineProcess(config, name) {
 }
 
 function spawnDutyProcess(config, id, dryRun = false) {
-  const child = nodeSpawn(process.execPath, [BIN_PATH, '--config', config.path, 'duty', 'run', id,
-    ...(dryRun ? ['--dry-run'] : [])], { cwd: config.root, detached: true, stdio: 'ignore' });
-  child.on('error', () => {});
-  child.unref();
-  return child.pid ?? null;
+  return spawnDutyRun(config, id, { dryRun });
 }
 
 function send(res, status, body, headers = {}) {
@@ -399,16 +398,71 @@ export function makeRoutes(ctx) {
     ['GET', /^\/api\/status$/, () => ({
       tracker: ctx.config.tracker.type, routines: ctx.config.routines.length, fullTextSearch: store.fts,
     })],
+    ['GET', /^\/api\/dots$/, () => store.listDots()],
+    ['POST', /^\/api\/dots$/, (_, __, body) => {
+      try {
+        const dot = validateDot(body);
+        validateDotPersona(ctx.config, dot);
+        return [201, store.createDot(dot)];
+      } catch (err) { throw new HttpError(/already exists/.test(err.message) ? 409 : 400, err.message); }
+    }],
+    ['GET', /^\/api\/dots\/([^/]+)$/, ([id]) => {
+      const dot = dotView(store, id);
+      if (!dot) throw new HttpError(404, `dot not found: ${id}`);
+      return dot;
+    }],
+    ['PATCH', /^\/api\/dots\/([^/]+)$/, ([id], __, body) => {
+      const existing = store.getDot(id);
+      if (!existing) throw new HttpError(404, `dot not found: ${id}`);
+      try {
+        const changes = validateDotUpdate(body);
+        if (changes.persona !== undefined || changes.mode !== undefined) {
+          validateDotPersona(ctx.config, { ...existing, ...changes });
+        }
+        return store.updateDot(existing.id, changes);
+      } catch (err) { throw new HttpError(/already exists/.test(err.message) ? 409 : 400, err.message); }
+    }],
+    ['DELETE', /^\/api\/dots\/([^/]+)$/, ([id], query, body) => {
+      const withDuties = query.get('with_duties') === 'true' || query.get('with_duties') === '1' || body.with_duties === true;
+      let removed;
+      try { removed = store.removeDot(id, { withDuties }); }
+      catch (err) { throw new HttpError(409, err.message); }
+      if (!removed) throw new HttpError(404, `dot not found: ${id}`);
+      return { id: removed.id, name: removed.name, removed: true };
+    }],
+    ['GET', /^\/api\/dots\/([^/]+)\/messages$/, ([id], query) => {
+      const dot = store.getDot(id);
+      if (!dot) throw new HttpError(404, `dot not found: ${id}`);
+      const raw = query.get('limit');
+      if (raw !== null && (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > 500)) throw new HttpError(400, 'limit must be from 1 to 500');
+      return store.listDutyMessages(dot.home_duty_id, Number(raw ?? 50));
+    }],
+    ['POST', /^\/api\/dots\/([^/]+)\/messages$/, ([id], __, body) => {
+      const dot = store.getDot(id);
+      if (!dot) throw new HttpError(404, `dot not found: ${id}`);
+      try {
+        return [201, sayToDuty(ctx.config, store, dot.home_duty_id, body.text,
+          { spawnDuty: ctx.spawnDuty, spawn: ctx.spawn, env: ctx.env })];
+      } catch (err) { throw new HttpError(400, err.message); }
+    }],
     ['GET', /^\/api\/duties$/, (_, query) => {
       const status = query.get('status') ?? 'all';
       if (![...DUTY_STATUSES, 'all'].includes(status)) throw new HttpError(400, 'invalid duty status');
-      return store.listDuties({ status });
+      const dotRef = query.get('dot');
+      let dotId = null;
+      if (dotRef !== null) {
+        const dot = store.getDot(dotRef);
+        if (!dot) throw new HttpError(404, `dot not found: ${dotRef}`);
+        dotId = dot.id;
+      }
+      return store.listDuties({ status, dotId });
     }],
     ['POST', /^\/api\/duties$/, (_, __, body) => {
       try {
         const duty = validateDuty(body);
         validateDutyPersona(ctx.config, duty);
-        return [201, store.createDuty(duty)];
+        const dot_id = duty.dot !== undefined && duty.dot !== null ? resolveDot(store, duty.dot).id : null;
+        return [201, store.createDuty({ ...duty, dot_id })];
       }
       catch (err) { throw new HttpError(400, err.message); }
     }],
@@ -422,6 +476,10 @@ export function makeRoutes(ctx) {
       if (!existing) throw new HttpError(404, `duty not found: ${id}`);
       try {
         const changes = validateDutyUpdate(body);
+        if (changes.dot !== undefined) {
+          changes.dot_id = changes.dot === null ? null : resolveDot(store, changes.dot).id;
+          delete changes.dot;
+        }
         if (changes.persona !== undefined || changes.mode !== undefined) {
           validateDutyPersona(ctx.config, { ...existing, ...changes });
         }
@@ -436,7 +494,10 @@ export function makeRoutes(ctx) {
     }],
     ['POST', /^\/api\/duties\/([^/]+)\/messages$/, ([id], __, body) => {
       if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
-      try { return [201, store.sayToDuty(id, validateDutyMessage(body.text))]; }
+      try {
+        return [201, sayToDuty(ctx.config, store, id, body.text,
+          { spawnDuty: ctx.spawnDuty, spawn: ctx.spawn, env: ctx.env })];
+      }
       catch (err) { throw new HttpError(400, err.message); }
     }],
     ['POST', /^\/api\/duties\/([^/]+)\/(pause|resume)$/, ([id, action]) => {
@@ -444,7 +505,10 @@ export function makeRoutes(ctx) {
       return store.setDutyStatus(id, action === 'pause' ? 'paused' : 'active');
     }],
     ['DELETE', /^\/api\/duties\/([^/]+)$/, ([id]) => {
-      if (!store.removeDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
+      let removed;
+      try { removed = store.removeDuty(id); }
+      catch (err) { throw new HttpError(409, err.message); }
+      if (!removed) throw new HttpError(404, `duty not found: ${id}`);
       return { id, removed: true };
     }],
     ['POST', /^\/api\/duties\/([^/]+)\/run$/, ([id], __, body) => {
@@ -778,6 +842,7 @@ export async function startServer(config, {
     store: db,
     token: secret,
     tokenRequired,
+    env,
     spawnRoutine,
     spawnDuty,
     tracker: () => {

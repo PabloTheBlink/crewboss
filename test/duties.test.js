@@ -31,12 +31,12 @@ test('duty migrations 11 and 12 apply to a phase-1 database and a fresh database
     const db = new DatabaseSync(file);
     db.exec('PRAGMA foreign_keys = ON');
     if (prior) {
-      assert.equal(migrate(db, MIGRATIONS.slice(0, -1)), 11);
+      assert.equal(migrate(db, MIGRATIONS.slice(0, 11)), 11);
       db.prepare("INSERT INTO tasks (id, project, title, created_at, updated_at) VALUES ('old', 'p', 'Old', ?, ?)").run(at, at);
       db.prepare("INSERT INTO duties (id, title, goal, next_check_at, created_at, updated_at) VALUES ('old-duty', 'Old duty', 'Goal', ?, ?, ?)").run(at, at, at);
       db.prepare("INSERT INTO duty_runs (duty_id, started_at, status) VALUES ('old-duty', ?, 'ok')").run(at);
     }
-    assert.equal(migrate(db), 12);
+    assert.equal(migrate(db, MIGRATIONS.slice(0, 12)), 12);
     assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name = 'duties'").get());
     assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name = 'duty_runs'").get());
     assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name = 'duty_messages'").get());
@@ -586,7 +586,7 @@ test('duty channel sends, stores refs, retries failures, and stays idle when abs
   assert.equal(delivered.ref, 'ref-1');
   assert.equal(delivered.delivered_at, at);
   assert.deepEqual(JSON.parse(spawn.calls[0].input), { op: 'send', options: { room: 'test' },
-    args: { duty: { id: duty.id, title: duty.title }, kind: 'message', text: 'Hello', message_id: message.id } });
+    args: { duty: { id: duty.id, title: duty.title }, dot: null, kind: 'message', text: 'Hello', message_id: message.id } });
   f.config.channel = null;
   f.db.addDutyMessage(duty.id, 'out', 'message', 'Stored only', at);
   await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });

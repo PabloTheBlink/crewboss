@@ -252,6 +252,26 @@ export const MIGRATIONS = [
       CREATE INDEX duty_messages_pending ON duty_messages (direction, delivered_at, id);
     `,
   },
+  {
+    version: 13,
+    sql: `
+      CREATE TABLE dots (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        persona TEXT,
+        size TEXT CHECK (size IN ('small', 'medium', 'large')),
+        mode TEXT NOT NULL DEFAULT 'write' CHECK (mode IN ('read', 'write')),
+        rules TEXT NOT NULL DEFAULT '',
+        brief_at TEXT,
+        last_brief_on TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      ALTER TABLE duties ADD COLUMN dot_id TEXT REFERENCES dots (id) ON DELETE SET NULL;
+      ALTER TABLE duties ADD COLUMN role TEXT NOT NULL DEFAULT 'responsibility' CHECK (role IN ('responsibility', 'home'));
+      CREATE INDEX duties_dot ON duties (dot_id, role);
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -309,7 +329,8 @@ const NOTE_COLUMNS = 'memory.id, memory.scope, memory.text, memory.author, memor
 export const TASK_STATUSES = ['open', 'in_progress', 'done'];
 export const TASK_PRIORITIES = ['high', 'medium', 'low'];
 const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee', 'due'];
-const DUTY_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee'];
+const DUTY_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot_id'];
+const DOT_FIELDS = ['name', 'persona', 'size', 'mode', 'rules', 'brief_at'];
 export const ORPHAN_SUMMARY = 'process gone';
 
 function readVersion(db) {
@@ -412,14 +433,16 @@ export class Store {
     this.closed = true;
   }
 
-  createDuty({ goal, title, persona = null, size = null, mode = 'read', project = null, assignee = null }, now = new Date().toISOString()) {
+  createDuty({ goal, title, persona = null, size = null, mode = 'read', project = null, assignee = null, dot_id = null,
+    role = 'responsibility', next_check_at = undefined }, now = new Date().toISOString()) {
+    const nextCheck = next_check_at === undefined ? now : next_check_at;
     const insert = this.db.prepare(`INSERT INTO duties
-      (id, title, goal, persona, size, mode, project, assignee, next_check_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      (id, title, goal, persona, size, mode, project, assignee, dot_id, role, next_check_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     for (;;) {
       const id = randomUUID().replaceAll('-', '').slice(0, 8);
       try {
-        insert.run(id, title, goal, persona, size, mode, project, assignee, now, now, now);
+        insert.run(id, title, goal, persona, size, mode, project, assignee, dot_id, role, nextCheck, now, now);
         return this.getDuty(id);
       } catch (err) {
         if (!/UNIQUE constraint failed: duties\.id/.test(err.message)) throw err;
@@ -432,10 +455,14 @@ export class Store {
     return row ? { ...row } : null;
   }
 
-  listDuties({ status = 'all', due = null } = {}) {
-    return this.db.prepare(`SELECT * FROM duties WHERE (? = 'all' OR status = ?)
-      AND (? IS NULL OR (awaiting_reply = 0 AND julianday(next_check_at) <= julianday(?))) ORDER BY next_check_at, created_at, id`)
-      .all(status, status, due, due).map((row) => ({ ...row }));
+  listDuties({ status = 'all', due = null, dotId = null, role = 'responsibility' } = {}) {
+    return this.db.prepare(`SELECT * FROM duties
+      WHERE (? = 'all' OR status = ?)
+        AND (? = 'all' OR role = ?)
+        AND (? IS NULL OR dot_id = ?)
+        AND (? IS NULL OR (awaiting_reply = 0 AND julianday(next_check_at) <= julianday(?)))
+      ORDER BY next_check_at, created_at, id`)
+      .all(status, status, role, role, dotId, dotId, due, due).map((row) => ({ ...row }));
   }
 
   setDutyStatus(id, status, now = new Date().toISOString()) {
@@ -446,15 +473,154 @@ export class Store {
   }
 
   updateDuty(id, changes, now = new Date().toISOString()) {
+    const existing = this.getDuty(id);
+    if (!existing) return null;
+    if (existing.role === 'home' && changes.dot_id !== undefined && changes.dot_id !== existing.dot_id) {
+      throw new StoreError("cannot reassign a dot's home duty");
+    }
     const fields = DUTY_FIELDS.filter((field) => changes[field] !== undefined);
-    if (!fields.length || !this.getDuty(id)) return this.getDuty(id);
+    if (!fields.length) return existing;
     this.db.prepare(`UPDATE duties SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
       .run(...fields.map((f) => changes[f]), now, id);
     return this.getDuty(id);
   }
 
   removeDuty(id) {
+    const existing = this.getDuty(id);
+    if (!existing) return false;
+    if (existing.role === 'home') throw new StoreError("cannot remove a dot's home duty directly; use dot rm");
     return this.db.prepare('DELETE FROM duties WHERE id = ?').run(id).changes > 0;
+  }
+
+  // Dots (personal assistants owning a home conversation duty and responsibilities).
+
+  createDot({ name, persona = null, size = null, mode = 'write', rules = '', brief_at = null }, now = new Date().toISOString()) {
+    const insertDot = this.db.prepare(`INSERT INTO dots
+      (id, name, persona, size, mode, rules, brief_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const insertHome = this.db.prepare(`INSERT INTO duties
+      (id, title, goal, persona, size, mode, dot_id, role, status, next_check_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'home', 'active', NULL, ?, ?)`);
+    return inTransaction(this.db, () => {
+      let dotId;
+      for (;;) {
+        dotId = randomUUID().replaceAll('-', '').slice(0, 8);
+        try {
+          insertDot.run(dotId, name, persona, size, mode, rules, brief_at, now, now);
+          break;
+        } catch (err) {
+          if (/UNIQUE constraint failed: dots\.name/.test(err.message)) throw new StoreError(`dot already exists: ${name}`);
+          if (!/UNIQUE constraint failed: dots\.id/.test(err.message)) throw err;
+        }
+      }
+      for (;;) {
+        const homeId = randomUUID().replaceAll('-', '').slice(0, 8);
+        try {
+          insertHome.run(homeId, name, `be ${name}'s home conversation`, persona, size, mode, dotId, now, now);
+          break;
+        } catch (err) {
+          if (!/UNIQUE constraint failed: duties\.id/.test(err.message)) throw err;
+        }
+      }
+      return this.getDot(dotId);
+    });
+  }
+
+  getDotHomeDuty(dotId) {
+    const row = this.db.prepare("SELECT * FROM duties WHERE dot_id = ? AND role = 'home'").get(dotId);
+    return row ? { ...row } : null;
+  }
+
+  getDot(idOrName) {
+    const sql = `SELECT d.*, h.id AS home_duty_id
+      FROM dots d LEFT JOIN duties h ON h.dot_id = d.id AND h.role = 'home'`;
+    const row = this.db.prepare(`${sql} WHERE d.id = ?`).get(idOrName)
+      ?? this.db.prepare(`${sql} WHERE d.name = ?`).get(idOrName);
+    return row ? { ...row } : null;
+  }
+
+  listDots() {
+    return this.db.prepare(`SELECT d.*, h.id AS home_duty_id
+      FROM dots d LEFT JOIN duties h ON h.dot_id = d.id AND h.role = 'home'
+      ORDER BY d.created_at, d.id`).all().map((row) => ({ ...row }));
+  }
+
+  updateDot(idOrName, changes, now = new Date().toISOString()) {
+    const existing = this.getDot(idOrName);
+    if (!existing) return null;
+    const fields = DOT_FIELDS.filter((field) => changes[field] !== undefined);
+    if (!fields.length) return existing;
+    return inTransaction(this.db, () => {
+      try {
+        this.db.prepare(`UPDATE dots SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
+          .run(...fields.map((f) => changes[f]), now, existing.id);
+      } catch (err) {
+        if (/UNIQUE constraint failed: dots\.name/.test(err.message)) throw new StoreError(`dot already exists: ${changes.name}`);
+        throw err;
+      }
+      const updated = this.getDot(existing.id);
+      if (updated.home_duty_id && ['name', 'persona', 'size', 'mode'].some((f) => changes[f] !== undefined)) {
+        this.db.prepare('UPDATE duties SET title = ?, goal = ?, persona = ?, size = ?, mode = ?, updated_at = ? WHERE id = ?')
+          .run(updated.name, `be ${updated.name}'s home conversation`, updated.persona, updated.size, updated.mode, now, updated.home_duty_id);
+      }
+      return updated;
+    });
+  }
+
+  setDotLastBrief(dotId, dateStr, now = new Date().toISOString()) {
+    this.db.prepare('UPDATE dots SET last_brief_on = ?, updated_at = ? WHERE id = ?').run(dateStr, now, dotId);
+    return this.getDot(dotId);
+  }
+
+  removeDot(idOrName, { withDuties = false } = {}) {
+    const existing = this.getDot(idOrName);
+    if (!existing) return null;
+    return inTransaction(this.db, () => {
+      const active = this.db.prepare("SELECT COUNT(*) AS n FROM duties WHERE dot_id = ? AND role = 'responsibility' AND status = 'active'").get(existing.id).n;
+      if (active > 0 && !withDuties) {
+        throw new StoreError(`dot '${existing.name}' owns ${active} active ${active === 1 ? 'responsibility' : 'responsibilities'}; pause or remove them first, or pass --with-duties`);
+      }
+      if (withDuties) this.db.prepare('DELETE FROM duties WHERE dot_id = ?').run(existing.id);
+      else this.db.prepare("DELETE FROM duties WHERE dot_id = ? AND role = 'home'").run(existing.id);
+      this.db.prepare('DELETE FROM dots WHERE id = ?').run(existing.id);
+      return existing;
+    });
+  }
+
+  listLatestDutyRuns(dutyIds) {
+    if (!dutyIds.length) return new Map();
+    const placeholders = dutyIds.map(() => '?').join(', ');
+    const rows = this.db.prepare(`SELECT r.* FROM duty_runs r
+      INNER JOIN (SELECT duty_id, MAX(id) AS max_id FROM duty_runs WHERE duty_id IN (${placeholders}) GROUP BY duty_id) latest
+      ON r.id = latest.max_id`).all(...dutyIds);
+    return new Map(rows.map((row) => [row.duty_id, { ...row, actions: JSON.parse(row.actions) }]));
+  }
+
+  listDutyRunsBatch(dutyIds, { since = null, limitPerDuty = 5 } = {}) {
+    if (!dutyIds.length) return new Map();
+    const placeholders = dutyIds.map(() => '?').join(', ');
+    const whereSince = since ? 'AND started_at >= ?' : '';
+    const params = since ? [...dutyIds, since] : [...dutyIds];
+    const rows = this.db.prepare(`SELECT * FROM duty_runs WHERE duty_id IN (${placeholders}) ${whereSince} ORDER BY id DESC`).all(...params);
+    const byDuty = new Map();
+    for (const row of rows) {
+      const list = byDuty.get(row.duty_id) ?? [];
+      if (list.length < limitPerDuty) {
+        list.push({ ...row, actions: JSON.parse(row.actions) });
+        byDuty.set(row.duty_id, list);
+      }
+    }
+    return byDuty;
+  }
+
+  listWaitingDutyQuestions(dutyIds) {
+    if (!dutyIds.length) return new Map();
+    const placeholders = dutyIds.map(() => '?').join(', ');
+    const rows = this.db.prepare(`SELECT m.* FROM duty_messages m
+      INNER JOIN (SELECT duty_id, MAX(id) AS max_id FROM duty_messages
+        WHERE duty_id IN (${placeholders}) AND direction = 'out' AND kind = 'question' GROUP BY duty_id) latest
+      ON m.id = latest.max_id`).all(...dutyIds);
+    return new Map(rows.map((row) => [row.duty_id, { ...row }]));
   }
 
   startDutyRun(id, logDir, now = new Date().toISOString()) {
@@ -525,7 +691,12 @@ export class Store {
   }
 
   undeliveredDutyMessages() {
-    return this.db.prepare("SELECT m.*, d.title AS duty_title FROM duty_messages m JOIN duties d ON d.id = m.duty_id WHERE m.direction = 'out' AND m.delivered_at IS NULL ORDER BY m.id").all();
+    return this.db.prepare(`SELECT m.*, d.title AS duty_title, d.dot_id AS dot_id, dt.name AS dot_name
+      FROM duty_messages m
+      JOIN duties d ON d.id = m.duty_id
+      LEFT JOIN dots dt ON dt.id = d.dot_id
+      WHERE m.direction = 'out' AND m.delivered_at IS NULL
+      ORDER BY m.id`).all().map((row) => ({ ...row }));
   }
 
   markDutyMessageDelivered(id, ref, now = new Date().toISOString()) {

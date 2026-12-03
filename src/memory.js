@@ -20,6 +20,7 @@ export function isValidScope(scope) {
   if (kind === 'persona') return NAME_RE.test(value) || value.split('/').length === 2 && value.split('/').every((part) => NAME_RE.test(part));
   if (kind === 'routine') return NAME_RE.test(value);
   if (kind === 'duty') return /^[a-f0-9]{8}$/.test(value);
+  if (kind === 'dot') return /^[a-f0-9]{8}$/.test(value);
   if (kind === 'project') return value.trim() !== '' && !/[\r\n]/.test(value);
   return false;
 }

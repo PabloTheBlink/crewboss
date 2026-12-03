@@ -1,9 +1,10 @@
-/** Ongoing goals selected by tick and carried forward through scoped memory and run history. */
+/** Ongoing goals and dot personal assistants carried forward through scoped memory and run history. */
+import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { formatCandidateLabel, selectCandidates } from './candidates.js';
-import { acquireLock } from './lock.js';
+import { acquireLock, isLockHeld } from './lock.js';
 import { memorySection } from './memory.js';
 import { loadConfiguredPersona } from './personas.js';
 import { makeQuotaChecker } from './quota.js';
@@ -13,6 +14,7 @@ import { agentMarkdown, formatOpenTasks, JSON_BLOCK_RE, parseReport, publishRout
 import * as runners from './runners/index.js';
 import { openStore, storePath } from './store.js';
 import { makeTracker } from './trackers/index.js';
+import { BIN_PATH } from './units.js';
 import { writeJson } from './fsutil.js';
 
 export const DUTY_STATUSES = ['active', 'paused', 'done'];
@@ -21,16 +23,85 @@ const DAY = 24 * 60;
 const RECENT_MESSAGE_LIMIT = 30;
 const CONVERSATION_BYTES = 8192;
 const TRUNCATED = ' [truncated]';
-const FRAME = `# Ongoing duty
+const BRIEF_AT_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
+const FRAME_TOP = `# Ongoing duty
 
 You own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes.
-After every run in which you did something or learned something new, send ONE short message with what you did, what you found (with numbers when you have them), and what you will do next. Stay silent only when nothing happened. The user's stated preferences about how often or how much to report override this; record them in memory with a note starting PREFERENCE: and follow them.
-Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory with a note starting APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.
+After every run in which you did something or learned something new, send ONE short message with what you did, what you found (with numbers when you have them), and what you will do next. Stay silent only when nothing happened. The user's stated preferences about how often or how much to report override this; record them in memory with a note starting PREFERENCE: and follow them.`;
+const FRAME_APPROVAL = `Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory with a note starting APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.
 End your answer with ONE fenced \`\`\`json block containing:
 {"summary":"...","actions":["..."],"next_check_in_minutes":180,"status":"active","memory":["durable lesson or preference"],"messages":["optional message"],"question":"optional question","findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
 Use status done only when the goal is complete. Choose the shortest interval in which you can make useful progress (keep working on the next actions instead of waiting for new metrics); use long waits only when you are blocked on something that changes slowly.
 Actions, memory, findings, messages, and question are optional. Omit them when empty or when there is nothing to send or ask.
 `;
+
+function dotFrame(dot) {
+  const parts = [
+    `# Assistant: ${dot.name}`,
+    `You are ${dot.name}, the user's personal assistant. You own ongoing responsibilities and talk directly to the user in natural language.`,
+  ];
+  if (dot.rules?.trim()) {
+    parts.push(`# Rules\n\n${dot.rules.trim()}\n\nAlways follow these rules above any general guidance below.`);
+  }
+  parts.push([
+    'Answer every unread user message now; always send at least one item in messages back when replying to the user.',
+    'Decide what to do: answer from what you know, take on a new ongoing responsibility, change/pause/stop one, launch an agent, manage tasks, or remember a preference.',
+    'You can manage your responsibilities and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
+    `- crewboss duty add "<goal>" --dot ${dot.id} [--mode read|write] [--title "..."] [--persona P] [--size S] [--project P] [--assignee A]`,
+    `- crewboss duty list --dot ${dot.id}`,
+    '- crewboss duty show|update|pause|resume|rm <id>',
+    '- crewboss duty say <id> "<text>"',
+    '- crewboss agent <persona> "<task>"',
+    '- crewboss task list|show|add|update|done|comment ...',
+    `- crewboss memory add "<text>" --scope dot:${dot.id} | crewboss memory list|search|rm ...`,
+    'Record user preferences in memory starting with PREFERENCE:.',
+    "Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory starting with APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.",
+    "When you have nothing pending, you may look for ways to help toward the user's goals using read-only investigation and propose them; schedule an idle check via next_check_in_minutes (15 minutes to 7 days), or omit it for no scheduled check.",
+    'In read mode, only investigate and propose actions; do not make changes.',
+    'End your answer with ONE fenced ```json block containing:',
+    '{"summary":"...","actions":["..."],"messages":["reply to the user"],"question":"optional question","memory":["PREFERENCE: ..."],"next_check_in_minutes":null,"status":"active"}',
+    'next_check_in_minutes is optional for the home conversation (omit or null for no scheduled check; otherwise 15 minutes to 7 days). actions, memory, question, and findings are optional.',
+  ].join('\n'));
+  return parts.join('\n\n');
+}
+
+function formatDotResponsibilities(responsibilities) {
+  if (!responsibilities.length) return '# Responsibilities\n\nNone.';
+  const lines = ['# Responsibilities', ''];
+  for (const r of responsibilities) {
+    const state = r.awaiting_reply ? 'waiting for reply' : r.status;
+    const next = r.next_check_at ?? 'none';
+    const last = r.last_run ? `${r.last_run.started_at} [${r.last_run.status}] ${r.last_run.summary || '(no summary)'}` : 'no runs yet';
+    lines.push(`- ${r.id} "${r.title}" [${state}, mode: ${r.mode}] next_check: ${next}; last run: ${last}`);
+    if (r.recent_runs?.length > 1) {
+      for (const run of r.recent_runs.slice(1)) {
+        lines.push(`  - earlier run ${run.started_at} [${run.status}]: ${run.summary || '(no summary)'}`);
+      }
+    }
+    if (r.waiting_question) lines.push(`  - waiting question: ${r.waiting_question.text}`);
+  }
+  return lines.join('\n');
+}
+
+export function localDateString(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function localTimeHHMM(date = new Date()) {
+  const h = String(date.getHours()).padStart(2, '0');
+  const m = String(date.getMinutes()).padStart(2, '0');
+  return `${h}:${m}`;
+}
+
+export function isBriefDue(dot, now = new Date()) {
+  if (!dot?.brief_at) return false;
+  const today = localDateString(now);
+  if (dot.last_brief_on && dot.last_brief_on >= today) return false;
+  return localTimeHHMM(now) >= dot.brief_at;
+}
 
 function nowDate(clock) { return new Date(clock()); }
 function validText(value) { return typeof value === 'string' && value.trim() !== ''; }
@@ -46,11 +117,11 @@ function clipUtf8(value, bytes) {
   return result + TRUNCATED;
 }
 
-function conversationLines(messages, unread) {
+function conversationLines(messages, unread, speaker = 'Duty') {
   const headingBytes = Buffer.byteLength('# Conversation\n\nRecent messages:\n\nUnread user messages (newest last):\n');
   const budget = CONVERSATION_BYTES - headingBytes;
   const recent = messages.slice(-RECENT_MESSAGE_LIMIT).map((m) =>
-    clipUtf8(`- #${m.id} ${m.at} ${m.direction === 'in' ? 'User' : 'Duty'} (${m.kind}): ${m.text}`, budget));
+    clipUtf8(`- #${m.id} ${m.at} ${m.direction === 'in' ? 'User' : speaker} (${m.kind}): ${m.text}`, budget));
   const fresh = unread.map((m) => clipUtf8(`- #${m.id} ${m.text}`, budget));
   const size = () => Buffer.byteLength(`${recent.join('\n')}\n${fresh.join('\n')}`);
   while (size() > budget && recent.length > 1) recent.shift();
@@ -72,8 +143,10 @@ function conversationLines(messages, unread) {
   return { recent: recent.join('\n'), fresh: fresh.join('\n') };
 }
 
-export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee'];
-const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee'];
+export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot'];
+const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee', 'dot'];
+export const DOT_UPDATE_FIELDS = ['name', 'persona', 'size', 'mode', 'rules', 'brief_at'];
+const DOT_CLEARABLE_FIELDS = ['persona', 'size', 'rules', 'brief_at'];
 
 function validateDutyField(key, value, { nullable = false } = {}) {
   if (nullable && value === null) return null;
@@ -94,8 +167,8 @@ export function validateDuty(input) {
   if (input.title !== undefined) validateDutyField('title', input.title);
   if (input.size !== undefined && input.size !== null) validateDutyField('size', input.size);
   if (input.mode !== undefined && input.mode !== null) validateDutyField('mode', input.mode);
-  for (const key of ['persona', 'project', 'assignee']) {
-    if (input[key] !== undefined) validateDutyField(key, input[key]);
+  for (const key of ['persona', 'project', 'assignee', 'dot']) {
+    if (input[key] !== undefined && input[key] !== null) validateDutyField(key, input[key]);
   }
   return { ...input, title: input.title ?? input.goal.trim().slice(0, 80), size: input.size ?? null, mode: input.mode ?? 'read' };
 }
@@ -118,21 +191,116 @@ export function validateDutyPersona(config, duty) {
   catch (err) { throw new Error(`duty persona '${duty.persona}': ${err.message}`); }
 }
 
+function validateDotField(key, value, { nullable = false } = {}) {
+  if (nullable && value === null) return key === 'rules' ? '' : null;
+  if (key === 'name') {
+    if (!validText(value) || /[\r\n]/.test(value)) throw new Error('dot name must be a single nonempty line');
+    return value.trim();
+  }
+  if (key === 'size') {
+    if (!['small', 'medium', 'large'].includes(value)) throw new Error('dot size must be small, medium or large');
+    return value;
+  }
+  if (key === 'mode') {
+    if (!['read', 'write'].includes(value)) throw new Error('dot mode must be read or write');
+    return value;
+  }
+  if (key === 'brief_at') {
+    if (typeof value !== 'string' || !BRIEF_AT_RE.test(value)) throw new Error('dot brief_at must be HH:MM (24-hour local time)');
+    return value;
+  }
+  if (key === 'rules') {
+    if (typeof value !== 'string') throw new Error('dot rules must be a string');
+    return value;
+  }
+  if (!validText(value)) throw new Error(`dot ${key} must not be empty`);
+  return value;
+}
+
+export function validateDot(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('dot needs an object');
+  const allowed = new Set(DOT_UPDATE_FIELDS);
+  for (const key of Object.keys(input)) {
+    if (input[key] !== undefined && !allowed.has(key)) throw new Error(`unknown dot field: ${key}`);
+  }
+  return {
+    name: validateDotField('name', input.name),
+    persona: input.persona !== undefined && input.persona !== null ? validateDotField('persona', input.persona) : null,
+    size: input.size !== undefined && input.size !== null ? validateDotField('size', input.size) : null,
+    mode: input.mode !== undefined && input.mode !== null ? validateDotField('mode', input.mode) : 'write',
+    rules: input.rules !== undefined && input.rules !== null ? validateDotField('rules', input.rules) : '',
+    brief_at: input.brief_at !== undefined && input.brief_at !== null ? validateDotField('brief_at', input.brief_at) : null,
+  };
+}
+
+export function validateDotUpdate(changes) {
+  if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new Error('dot update needs an object');
+  const result = {};
+  for (const [key, value] of Object.entries(changes)) {
+    if (value === undefined) continue;
+    if (!DOT_UPDATE_FIELDS.includes(key)) throw new Error(`unknown dot field: ${key}`);
+    result[key] = validateDotField(key, value, { nullable: DOT_CLEARABLE_FIELDS.includes(key) });
+  }
+  if (!Object.keys(result).length) throw new Error(`dot update needs at least one of ${DOT_UPDATE_FIELDS.join(', ')}`);
+  return result;
+}
+
+export function validateDotPersona(config, dot) {
+  if (!dot.persona) return;
+  try { loadConfiguredPersona(config, dot.persona, { runMode: dot.mode }); }
+  catch (err) { throw new Error(`dot persona '${dot.persona}': ${err.message}`); }
+}
+
+export function resolveDot(db, ref) {
+  const dot = db.getDot(ref);
+  if (!dot) throw new Error(`dot not found: ${ref}`);
+  return dot;
+}
+
 export function dutyView(db, id) {
   const duty = db.getDuty(id);
   return duty ? { ...duty, runs: db.listDutyRuns(id, 5), messages: db.listDutyMessages(id, 5) } : null;
 }
 
-export function buildDutyPrompt(config, duty, { persona = null, memory = '', runs = [], openTasks = [],
-  messages = [], unread = [], now = new Date() } = {}) {
+export function dotView(db, idOrName) {
+  const dot = db.getDot(idOrName);
+  if (!dot) return null;
+  const duties = db.listDuties({ status: 'all', dotId: dot.id, role: 'responsibility' });
+  const ids = duties.map((d) => d.id);
+  const latestRuns = db.listLatestDutyRuns(ids);
+  const waitingQuestions = db.listWaitingDutyQuestions(ids);
+  const responsibilities = duties.map((d) => ({
+    ...d,
+    last_run: latestRuns.get(d.id) ?? null,
+    waiting_question: d.awaiting_reply ? (waitingQuestions.get(d.id) ?? null) : null,
+  }));
+  const messages = dot.home_duty_id ? db.listDutyMessages(dot.home_duty_id, 10) : [];
+  return { ...dot, responsibilities, messages };
+}
+
+export function buildDutyPrompt(config, duty, { persona = null, dot = null, responsibilities = [], brief = false,
+  memory = '', runs = [], openTasks = [], messages = [], unread = [], now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
-  parts.push(FRAME, `# Goal\n\n${duty.goal}`);
+  if (duty.role === 'home' && dot) {
+    parts.push(dotFrame(dot));
+    if (brief) {
+      parts.push(`# Daily brief\n\nIt is time for your daily brief${dot.last_brief_on ? ` (last brief: ${dot.last_brief_on})` : ''}. Send ONE concise message covering:\n- What each responsibility did since the last brief\n- What is currently in progress\n- What needs the user's decision (waiting questions or approvals)`);
+    }
+    parts.push(formatDotResponsibilities(responsibilities));
+  } else {
+    const frame = dot?.rules?.trim()
+      ? `${FRAME_TOP}\n\n# Rules\n\n${dot.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.\n\n${FRAME_APPROVAL}`
+      : `${FRAME_TOP}\n${FRAME_APPROVAL}`;
+    parts.push(frame, `# Goal\n\n${duty.goal}`);
+  }
   if (memory.trim()) parts.push(memory.trim());
-  if (runs.length) parts.push(`# Previous runs\n\n${runs.map((r) => `- ${r.started_at} [${r.status}]: ${r.summary}; actions: ${r.actions.join('; ')}`).join('\n')}`);
+  if (duty.role !== 'home' && runs.length) {
+    parts.push(`# Previous runs\n\n${runs.map((r) => `- ${r.started_at} [${r.status}]: ${r.summary}; actions: ${r.actions.join('; ')}`).join('\n')}`);
+  }
   if (messages.length || unread.length) {
-    const { recent, fresh } = conversationLines(messages, unread);
+    const { recent, fresh } = conversationLines(messages, unread, duty.role === 'home' && dot ? dot.name : 'Duty');
     parts.push(`# Conversation\n\nRecent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
   }
   if (openTasks.length) parts.push(formatOpenTasks(openTasks).trim());
@@ -141,30 +309,60 @@ export function buildDutyPrompt(config, duty, { persona = null, memory = '', run
   return `${parts.join('\n\n')}\n`;
 }
 
-export function parseDutyReport(answer, now = new Date()) {
+export function parseDutyReport(answer, now = new Date(), { home = false } = {}) {
   const blocks = [...answer.matchAll(JSON_BLOCK_RE)];
   if (!blocks.length) throw new Error('missing fenced JSON report');
   let raw;
   try { raw = JSON.parse(blocks.at(-1)[1]); } catch (err) { throw new Error(`malformed JSON report: ${err.message}`); }
-  if (!raw || typeof raw !== 'object' || !['active', 'done'].includes(raw.status)) throw new Error('duty report needs status active|done');
+  const status = raw?.status ?? (home ? 'active' : undefined);
+  if (!raw || typeof raw !== 'object' || !['active', 'done'].includes(status)) throw new Error('duty report needs status active|done');
   if (raw.actions !== undefined && (!Array.isArray(raw.actions) || !raw.actions.every(validText))) throw new Error('duty report needs actions array');
   if (raw.memory !== undefined && (!Array.isArray(raw.memory) || !raw.memory.every(validText))) throw new Error('duty report needs memory array');
   if (raw.messages !== undefined && (!Array.isArray(raw.messages) || !raw.messages.every(validText))) throw new Error('duty report needs messages array');
   if (raw.question !== undefined && !validText(raw.question)) throw new Error('duty report question must not be empty');
-  if (raw.question && raw.status === 'done') throw new Error('duty cannot be done while asking a question');
+  if (raw.question && status === 'done') throw new Error('duty cannot be done while asking a question');
   const findings = raw.findings === undefined ? [] : raw.findings;
   parseReport(`\`\`\`json\n${JSON.stringify({ status: findings?.length ? 'issues' : 'ok', summary: raw.summary, findings })}\n\`\`\``);
   const value = raw.next_check_in_minutes;
-  const warning = !Number.isFinite(value) || value <= 0 ? 'Invalid or missing next_check_in_minutes; using 24 hours.' : null;
-  const minutes = warning ? DAY : Math.max(15, Math.min(7 * DAY, value));
-  return { ...raw, actions: raw.actions ?? [], memory: raw.memory ?? [], findings,
-    status: raw.status, nextCheckAt: new Date(now.getTime() + minutes * MINUTES).toISOString(), warning };
+  let nextCheckAt;
+  let warning = null;
+  if (home && (value === undefined || value === null)) {
+    nextCheckAt = null;
+  } else if (!Number.isFinite(value) || value <= 0) {
+    warning = home ? 'Invalid next_check_in_minutes; leaving unscheduled.' : 'Invalid or missing next_check_in_minutes; using 24 hours.';
+    nextCheckAt = home ? null : new Date(now.getTime() + DAY * MINUTES).toISOString();
+  } else {
+    const minutes = Math.max(15, Math.min(7 * DAY, value));
+    nextCheckAt = new Date(now.getTime() + minutes * MINUTES).toISOString();
+  }
+  return { ...raw, actions: raw.actions ?? [], memory: raw.memory ?? [], findings, status, nextCheckAt, warning };
 }
 
 export function validateDutyMessage(text) {
   if (!validText(text)) throw new Error('duty message must not be empty');
   if (text.length > 10_000) throw new Error('duty message is longer than 10000 characters');
   return text.trim();
+}
+
+export function spawnDutyRun(config, dutyId, { dryRun = false, spawn = nodeSpawn, env = process.env } = {}) {
+  const args = [BIN_PATH, '--config', config.path, 'duty', 'run', dutyId, ...(dryRun ? ['--dry-run'] : [])];
+  const child = spawn(process.execPath, args, { cwd: config.root, stdio: 'ignore', detached: true, env });
+  child.on?.('error', () => {});
+  child.unref?.();
+  return child.pid ?? null;
+}
+
+export function sayToDuty(config, db, dutyId, text, {
+  now = new Date().toISOString(), spawn = nodeSpawn, spawnDuty = undefined, env = process.env, lock = {},
+} = {}) {
+  const duty = db.getDuty(dutyId);
+  if (!duty) throw new Error(`duty not found: ${dutyId}`);
+  const message = db.sayToDuty(duty.id, validateDutyMessage(text), now);
+  if (duty.role === 'home' && !isLockHeld(path.join(config.logsDir, 'duties', `${duty.id}.lock`), lock)) {
+    if (spawnDuty) spawnDuty(config, duty.id, false);
+    else spawnDutyRun(config, duty.id, { spawn, env });
+  }
+  return message;
 }
 
 export async function deliverDutyMessages(config, db, { clock = Date.now, stderr = process.stderr,
@@ -174,8 +372,11 @@ export async function deliverDutyMessages(config, db, { clock = Date.now, stderr
     try {
       const response = await runPlugin(config.channel.command, {
         op: 'send', options: config.channel.options,
-        args: { duty: { id: message.duty_id, title: message.duty_title }, kind: message.kind,
-          text: message.text, message_id: message.id },
+        args: {
+          duty: { id: message.duty_id, title: message.duty_title },
+          dot: message.dot_id ? { id: message.dot_id, name: message.dot_name } : null,
+          kind: message.kind, text: message.text, message_id: message.id,
+        },
       }, { cwd: config.root, timeoutSeconds: config.channel.timeout_seconds,
         ...(channelSpawn ? { spawn: channelSpawn } : {}) });
       if (typeof response?.error === 'string') throw new Error(response.error);
@@ -190,7 +391,7 @@ export async function deliverDutyMessages(config, db, { clock = Date.now, stderr
 /** Execute one duty. A held lock creates no run, so tick remains cheap and safe. */
 export async function runDuty(config, duty, {
   store = undefined, tracker = undefined, launch = runners.launch, quota = undefined, clock = Date.now,
-  lock = {}, stdout = process.stdout, stderr = process.stderr, dryRun = false, channelSpawn = undefined,
+  lock = {}, stdout = process.stdout, stderr = process.stderr, dryRun = false, channelSpawn = undefined, brief: forceBrief = false,
 } = {}) {
   const db = store ?? openStore(config.root);
   const base = path.join(config.logsDir, 'duties');
@@ -205,19 +406,44 @@ export async function runDuty(config, duty, {
       fs.writeFileSync(path.join(runDir, 'answer.md'), '');
     }
     const runId = dryRun ? null : db.startDutyRun(duty.id, runDir, nowDate(clock).toISOString());
+    const dot = duty.dot_id ? db.getDot(duty.dot_id) : null;
+    const isHome = duty.role === 'home';
     let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
-    let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = [];
+    let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = []; let brief = false;
     try {
-      const persona = duty.persona ? loadConfiguredPersona(config, duty.persona, { runMode: duty.mode }) : null;
-      const size = duty.size ?? persona?.size ?? 'medium';
+      const effectiveMode = isHome ? (dot?.mode ?? duty.mode) : duty.mode;
+      const effectivePersonaName = isHome ? (dot?.persona ?? duty.persona) : (duty.persona ?? dot?.persona ?? null);
+      const persona = effectivePersonaName ? loadConfiguredPersona(config, effectivePersonaName, { runMode: effectiveMode }) : null;
+      const effectiveSize = isHome ? (dot?.size ?? duty.size) : duty.size;
+      const size = effectiveSize ?? persona?.size ?? 'medium';
       const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
       const { usable, skipped } = await selectCandidates(size, config.tiers, { allowPaid: false, quota: check });
-      const scopes = ['global', `duty:${duty.id}`, ...(duty.persona ? [`persona:${duty.persona}`] : []), ...(duty.project ? [`project:${duty.project}`] : [])];
+      const scopes = isHome
+        ? ['global', ...(dot ? [`dot:${dot.id}`] : []), ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : [])]
+        : ['global', `duty:${duty.id}`, ...(dot ? [`dot:${dot.id}`] : []), ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : []), ...(duty.project ? [`project:${duty.project}`] : [])];
       const openTasks = duty.project ? await activeTracker.openTasks(duty.project) : [];
       const unread = db.unreadDutyMessages(duty.id);
-      const prompt = buildDutyPrompt(config, duty, { persona, memory: memorySection(db, scopes, config.memoryMaxBytes),
+      const now = nowDate(clock);
+      brief = Boolean(isHome && dot && (forceBrief || (unread.length === 0 && isBriefDue(dot, now))));
+      let responsibilities = [];
+      if (isHome && dot) {
+        const owned = db.listDuties({ status: 'all', dotId: dot.id, role: 'responsibility' });
+        const ownedIds = owned.map((d) => d.id);
+        const latestRuns = db.listLatestDutyRuns(ownedIds);
+        const briefRuns = brief ? db.listDutyRunsBatch(ownedIds, { since: dot.last_brief_on ? `${dot.last_brief_on}T00:00:00` : null, limitPerDuty: 5 }) : new Map();
+        const waitingQuestions = db.listWaitingDutyQuestions(ownedIds);
+        responsibilities = owned.map((d) => ({
+          ...d,
+          last_run: latestRuns.get(d.id) ?? null,
+          recent_runs: brief ? (briefRuns.get(d.id) ?? []) : [],
+          waiting_question: d.awaiting_reply ? (waitingQuestions.get(d.id) ?? null) : null,
+        }));
+      }
+      const prompt = buildDutyPrompt(config, { ...duty, mode: effectiveMode }, {
+        persona, dot, responsibilities, brief, memory: memorySection(db, scopes, config.memoryMaxBytes),
         runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId).slice(0, 5), openTasks,
-        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, now: nowDate(clock) });
+        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, now,
+      });
       unreadIds = unread.map((m) => m.id);
       if (dryRun) {
         stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, skipped, prompt }, null, 2)}\n`);
@@ -228,18 +454,18 @@ export async function runDuty(config, duty, {
         status = 'skipped'; summary = `No usable candidate: ${skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ')}`;
       } else {
         const result = await runners.launchWithFallback(usable, prompt, runDir, config.root, {
-          mode: duty.mode, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path },
+          mode: effectiveMode, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path },
           timeoutSeconds: 20 * 60, checkStartup: true, launcher: launch, stdout, stderr,
         });
         if (!result.chosen) throw new Error('all candidates failed at startup');
         if (result.error) throw result.error;
         if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}`);
         const answer = fs.readFileSync(path.join(runDir, 'answer.md'), 'utf8');
-        const parsed = parseDutyReport(answer, nowDate(clock));
+        const parsed = parseDutyReport(answer, nowDate(clock), { home: isHome });
         status = parsed.status === 'done' ? 'ok' : parsed.findings.length ? 'issues' : 'ok';
         summary = parsed.summary; actions = parsed.actions; nextCheckAt = parsed.nextCheckAt; warning = parsed.warning;
         report = parsed; body = agentMarkdown(answer);
-        if (parsed.status === 'done') status = 'done';
+        if (parsed.status === 'done' && !isHome) status = 'done';
       }
     } catch (err) {
       if (dryRun) throw err;
@@ -257,9 +483,13 @@ export async function runDuty(config, duty, {
           body: body || summary, findings: output.findings });
       } catch (err) { stderr.write(`duty ${duty.id}: reporting error: ${err.message}\n`); }
     }
-    for (const note of report.memory ?? []) db.addMemory({ scope: `duty:${duty.id}`, text: note, author: `duty:${duty.id}` });
+    const memoryScope = isHome && dot ? `dot:${dot.id}` : `duty:${duty.id}`;
+    for (const note of report.memory ?? []) db.addMemory({ scope: memoryScope, text: note, author: memoryScope });
     const previous = db.listDutyRuns(duty.id, 2).find((r) => r.id !== runId);
     db.finishDutyRun(runId, { status: runStatus, summary, actions, nextCheckAt, readMessageIds: unreadIds }, nowDate(clock).toISOString());
+    if (brief && dot && (runStatus === 'ok' || runStatus === 'issues')) {
+      db.setDotLastBrief(dot.id, localDateString(nowDate(clock)), nowDate(clock).toISOString());
+    }
     const pendingReply = db.unreadDutyMessages(duty.id).length > 0;
     for (const message of report.messages ?? []) db.addDutyMessage(duty.id, 'out', 'message', message, nowDate(clock).toISOString());
     if (report.question) {
@@ -269,7 +499,7 @@ export async function runDuty(config, duty, {
     if (status === 'error' && previous?.status !== 'error') {
       db.addDutyMessage(duty.id, 'out', 'error', summary, nowDate(clock).toISOString());
     }
-    if (status === 'done' && !pendingReply) db.setDutyStatus(duty.id, 'done', nowDate(clock).toISOString());
+    if (status === 'done' && !isHome && !pendingReply) db.setDutyStatus(duty.id, 'done', nowDate(clock).toISOString());
     await deliverDutyMessages(config, db, { clock, stderr, channelSpawn });
     writeJson(path.join(runDir, 'status.json'), { status: runStatus, summary, actions,
       next_check_at: db.getDuty(duty.id).next_check_at, warning });
@@ -286,7 +516,30 @@ export async function tick(config, options = {}) {
   try {
     if (!release) return 0;
     await deliverDutyMessages(config, db, options);
-    const due = db.listDuties({ status: 'active', due: new Date((options.clock ?? Date.now)()).toISOString() });
+    const now = nowDate(options.clock ?? Date.now);
+    const nowIso = now.toISOString();
+    const dueHomes = new Map();
+    for (const home of db.listDuties({ status: 'active', due: nowIso, role: 'home' })) {
+      dueHomes.set(home.id, home);
+    }
+    for (const dot of db.listDots()) {
+      if (!isBriefDue(dot, now) || !dot.home_duty_id || dueHomes.has(dot.home_duty_id)) continue;
+      const home = db.getDuty(dot.home_duty_id);
+      if (!home || home.status !== 'active') continue;
+      const lastRun = db.listDutyRuns(home.id, 1)[0];
+      if (lastRun && (lastRun.status === 'error' || lastRun.status === 'skipped')
+        && now.getTime() - Date.parse(lastRun.started_at) < 60 * MINUTES) continue;
+      dueHomes.set(home.id, home);
+    }
+    for (const home of dueHomes.values()) {
+      if (isLockHeld(path.join(config.logsDir, 'duties', `${home.id}.lock`), options.lock ?? {})) continue;
+      try {
+        spawnDutyRun(config, home.id, { spawn: options.spawn, env: options.env });
+      } catch (err) {
+        (options.stderr ?? process.stderr).write(`duty ${home.id}: spawn warning: ${err.message}\n`);
+      }
+    }
+    const due = db.listDuties({ status: 'active', due: nowIso, role: 'responsibility' });
     let code = 0;
     for (const duty of due) {
       const result = await runDuty(config, duty, { ...options, store: db });

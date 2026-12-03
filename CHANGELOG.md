@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Dots (migration 13): personal assistants built on top of duties with a dedicated home conversation duty (`duties.role`, `duties.dot_id`), immediate detached replies on `dot say` / `duty say` to a home duty, non-blocking home-duty dispatch in `tick`, per-dot rules injected above generic approval guidance, persona inheritance and `dot:<id>` memory scope, daily briefs (`brief_at` / `last_brief_on`), idle read-only help with optional `next_check_in_minutes`, activity view (`dot show`), CLI (`dot add|list|show|update|rm|say` and `duty add|list|update --dot`), MCP (`dot_add`, `dot_list`, `dot_show`, `dot_update`, `dot_remove`, `dot_say`), and HTTP API (`/api/dots`, `/api/dots/:id`, `/api/dots/:id/messages`).
 - `duty update` across the store (`updateDuty`), CLI (`duty update <id>` with `--no-persona`, `--no-size`, `--no-project`, and `--no-assignee`), MCP (`duty_update`), and HTTP API (`PATCH /api/duties/:id`), reusing duty validation and persona checks.
 - Opt-in mod services with validated argv commands, command review, and managed long running systemd or launchd units.
 - Duty prompts now include up to 30 recent messages within an approximate 8 KB conversation budget while retaining unread messages.
@@ -18,6 +19,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Channel plugin `send` arguments now include `"dot": {"id", "name"} | null` alongside `"duty": {"id", "title"}` so outgoing messages from dots and their responsibilities are labelled with their owning dot.
 - Duty prompt guidance is now proactive: duties send one short update after any run where they did something or learned something new (staying silent only when nothing happened) and honor user reporting preferences stored as `PREFERENCE:` memory notes. Approval questions are narrowed to unapproved actions that leave the user's own systems or cannot be undone (sending to third parties or posting externally, spending money, deleting data). The JSON example now uses `next_check_in_minutes: 180` and instructs duties to pick the shortest interval for useful progress, saving long waits for slow external blockers.
 
 ## [0.3.0] — 2026-11-28

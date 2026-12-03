@@ -30,7 +30,7 @@ npx crewboss events
 - [Plug anything](#plug-anything) · [Offices](#offices)
 - [Requirements](#requirements) · [Install](#install) · [Manual setup](#manual-setup)
 - [Agents](#agents) · [Talking to your agents](#talking-to-your-agents) · [MCP clients](#use-crewboss-from-claude-code-cursor-or-codex-mcp) · [Main sessions](#main-sessions-presence)
-- [Routines](#routines) · [Duties](#duties) · [Tasks](#tasks) · [Memory](#memory)
+- [Routines](#routines) · [Dots](#dots) · [Duties](#duties) · [Tasks](#tasks) · [Memory](#memory)
 - [Mods](#mods) · [API](#api-and-offices) · [Configuration](#configuration-reference) · [Plugins](#plugins)
 - [Files crewboss writes](#files-crewboss-writes) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Releasing](#releasing) · [License](#license)
 
@@ -291,7 +291,7 @@ For clients that use an `mcpServers` configuration:
 }
 ```
 
-Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, `duty_add`, `duty_update`, `duty_list`, `duty_show`, `duty_messages`, `duty_say`, `duty_pause`, `duty_resume`, `duty_remove`, `duty_run`, and `personas_list`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
+Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, `dot_add`, `dot_list`, `dot_show`, `dot_update`, `dot_remove`, `dot_say`, `duty_add`, `duty_update`, `duty_list`, `duty_show`, `duty_messages`, `duty_say`, `duty_pause`, `duty_resume`, `duty_remove`, `duty_run`, and `personas_list`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
 
 ## Main sessions (presence)
 
@@ -389,14 +389,36 @@ Logs of each run are in `logs/crewboss/routines/<name>/<date>/`.
 
 The scheduled job runs with the `PATH` you had when you ran `install`, so the agent CLIs must be found there.
 
+## Dots
+
+A dot is a personal assistant you talk to in natural language. You tell it what you need; it answers right away, decides whether to reply directly, launch an agent, create tasks, remember a preference, or take on an ongoing responsibility (a duty it owns) that keeps working between conversations.
+
+```bash
+crewboss dot add Nova --brief-at 09:00 --rules $'allow: update our own docs\nask: post externally\nblock: delete data'
+crewboss dot say Nova "Keep an eye on open PRs and let me know every morning"
+crewboss dot show Nova
+crewboss dot list
+crewboss dot update Nova --persona dev --size medium --no-brief
+crewboss dot rm Nova               # refuses while active responsibilities exist; pass --with-duties to remove them too
+```
+
+How a dot works:
+
+- **Immediate conversation:** `dot say <name|id> "<text>"` stores your message on the dot's home conversation and starts a detached turn right away, so replies never wait behind long background responsibilities. If a turn is already in progress, your message stays unread and is picked up as soon as that turn finishes.
+- **Ongoing responsibilities:** A dot can create, update, pause, or stop duties attached to it (`crewboss duty add "<goal>" --dot <name|id>`). Those responsibilities inherit the dot's `rules`, its `persona` (when the duty has none), and its `dot:<id>` memory, and send outgoing updates labelled with both the dot name and the responsibility title.
+- **Rules and approvals:** Per-dot `rules` (`allow:`, `ask:`, `block:` lines or plain text) are injected into the dot's prompt and into every responsibility it owns above the generic approval guidance. Granted permissions and refusals are remembered as `APPROVED:` / `DENIED:` notes, and preferences as `PREFERENCE:` notes.
+- **Daily brief:** When `--brief-at HH:MM` (24-hour local time) is set, `crewboss tick` triggers one daily brief at or after that time covering what each responsibility did since the last brief, what is in progress, and what needs your decision.
+- **Idle help:** When nothing is pending, a dot may schedule an optional read-only check (`next_check_in_minutes`, 15 minutes to 7 days) to look for useful ways to help toward your goals and propose them; omitting it leaves the home conversation unscheduled until you message it or the next brief is due.
+- **Activity view:** `crewboss dot show <name|id>` displays the dot's rules, brief schedule, recent conversation, and every responsibility with its status, next check, latest run summary, and waiting questions.
+
 ## Duties
 
-A duty is an ongoing goal. Crewboss checks it when it is due, lets an agent choose the next useful actions, and records when to check again. Create one in plain language:
+A duty is an ongoing goal. Crewboss checks it when it is due, lets an agent choose the next useful actions, and records when to check again. Create one in plain language (optionally attached to a dot with `--dot <name|id>`):
 
 ```bash
 crewboss duty add "Keep the open issues of this repo under 20; triage new ones daily" --mode write --size medium
-crewboss duty update <id> --title "Issue triage" --mode read --no-persona
-crewboss duty list --json
+crewboss duty update <id> --title "Issue triage" --mode read --no-persona --dot Nova
+crewboss duty list [--dot Nova] --json
 crewboss duty show <id>
 crewboss duty pause <id>
 crewboss duty resume <id>
@@ -443,6 +465,7 @@ Short notes that crewboss adds to prompts, so agents remember things between run
 | `persona:<name>` | that persona's agent runs |
 | `routine:<name>` | that routine's runs |
 | `duty:<id>` | that duty's runs |
+| `dot:<id>` | that dot's turns and the responsibilities it owns |
 | `project:<id>` | routines and duties of that project |
 
 ```bash
@@ -556,10 +579,17 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | PATCH | `/tasks/:id` | One or more of `{title?, notes?, status?, priority?, assignee?, due?}` | Updated task with `project_name`. Status: `open`, `in_progress`, `done`; priority: `high`, `medium`, `low`. |
 | POST | `/tasks/:id/comments` | `{body, author?}`; author defaults to `web` | 201 comment object. |
 | GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, project, project_name, choice, running, last, next_run}` (`mod` is null for workspace routines). |
-| GET | `/duties` | `status?` (`active`, `paused`, `done`, `all`) | Duty array. |
-| POST | `/duties` | `{goal, title?, persona?, size?, mode?, project?, assignee?}` | 201 duty object. |
+| GET | `/dots` | — | Dot array. |
+| POST | `/dots` | `{name, persona?, size?, mode?, brief_at?, rules?}` | 201 dot object (creates its home duty); 409 if name exists. |
+| GET | `/dots/:id` | — | Activity view: dot with responsibilities (latest run, waiting question) and recent messages. |
+| PATCH | `/dots/:id` | One or more of `{name?, persona?, size?, mode?, brief_at?, rules?}` (`null` clears persona, size, brief_at, or rules) | Updated dot. |
+| DELETE | `/dots/:id` | `with_duties?` query or `{with_duties?}` body | `{id, name, removed:true}`; 409 if active responsibilities exist without `with_duties`. |
+| GET | `/dots/:id/messages` | `limit?` (1–500) | Recent home conversation messages, oldest first. |
+| POST | `/dots/:id/messages` | `{text}` (nonempty, at most 10,000 characters) | 201 incoming message; starts a detached dot turn immediately. |
+| GET | `/duties` | `status?` (`active`, `paused`, `done`, `all`), `dot?` | Duty array. |
+| POST | `/duties` | `{goal, title?, persona?, size?, mode?, project?, assignee?, dot?}` | 201 duty object. |
 | GET | `/duties/:id` | — | Duty with its five recent runs and messages. |
-| PATCH | `/duties/:id` | One or more of `{title?, goal?, persona?, size?, mode?, project?, assignee?}` (`null` clears persona, size, project, or assignee) | Updated duty. |
+| PATCH | `/duties/:id` | One or more of `{title?, goal?, persona?, size?, mode?, project?, assignee?, dot?}` (`null` clears persona, size, project, assignee, or dot) | Updated duty. |
 | GET | `/duties/:id/messages` | `limit?` (1–500) | Recent duty messages, oldest first. |
 | POST | `/duties/:id/messages` | `{text}` (nonempty, at most 10,000 characters) | 201 incoming message; wakes the duty. |
 | POST | `/duties/:id/pause` or `/duties/:id/resume` | `{}` | Updated duty. |
@@ -630,7 +660,7 @@ An optional `channel` plugin delivers a duty's outgoing messages. It runs once f
 "channel": {"command": ["python3", "tools/channel.py"], "options": {"file": "duty-outbox.jsonl"}, "timeout_seconds": 30}
 ```
 
-The contract is `stdin: {"op":"send","options":{...},"args":{"duty":{"id":"...","title":"..."},"kind":"message|question|error","text":"...","message_id":1}}` and `stdout: {"result":{"ref":"external-id"}}` (or `{"result":{"ref":null}}` / `{"error":"reason"}`). A minimal file channel is:
+The contract is `stdin: {"op":"send","options":{...},"args":{"duty":{"id":"...","title":"..."},"dot":{"id":"...","name":"..."}|null,"kind":"message|question|error","text":"...","message_id":1}}` and `stdout: {"result":{"ref":"external-id"}}` (or `{"result":{"ref":null}}` / `{"error":"reason"}`). A minimal file channel is:
 
 ```python
 import json, sys
@@ -640,7 +670,7 @@ with open(request["options"]["file"], "a", encoding="utf-8") as out:
 print(json.dumps({"result": {"ref": str(request["args"]["message_id"])}}))
 ```
 
-The file is relative to the workspace root. A separate channel plugin can deliver the same payload elsewhere and route user replies back through `duty say --ref`.
+The file is relative to the workspace root. A separate channel plugin can deliver the same payload elsewhere, route replies to a specific message through `duty say --ref`, and send plain text with no reply target to `crewboss dot say <default dot>`.
 
 ### Tracker
 

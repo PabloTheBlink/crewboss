@@ -5,7 +5,8 @@ import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
 import {
-  DUTY_STATUSES, DUTY_UPDATE_FIELDS, dutyView, runDuty, tick, validateDuty, validateDutyMessage, validateDutyPersona,
+  dotView, DUTY_STATUSES, DUTY_UPDATE_FIELDS, dutyView, resolveDot, runDuty, sayToDuty, tick,
+  validateDot, validateDotPersona, validateDotUpdate, validateDuty, validateDutyMessage, validateDutyPersona,
   validateDutyUpdate,
 } from './duties.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
@@ -47,9 +48,15 @@ commands:
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
-  duty add "<goal>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--json]
-  duty update <id> [--title T] [--goal G] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--project P|--no-project] [--assignee A|--no-assignee] [--json]
-  duty list [--status active|paused|done|all] [--json]
+  dot add <name> [--persona P] [--size small|medium|large] [--mode read|write] [--brief-at HH:MM] [--rules TEXT] [--json]
+  dot list [--json]
+  dot show <name|id> [--json]
+  dot update <name|id> [--name N] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--brief-at HH:MM|--no-brief] [--rules TEXT|--no-rules] [--json]
+  dot rm <name|id> [--with-duties] [--json]
+  dot say <name|id> "<text>" [--json]
+  duty add "<goal>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--dot D] [--json]
+  duty update <id> [--title T] [--goal G] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--project P|--no-project] [--assignee A|--no-assignee] [--dot D|--no-dot] [--json]
+  duty list [--status active|paused|done|all] [--dot D] [--json]
   duty show|pause|resume|rm <id> [--json]
   duty run <id> [--dry-run] [--json]
   duty say <id> "<text>" [--json] | duty say --ref <ref> "<text>" [--json]
@@ -77,7 +84,7 @@ commands:
   mcp                                                                   (stdio MCP server)
         (--public-url is required with --host 0.0.0.0 or ::)
 
-Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>, duty:<id>.
+Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>, duty:<id>, dot:<id>.
 presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
 uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
 the main session label is --label, else <cwd folder>·<short id>; with $CREWBOSS_RUN_ID it does nothing.
@@ -99,19 +106,102 @@ const AGENT_OPTIONS = {
 };
 const ROUTINE_ACTIONS = ['list', 'run', 'install', 'uninstall'];
 const DUTY_SPECS = {
-  add: { positions: ['goal'], options: ['title', 'persona', 'size', 'mode', 'project', 'assignee'] },
+  add: { positions: ['goal'], options: ['title', 'persona', 'size', 'mode', 'project', 'assignee', 'dot'] },
   update: {
     positions: ['id'],
-    options: ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee'],
-    flags: ['no-persona', 'no-size', 'no-project', 'no-assignee'],
+    options: ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot'],
+    flags: ['no-persona', 'no-size', 'no-project', 'no-assignee', 'no-dot'],
   },
-  list: { positions: [], options: ['status'] },
+  list: { positions: [], options: ['status', 'dot'] },
   show: { positions: ['id'], options: [] }, pause: { positions: ['id'], options: [] },
   resume: { positions: ['id'], options: [] }, rm: { positions: ['id'], options: [] },
   run: { positions: ['id'], options: ['dry-run'] },
   say: { positions: ['id', 'text'], options: ['ref'] },
   messages: { positions: ['id'], options: ['limit'] },
 };
+const DOT_SPECS = {
+  add: { positions: ['name'], options: ['persona', 'size', 'mode', 'brief-at', 'rules'] },
+  list: { positions: [], options: [] },
+  show: { positions: ['target'], options: [] },
+  update: {
+    positions: ['target'],
+    options: ['name', 'persona', 'size', 'mode', 'brief-at', 'rules'],
+    flags: ['no-persona', 'no-size', 'no-brief', 'no-rules'],
+  },
+  rm: { positions: ['target'], options: [], flags: ['with-duties'] },
+  say: { positions: ['target', 'text'], options: [] },
+};
+
+function formatDot(view) {
+  const local = (value) => value ? new Date(value).toLocaleString() : 'never';
+  const lines = [
+    `${view.name} (${view.id})`,
+    `Mode: ${view.mode}`,
+    `Size: ${view.size ?? 'automatic'}`,
+    `Persona: ${view.persona ?? 'none'}`,
+    `Brief: ${view.brief_at ? `${view.brief_at} (last: ${view.last_brief_on ?? 'never'})` : 'off'}`,
+    'Rules:',
+    ...(view.rules.trim() ? view.rules.trim().split(/\r?\n/).map((line) => `  ${line}`) : ['  none']),
+    'Responsibilities:',
+  ];
+  if (!view.responsibilities.length) lines.push('  none');
+  for (const r of view.responsibilities) {
+    const state = r.awaiting_reply ? 'waiting for reply' : r.status;
+    const last = r.last_run ? `[${r.last_run.status}] ${r.last_run.summary || '(no summary)'}` : 'no runs';
+    lines.push(`  ${r.id} [${state}] ${r.title} (next: ${local(r.next_check_at)}, last: ${last})`);
+    if (r.waiting_question) lines.push(`    Waiting: ${r.waiting_question.text}`);
+  }
+  lines.push('Recent messages:');
+  if (!view.messages.length) lines.push('  none');
+  for (const m of view.messages) lines.push(`  ${local(m.at)} ${m.direction} ${m.kind}: ${m.text}`);
+  return lines.join('\n');
+}
+
+function parseDot(rest) {
+  const [action, ...args] = rest;
+  const spec = DOT_SPECS[action];
+  if (!spec) throw new UsageError(`dot needs one of: ${Object.keys(DOT_SPECS).join(', ')}`);
+  const options = { json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } };
+  for (const name of spec.options) options[name] = { type: 'string' };
+  for (const name of spec.flags ?? []) options[name] = { type: 'boolean' };
+  const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
+  if (values.help) return { help: true };
+  if (positionals.length !== spec.positions.length) {
+    throw new UsageError(`dot ${action} needs ${spec.positions.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
+  }
+  const dotArgs = { ...values };
+  spec.positions.forEach((key, index) => { dotArgs[key] = positionals[index]; });
+  if (dotArgs.target !== undefined && !dotArgs.target.trim()) throw new UsageError('dot name or id must not be empty');
+  if (action === 'add') {
+    try {
+      dotArgs.dot = validateDot({
+        name: dotArgs.name, persona: values.persona, size: values.size, mode: values.mode,
+        brief_at: values['brief-at'], rules: values.rules,
+      });
+    } catch (err) { throw new UsageError(err.message); }
+  }
+  if (action === 'update') {
+    const changes = {};
+    const pairs = [
+      ['persona', 'persona', 'no-persona'], ['size', 'size', 'no-size'],
+      ['brief_at', 'brief-at', 'no-brief'], ['rules', 'rules', 'no-rules'],
+    ];
+    if (values.name !== undefined) changes.name = values.name;
+    if (values.mode !== undefined) changes.mode = values.mode;
+    for (const [field, flag, clearFlag] of pairs) {
+      if (values[clearFlag] && values[flag] !== undefined) throw new UsageError(`--${flag} and --${clearFlag} cannot be combined`);
+      if (values[clearFlag]) changes[field] = null;
+      else if (values[flag] !== undefined) changes[field] = values[flag];
+    }
+    try { dotArgs.changes = validateDotUpdate(changes); }
+    catch (err) { throw new UsageError(err.message); }
+  }
+  if (action === 'say') {
+    try { dotArgs.text = validateDutyMessage(dotArgs.text); }
+    catch (err) { throw new UsageError(err.message); }
+  }
+  return { action, dotArgs };
+}
 
 function formatDuty(duty) {
   const local = (value) => value ? new Date(value).toLocaleString() : 'never';
@@ -122,6 +212,7 @@ function formatDuty(duty) {
     `Size: ${duty.size ?? 'automatic'}`,
     `Persona: ${duty.persona ?? 'none'}`,
     `Project: ${duty.project ?? 'none'}`,
+    ...(duty.dot_id ? [`Dot: ${duty.dot_id}`] : []),
     `Next check: ${local(duty.next_check_at)}`,
     `Last run: ${local(duty.last_run_at)}`,
     `Goal: ${duty.goal}`,
@@ -163,6 +254,7 @@ function parseDuty(rest) {
     catch (err) { throw new UsageError(err.message); }
   }
   if (action === 'list' && dutyArgs.status && ![...DUTY_STATUSES, 'all'].includes(dutyArgs.status)) throw new UsageError('invalid duty status');
+  if (action === 'list' && dutyArgs.dot !== undefined && !dutyArgs.dot.trim()) throw new UsageError('--dot must not be empty');
   if (action === 'messages' && dutyArgs.limit !== undefined && (!/^[1-9][0-9]*$/.test(dutyArgs.limit) || Number(dutyArgs.limit) > 500)) throw new UsageError('limit must be from 1 to 500');
   if (action === 'say') validateDutyMessage(dutyArgs.text);
   return { action, dutyArgs };
@@ -337,7 +429,7 @@ function parseMemory(rest) {
     if (!memoryArgs[name].trim()) throw new UsageError(`${name} must not be empty`);
   }
   if (memoryArgs.scope !== undefined && !isValidScope(memoryArgs.scope)) {
-    throw new UsageError(`invalid scope '${memoryArgs.scope}'; use global, persona:<name>, project:<id>, routine:<name> or duty:<id>`);
+    throw new UsageError(`invalid scope '${memoryArgs.scope}'; use global, persona:<name>, project:<id>, routine:<name>, duty:<id> or dot:<id>`);
   }
   if (memoryArgs.limit !== undefined && !/^[1-9][0-9]*$/.test(memoryArgs.limit)) {
     throw new UsageError('--limit must be a positive integer');
@@ -443,6 +535,7 @@ function parseCommand(argv) {
   if (global.command === 'init') return { ...global, ...parseInit(global.rest) };
   if (global.command === 'agent') return { ...global, ...parseAgent(global.rest) };
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
+  if (global.command === 'dot') return { ...global, ...parseDot(global.rest) };
   if (global.command === 'duty') return { ...global, ...parseDuty(global.rest) };
   if (global.command === 'tick') {
     if (global.rest.length) throw new UsageError('tick takes no arguments');
@@ -563,7 +656,52 @@ export async function main(argv, {
     if (parsed.command === 'routines') {
       return await runRoutinesCommand(config, parsed, { ...deps, stdout, stderr });
     }
-    if (parsed.command === 'tick') return await tick(config, { ...deps, stdout, stderr });
+    if (parsed.command === 'tick') return await tick(config, { ...deps, env, stdout, stderr });
+    if (parsed.command === 'dot') {
+      const db = deps.store ?? openStore(config.root);
+      try {
+        const { action, dotArgs: args } = parsed;
+        const nowIso = new Date((deps.now ?? Date.now)()).toISOString();
+        const print = (value) => stdout.write(`${args.json ? JSON.stringify(value, null, 2)
+          : Array.isArray(value) ? value.map((d) => `${d.id} ${d.name} (${d.mode}${d.brief_at ? `, brief ${d.brief_at}` : ''})`).join('\n')
+          : action === 'show' ? formatDot(value)
+          : action === 'rm' ? `${value.id} removed`
+          : `${value.id} ${value.name} (${value.mode})`}\n`);
+        if (action === 'add') {
+          validateDotPersona(config, args.dot);
+          print(db.createDot(args.dot, nowIso));
+          return 0;
+        }
+        if (action === 'list') { print(db.listDots()); return 0; }
+        if (action === 'show') {
+          const view = dotView(db, args.target);
+          if (!view) throw new Error(`dot not found: ${args.target}`);
+          print(view);
+          return 0;
+        }
+        if (action === 'update') {
+          const existing = resolveDot(db, args.target);
+          if (args.changes.persona !== undefined || args.changes.mode !== undefined) {
+            validateDotPersona(config, { ...existing, ...args.changes });
+          }
+          print(db.updateDot(existing.id, args.changes, nowIso));
+          return 0;
+        }
+        if (action === 'rm') {
+          const removed = db.removeDot(args.target, { withDuties: Boolean(args['with-duties']) });
+          if (!removed) throw new Error(`dot not found: ${args.target}`);
+          print({ id: removed.id, name: removed.name, removed: true });
+          return 0;
+        }
+        if (action === 'say') {
+          const dot = resolveDot(db, args.target);
+          const message = sayToDuty(config, db, dot.home_duty_id, args.text,
+            { now: nowIso, spawn: deps.spawn, env, lock: deps.lock });
+          stdout.write(`${args.json ? JSON.stringify(message, null, 2) : `Message #${message.id} sent to dot ${dot.name}`}\n`);
+          return 0;
+        }
+      } finally { if (!deps.store) db.close(); }
+    }
     if (parsed.command === 'duty') {
       const db = deps.store ?? openStore(config.root);
       try {
@@ -572,16 +710,22 @@ export async function main(argv, {
         if (action === 'add') {
           const value = validateDuty(args);
           validateDutyPersona(config, value);
-          print(db.createDuty(value, new Date((deps.now ?? Date.now)()).toISOString()));
+          const dot_id = value.dot !== undefined ? resolveDot(db, value.dot).id : null;
+          print(db.createDuty({ ...value, dot_id }, new Date((deps.now ?? Date.now)()).toISOString()));
           return 0;
         }
-        if (action === 'list') { print(db.listDuties({ status: args.status ?? 'all' })); return 0; }
+        if (action === 'list') {
+          const dotId = args.dot !== undefined ? resolveDot(db, args.dot).id : null;
+          print(db.listDuties({ status: args.status ?? 'all', dotId }));
+          return 0;
+        }
         const dutyId = action === 'say' && args.ref ? db.dutyIdForRef(args.ref) : args.id;
         if (action === 'say' && args.ref && !dutyId) throw new Error(`duty message ref not found: ${args.ref}`);
         const duty = db.getDuty(dutyId);
         if (!duty) throw new Error(`duty not found: ${dutyId}`);
         if (action === 'say') {
-          const message = db.sayToDuty(duty.id, validateDutyMessage(args.text), new Date((deps.now ?? Date.now)()).toISOString());
+          const message = sayToDuty(config, db, duty.id, args.text,
+            { now: new Date((deps.now ?? Date.now)()).toISOString(), spawn: deps.spawn, env, lock: deps.lock });
           stdout.write(`${args.json ? JSON.stringify(message, null, 2) : `Message #${message.id} sent to duty ${duty.id}`}\n`);
           return 0;
         }
@@ -592,10 +736,15 @@ export async function main(argv, {
         }
         if (action === 'show') { print(dutyView(db, duty.id)); return 0; }
         if (action === 'update') {
-          if (args.changes.persona !== undefined || args.changes.mode !== undefined) {
-            validateDutyPersona(config, { ...duty, ...args.changes });
+          const changes = { ...args.changes };
+          if (changes.dot !== undefined) {
+            changes.dot_id = changes.dot === null ? null : resolveDot(db, changes.dot).id;
+            delete changes.dot;
           }
-          print(db.updateDuty(duty.id, args.changes, new Date((deps.now ?? Date.now)()).toISOString()));
+          if (changes.persona !== undefined || changes.mode !== undefined) {
+            validateDutyPersona(config, { ...duty, ...changes });
+          }
+          print(db.updateDuty(duty.id, changes, new Date((deps.now ?? Date.now)()).toISOString()));
           return 0;
         }
         if (action === 'pause' || action === 'resume') { print(db.setDutyStatus(duty.id, action === 'pause' ? 'paused' : 'active', new Date((deps.now ?? Date.now)()).toISOString())); return 0; }

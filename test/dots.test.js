@@ -1,0 +1,593 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+
+import { loadConfig } from '../src/config.js';
+import { buildDutyPrompt, parseDutyReport, runDuty, sayToDuty, tick } from '../src/duties.js';
+import { startMcpServer } from '../src/mcp.js';
+import { isValidScope } from '../src/memory.js';
+import { startServer } from '../src/server.js';
+import { MIGRATIONS, migrate, openStore } from '../src/store.js';
+import { answerWith, fakeLaunch, json, makeWorkspace, pluginSpawn, runCli, sink, tmpDir } from './helpers.js';
+
+const at = '2026-12-03T10:00:00.000Z';
+const clock = () => Date.parse(at);
+
+function fixture(config = {}) {
+  const ws = makeWorkspace(config);
+  return { ...ws, config: loadConfig(ws.configPath), db: openStore(ws.root) };
+}
+
+function fakeDetachedSpawn() {
+  const calls = [];
+  const spawn = (command, args, options) => {
+    calls.push({ command, args, options });
+    return { pid: 5151 + calls.length, on() {}, unref() {} };
+  };
+  spawn.calls = calls;
+  return spawn;
+}
+
+function dotResponse(extra = {}) {
+  return answerWith({
+    summary: 'Answered user',
+    actions: ['Replied'],
+    messages: ['On it!'],
+    status: 'active',
+    ...extra,
+  });
+}
+
+function httpRequest(srv, method, urlPath, { headers = {}, body = undefined, auth = 'bearer', contentType = 'application/json' } = {}) {
+  return new Promise((resolve, reject) => {
+    const reqHeaders = { ...headers };
+    if (auth === 'bearer' && srv.token) reqHeaders.Authorization = `Bearer ${srv.token}`;
+    let payload = null;
+    if (body !== undefined) {
+      payload = typeof body === 'string' ? body : JSON.stringify(body);
+      reqHeaders['Content-Type'] = contentType;
+      reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = http.request({ host: '127.0.0.1', port: srv.port, path: urlPath, method, headers: reqHeaders }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch { /* non-json */ }
+        resolve({ status: res.statusCode, text, json: parsed });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+test('migration 13 upgrades a pre-13 database and applies cleanly to a fresh database', () => {
+  for (const prior of [true, false]) {
+    const file = path.join(tmpDir(), 'dots.db');
+    const db = new DatabaseSync(file);
+    db.exec('PRAGMA foreign_keys = ON');
+    if (prior) {
+      assert.equal(migrate(db, MIGRATIONS.slice(0, 12)), 12);
+      db.prepare("INSERT INTO duties (id, title, goal, next_check_at, created_at, updated_at) VALUES ('pre13dut', 'Existing', 'Keep running', ?, ?, ?)").run(at, at, at);
+      db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES ('pre13dut', ?, 'out', 'message', 'Hi')").run(at);
+    }
+    assert.equal(migrate(db), 13);
+    assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dots'").get());
+    db.prepare("INSERT INTO dots (id, name, created_at, updated_at) VALUES ('11111111', 'Nova', ?, ?)").run(at, at);
+    db.prepare("INSERT INTO duties (id, title, goal, dot_id, role, next_check_at, created_at, updated_at) VALUES ('22222222', 'Watch', 'Watch logs', '11111111', 'responsibility', ?, ?, ?)").run(at, at, at);
+    db.prepare("DELETE FROM dots WHERE id = '11111111'").run();
+    assert.equal(db.prepare("SELECT dot_id FROM duties WHERE id = '22222222'").get().dot_id, null);
+    if (prior) {
+      const existing = db.prepare("SELECT dot_id, role FROM duties WHERE id = 'pre13dut'").get();
+      assert.equal(existing.dot_id, null);
+      assert.equal(existing.role, 'responsibility');
+      assert.equal(db.prepare("SELECT count(*) AS n FROM duty_messages WHERE duty_id = 'pre13dut'").get().n, 1);
+    }
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+    db.close();
+  }
+});
+
+test('dot add creates its home duty and keeps it separate from responsibility lists', () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Nova', rules: 'allow: publish locally', brief_at: '09:00' }, at);
+  assert.match(dot.id, /^[a-f0-9]{8}$/);
+  assert.equal(dot.mode, 'write');
+  assert.ok(dot.home_duty_id);
+  const home = f.db.getDuty(dot.home_duty_id);
+  assert.equal(home.role, 'home');
+  assert.equal(home.dot_id, dot.id);
+  assert.equal(home.goal, "be Nova's home conversation");
+  assert.equal(home.status, 'active');
+  assert.equal(home.next_check_at, null);
+  assert.equal(f.db.listDuties().length, 0);
+  assert.equal(f.db.listDuties({ role: 'home' }).length, 1);
+  assert.throws(() => f.db.createDot({ name: 'Nova' }, at), /dot already exists: Nova/);
+  assert.throws(() => f.db.removeDuty(home.id), /home duty/);
+  assert.equal(isValidScope(`dot:${dot.id}`), true);
+  assert.equal(isValidScope('dot:not-hex'), false);
+  f.db.close();
+});
+
+test('dot say and duty say to a home duty store message and spawn detached duty run', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Nova' }, at);
+  const resp = f.db.createDuty({ goal: 'Watch queue', title: 'Queue', dot_id: dot.id }, at);
+  f.db.close();
+
+  const spawn = fakeDetachedSpawn();
+  const stdout = sink(); const stderr = sink();
+  const code = await runCli(['dot', 'say', 'Nova', 'Please watch our builds', '--json'],
+    { cwd: f.root, stdout, stderr, now: clock, spawn });
+  assert.equal(code, 0, stderr.text());
+  const msg = JSON.parse(stdout.text());
+  assert.equal(msg.duty_id, dot.home_duty_id);
+  assert.equal(msg.direction, 'in');
+  assert.equal(msg.text, 'Please watch our builds');
+  assert.equal(spawn.calls.length, 1);
+  assert.deepEqual(spawn.calls[0].args.slice(-3), ['duty', 'run', dot.home_duty_id]);
+  assert.equal(spawn.calls[0].options.detached, true);
+  assert.equal(spawn.calls[0].options.stdio, 'ignore');
+
+  // duty say to a home duty via --ref also spawns; duty say to a responsibility does not spawn.
+  const db = openStore(f.root);
+  const out = db.addDutyMessage(dot.home_duty_id, 'out', 'message', 'Working on it', at);
+  db.markDutyMessageDelivered(out.id, 'home-ref-1', at);
+  db.close();
+
+  assert.equal(await runCli(['duty', 'say', '--ref', 'home-ref-1', 'Thanks', '--json'],
+    { cwd: f.root, stdout: sink(), stderr: sink(), now: clock, spawn }), 0);
+  assert.equal(spawn.calls.length, 2);
+
+  assert.equal(await runCli(['duty', 'say', resp.id, 'Keep going', '--json'],
+    { cwd: f.root, stdout: sink(), stderr: sink(), now: clock, spawn }), 0);
+  assert.equal(spawn.calls.length, 2);
+});
+
+test('locked home duty keeps incoming message unread and picks it up after the current turn', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Nova' }, at);
+  const home = f.db.getDuty(dot.home_duty_id);
+  f.db.sayToDuty(home.id, 'First message', at);
+  const saySpawn = fakeDetachedSpawn();
+
+  const firstLaunch = async (candidate, prompt, dir) => {
+    assert.match(prompt, /First message/);
+    assert.doesNotMatch(prompt, /Second message during turn/);
+    // Arrives while the home duty lock is held by runDuty.
+    sayToDuty(f.config, f.db, home.id, 'Second message during turn', { now: at, spawn: saySpawn });
+    fs.writeFileSync(path.join(dir, 'answer.md'), dotResponse({ messages: ['Got first'], next_check_in_minutes: null }));
+    return { returncode: 0, duration: 1 };
+  };
+
+  assert.equal(await runDuty(f.config, home, { store: f.db, clock, launch: firstLaunch, stdout: sink() }), 0);
+  assert.equal(saySpawn.calls.length, 0);
+  assert.equal(f.db.unreadDutyMessages(home.id).length, 1);
+  assert.equal(f.db.getDuty(home.id).next_check_at, at);
+  assert.equal(f.db.getDuty(home.id).awaiting_reply, 0);
+
+  // Next tick sees the home duty is due and spawns a detached turn.
+  const tickSpawn = fakeDetachedSpawn();
+  assert.equal(await tick(f.config, { store: f.db, clock, spawn: tickSpawn, stdout: sink() }), 0);
+  assert.equal(tickSpawn.calls.length, 1);
+  assert.deepEqual(tickSpawn.calls[0].args.slice(-3), ['duty', 'run', home.id]);
+
+  // Running that turn delivers the unread message and clears next_check_at when omitted.
+  const secondLaunch = fakeLaunch({ answer: dotResponse({ messages: ['Got second'] }) });
+  assert.equal(await runDuty(f.config, f.db.getDuty(home.id), { store: f.db, clock, launch: secondLaunch, stdout: sink() }), 0);
+  assert.match(secondLaunch.calls[0].prompt, /Second message during turn/);
+  assert.equal(f.db.unreadDutyMessages(home.id).length, 0);
+  assert.equal(f.db.getDuty(home.id).next_check_at, null);
+  f.db.close();
+});
+
+test('tick runs due home duties in their own process before responsibilities and never queues a home turn behind them', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Nova' }, at);
+  const resp = f.db.createDuty({ goal: 'Long audit', title: 'Audit', dot_id: dot.id }, at);
+  f.db.sayToDuty(dot.home_duty_id, 'Quick question', at);
+
+  const order = [];
+  const spawn = (command, args, options) => {
+    order.push(`spawn:${args.at(-1)}`);
+    return { pid: 6161, on() {}, unref() {} };
+  };
+  const launch = async (candidate, prompt, dir) => {
+    order.push('launch:responsibility');
+    // The home duty was already spawned BEFORE this responsibility began.
+    assert.deepEqual(order, [`spawn:${dot.home_duty_id}`, 'launch:responsibility']);
+    // Even while tick.lock is held by tick, a dot turn can run independently via runDuty.
+    const homeLaunch = fakeLaunch({ answer: dotResponse({ messages: ['Immediate reply'] }) });
+    assert.equal(await runDuty(f.config, f.db.getDuty(dot.home_duty_id), { store: f.db, clock, launch: homeLaunch, stdout: sink() }), 0);
+    assert.equal(homeLaunch.calls.length, 1);
+    fs.writeFileSync(path.join(dir, 'answer.md'), answerWith({
+      summary: 'Audit complete', next_check_in_minutes: 60, status: 'active',
+    }));
+    return { returncode: 0, duration: 1 };
+  };
+
+  assert.equal(await tick(f.config, { store: f.db, clock, spawn, launch, stdout: sink() }), 0);
+  assert.deepEqual(order, [`spawn:${dot.home_duty_id}`, 'launch:responsibility']);
+  assert.equal(f.db.listDutyRuns(resp.id).length, 1);
+  assert.equal(f.db.listDutyRuns(dot.home_duty_id).length, 1);
+  f.db.close();
+});
+
+test('dot frame includes responsibilities, rules, unread messages, CLI instructions, idle help, and optional next_check', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({
+    name: 'Nova',
+    persona: 'dev',
+    rules: 'allow: publish to our own websites\nask: post on external platforms\nblock: delete data',
+  }, at);
+  const resp = f.db.createDuty({ goal: 'Track releases', title: 'Releases', dot_id: dot.id }, at);
+  const rId = f.db.startDutyRun(resp.id, '/tmp/r1', at);
+  f.db.finishDutyRun(rId, { status: 'ok', summary: 'All 3 packages green', actions: ['Checked npm'], nextCheckAt: at }, at);
+  f.db.addDutyMessage(resp.id, 'out', 'question', 'May I tag v1.4?', at);
+  f.db.setDutyAwaitingReply(resp.id, true, at);
+  f.db.addMemory({ scope: `dot:${dot.id}`, text: 'PREFERENCE: concise bullet points' });
+  f.db.sayToDuty(dot.home_duty_id, 'How are releases looking?', at);
+
+  const launch = fakeLaunch({
+    answer: dotResponse({
+      messages: ['Releases are green and waiting on your v1.4 tag approval.'],
+      memory: ['PREFERENCE: send release updates as bullets'],
+      next_check_in_minutes: 120,
+    }),
+  });
+  assert.equal(await runDuty(f.config, f.db.getDuty(dot.home_duty_id), { store: f.db, clock, launch, stdout: sink() }), 0);
+  const prompt = launch.calls[0].prompt;
+
+  for (const phrase of [
+    "You are Nova, the user's personal assistant",
+    'allow: publish to our own websites',
+    'ask: post on external platforms',
+    'block: delete data',
+    `crewboss duty add "<goal>" --dot ${dot.id}`,
+    `crewboss duty list --dot ${dot.id}`,
+    'crewboss duty show|update|pause|resume|rm <id>',
+    'crewboss duty say <id>',
+    'crewboss agent <persona>',
+    'crewboss task',
+    'crewboss memory',
+    'PREFERENCE:',
+    'APPROVED:',
+    'DENIED:',
+    'read-only investigation',
+    'Releases',
+    'All 3 packages green',
+    'May I tag v1.4?',
+    'How are releases looking?',
+    'PREFERENCE: concise bullet points',
+    'Executing dev soul.',
+  ]) assert.ok(prompt.includes(phrase), phrase);
+
+  // Dot rules appear above generic approval guidance.
+  assert.ok(prompt.indexOf('block: delete data') < prompt.indexOf("Before an action that leaves the user's own systems"));
+
+  // Memory saved to dot:<id> scope, and next_check_in_minutes scheduled the home duty.
+  const dotNotes = f.db.listMemory({ scopes: [`dot:${dot.id}`] });
+  assert.ok(dotNotes.some((n) => n.text === 'PREFERENCE: send release updates as bullets'));
+  assert.equal(f.db.getDuty(dot.home_duty_id).next_check_at, new Date(clock() + 120 * 60_000).toISOString());
+
+  // Omitted next_check_in_minutes on home duty leaves it unscheduled with no warning.
+  const unscheduled = parseDutyReport(dotResponse(), new Date(at), { home: true });
+  assert.equal(unscheduled.nextCheckAt, null);
+  assert.equal(unscheduled.warning, null);
+  const clamped = parseDutyReport(dotResponse({ next_check_in_minutes: 2 }), new Date(at), { home: true });
+  assert.equal(clamped.nextCheckAt, new Date(clock() + 15 * 60_000).toISOString());
+  f.db.close();
+});
+
+test('responsibility prompts include dot rules above approval guidance, inherit persona, and read dot memory', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({
+    name: 'Nova',
+    persona: 'dev',
+    rules: 'allow: update staging docs\nblock: touch billing',
+  }, at);
+  f.db.addMemory({ scope: `dot:${dot.id}`, text: 'APPROVED: update staging docs' });
+  const resp = f.db.createDuty({ goal: 'Keep docs accurate', title: 'Docs', dot_id: dot.id }, at);
+  assert.equal(resp.persona, null);
+
+  const launch = fakeLaunch({ answer: answerWith({ summary: 'Checked docs', next_check_in_minutes: 60, status: 'active' }) });
+  assert.equal(await runDuty(f.config, resp, { store: f.db, clock, launch, stdout: sink() }), 0);
+
+  const prompt = launch.calls[0].prompt;
+  assert.match(prompt, /Executing dev soul\./);
+  assert.match(prompt, /allow: update staging docs/);
+  assert.match(prompt, /block: touch billing/);
+  assert.match(prompt, /APPROVED: update staging docs/);
+  assert.ok(prompt.indexOf('block: touch billing') < prompt.indexOf("Before an action that leaves the user's own systems"));
+  assert.equal(launch.calls[0].candidate.model, 'sonnet');
+  f.db.close();
+});
+
+test('outgoing messages carry dot info for home duties and responsibilities and route replies by ref', async () => {
+  const f = fixture({ channel: { command: ['channel'], options: { room: 'main' } } });
+  const dot = f.db.createDot({ name: 'Nova' }, at);
+  const resp = f.db.createDuty({ goal: 'Watch uptime', title: 'Uptime', dot_id: dot.id }, at);
+  const standalone = f.db.createDuty({ goal: 'Standalone task', title: 'Solo' }, at);
+
+  const mHome = f.db.addDutyMessage(dot.home_duty_id, 'out', 'message', 'Hello from Nova', at);
+  const mResp = f.db.addDutyMessage(resp.id, 'out', 'question', 'Restart worker?', at);
+  const mSolo = f.db.addDutyMessage(standalone.id, 'out', 'message', 'Solo update', at);
+
+  const channelSpawn = pluginSpawn(({ args }) => json({ result: { ref: `ext-${args.message_id}` } }));
+  await tick(f.config, {
+    store: f.db, clock, channelSpawn, spawn: fakeDetachedSpawn(),
+    launch: fakeLaunch({ answer: answerWith({ summary: 'ok', next_check_in_minutes: 60, status: 'active' }) }),
+    stdout: sink(),
+  });
+
+  const sent = channelSpawn.calls.map((c) => JSON.parse(c.input).args);
+  assert.deepEqual(sent[0], { duty: { id: dot.home_duty_id, title: 'Nova' }, dot: { id: dot.id, name: 'Nova' }, kind: 'message', text: 'Hello from Nova', message_id: mHome.id });
+  assert.deepEqual(sent[1], { duty: { id: resp.id, title: 'Uptime' }, dot: { id: dot.id, name: 'Nova' }, kind: 'question', text: 'Restart worker?', message_id: mResp.id });
+  assert.deepEqual(sent[2], { duty: { id: standalone.id, title: 'Solo' }, dot: null, kind: 'message', text: 'Solo update', message_id: mSolo.id });
+
+  // Reply to responsibility ref goes to the responsibility, not the home duty.
+  assert.equal(f.db.dutyIdForRef(`ext-${mResp.id}`), resp.id);
+  f.db.close();
+});
+
+test('daily brief runs once per local day at or after brief_at and not before', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Nova', brief_at: '09:00' }, at);
+  const resp = f.db.createDuty({ goal: 'Check metrics', title: 'Metrics', dot_id: dot.id }, at);
+  const rId = f.db.startDutyRun(resp.id, '/tmp/m1', at);
+  f.db.finishDutyRun(rId, { status: 'ok', summary: 'Traffic up 12%', actions: ['Checked analytics'], nextCheckAt: '2026-12-05T00:00:00.000Z' }, at);
+
+  const beforeBrief = () => new Date(2026, 11, 3, 8, 59).getTime();
+  const atBrief = () => new Date(2026, 11, 3, 9, 0).getTime();
+  const laterSameDay = () => new Date(2026, 11, 3, 9, 5).getTime();
+  const nextDayAtBrief = () => new Date(2026, 11, 4, 9, 0).getTime();
+
+  // Before 09:00 local: tick does not spawn home duty.
+  const spawnBefore = fakeDetachedSpawn();
+  assert.equal(await tick(f.config, { store: f.db, clock: beforeBrief, spawn: spawnBefore, stdout: sink() }), 0);
+  assert.equal(spawnBefore.calls.length, 0);
+  assert.equal(f.db.getDot(dot.id).last_brief_on, null);
+
+  // At 09:00 local: tick spawns home duty.
+  const spawnAt = fakeDetachedSpawn();
+  assert.equal(await tick(f.config, { store: f.db, clock: atBrief, spawn: spawnAt, stdout: sink() }), 0);
+  assert.equal(spawnAt.calls.length, 1);
+  assert.deepEqual(spawnAt.calls[0].args.slice(-3), ['duty', 'run', dot.home_duty_id]);
+
+  // Execute the home duty turn at 09:00 local: prompt carries daily brief instruction & responsibility summary, updates last_brief_on.
+  const briefLaunch = fakeLaunch({ answer: dotResponse({ messages: ['Daily brief: Traffic up 12%.'] }) });
+  assert.equal(await runDuty(f.config, f.db.getDuty(dot.home_duty_id), { store: f.db, clock: atBrief, launch: briefLaunch, stdout: sink() }), 0);
+  assert.match(briefLaunch.calls[0].prompt, /# Daily brief/);
+  assert.match(briefLaunch.calls[0].prompt, /Traffic up 12%/);
+  assert.equal(f.db.getDot(dot.id).last_brief_on, '2026-12-03');
+
+  // At 09:05 same day: tick does NOT trigger another brief.
+  const spawnLater = fakeDetachedSpawn();
+  assert.equal(await tick(f.config, { store: f.db, clock: laterSameDay, spawn: spawnLater, stdout: sink() }), 0);
+  assert.equal(spawnLater.calls.length, 0);
+
+  // Next day at 09:00: tick triggers the brief again.
+  const spawnNextDay = fakeDetachedSpawn();
+  assert.equal(await tick(f.config, { store: f.db, clock: nextDayAtBrief, spawn: spawnNextDay, stdout: sink() }), 0);
+  assert.equal(spawnNextDay.calls.length, 1);
+  f.db.close();
+});
+
+test('dot rm refuses while owning active responsibilities unless --with-duties is passed', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Nova' }, at);
+  const resp = f.db.createDuty({ goal: 'Active work', title: 'Work', dot_id: dot.id }, at);
+  f.db.close();
+
+  const err = sink();
+  assert.equal(await runCli(['dot', 'rm', 'Nova'], { cwd: f.root, stdout: sink(), stderr: err }), 1);
+  assert.match(err.text(), /owns 1 active responsibility/);
+
+  // Pausing allows removing the dot while leaving the paused duty unowned (dot_id = null).
+  assert.equal(await runCli(['duty', 'pause', resp.id], { cwd: f.root, stdout: sink(), stderr: sink() }), 0);
+  const out = sink();
+  assert.equal(await runCli(['dot', 'rm', 'Nova', '--json'], { cwd: f.root, stdout: out, stderr: sink() }), 0);
+  assert.equal(JSON.parse(out.text()).removed, true);
+
+  const db = openStore(f.root);
+  assert.equal(db.getDot('Nova'), null);
+  assert.equal(db.getDuty(dot.home_duty_id), null);
+  assert.equal(db.getDuty(resp.id).dot_id, null);
+
+  // With --with-duties, active responsibilities are deleted together with the dot.
+  const dot2 = db.createDot({ name: 'Aria' }, at);
+  const active2 = db.createDuty({ goal: 'Still active', title: 'Active2', dot_id: dot2.id }, at);
+  db.close();
+
+  assert.equal(await runCli(['dot', 'rm', 'Aria', '--with-duties', '--json'], { cwd: f.root, stdout: sink(), stderr: sink() }), 0);
+  const db2 = openStore(f.root);
+  assert.equal(db2.getDot('Aria'), null);
+  assert.equal(db2.getDuty(active2.id), null);
+  assert.equal(db2.getDuty(dot2.home_duty_id), null);
+  db2.close();
+});
+
+test('dot CLI and duty --dot commands work end to end against a real store', async () => {
+  const f = fixture(); f.db.close();
+  const call = async (argv, expected = 0, extra = {}) => {
+    const stdout = sink(); const stderr = sink();
+    const code = await runCli(argv, { cwd: f.root, stdout, stderr, now: clock, ...extra });
+    assert.equal(code, expected, stderr.text());
+    return { out: stdout.text(), err: stderr.text() };
+  };
+
+  const created = JSON.parse((await call([
+    'dot', 'add', 'Nova', '--persona', 'dev', '--size', 'small', '--mode', 'write',
+    '--brief-at', '08:30', '--rules', 'allow: read logs', '--json',
+  ])).out);
+  assert.equal(created.name, 'Nova');
+  assert.equal(created.persona, 'dev');
+  assert.equal(created.size, 'small');
+  assert.equal(created.brief_at, '08:30');
+  assert.equal(created.rules, 'allow: read logs');
+  assert.ok(created.home_duty_id);
+
+  assert.equal(JSON.parse((await call(['dot', 'list', '--json'])).out).length, 1);
+
+  // duty add/list/update --dot and --no-dot
+  const d1 = JSON.parse((await call(['duty', 'add', 'Check logs', '--title', 'Logs', '--dot', 'Nova', '--json'])).out);
+  const d2 = JSON.parse((await call(['duty', 'add', 'Other task', '--title', 'Other', '--json'])).out);
+  assert.equal(d1.dot_id, created.id);
+  assert.equal(d2.dot_id, null);
+
+  const filtered = JSON.parse((await call(['duty', 'list', '--dot', 'Nova', '--json'])).out);
+  assert.deepEqual(filtered.map((d) => d.id), [d1.id]);
+
+  const reassigned = JSON.parse((await call(['duty', 'update', d2.id, '--dot', created.id, '--json'])).out);
+  assert.equal(reassigned.dot_id, created.id);
+  const detached = JSON.parse((await call(['duty', 'update', d2.id, '--no-dot', '--json'])).out);
+  assert.equal(detached.dot_id, null);
+
+  // dot show human activity view and JSON
+  const spawn = fakeDetachedSpawn();
+  await call(['dot', 'say', 'Nova', 'Status update?'], 0, { spawn });
+  assert.equal(spawn.calls.length, 1);
+
+  const shownHuman = (await call(['dot', 'show', 'Nova'])).out;
+  for (const phrase of ['Nova', 'Brief: 08:30', 'allow: read logs', 'Logs', 'Status update?']) {
+    assert.ok(shownHuman.includes(phrase), phrase);
+  }
+  const shownJson = JSON.parse((await call(['dot', 'show', created.id, '--json'])).out);
+  assert.equal(shownJson.responsibilities.length, 1);
+  assert.equal(shownJson.messages.length, 1);
+
+  // dot update + --no-brief + --no-persona + --no-size + --no-rules
+  const updated = JSON.parse((await call([
+    'dot', 'update', 'Nova', '--name', 'Nova2', '--mode', 'read', '--no-brief', '--no-persona', '--no-size', '--no-rules', '--json',
+  ])).out);
+  assert.equal(updated.name, 'Nova2');
+  assert.equal(updated.mode, 'read');
+  assert.equal(updated.brief_at, null);
+  assert.equal(updated.persona, null);
+  assert.equal(updated.size, null);
+  assert.equal(updated.rules, '');
+
+  // Validation errors
+  assert.match((await call(['dot', 'add', 'Bad', '--persona', 'nobody'], 1)).err, /dot persona 'nobody'/);
+  assert.match((await call(['dot', 'add', 'BadTime', '--brief-at', '25:00'], 2)).err, /HH:MM/);
+  assert.match((await call(['dot', 'update', 'Nova2'], 2)).err, /dot update needs at least one/);
+  assert.match((await call(['dot', 'update', 'Nova2', '--brief-at', '09:00', '--no-brief'], 2)).err, /cannot be combined/);
+});
+
+test('MCP dot tools and duty dot parameter work end to end', async () => {
+  const f = fixture(); f.db.close();
+  const spawn = fakeDetachedSpawn();
+  const stdin = new PassThrough(); const stdout = sink();
+  const done = startMcpServer(f.config, { stdin, stdout, stderr: sink(), spawn });
+  const send = (id, name, args = {}) => stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+
+  send(1, 'dot_add', { name: 'Nova', persona: 'dev', brief_at: '09:00', rules: 'allow: local' });
+  send(2, 'dot_list', {});
+  send(3, 'duty_add', { goal: 'Check deploys', title: 'Deploys', dot: 'Nova' });
+  send(4, 'duty_list', { dot: 'Nova' });
+  send(5, 'dot_say', { id: 'Nova', text: 'Hi Nova' });
+  send(6, 'dot_show', { id: 'Nova' });
+  send(7, 'dot_update', { id: 'Nova', brief_at: null, rules: 'ask: external' });
+  send(8, 'dot_remove', { id: 'Nova' });
+  send(9, 'dot_remove', { id: 'Nova', with_duties: true });
+  stdin.end();
+  await done;
+
+  const responses = stdout.text().trim().split('\n').map(JSON.parse);
+  const dot = responses[0].result.structuredContent;
+  assert.equal(dot.name, 'Nova');
+  assert.equal(responses[1].result.structuredContent.items.length, 1);
+  const duty = responses[2].result.structuredContent;
+  assert.equal(duty.dot_id, dot.id);
+  assert.deepEqual(responses[3].result.structuredContent.items.map((d) => d.id), [duty.id]);
+  assert.equal(responses[4].result.structuredContent.text, 'Hi Nova');
+  assert.equal(spawn.calls.length, 1);
+  assert.deepEqual(spawn.calls[0].args.slice(-3), ['duty', 'run', dot.home_duty_id]);
+  assert.equal(responses[5].result.structuredContent.responsibilities.length, 1);
+  assert.equal(responses[5].result.structuredContent.messages.length, 1);
+  assert.equal(responses[6].result.structuredContent.brief_at, null);
+  assert.equal(responses[6].result.structuredContent.rules, 'ask: external');
+  assert.equal(responses[7].result.isError, true);
+  assert.match(responses[7].result.structuredContent.error, /active responsibility/);
+  assert.equal(responses[8].result.structuredContent.removed, true);
+});
+
+test('HTTP API /api/dots and /api/duties dot routes enforce auth, origin, content-type, and spawn on dot messages', async (t) => {
+  const f = fixture(); f.db.close();
+  const spawned = [];
+  const srv = await startServer(f.config, {
+    host: '127.0.0.1', port: 0, publicUrl: 'http://api.example.test:4317', token: 'secret-tok',
+    spawnDuty: (_, id, dryRun) => { spawned.push({ id, dryRun }); return 7171; },
+    stderr: sink(),
+  });
+  t.after(() => srv.close());
+  const host = { Host: 'api.example.test:4317' };
+
+  // Auth, Origin, Content-Type enforcement
+  assert.equal((await httpRequest(srv, 'GET', '/api/dots', { auth: 'none', headers: host })).status, 401);
+  assert.equal((await httpRequest(srv, 'POST', '/api/dots', { headers: { ...host, Origin: 'http://evil.example' }, body: { name: 'X' } })).status, 403);
+  assert.equal((await httpRequest(srv, 'POST', '/api/dots', { headers: host, body: '{"name":"X"}', contentType: 'text/plain' })).status, 415);
+
+  // Create dot
+  const created = await httpRequest(srv, 'POST', '/api/dots', {
+    headers: host, body: { name: 'Nova', persona: 'dev', brief_at: '08:00', rules: 'allow: local' },
+  });
+  assert.equal(created.status, 201);
+  const dot = created.json;
+  assert.equal(dot.name, 'Nova');
+
+  // Duplicate name -> 409; invalid brief_at -> 400
+  assert.equal((await httpRequest(srv, 'POST', '/api/dots', { headers: host, body: { name: 'Nova' } })).status, 409);
+  assert.equal((await httpRequest(srv, 'POST', '/api/dots', { headers: host, body: { name: 'Bad', brief_at: '99:99' } })).status, 400);
+
+  // List dots
+  const list = await httpRequest(srv, 'GET', '/api/dots', { headers: host });
+  assert.equal(list.status, 200);
+  assert.equal(list.json.length, 1);
+
+  // Create duty attached to dot and filter /api/duties?dot=Nova
+  const dRes = await httpRequest(srv, 'POST', '/api/duties', { headers: host, body: { goal: 'Check API', dot: 'Nova' } });
+  assert.equal(dRes.status, 201);
+  assert.equal(dRes.json.dot_id, dot.id);
+  const dList = await httpRequest(srv, 'GET', '/api/duties?dot=Nova', { headers: host });
+  assert.equal(dList.status, 200);
+  assert.deepEqual(dList.json.map((d) => d.id), [dRes.json.id]);
+
+  // Send message to dot -> 201 and spawns detached duty run
+  const msg = await httpRequest(srv, 'POST', `/api/dots/${dot.id}/messages`, { headers: host, body: { text: 'Hello API' } });
+  assert.equal(msg.status, 201);
+  assert.equal(msg.json.text, 'Hello API');
+  assert.deepEqual(spawned, [{ id: dot.home_duty_id, dryRun: false }]);
+
+  const msgs = await httpRequest(srv, 'GET', `/api/dots/${dot.id}/messages`, { headers: host });
+  assert.equal(msgs.status, 200);
+  assert.equal(msgs.json.length, 1);
+
+  // GET /api/dots/:id activity view
+  const shown = await httpRequest(srv, 'GET', `/api/dots/${dot.id}`, { headers: host });
+  assert.equal(shown.status, 200);
+  assert.equal(shown.json.responsibilities.length, 1);
+  assert.equal(shown.json.messages.length, 1);
+
+  // PATCH /api/dots/:id
+  const patched = await httpRequest(srv, 'PATCH', `/api/dots/${dot.id}`, {
+    headers: host, body: { brief_at: null, rules: 'block: delete' },
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.json.brief_at, null);
+  assert.equal(patched.json.rules, 'block: delete');
+
+  // DELETE /api/dots/:id refused with 409 while active responsibility exists, allowed with with_duties=true
+  assert.equal((await httpRequest(srv, 'DELETE', `/api/dots/${dot.id}`, { headers: host, body: {} })).status, 409);
+  const del = await httpRequest(srv, 'DELETE', `/api/dots/${dot.id}?with_duties=true`, { headers: host, body: {} });
+  assert.equal(del.status, 200);
+  assert.equal(del.json.removed, true);
+  assert.equal((await httpRequest(srv, 'GET', `/api/dots/${dot.id}`, { headers: host })).status, 404);
+});
