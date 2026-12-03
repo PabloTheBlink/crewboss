@@ -4,7 +4,10 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
-import { DUTY_STATUSES, dutyView, runDuty, tick, validateDuty, validateDutyMessage, validateDutyPersona } from './duties.js';
+import {
+  DUTY_STATUSES, DUTY_UPDATE_FIELDS, dutyView, runDuty, tick, validateDuty, validateDutyMessage, validateDutyPersona,
+  validateDutyUpdate,
+} from './duties.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
 import { EVENTS_ACTIONS, resolveRunId, runEventsCommand } from './events.js';
@@ -45,6 +48,7 @@ commands:
   routines run <name> [--dry-run]
   routines install | uninstall
   duty add "<goal>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--json]
+  duty update <id> [--title T] [--goal G] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--project P|--no-project] [--assignee A|--no-assignee] [--json]
   duty list [--status active|paused|done|all] [--json]
   duty show|pause|resume|rm <id> [--json]
   duty run <id> [--dry-run] [--json]
@@ -96,6 +100,11 @@ const AGENT_OPTIONS = {
 const ROUTINE_ACTIONS = ['list', 'run', 'install', 'uninstall'];
 const DUTY_SPECS = {
   add: { positions: ['goal'], options: ['title', 'persona', 'size', 'mode', 'project', 'assignee'] },
+  update: {
+    positions: ['id'],
+    options: ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee'],
+    flags: ['no-persona', 'no-size', 'no-project', 'no-assignee'],
+  },
   list: { positions: [], options: ['status'] },
   show: { positions: ['id'], options: [] }, pause: { positions: ['id'], options: [] },
   resume: { positions: ['id'], options: [] }, rm: { positions: ['id'], options: [] },
@@ -135,12 +144,24 @@ function parseDuty(rest) {
   if (!spec) throw new UsageError(`duty needs one of: ${Object.keys(DUTY_SPECS).join(', ')}`);
   const options = { json: { type: 'boolean' } };
   for (const name of spec.options) options[name] = { type: name === 'dry-run' ? 'boolean' : 'string' };
+  for (const name of spec.flags ?? []) options[name] = { type: 'boolean' };
   const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
   const expected = action === 'say' && values.ref ? 1 : spec.positions.length;
   if (positionals.length !== expected) throw new UsageError(`duty ${action} needs ${values.ref ? '<text>' : spec.positions.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
   const dutyArgs = { ...values };
   (action === 'say' && values.ref ? ['text'] : spec.positions).forEach((key, index) => { dutyArgs[key] = positionals[index]; });
   if (action === 'add') validateDuty(dutyArgs);
+  if (action === 'update') {
+    const changes = {};
+    for (const key of DUTY_UPDATE_FIELDS) {
+      const clearFlag = `no-${key}`;
+      if (values[clearFlag] && values[key] !== undefined) throw new UsageError(`--${key} and --${clearFlag} cannot be combined`);
+      if (values[clearFlag]) changes[key] = null;
+      else if (values[key] !== undefined) changes[key] = values[key];
+    }
+    try { dutyArgs.changes = validateDutyUpdate(changes); }
+    catch (err) { throw new UsageError(err.message); }
+  }
   if (action === 'list' && dutyArgs.status && ![...DUTY_STATUSES, 'all'].includes(dutyArgs.status)) throw new UsageError('invalid duty status');
   if (action === 'messages' && dutyArgs.limit !== undefined && (!/^[1-9][0-9]*$/.test(dutyArgs.limit) || Number(dutyArgs.limit) > 500)) throw new UsageError('limit must be from 1 to 500');
   if (action === 'say') validateDutyMessage(dutyArgs.text);
@@ -570,6 +591,13 @@ export async function main(argv, {
           return 0;
         }
         if (action === 'show') { print(dutyView(db, duty.id)); return 0; }
+        if (action === 'update') {
+          if (args.changes.persona !== undefined || args.changes.mode !== undefined) {
+            validateDutyPersona(config, { ...duty, ...args.changes });
+          }
+          print(db.updateDuty(duty.id, args.changes, new Date((deps.now ?? Date.now)()).toISOString()));
+          return 0;
+        }
         if (action === 'pause' || action === 'resume') { print(db.setDutyStatus(duty.id, action === 'pause' ? 'paused' : 'active', new Date((deps.now ?? Date.now)()).toISOString())); return 0; }
         if (action === 'rm') { db.removeDuty(duty.id); print({ id: duty.id, removed: true }); return 0; }
         if (action === 'run') {

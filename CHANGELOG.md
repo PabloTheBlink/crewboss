@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `duty update` across the store (`updateDuty`), CLI (`duty update <id>` with `--no-persona`, `--no-size`, `--no-project`, and `--no-assignee`), MCP (`duty_update`), and HTTP API (`PATCH /api/duties/:id`), reusing duty validation and persona checks.
 - Opt-in mod services with validated argv commands, command review, and managed long running systemd or launchd units.
 - Duty prompts now include up to 30 recent messages within an approximate 8 KB conversation budget while retaining unread messages.
 - Duty conversations and approvals (migration 12): incoming and outgoing messages, question-based waiting, replies that wake or reopen duties, CLI/MCP/HTTP read and reply operations, and an optional channel plugin with delivery refs and retries.
@@ -14,6 +15,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - Duty creation validates the persona in CLI, MCP, and HTTP; an explicit duty size overrides the persona size, while an omitted size inherits it. Human `duty show` includes settings, scheduling, recent runs, and messages.
 - Optional persona `preflight` rule files for write-mode agents, plus run status in API and MCP showing whether pre-flight was required and whether the agent sent a `PLAN:` note (migration 10).
 - `say` now remembers answers by default in the run's persona or routine scope, including the latest question or blocked message when present. CLI `--no-remember`, API/MCP `remember: false`, and `memory.remember_answers: false` opt out. Say results report `remembered` and the memory ID when saved; memory write failures warn without failing delivery.
+
+### Changed
+
+- Duty prompt guidance is now proactive: duties send one short update after any run where they did something or learned something new (staying silent only when nothing happened) and honor user reporting preferences stored as `PREFERENCE:` memory notes. Approval questions are narrowed to unapproved actions that leave the user's own systems or cannot be undone (sending to third parties or posting externally, spending money, deleting data). The JSON example now uses `next_check_in_minutes: 180` and instructs duties to pick the shortest interval for useful progress, saving long waits for slow external blockers.
 
 ## [0.3.0] — 2026-11-28
 

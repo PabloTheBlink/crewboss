@@ -4,11 +4,10 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 
-import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import { startMcpServer } from '../src/mcp.js';
 import { openStore } from '../src/store.js';
-import { fakeLaunch, makeRoutineWorkspace, sink } from './helpers.js';
+import { fakeLaunch, makeRoutineWorkspace, runCli, sink } from './helpers.js';
 
 function fixture() {
   const ws = makeRoutineWorkspace();
@@ -81,6 +80,39 @@ test('MCP duty_add rejects a missing persona before creation', async () => {
   db.close();
 });
 
+test('MCP duty_update edits fields, clears with null, and validates inputs and persona', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const duty = db.createDuty({
+    goal: 'Watch queue', title: 'Queue', persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice',
+  });
+  db.close();
+  const results = await f.ask([
+    f.call('duty_update', { id: duty.id, title: 'New queue', goal: 'Clear queue', mode: 'write', size: 'large' }, 1),
+    f.call('duty_update', { id: duty.id, persona: null, size: null, project: null, assignee: null }, 2),
+    f.call('duty_update', { id: duty.id }, 3),
+    f.call('duty_update', { id: duty.id, persona: 'nobody' }, 4),
+    f.call('duty_update', { id: 'missing', title: 'X' }, 5),
+    f.call('duty_update', { id: duty.id, title: null }, 6),
+    f.call('duty_update', { id: duty.id, assignee: '  ' }, 7),
+  ]);
+  assert.equal(results[0].result.structuredContent.title, 'New queue');
+  assert.equal(results[0].result.structuredContent.goal, 'Clear queue');
+  assert.equal(results[0].result.structuredContent.mode, 'write');
+  assert.equal(results[0].result.structuredContent.size, 'large');
+  assert.equal(results[1].result.structuredContent.persona, null);
+  assert.equal(results[1].result.structuredContent.size, null);
+  assert.equal(results[1].result.structuredContent.project, null);
+  assert.equal(results[1].result.structuredContent.assignee, null);
+  assert.equal(results[2].error.code, -32602);
+  assert.equal(results[3].result.isError, true);
+  assert.match(results[3].result.structuredContent.error, /duty persona 'nobody': persona file not found/);
+  assert.equal(results[4].result.isError, true);
+  assert.match(results[4].result.structuredContent.error, /duty not found: missing/);
+  assert.equal(results[5].error.code, -32602);
+  assert.equal(results[6].error.code, -32602);
+});
+
 test('MCP initialize negotiates a supported protocol version', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }]);
@@ -98,7 +130,7 @@ test('MCP initialize defaults unsupported protocol versions to the latest', asyn
 test('MCP tools/list exposes complete strict input schemas', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
-  assert.equal(res.result.tools.length, 28);
+  assert.equal(res.result.tools.length, 29);
   for (const tool of res.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.ok(Array.isArray(tool.inputSchema.required), tool.name);
@@ -124,7 +156,7 @@ test('agent --run-id claims its reserved ID end to end through the CLI with a fa
   const f = fixture();
   const [res] = await f.ask([f.call('agent_start', { persona: 'dev', task: 'Do work' })]);
   const id = res.result.structuredContent.run_id;
-  const code = await main(['--config', f.configPath, 'agent', 'dev', 'Do work', '--run-id', String(id)],
+  const code = await runCli(['--config', f.configPath, 'agent', 'dev', 'Do work', '--run-id', String(id)],
     { launch: fakeLaunch(), stdout: sink(), stderr: sink() });
   assert.equal(code, 0);
   const db = openStore(f.root);

@@ -309,6 +309,7 @@ const NOTE_COLUMNS = 'memory.id, memory.scope, memory.text, memory.author, memor
 export const TASK_STATUSES = ['open', 'in_progress', 'done'];
 export const TASK_PRIORITIES = ['high', 'medium', 'low'];
 const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee', 'due'];
+const DUTY_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee'];
 export const ORPHAN_SUMMARY = 'process gone';
 
 function readVersion(db) {
@@ -441,6 +442,14 @@ export class Store {
     const next = status === 'active' ? now : this.getDuty(id)?.next_check_at;
     this.db.prepare('UPDATE duties SET status = ?, next_check_at = ?, updated_at = ? WHERE id = ?')
       .run(status, next ?? now, now, id);
+    return this.getDuty(id);
+  }
+
+  updateDuty(id, changes, now = new Date().toISOString()) {
+    const fields = DUTY_FIELDS.filter((field) => changes[field] !== undefined);
+    if (!fields.length || !this.getDuty(id)) return this.getDuty(id);
+    this.db.prepare(`UPDATE duties SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
+      .run(...fields.map((f) => changes[f]), now, id);
     return this.getDuty(id);
   }
 

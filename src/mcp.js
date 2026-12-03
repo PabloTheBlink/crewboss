@@ -5,7 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 
 import { parseModelArg } from './candidates.js';
-import { DUTY_STATUSES, dutyView, validateDuty, validateDutyMessage, validateDutyPersona } from './duties.js';
+import { DUTY_STATUSES, dutyView, validateDuty, validateDutyMessage, validateDutyPersona, validateDutyUpdate } from './duties.js';
 import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
 import { sayToRun } from './events.js';
@@ -23,6 +23,7 @@ const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.met
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const prop = (type, description, extra = {}) => ({ type, description, ...extra });
 const str = (description, extra) => prop('string', description, extra);
+const nullableStr = (description, extra) => prop(['string', 'null'], description, extra);
 const num = (description, extra) => prop('integer', description, extra);
 const bool = (description) => prop('boolean', description);
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -60,6 +61,14 @@ const TOOLS = [
   ['routines_list', 'List configured routines.', schema({})],
   ['routine_run', 'Start a detached routine run.', schema({ name: str('Routine name.'), dry_run: bool('Run without tracker writes.') }, ['name'])],
   ['duty_add', 'Create an ongoing duty.', schema({ goal: text, title: text, persona: text, size: str('Tier.', { enum: TIER_SIZES }), mode: str('Mode.', { enum: PERSONA_MODES }), project: text, assignee: text }, ['goal'])],
+  ['duty_update', 'Update ongoing duty fields; pass null to clear persona, size, project, or assignee.', schema({
+    id: taskId, title: text, goal: text,
+    persona: nullableStr('Persona name, or null to clear.'),
+    size: nullableStr('Tier, or null to inherit.', { enum: [...TIER_SIZES, null] }),
+    mode: str('Mode.', { enum: PERSONA_MODES }),
+    project: nullableStr('Project ID, or null to clear.'),
+    assignee: nullableStr('Assignee, or null to clear.'),
+  }, ['id'])],
   ['duty_list', 'List duties.', schema({ status: str('Duty status.', { enum: [...DUTY_STATUSES, 'all'] }) })],
   ['duty_show', 'Show a duty and recent runs.', schema({ id: taskId }, ['id'])],
   ['duty_messages', 'List a duty conversation.', schema({ id: taskId, limit }, ['id'])],
@@ -81,13 +90,18 @@ function validateInput(input, inputSchema, toolName) {
     if (!(key in inputSchema.properties)) throw new ParamsError(`unknown argument: ${key}`);
     const rule = inputSchema.properties[key];
     const value = input[key];
-    if (rule.type === 'integer' ? !Number.isSafeInteger(value) : typeof value !== rule.type) throw new ParamsError(`${key} must be ${rule.type}`);
+    const types = Array.isArray(rule.type) ? rule.type : [rule.type];
+    const okType = types.some((t) => (t === 'null' ? value === null : t === 'integer' ? Number.isSafeInteger(value) : typeof value === t));
+    if (!okType) throw new ParamsError(`${key} must be ${types.join(' or ')}`);
     if (rule.enum && !rule.enum.includes(value)) throw new ParamsError(`${key} must be one of ${rule.enum.join(', ')}`);
     if (rule.minimum !== undefined && value < rule.minimum || rule.maximum !== undefined && value > rule.maximum) throw new ParamsError(`${key} is out of range`);
   }
   for (const key of inputSchema.required) if (!(key in input)) throw new ParamsError(`missing argument: ${key}`);
-  for (const key of ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir']) {
+  for (const key of ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal']) {
     if (key in input && typeof input[key] === 'string' && !input[key].trim()) throw new ParamsError(`${key} must not be empty`);
+  }
+  if ((toolName === 'duty_add' || toolName === 'duty_update') && typeof input.assignee === 'string' && !input.assignee.trim()) {
+    throw new ParamsError('assignee must not be empty');
   }
   if (input.message?.length > 10_000) throw new ParamsError('message is longer than 10000 characters');
   if (input.scope !== undefined && !isValidScope(input.scope)) throw new ParamsError('invalid memory scope');
@@ -96,7 +110,7 @@ function validateInput(input, inputSchema, toolName) {
   if (input.model !== undefined) {
     try { parseModelArg(input.model); } catch (err) { throw new ParamsError(err.message); }
   }
-  if (toolName === 'task_update' && Object.keys(input).length === 1) throw new ParamsError('task_update needs at least one field');
+  if ((toolName === 'task_update' || toolName === 'duty_update') && Object.keys(input).length === 1) throw new ParamsError(`${toolName} needs at least one field`);
   return input;
 }
 
@@ -272,6 +286,16 @@ export async function startMcpServer(config, {
         const duty = validateDuty(a);
         validateDutyPersona(current, duty);
         return db.createDuty(duty);
+      }
+      case 'duty_update': {
+        const existing = db.getDuty(a.id);
+        if (!existing) throw new Error(`duty not found: ${a.id}`);
+        const { id: _id, ...rawChanges } = a;
+        const changes = validateDutyUpdate(rawChanges);
+        if (changes.persona !== undefined || changes.mode !== undefined) {
+          validateDutyPersona(current, { ...existing, ...changes });
+        }
+        return db.updateDuty(a.id, changes);
       }
       case 'duty_list': return db.listDuties({ status: a.status ?? 'all' });
       case 'duty_show': {

@@ -14,7 +14,7 @@ import http from 'node:http';
 import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
-import { DUTY_STATUSES, dutyView, validateDuty, validateDutyMessage, validateDutyPersona } from './duties.js';
+import { DUTY_STATUSES, dutyView, validateDuty, validateDutyMessage, validateDutyPersona, validateDutyUpdate } from './duties.js';
 import { isDue } from './due.js';
 import { sayToRun } from './events.js';
 import { TrackerError, UnsupportedError } from './errors.js';
@@ -416,6 +416,17 @@ export function makeRoutes(ctx) {
       const duty = dutyView(store, id);
       if (!duty) throw new HttpError(404, `duty not found: ${id}`);
       return duty;
+    }],
+    ['PATCH', /^\/api\/duties\/([^/]+)$/, ([id], __, body) => {
+      const existing = store.getDuty(id);
+      if (!existing) throw new HttpError(404, `duty not found: ${id}`);
+      try {
+        const changes = validateDutyUpdate(body);
+        if (changes.persona !== undefined || changes.mode !== undefined) {
+          validateDutyPersona(ctx.config, { ...existing, ...changes });
+        }
+        return store.updateDuty(id, changes);
+      } catch (err) { throw new HttpError(400, err.message); }
     }],
     ['GET', /^\/api\/duties\/([^/]+)\/messages$/, ([id], query) => {
       if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);

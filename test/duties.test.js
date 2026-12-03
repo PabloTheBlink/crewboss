@@ -5,7 +5,6 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
-import { main } from '../src/cli.js';
 import { loadChannel, loadConfig } from '../src/config.js';
 import { buildDutyPrompt, parseDutyReport, runDuty, tick } from '../src/duties.js';
 import { startMcpServer } from '../src/mcp.js';
@@ -14,7 +13,7 @@ import { renderPlist } from '../src/launchd.js';
 import { isValidScope } from '../src/memory.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
 import { renderUnits } from '../src/units.js';
-import { answerWith, fakeLaunch, fakeTracker, json, makeWorkspace, pluginSpawn, sink, tmpDir } from './helpers.js';
+import { answerWith, fakeLaunch, fakeTracker, json, makeWorkspace, pluginSpawn, runCli, sink, tmpDir } from './helpers.js';
 
 const at = '2026-12-03T10:00:00.000Z';
 const clock = () => Date.parse(at);
@@ -60,7 +59,7 @@ test('duty CLI add list show pause resume and rm support JSON', async () => {
   const { root } = fixture();
   const call = async (...argv) => {
     const stdout = sink(); const stderr = sink();
-    const code = await main(['duty', ...argv, '--json'], { cwd: root, stdout, stderr, now: clock });
+    const code = await runCli(['duty', ...argv, '--json'], { cwd: root, stdout, stderr, now: clock });
     assert.equal(code, 0, stderr.text());
     return JSON.parse(stdout.text());
   };
@@ -105,10 +104,107 @@ test('duty prompt includes goal previous actions and duty memory', () => {
   f.db.addMemory({ scope: `duty:${duty.id}`, text: 'Check the oldest first' });
   const prompt = buildDutyPrompt(f.config, duty, { memory: `# Memory\n- [duty:${duty.id}] Check the oldest first`,
     runs: [{ started_at: at, status: 'ok', summary: 'Earlier check', actions: ['Closed duplicate'] }], now: new Date(at) });
-  for (const phrase of ['Keep queue short', 'Earlier check', 'Closed duplicate', 'Check the oldest first']) assert.match(prompt, new RegExp(phrase));
+  for (const phrase of [
+    'Keep queue short', 'Earlier check', 'Closed duplicate', 'Check the oldest first',
+    'ONE short message', 'Stay silent only when nothing happened', 'PREFERENCE:',
+    "leaves the user's own systems or cannot be undone",
+    'sending anything to third parties or posting on external platforms, spending money, deleting data',
+    'APPROVED:', 'DENIED:', 'Never treat silence as approval',
+    '"next_check_in_minutes":180',
+    'Choose the shortest interval in which you can make useful progress',
+    'use long waits only when you are blocked on something that changes slowly',
+  ]) assert.ok(prompt.includes(phrase), phrase);
+  assert.doesNotMatch(prompt, /Use messages sparingly|do not send routine status updates|"next_check_in_minutes":1440/);
   assert.equal(isValidScope(`duty:${duty.id}`), true);
   assert.doesNotMatch(prompt, /# Communication|crewboss notify/);
   f.db.close();
+});
+
+test('store updateDuty changes fields, clears nullable fields with null, and updates updated_at', () => {
+  const f = fixture();
+  const later = '2026-12-03T11:00:00.000Z';
+  const later2 = '2026-12-03T12:00:00.000Z';
+  const duty = add(f.db, { persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice' });
+  const updated = f.db.updateDuty(duty.id, {
+    title: 'New queue', goal: 'Keep queue empty', persona: 'dev', size: 'large', mode: 'write', project: 'p2', assignee: 'bob',
+  }, later);
+  assert.equal(updated.title, 'New queue');
+  assert.equal(updated.goal, 'Keep queue empty');
+  assert.equal(updated.persona, 'dev');
+  assert.equal(updated.size, 'large');
+  assert.equal(updated.mode, 'write');
+  assert.equal(updated.project, 'p2');
+  assert.equal(updated.assignee, 'bob');
+  assert.equal(updated.updated_at, later);
+  assert.equal(updated.created_at, at);
+  assert.equal(updated.status, 'active');
+  const cleared = f.db.updateDuty(duty.id, { persona: null, size: null, project: null, assignee: null }, later2);
+  assert.equal(cleared.persona, null);
+  assert.equal(cleared.size, null);
+  assert.equal(cleared.project, null);
+  assert.equal(cleared.assignee, null);
+  assert.equal(cleared.title, 'New queue');
+  assert.equal(cleared.updated_at, later2);
+  assert.equal(f.db.updateDuty('missing', { title: 'Nope' }, later2), null);
+  f.db.close();
+});
+
+test('duty CLI update edits fields, clears with --no-* flags, validates persona, and rejects empty updates', async () => {
+  const f = fixture(); f.db.close();
+  const later = () => Date.parse('2026-12-03T11:00:00.000Z');
+  const call = async (argv, expected = 0, now = clock) => {
+    const stdout = sink(); const stderr = sink();
+    const code = await runCli(['duty', ...argv], { cwd: f.root, stdout, stderr, now });
+    assert.equal(code, expected, stderr.text());
+    return { out: stdout.text(), err: stderr.text() };
+  };
+  const created = JSON.parse((await call(['add', 'Keep queue short', '--title', 'Queue', '--persona', 'dev',
+    '--size', 'small', '--project', 'demo', '--assignee', 'alice', '--json'])).out);
+  const edited = JSON.parse((await call(['update', created.id, '--title', 'Updated queue', '--goal', 'Keep queue clear',
+    '--mode', 'write', '--size', 'large', '--json'], 0, later)).out);
+  assert.equal(edited.title, 'Updated queue');
+  assert.equal(edited.goal, 'Keep queue clear');
+  assert.equal(edited.mode, 'write');
+  assert.equal(edited.size, 'large');
+  assert.equal(edited.updated_at, '2026-12-03T11:00:00.000Z');
+  const cleared = JSON.parse((await call(['update', created.id, '--no-persona', '--no-size', '--no-project', '--no-assignee', '--json'])).out);
+  assert.equal(cleared.persona, null);
+  assert.equal(cleared.size, null);
+  assert.equal(cleared.project, null);
+  assert.equal(cleared.assignee, null);
+  const badPersona = await call(['update', created.id, '--persona', 'nobody'], 1);
+  assert.match(badPersona.err, /duty persona 'nobody': persona file not found/);
+  const noChanges = await call(['update', created.id], 2);
+  assert.match(noChanges.err, /duty update needs at least one/);
+  assert.match((await call(['update', created.id, '--persona', 'dev', '--no-persona'], 2)).err, /cannot be combined/);
+  assert.match((await call(['update', created.id, '--mode', 'invalid'], 2)).err, /duty mode must be read or write/);
+  const db = openStore(f.root);
+  const stored = db.getDuty(created.id);
+  assert.equal(stored.title, 'Updated queue');
+  assert.equal(stored.persona, null);
+  db.close();
+});
+
+test('duty CLI test without --config never touches a store named by an inherited CREWBOSS_CONFIG', async () => {
+  const inherited = makeWorkspace();
+  const local = makeWorkspace();
+  const prevConfig = process.env.CREWBOSS_CONFIG;
+  const prevRunId = process.env.CREWBOSS_RUN_ID;
+  process.env.CREWBOSS_CONFIG = inherited.configPath;
+  process.env.CREWBOSS_RUN_ID = '999';
+  try {
+    const stdout = sink(); const stderr = sink();
+    const code = await runCli(['duty', 'add', 'Local goal', '--json'], { cwd: local.root, stdout, stderr, now: clock });
+    assert.equal(code, 0, stderr.text());
+    assert.equal(JSON.parse(stdout.text()).goal, 'Local goal');
+  } finally {
+    if (prevConfig === undefined) delete process.env.CREWBOSS_CONFIG; else process.env.CREWBOSS_CONFIG = prevConfig;
+    if (prevRunId === undefined) delete process.env.CREWBOSS_RUN_ID; else process.env.CREWBOSS_RUN_ID = prevRunId;
+  }
+  const localDb = openStore(local.root);
+  assert.equal(localDb.listDuties().length, 1);
+  localDb.close();
+  assert.equal(fs.existsSync(path.join(inherited.root, '.crewboss', 'crewboss.db')), false);
 });
 
 test('duty prompt keeps the last 30 recent messages', () => {
@@ -275,7 +371,7 @@ test('duty dry run prints candidate and prompt without launching or writing hist
 test('duty CLI run with JSON emits one object and records an error retry', async () => {
   const f = fixture(); const duty = add(f.db); const out = sink(); const err = sink();
   const launch = fakeLaunch({ error: new Error('runner unavailable') });
-  const code = await main(['duty', 'run', duty.id, '--json'], { cwd: f.root, store: f.db, launch,
+  const code = await runCli(['duty', 'run', duty.id, '--json'], { cwd: f.root, store: f.db, launch,
     stdout: out, stderr: err, clock });
   assert.equal(code, 1);
   const shown = JSON.parse(out.text());
@@ -287,7 +383,7 @@ test('duty CLI run with JSON emits one object and records an error retry', async
 test('duty CLI dry run keeps its real store open through prompt preparation', async () => {
   const f = fixture(); const duty = add(f.db); f.db.close();
   const stdout = sink(); const stderr = sink();
-  const code = await main(['duty', 'run', duty.id, '--dry-run'], { cwd: f.root, stdout, stderr, clock });
+  const code = await runCli(['duty', 'run', duty.id, '--dry-run'], { cwd: f.root, stdout, stderr, clock });
   assert.equal(code, 0, stderr.text());
   assert.match(stdout.text(), /Keep queue short/);
   assert.doesNotMatch(stderr.text(), /database is not open/);
@@ -299,7 +395,7 @@ test('duty CLI dry run keeps its real store open through prompt preparation', as
 test('duty CLI run with a real store records an injected launcher result', async () => {
   const f = fixture(); const duty = add(f.db); f.db.close();
   const launch = fakeLaunch({ answer: response() }); const stdout = sink(); const stderr = sink();
-  const code = await main(['duty', 'run', duty.id], { cwd: f.root, launch, stdout, stderr, clock });
+  const code = await runCli(['duty', 'run', duty.id], { cwd: f.root, launch, stdout, stderr, clock });
   assert.equal(code, 0, stderr.text());
   assert.equal(launch.calls.length, 1);
   const db = openStore(f.root);
@@ -310,7 +406,7 @@ test('duty CLI run with a real store records an injected launcher result', async
 test('duty CLI dry run reports missing persona through the normal error path', async () => {
   const f = fixture(); const duty = add(f.db, { persona: 'nobody' }); f.db.close();
   const stderr = sink();
-  const code = await main(['duty', 'run', duty.id, '--dry-run'], { cwd: f.root, stdout: sink(), stderr, clock });
+  const code = await runCli(['duty', 'run', duty.id, '--dry-run'], { cwd: f.root, stdout: sink(), stderr, clock });
   assert.equal(code, 1);
   assert.match(stderr.text(), /^crewboss: error: persona file not found:/);
   assert.doesNotMatch(stderr.text(), /\n\s+at |Error: database is not open/);
@@ -319,7 +415,7 @@ test('duty CLI dry run reports missing persona through the normal error path', a
 test('duty CLI rejects a missing persona at creation', async () => {
   const f = fixture(); f.db.close();
   const stderr = sink();
-  const code = await main(['duty', 'add', 'Watch queue', '--persona', 'nobody'], { cwd: f.root, stdout: sink(), stderr });
+  const code = await runCli(['duty', 'add', 'Watch queue', '--persona', 'nobody'], { cwd: f.root, stdout: sink(), stderr });
   assert.equal(code, 1);
   assert.match(stderr.text(), /duty persona 'nobody': persona file not found/);
   const db = openStore(f.root);
@@ -333,7 +429,7 @@ test('duty show prints details and recent runs in human output', async () => {
   f.db.finishDutyRun(runId, { status: 'ok', summary: 'Checked progress', actions: ['Reviewed queue'], nextCheckAt: at }, at);
   f.db.close();
   const stdout = sink(); const stderr = sink();
-  assert.equal(await main(['duty', 'show', duty.id], { cwd: f.root, stdout, stderr }), 0, stderr.text());
+  assert.equal(await runCli(['duty', 'show', duty.id], { cwd: f.root, stdout, stderr }), 0, stderr.text());
   for (const phrase of ['Queue', 'Status: active', 'Mode: read', 'Size: small', 'Persona: dev', 'Project: demo',
     'Next check:', 'Last run:', 'Goal: Keep queue short', 'Last runs:', '[ok] Checked progress', 'Actions: Reviewed queue']) {
     assert.ok(stdout.text().includes(phrase), phrase);
@@ -374,7 +470,7 @@ test('duty say and messages CLI use a real store and wake a waiting or done duty
   f.db.close();
   const call = async (...argv) => {
     const stdout = sink(); const stderr = sink();
-    const code = await main(['duty', ...argv, '--json'], { cwd: f.root, stdout, stderr, now: clock });
+    const code = await runCli(['duty', ...argv, '--json'], { cwd: f.root, stdout, stderr, now: clock });
     assert.equal(code, 0, stderr.text());
     return JSON.parse(stdout.text());
   };
@@ -395,11 +491,11 @@ test('duty say --ref routes replies and rejects unknown refs', async () => {
   f.db.markDutyMessageDelivered(outbound.id, 'external-2', at);
   f.db.close();
   const stdout = sink(); const stderr = sink();
-  assert.equal(await main(['duty', 'say', '--ref', 'external-2', 'Yes', '--json'],
+  assert.equal(await runCli(['duty', 'say', '--ref', 'external-2', 'Yes', '--json'],
     { cwd: f.root, stdout, stderr, now: clock }), 0, stderr.text());
   assert.equal(JSON.parse(stdout.text()).duty_id, second.id);
   const bad = sink();
-  assert.equal(await main(['duty', 'say', '--ref', 'missing', 'No'], { cwd: f.root, stdout: sink(), stderr: bad }), 1);
+  assert.equal(await runCli(['duty', 'say', '--ref', 'missing', 'No'], { cwd: f.root, stdout: sink(), stderr: bad }), 1);
   assert.match(bad.text(), /ref not found/);
   const db = openStore(f.root);
   assert.equal(db.listDutyMessages(first.id).length, 0);
@@ -414,7 +510,7 @@ test('duty reports create outbound messages and questions suspend tick until say
   assert.equal(f.db.getDuty(duty.id).awaiting_reply, 1);
   assert.equal(f.db.getDuty(duty.id).next_check_at, null);
   const shown = sink();
-  assert.equal(await main(['duty', 'show', duty.id], { cwd: f.root, store: f.db, stdout: shown, stderr: sink() }), 0);
+  assert.equal(await runCli(['duty', 'show', duty.id], { cwd: f.root, store: f.db, stdout: shown, stderr: sink() }), 0);
   assert.match(shown.text(), /Status: waiting for reply/);
   assert.match(shown.text(), /May I publish\?/);
   assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);

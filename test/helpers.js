@@ -6,6 +6,25 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after } from 'node:test';
 
+import { main } from '../src/cli.js';
+
+// Never let tests inherit a real workspace config or run ID from an enclosing crewboss agent.
+delete process.env.CREWBOSS_CONFIG;
+delete process.env.CREWBOSS_RUN_ID;
+
+/** Shallow copy of `base` without inherited CREWBOSS_CONFIG or CREWBOSS_RUN_ID. */
+export function cleanTestEnv(base = process.env) {
+  const env = { ...base };
+  delete env.CREWBOSS_CONFIG;
+  delete env.CREWBOSS_RUN_ID;
+  return env;
+}
+
+/** Run the CLI without inheriting CREWBOSS_CONFIG or CREWBOSS_RUN_ID from the test process. */
+export function runCli(argv, { env = cleanTestEnv(), ...opts } = {}) {
+  return main(argv, { env, ...opts });
+}
+
 export const TIERS = {
   small: [{ tool: 'claude', model: 'haiku' }],
   medium: [{ tool: 'claude', model: 'sonnet' }, { tool: 'claude', model: 'opus', effort: 'high' }],

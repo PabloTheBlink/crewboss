@@ -24,10 +24,11 @@ const TRUNCATED = ' [truncated]';
 const FRAME = `# Ongoing duty
 
 You own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes.
-Use messages sparingly for information worth the user's attention; do not send routine status updates. Before a significant or irreversible action that has not been approved (sending to third parties, spending money, deleting, publishing), use question and wait for the user's answer. Record granted permission in memory with a note starting APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.
+After every run in which you did something or learned something new, send ONE short message with what you did, what you found (with numbers when you have them), and what you will do next. Stay silent only when nothing happened. The user's stated preferences about how often or how much to report override this; record them in memory with a note starting PREFERENCE: and follow them.
+Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory with a note starting APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.
 End your answer with ONE fenced \`\`\`json block containing:
-{"summary":"...","actions":["..."],"next_check_in_minutes":1440,"status":"active","memory":["durable lesson or preference"],"messages":["optional message"],"question":"optional question","findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
-Use status done only when the goal is complete. Choose when to check again based on what you expect to change.
+{"summary":"...","actions":["..."],"next_check_in_minutes":180,"status":"active","memory":["durable lesson or preference"],"messages":["optional message"],"question":"optional question","findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
+Use status done only when the goal is complete. Choose the shortest interval in which you can make useful progress (keep working on the next actions instead of waiting for new metrics); use long waits only when you are blocked on something that changes slowly.
 Actions, memory, findings, messages, and question are optional. Omit them when empty or when there is nothing to send or ask.
 `;
 
@@ -71,15 +72,44 @@ function conversationLines(messages, unread) {
   return { recent: recent.join('\n'), fresh: fresh.join('\n') };
 }
 
+export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee'];
+const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee'];
+
+function validateDutyField(key, value, { nullable = false } = {}) {
+  if (nullable && value === null) return null;
+  if (key === 'size') {
+    if (!['small', 'medium', 'large'].includes(value)) throw new Error('duty size must be small, medium or large');
+    return value;
+  }
+  if (key === 'mode') {
+    if (!['read', 'write'].includes(value)) throw new Error('duty mode must be read or write');
+    return value;
+  }
+  if (!validText(value)) throw new Error(`duty ${key} must not be empty`);
+  return value;
+}
+
 export function validateDuty(input) {
-  if (!validText(input.goal)) throw new Error('duty goal must not be empty');
-  if (input.title !== undefined && !validText(input.title)) throw new Error('duty title must not be empty');
-  if (!['small', 'medium', 'large'].includes(input.size ?? 'medium')) throw new Error('duty size must be small, medium or large');
-  if (!['read', 'write'].includes(input.mode ?? 'read')) throw new Error('duty mode must be read or write');
+  validateDutyField('goal', input.goal);
+  if (input.title !== undefined) validateDutyField('title', input.title);
+  if (input.size !== undefined && input.size !== null) validateDutyField('size', input.size);
+  if (input.mode !== undefined && input.mode !== null) validateDutyField('mode', input.mode);
   for (const key of ['persona', 'project', 'assignee']) {
-    if (input[key] !== undefined && !validText(input[key])) throw new Error(`duty ${key} must not be empty`);
+    if (input[key] !== undefined) validateDutyField(key, input[key]);
   }
   return { ...input, title: input.title ?? input.goal.trim().slice(0, 80), size: input.size ?? null, mode: input.mode ?? 'read' };
+}
+
+export function validateDutyUpdate(changes) {
+  if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new Error('duty update needs an object');
+  const result = {};
+  for (const [key, value] of Object.entries(changes)) {
+    if (value === undefined) continue;
+    if (!DUTY_UPDATE_FIELDS.includes(key)) throw new Error(`unknown duty field: ${key}`);
+    result[key] = validateDutyField(key, value, { nullable: DUTY_CLEARABLE_FIELDS.includes(key) });
+  }
+  if (!Object.keys(result).length) throw new Error(`duty update needs at least one of ${DUTY_UPDATE_FIELDS.join(', ')}`);
+  return result;
 }
 
 export function validateDutyPersona(config, duty) {

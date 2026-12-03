@@ -102,6 +102,42 @@ test('API duty creation rejects a missing persona with a client error', (t) => {
   assert.deepEqual(db.listDuties(), []);
 });
 
+test('API PATCH /api/duties/:id updates fields, clears with null, and enforces 404, 400, auth, origin, and content-type', async (t) => {
+  const { srv } = await serve(t, { publicUrl: 'http://api.example.test:4317' });
+  const host = { Host: 'api.example.test:4317' };
+  const created = await request(srv, 'POST', '/api/duties', {
+    headers: host,
+    body: { goal: 'Watch queue', title: 'Queue', persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice' },
+  });
+  assert.equal(created.status, 201);
+  const { id } = created.json;
+  const updated = await request(srv, 'PATCH', `/api/duties/${id}`, {
+    headers: host,
+    body: { title: 'Renamed', goal: 'Clear queue', mode: 'write', size: 'large' },
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.json.title, 'Renamed');
+  assert.equal(updated.json.goal, 'Clear queue');
+  assert.equal(updated.json.mode, 'write');
+  assert.equal(updated.json.size, 'large');
+  const cleared = await request(srv, 'PATCH', `/api/duties/${id}`, {
+    headers: host,
+    body: { persona: null, size: null, project: null, assignee: null },
+  });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.json.persona, null);
+  assert.equal(cleared.json.size, null);
+  assert.equal(cleared.json.project, null);
+  assert.equal(cleared.json.assignee, null);
+  assert.equal((await request(srv, 'PATCH', '/api/duties/missing', { headers: host, body: { title: 'X' } })).status, 404);
+  for (const body of [{}, { persona: 'nobody' }, { title: ' ' }, { goal: null }, { mode: 'bad' }, { size: 'xl' }, { extra: 1 }]) {
+    assert.equal((await request(srv, 'PATCH', `/api/duties/${id}`, { headers: host, body })).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await request(srv, 'PATCH', `/api/duties/${id}`, { auth: 'none', headers: host, body: { title: 'No auth' } })).status, 401);
+  assert.equal((await request(srv, 'PATCH', `/api/duties/${id}`, { headers: { ...host, Origin: 'http://evil.example' }, body: { title: 'X' } })).status, 403);
+  assert.equal((await request(srv, 'PATCH', `/api/duties/${id}`, { headers: host, body: '{"title":"X"}', contentType: 'text/plain' })).status, 415);
+});
+
 test('API done_since includes open and recent done tasks with status filters', async (t) => {
   const { root, srv } = await serve(t);
   const db = openStore(root);
