@@ -35,10 +35,10 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
   const unit = unitName(config, routine.name);
   const logFile = escapeSpecifiers(path.join(config.logsDir, 'routines', `${routine.name}.log`));
   const execStart = [...nodeCommand, binPath, '--config', config.path,
-    ...(routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])].map(quote).join(' ');
+    ...(routine.tick ? ['tick'] : routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])].map(quote).join(' ');
   const service = [
     '[Unit]',
-    `Description=crewboss ${routine.tidy ? 'task tidy' : `routine ${routine.name}`}`,
+    `Description=crewboss ${routine.tick ? 'tick' : routine.tidy ? 'task tidy' : `routine ${routine.name}`}`,
     '',
     '[Service]',
     'Type=oneshot',
@@ -52,7 +52,7 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
   ].join('\n');
   const timer = [
     '[Unit]',
-    `Description=crewboss ${routine.tidy ? 'task tidy' : `routine ${routine.name}`} timer`,
+    `Description=crewboss ${routine.tick ? 'tick' : routine.tidy ? 'task tidy' : `routine ${routine.name}`} timer`,
     '',
     '[Timer]',
     `OnCalendar=${routine.schedule}`,

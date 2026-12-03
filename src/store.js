@@ -173,6 +173,39 @@ export const MIGRATIONS = [
     version: 10,
     sql: 'ALTER TABLE runs ADD COLUMN preflight_required INTEGER NOT NULL DEFAULT 0;',
   },
+  {
+    version: 11,
+    sql: `
+      CREATE TABLE duties (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        persona TEXT,
+        size TEXT CHECK (size IN ('small', 'medium', 'large')),
+        mode TEXT NOT NULL DEFAULT 'read' CHECK (mode IN ('read', 'write')),
+        project TEXT,
+        assignee TEXT,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'done')),
+        next_check_at TEXT NOT NULL,
+        last_run_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX duties_due ON duties (status, next_check_at);
+      CREATE TABLE duty_runs (
+        id INTEGER PRIMARY KEY,
+        duty_id TEXT NOT NULL REFERENCES duties (id) ON DELETE CASCADE,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        status TEXT NOT NULL CHECK (status IN ('running', 'ok', 'issues', 'error', 'skipped')),
+        summary TEXT NOT NULL DEFAULT '',
+        actions TEXT NOT NULL DEFAULT '[]',
+        next_check_at TEXT,
+        log_dir TEXT
+      );
+      CREATE INDEX duty_runs_duty ON duty_runs (duty_id, id);
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -330,6 +363,64 @@ export class Store {
     if (this.closed) return;
     this.db.close();
     this.closed = true;
+  }
+
+  createDuty({ goal, title, persona = null, size = null, mode = 'read', project = null, assignee = null }, now = new Date().toISOString()) {
+    const insert = this.db.prepare(`INSERT INTO duties
+      (id, title, goal, persona, size, mode, project, assignee, next_check_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (;;) {
+      const id = randomUUID().replaceAll('-', '').slice(0, 8);
+      try {
+        insert.run(id, title, goal, persona, size, mode, project, assignee, now, now, now);
+        return this.getDuty(id);
+      } catch (err) {
+        if (!/UNIQUE constraint failed: duties\.id/.test(err.message)) throw err;
+      }
+    }
+  }
+
+  getDuty(id) {
+    const row = this.db.prepare('SELECT * FROM duties WHERE id = ?').get(id);
+    return row ? { ...row } : null;
+  }
+
+  listDuties({ status = 'all', due = null } = {}) {
+    return this.db.prepare(`SELECT * FROM duties WHERE (? = 'all' OR status = ?)
+      AND (? IS NULL OR julianday(next_check_at) <= julianday(?)) ORDER BY next_check_at, created_at, id`)
+      .all(status, status, due, due).map((row) => ({ ...row }));
+  }
+
+  setDutyStatus(id, status, now = new Date().toISOString()) {
+    const next = status === 'active' ? now : this.getDuty(id)?.next_check_at;
+    this.db.prepare('UPDATE duties SET status = ?, next_check_at = ?, updated_at = ? WHERE id = ?')
+      .run(status, next ?? now, now, id);
+    return this.getDuty(id);
+  }
+
+  removeDuty(id) {
+    return this.db.prepare('DELETE FROM duties WHERE id = ?').run(id).changes > 0;
+  }
+
+  startDutyRun(id, logDir, now = new Date().toISOString()) {
+    const result = this.db.prepare(`INSERT INTO duty_runs (duty_id, started_at, status, log_dir)
+      VALUES (?, ?, 'running', ?)`).run(id, now, logDir);
+    return Number(result.lastInsertRowid);
+  }
+
+  finishDutyRun(runId, { status, summary, actions = [], nextCheckAt }, now = new Date().toISOString()) {
+    return inTransaction(this.db, () => {
+      const row = this.db.prepare('SELECT duty_id FROM duty_runs WHERE id = ?').get(runId);
+      this.db.prepare(`UPDATE duty_runs SET finished_at = ?, status = ?, summary = ?, actions = ?, next_check_at = ? WHERE id = ?`)
+        .run(now, status, summary, JSON.stringify(actions), nextCheckAt, runId);
+      this.db.prepare(`UPDATE duties SET last_run_at = ?, next_check_at = ?, status = CASE WHEN ? = 'done' THEN 'done' ELSE status END,
+        updated_at = ? WHERE id = ?`).run(now, nextCheckAt, status, now, row.duty_id);
+    });
+  }
+
+  listDutyRuns(id, limit = 5) {
+    return this.db.prepare('SELECT * FROM duty_runs WHERE duty_id = ? ORDER BY id DESC LIMIT ?').all(id, limit)
+      .map((row) => ({ ...row, actions: JSON.parse(row.actions) }));
   }
 
   // Tasks of the local tracker.

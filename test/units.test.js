@@ -87,14 +87,15 @@ test('install writes units for enabled routines, removes stale ones and enables 
   const systemctl = fakeSystemctl();
   const result = manageUnits(config, { unitDir, systemctl, ...PATHS });
 
-  assert.deepEqual(result, { installed: ['audit'], removed: ['gone', 'paused'] });
-  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-audit.service', 'crewboss-audit.timer', 'other-unit.timer']);
+  assert.deepEqual(result, { installed: ['audit', 'tick'], removed: ['gone', 'paused'] });
+  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-audit.service', 'crewboss-audit.timer', 'crewboss-tick.service', 'crewboss-tick.timer', 'other-unit.timer']);
   assert.match(fs.readFileSync(path.join(unitDir, 'crewboss-audit.timer'), 'utf8'), /OnCalendar=hourly/);
   assert.deepEqual(systemctl.calls, [
     ['--user disable --now crewboss-gone.timer', false],
     ['--user disable --now crewboss-paused.timer', false],
     ['--user daemon-reload', true],
     ['--user enable --now crewboss-audit.timer', true],
+    ['--user enable --now crewboss-tick.timer', true],
   ]);
   assert.ok(fs.existsSync(path.join(config.logsDir, 'routines')));
 });
@@ -105,10 +106,11 @@ test('uninstall removes every unit with the prefix', () => {
   manageUnits(config, { unitDir, systemctl, ...PATHS });
   const uninstall = fakeSystemctl();
   const result = manageUnits(config, { uninstall: true, unitDir, systemctl: uninstall, ...PATHS });
-  assert.deepEqual(result, { installed: [], removed: ['audit'] });
+  assert.deepEqual(result, { installed: [], removed: ['audit', 'tick'] });
   assert.deepEqual(fs.readdirSync(unitDir), []);
   assert.deepEqual(uninstall.calls, [
     ['--user disable --now crewboss-audit.timer', false],
+    ['--user disable --now crewboss-tick.timer', false],
     ['--user daemon-reload', true],
   ]);
 });

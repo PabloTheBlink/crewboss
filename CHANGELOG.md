@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - `events` now shows by default only the runs launched from the calling session (its `uds:<socket>` address, never inside an agent), so two Claude Code sessions no longer see each other's events. New `--session ADDR` and `--all-sessions` options; an explicit `--run` skips the default filter.
+- Ongoing duties with a local goal and run history (migration 11), scoped memory, due checks via a five-minute tick unit, CLI, MCP tools, and HTTP endpoints.
+- Duty creation validates the persona in CLI, MCP, and HTTP; an explicit duty size overrides the persona size, while an omitted size inherits it. Human `duty show` includes settings, scheduling, and recent runs. Duty prompts omit communication commands until duties support a conversation channel.
 - Optional persona `preflight` rule files for write-mode agents, plus run status in API and MCP showing whether pre-flight was required and whether the agent sent a `PLAN:` note (migration 10).
 - `say` now remembers answers by default in the run's persona or routine scope, including the latest question or blocked message when present. CLI `--no-remember`, API/MCP `remember: false`, and `memory.remember_answers: false` opt out. Say results report `remembered` and the memory ID when saved; memory write failures warn without failing delivery.
 

@@ -164,7 +164,7 @@ test('active mod routine generates a systemd unit', () => {
   const config = loadConfig(f.configPath);
   const unitDir = tmpDir();
   const result = manageUnits(config, { unitDir, systemctl: () => 0, env: { PATH: '/bin', HOME: '/tmp' }, nodeCommand: ['node'], binPath: '/bin/crewboss' });
-  assert.deepEqual(result.installed, ['alpha-audit']);
+  assert.deepEqual(result.installed, ['alpha-audit', 'tick']);
   assert.match(fs.readFileSync(path.join(unitDir, 'crewboss-alpha-audit.service'), 'utf8'), /routines run alpha-audit/);
 });
 

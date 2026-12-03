@@ -4,6 +4,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
+import { DUTY_STATUSES, dutyView, runDuty, tick, validateDuty, validateDutyPersona } from './duties.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
 import { EVENTS_ACTIONS, resolveRunId, runEventsCommand } from './events.js';
@@ -24,7 +25,7 @@ import { initWorkspace } from './init.js';
 import { startMcpServer } from './mcp.js';
 import { manageSchedules } from './schedule.js';
 import { runModCommand } from './mods.js';
-import { NOTIFY_KINDS } from './store.js';
+import { NOTIFY_KINDS, openStore } from './store.js';
 
 export const USAGE = `usage: crewboss [--config PATH] <command> ...
 
@@ -43,6 +44,11 @@ commands:
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
+  duty add "<goal>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--json]
+  duty list [--status active|paused|done|all] [--json]
+  duty show|pause|resume|rm <id> [--json]
+  duty run <id> [--dry-run] [--json]
+  tick
   mod add <source> [--ref REF] [--yes] [--json]
   mod search [query] [--json] [--limit N]
   mod list [--json]
@@ -65,7 +71,7 @@ commands:
   mcp                                                                   (stdio MCP server)
         (--public-url is required with --host 0.0.0.0 or ::)
 
-Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>.
+Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>, duty:<id>.
 presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
 uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
 the main session label is --label, else <cwd folder>·<short id>; with $CREWBOSS_RUN_ID it does nothing.
@@ -86,6 +92,50 @@ const AGENT_OPTIONS = {
   help: { type: 'boolean', short: 'h' },
 };
 const ROUTINE_ACTIONS = ['list', 'run', 'install', 'uninstall'];
+const DUTY_SPECS = {
+  add: { positions: ['goal'], options: ['title', 'persona', 'size', 'mode', 'project', 'assignee'] },
+  list: { positions: [], options: ['status'] },
+  show: { positions: ['id'], options: [] }, pause: { positions: ['id'], options: [] },
+  resume: { positions: ['id'], options: [] }, rm: { positions: ['id'], options: [] },
+  run: { positions: ['id'], options: ['dry-run'] },
+};
+
+function formatDuty(duty) {
+  const local = (value) => value ? new Date(value).toLocaleString() : 'never';
+  const lines = [
+    `${duty.title} (${duty.id})`,
+    `Status: ${duty.status}`,
+    `Mode: ${duty.mode}`,
+    `Size: ${duty.size ?? 'automatic'}`,
+    `Persona: ${duty.persona ?? 'none'}`,
+    `Project: ${duty.project ?? 'none'}`,
+    `Next check: ${local(duty.next_check_at)}`,
+    `Last run: ${local(duty.last_run_at)}`,
+    `Goal: ${duty.goal}`,
+    'Last runs:',
+  ];
+  if (!duty.runs.length) lines.push('  none');
+  for (const run of duty.runs) {
+    lines.push(`  ${local(run.started_at)} [${run.status}] ${run.summary || '(no summary)'}`);
+    lines.push(`    Actions: ${run.actions.length ? run.actions.join('; ') : 'none'}`);
+  }
+  return lines.join('\n');
+}
+
+function parseDuty(rest) {
+  const [action, ...args] = rest;
+  const spec = DUTY_SPECS[action];
+  if (!spec) throw new UsageError(`duty needs one of: ${Object.keys(DUTY_SPECS).join(', ')}`);
+  const options = { json: { type: 'boolean' } };
+  for (const name of spec.options) options[name] = { type: name === 'dry-run' ? 'boolean' : 'string' };
+  const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
+  if (positionals.length !== spec.positions.length) throw new UsageError(`duty ${action} needs ${spec.positions.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
+  const dutyArgs = { ...values };
+  spec.positions.forEach((key, index) => { dutyArgs[key] = positionals[index]; });
+  if (action === 'add') validateDuty(dutyArgs);
+  if (action === 'list' && dutyArgs.status && ![...DUTY_STATUSES, 'all'].includes(dutyArgs.status)) throw new UsageError('invalid duty status');
+  return { action, dutyArgs };
+}
 
 class UsageError extends Error {}
 
@@ -256,7 +306,7 @@ function parseMemory(rest) {
     if (!memoryArgs[name].trim()) throw new UsageError(`${name} must not be empty`);
   }
   if (memoryArgs.scope !== undefined && !isValidScope(memoryArgs.scope)) {
-    throw new UsageError(`invalid scope '${memoryArgs.scope}'; use global, persona:<name>, project:<id> or routine:<name>`);
+    throw new UsageError(`invalid scope '${memoryArgs.scope}'; use global, persona:<name>, project:<id>, routine:<name> or duty:<id>`);
   }
   if (memoryArgs.limit !== undefined && !/^[1-9][0-9]*$/.test(memoryArgs.limit)) {
     throw new UsageError('--limit must be a positive integer');
@@ -362,6 +412,11 @@ function parseCommand(argv) {
   if (global.command === 'init') return { ...global, ...parseInit(global.rest) };
   if (global.command === 'agent') return { ...global, ...parseAgent(global.rest) };
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
+  if (global.command === 'duty') return { ...global, ...parseDuty(global.rest) };
+  if (global.command === 'tick') {
+    if (global.rest.length) throw new UsageError('tick takes no arguments');
+    return global;
+  }
   if (global.command === 'mod') return { ...global, ...parseMod(global.rest) };
   if (global.command === 'task') return { ...global, ...parseTask(global.rest) };
   if (global.command === 'memory') return { ...global, ...parseMemory(global.rest) };
@@ -476,6 +531,32 @@ export async function main(argv, {
     }
     if (parsed.command === 'routines') {
       return await runRoutinesCommand(config, parsed, { ...deps, stdout, stderr });
+    }
+    if (parsed.command === 'tick') return await tick(config, { ...deps, stdout, stderr });
+    if (parsed.command === 'duty') {
+      const db = deps.store ?? openStore(config.root);
+      try {
+        const { action, dutyArgs: args } = parsed;
+        const print = (value) => stdout.write(`${args.json ? JSON.stringify(value, null, 2) : Array.isArray(value) ? value.map((d) => `${d.id} ${d.status} ${d.title}`).join('\n') : action === 'show' ? formatDuty(value) : action === 'rm' ? `${value.id} removed` : `${value.id} ${value.status} ${value.title}`}\n`);
+        if (action === 'add') {
+          const value = validateDuty(args);
+          validateDutyPersona(config, value);
+          print(db.createDuty(value, new Date((deps.now ?? Date.now)()).toISOString()));
+          return 0;
+        }
+        if (action === 'list') { print(db.listDuties({ status: args.status ?? 'all' })); return 0; }
+        const duty = db.getDuty(args.id);
+        if (!duty) throw new Error(`duty not found: ${args.id}`);
+        if (action === 'show') { print(dutyView(db, duty.id)); return 0; }
+        if (action === 'pause' || action === 'resume') { print(db.setDutyStatus(duty.id, action === 'pause' ? 'paused' : 'active', new Date((deps.now ?? Date.now)()).toISOString())); return 0; }
+        if (action === 'rm') { db.removeDuty(duty.id); print({ id: duty.id, removed: true }); return 0; }
+        if (action === 'run') {
+          if (args['dry-run']) return await runDuty(config, duty, { ...deps, store: db, dryRun: true, stdout, stderr });
+          const code = await runDuty(config, duty, { ...deps, store: db, stdout: args.json ? { write() {} } : stdout, stderr });
+          if (args.json) print(dutyView(db, duty.id));
+          return code;
+        }
+      } finally { if (!deps.store) db.close(); }
     }
     if (parsed.command === 'serve') {
       const warning = exposureWarning(parsed.host);

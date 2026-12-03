@@ -10,7 +10,7 @@ import { loadConfig } from '../src/config.js';
 import { ConfigError } from '../src/errors.js';
 import {
   COOKIE_NAME, allowedAddresses, exposureWarning, generateToken, isLoopback, isWildcard, parsePublicUrl,
-  routineRunCommand, startServer, taskFromPrompt,
+  makeRoutes, routineRunCommand, startServer, taskFromPrompt,
 } from '../src/server.js';
 import { openStore } from '../src/store.js';
 import { BIN_PATH } from '../src/units.js';
@@ -64,6 +64,43 @@ function request(srv, method, pathname, {
     req.end();
   });
 }
+
+test('API duty endpoints cover create list show pause resume delete and detached run', async (t) => {
+  const ws = makeRoutineWorkspace();
+  const db = openStore(ws.root);
+  t.after(() => db.close());
+  const started = [];
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}),
+    spawnDuty: (_, id, dryRun) => { started.push({ id, dryRun }); return 5252; } });
+  const call = (method, url, body = {}, query = new URLSearchParams()) => {
+    const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
+    assert.ok(route, `${method} ${url}`);
+    return route[2](route[1].exec(url).slice(1), query, body, {});
+  };
+  const [code, duty] = await call('POST', '/api/duties', { goal: 'Watch queue' });
+  assert.equal(code, 201);
+  const id = duty.id;
+  assert.equal((await call('GET', '/api/duties', {}, new URLSearchParams('status=active')))[0].id, id);
+  assert.deepEqual((await call('GET', `/api/duties/${id}`)).runs, []);
+  assert.equal((await call('POST', `/api/duties/${id}/pause`)).status, 'paused');
+  assert.equal((await call('POST', `/api/duties/${id}/resume`)).status, 'active');
+  const run = await call('POST', `/api/duties/${id}/run`, { dry_run: true });
+  assert.equal(run[0], 202);
+  assert.deepEqual(started, [{ id, dryRun: true }]);
+  assert.equal((await call('DELETE', `/api/duties/${id}`)).removed, true);
+  assert.throws(() => call('GET', `/api/duties/${id}`), /duty not found/);
+});
+
+test('API duty creation rejects a missing persona with a client error', (t) => {
+  const ws = makeRoutineWorkspace();
+  const db = openStore(ws.root);
+  t.after(() => db.close());
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
+  const route = routes.find(([method, pattern]) => method === 'POST' && pattern.test('/api/duties'));
+  assert.throws(() => route[2]([], new URLSearchParams(), { goal: 'Watch queue', persona: 'nobody' }),
+    (err) => err.status === 400 && /duty persona 'nobody': persona file not found/.test(err.message));
+  assert.deepEqual(db.listDuties(), []);
+});
 
 test('API done_since includes open and recent done tasks with status filters', async (t) => {
   const { root, srv } = await serve(t);

@@ -157,8 +157,8 @@ export function renderPlist(config, routine, { env = process.env, nodeCommand = 
   const label = unitName(config, routine.name);
   const logFile = path.join(config.logsDir, 'routines', `${routine.name}.log`);
   const args = [...nodeCommand, binPath, '--config', config.path,
-    ...(routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])];
-  const intervals = onCalendarToLaunchd(routine.schedule).map((entry) => [
+    ...(routine.tick ? ['tick'] : routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])];
+  const intervals = (routine.tick ? [] : onCalendarToLaunchd(routine.schedule)).map((entry) => [
     '      <dict>',
     ...Object.entries(entry).map(([key, value]) => `        <key>${key}</key><integer>${value}</integer>`),
     '      </dict>',
@@ -181,10 +181,8 @@ export function renderPlist(config, routine, { env = process.env, nodeCommand = 
     '  </dict>',
     `  <key>StandardOutPath</key><string>${xml(logFile)}</string>`,
     `  <key>StandardErrorPath</key><string>${xml(logFile)}</string>`,
-    '  <key>StartCalendarInterval</key>',
-    '  <array>',
-    ...intervals,
-    '  </array>',
+    ...(routine.tick ? ['  <key>StartInterval</key><integer>300</integer>'] : [
+      '  <key>StartCalendarInterval</key>', '  <array>', ...intervals, '  </array>']),
     '  <key>RunAtLoad</key><false/>',
     '</dict>',
     '</plist>',

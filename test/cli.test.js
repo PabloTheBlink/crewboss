@@ -96,7 +96,7 @@ test('routines install and uninstall manage units without calling systemctl for 
   const installed = await run(['routines', 'install'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(installed.code, 0);
   assert.match(installed.out, /installed crewboss-audit \(systemd\)/);
-  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-audit.service', 'crewboss-audit.timer']);
+  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-audit.service', 'crewboss-audit.timer', 'crewboss-tick.service', 'crewboss-tick.timer']);
   const removed = await run(['routines', 'uninstall'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(removed.code, 0);
   assert.match(removed.out, /removed crewboss-audit/);

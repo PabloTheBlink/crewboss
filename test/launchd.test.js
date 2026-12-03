@@ -98,14 +98,16 @@ test('install writes a plist per enabled routine, removes stale ones and bootstr
   for (const file of ['crewboss-paused.plist', 'crewboss-gone.plist', 'com.other.plist']) fs.writeFileSync(path.join(agentsDir, file), 'old');
   const launchctl = fakeLaunchctl();
   const result = manageLaunchd(config, { agentsDir, launchctl, uid: 501, ...PATHS });
-  assert.deepEqual(result, { installed: ['audit'], removed: ['gone', 'paused'] });
-  assert.deepEqual(fs.readdirSync(agentsDir).sort(), ['com.other.plist', 'crewboss-audit.plist']);
+  assert.deepEqual(result, { installed: ['audit', 'tick'], removed: ['gone', 'paused'] });
+  assert.deepEqual(fs.readdirSync(agentsDir).sort(), ['com.other.plist', 'crewboss-audit.plist', 'crewboss-tick.plist']);
   assert.match(fs.readFileSync(path.join(agentsDir, 'crewboss-audit.plist'), 'utf8'), /<key>Minute<\/key><integer>0<\/integer>/);
   assert.deepEqual(launchctl.calls, [
     ['bootout gui/501/crewboss-gone', false],
     ['bootout gui/501/crewboss-paused', false],
     ['bootout gui/501/crewboss-audit', false],
     [`bootstrap gui/501 ${path.join(agentsDir, 'crewboss-audit.plist')}`, true],
+    ['bootout gui/501/crewboss-tick', false],
+    [`bootstrap gui/501 ${path.join(agentsDir, 'crewboss-tick.plist')}`, true],
   ]);
 });
 
@@ -115,9 +117,9 @@ test('uninstall removes every plist with the prefix', () => {
   const agentsDir = tmpDir();
   manageLaunchd(config, { agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS });
   const launchctl = fakeLaunchctl();
-  assert.deepEqual(manageLaunchd(config, { uninstall: true, agentsDir, launchctl, uid: 501, ...PATHS }), { installed: [], removed: ['audit'] });
+  assert.deepEqual(manageLaunchd(config, { uninstall: true, agentsDir, launchctl, uid: 501, ...PATHS }), { installed: [], removed: ['audit', 'tick'] });
   assert.deepEqual(fs.readdirSync(agentsDir), []);
-  assert.deepEqual(launchctl.calls, [['bootout gui/501/crewboss-audit', false]]);
+  assert.deepEqual(launchctl.calls, [['bootout gui/501/crewboss-audit', false], ['bootout gui/501/crewboss-tick', false]]);
 });
 
 test('an untranslatable schedule fails before anything is written', () => {
@@ -144,7 +146,7 @@ test('routines install on macOS goes through launchd from the CLI', async () => 
   const code = await main(['routines', 'install'], { cwd: root, env: {}, stdout, stderr: sink(), platform: 'darwin', agentsDir, launchctl, uid: 501 });
   assert.equal(code, 0);
   assert.match(stdout.text(), /installed crewboss-audit \(launchd\)/);
-  assert.deepEqual(fs.readdirSync(agentsDir), ['crewboss-audit.plist']);
+  assert.deepEqual(fs.readdirSync(agentsDir), ['crewboss-audit.plist', 'crewboss-tick.plist']);
   const stderr = sink();
   assert.equal(await main(['routines', 'install'], { cwd: root, env: {}, stdout: sink(), stderr, platform: 'win32' }), 1);
   assert.match(stderr.text(), /not supported on win32/);

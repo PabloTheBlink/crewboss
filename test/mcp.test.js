@@ -47,6 +47,40 @@ test('MCP task_list done_since includes open and recently done tasks', async () 
   assert.deepEqual(res.result.structuredContent.items.map((row) => row.id), [open, recent]);
 });
 
+test('MCP duty tools cover add list show pause resume remove and detached run', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const duty = db.createDuty({ goal: 'Watch queue', title: 'Queue' });
+  db.close();
+  const results = await f.ask([
+    f.call('duty_add', { goal: 'Watch backlog' }, 1),
+    f.call('duty_list', {}, 2),
+    f.call('duty_show', { id: duty.id }, 3),
+    f.call('duty_pause', { id: duty.id }, 4),
+    f.call('duty_resume', { id: duty.id }, 5),
+    f.call('duty_run', { id: duty.id }, 6),
+    f.call('duty_remove', { id: duty.id }, 7),
+  ]);
+  assert.equal(results[0].result.structuredContent.status, 'active');
+  assert.equal(results[1].result.structuredContent.items.length, 2);
+  assert.deepEqual(results[2].result.structuredContent.runs, []);
+  assert.equal(results[3].result.structuredContent.status, 'paused');
+  assert.equal(results[4].result.structuredContent.status, 'active');
+  assert.equal(results[5].result.structuredContent.pid, 4343);
+  assert.deepEqual(f.calls[0].args.slice(-3), ['duty', 'run', duty.id]);
+  assert.equal(results[6].result.structuredContent.removed, true);
+});
+
+test('MCP duty_add rejects a missing persona before creation', async () => {
+  const f = fixture();
+  const [res] = await f.ask([f.call('duty_add', { goal: 'Watch queue', persona: 'nobody' })]);
+  assert.equal(res.result.isError, true);
+  assert.match(res.result.structuredContent.error, /duty persona 'nobody': persona file not found/);
+  const db = openStore(f.root);
+  assert.deepEqual(db.listDuties(), []);
+  db.close();
+});
+
 test('MCP initialize negotiates a supported protocol version', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }]);
@@ -64,7 +98,7 @@ test('MCP initialize defaults unsupported protocol versions to the latest', asyn
 test('MCP tools/list exposes complete strict input schemas', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
-  assert.equal(res.result.tools.length, 19);
+  assert.equal(res.result.tools.length, 26);
   for (const tool of res.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.ok(Array.isArray(tool.inputSchema.required), tool.name);

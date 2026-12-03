@@ -5,6 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 
 import { parseModelArg } from './candidates.js';
+import { DUTY_STATUSES, dutyView, validateDuty, validateDutyPersona } from './duties.js';
 import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
 import { sayToRun } from './events.js';
@@ -58,6 +59,13 @@ const TOOLS = [
   ['memory_remove', 'Delete a memory note.', schema({ id }, ['id'])],
   ['routines_list', 'List configured routines.', schema({})],
   ['routine_run', 'Start a detached routine run.', schema({ name: str('Routine name.'), dry_run: bool('Run without tracker writes.') }, ['name'])],
+  ['duty_add', 'Create an ongoing duty.', schema({ goal: text, title: text, persona: text, size: str('Tier.', { enum: TIER_SIZES }), mode: str('Mode.', { enum: PERSONA_MODES }), project: text, assignee: text }, ['goal'])],
+  ['duty_list', 'List duties.', schema({ status: str('Duty status.', { enum: [...DUTY_STATUSES, 'all'] }) })],
+  ['duty_show', 'Show a duty and recent runs.', schema({ id: taskId }, ['id'])],
+  ['duty_pause', 'Pause a duty.', schema({ id: taskId }, ['id'])],
+  ['duty_resume', 'Resume a duty now.', schema({ id: taskId }, ['id'])],
+  ['duty_remove', 'Remove a duty.', schema({ id: taskId }, ['id'])],
+  ['duty_run', 'Start a detached duty run.', schema({ id: taskId, dry_run: bool('Show candidate and prompt only.') }, ['id'])],
   ['personas_list', 'List usable personas.', schema({})],
 ].map(([name, description, inputSchema]) => ({ name, description, inputSchema }));
 const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
@@ -257,6 +265,31 @@ export async function startMcpServer(config, {
         if (isLockHeld(path.join(current.logsDir, 'routines', `${a.name}.lock`))) throw new Error(`routine ${a.name} is already running`);
         const pid = detached(spawn, ['routines', 'run', a.name, ...(a.dry_run ? ['--dry-run'] : [])], current, env);
         return { started: true, routine: a.name, pid };
+      }
+      case 'duty_add': {
+        const duty = validateDuty(a);
+        validateDutyPersona(current, duty);
+        return db.createDuty(duty);
+      }
+      case 'duty_list': return db.listDuties({ status: a.status ?? 'all' });
+      case 'duty_show': {
+        const duty = dutyView(db, a.id);
+        if (!duty) throw new Error(`duty not found: ${a.id}`);
+        return duty;
+      }
+      case 'duty_pause':
+      case 'duty_resume': {
+        if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
+        return db.setDutyStatus(a.id, name === 'duty_pause' ? 'paused' : 'active');
+      }
+      case 'duty_remove':
+        if (!db.removeDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
+        return { id: a.id, removed: true };
+      case 'duty_run': {
+        if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
+        if (isLockHeld(path.join(current.logsDir, 'duties', `${a.id}.lock`))) throw new Error(`duty ${a.id} is already running`);
+        const pid = detached(spawn, ['duty', 'run', a.id, ...(a.dry_run ? ['--dry-run'] : [])], current, env);
+        return { started: true, duty: a.id, pid };
       }
       case 'personas_list': return listConfiguredPersonas(current).map((p) => ({
         name: p.name, mod: p.mod, size: p.size, mode: p.mode, dir: p.dir, description: p.body.split(/\r?\n/)[0],

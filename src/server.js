@@ -14,6 +14,7 @@ import http from 'node:http';
 import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
+import { DUTY_STATUSES, dutyView, validateDuty, validateDutyPersona } from './duties.js';
 import { isDue } from './due.js';
 import { sayToRun } from './events.js';
 import { TrackerError, UnsupportedError } from './errors.js';
@@ -174,6 +175,14 @@ function spawnRoutineProcess(config, name) {
   return child.pid ?? null;
 }
 
+function spawnDutyProcess(config, id, dryRun = false) {
+  const child = nodeSpawn(process.execPath, [BIN_PATH, '--config', config.path, 'duty', 'run', id,
+    ...(dryRun ? ['--dry-run'] : [])], { cwd: config.root, detached: true, stdio: 'ignore' });
+  child.on('error', () => {});
+  child.unref();
+  return child.pid ?? null;
+}
+
 function send(res, status, body, headers = {}) {
   res.writeHead(status, { ...SECURITY_HEADERS, ...headers });
   res.end(body);
@@ -272,7 +281,7 @@ function nextRunOf(routine, now = new Date()) {
 }
 
 /** Build the request handler. ctx: {config, store, tracker(), token, expectedHost, origin, spawnRoutine}. */
-function makeRoutes(ctx) {
+export function makeRoutes(ctx) {
   const { store } = ctx;
 
   // The handler supplies a fresh cache for each HTTP request. A failed optional lookup
@@ -390,6 +399,38 @@ function makeRoutes(ctx) {
     ['GET', /^\/api\/status$/, () => ({
       tracker: ctx.config.tracker.type, routines: ctx.config.routines.length, fullTextSearch: store.fts,
     })],
+    ['GET', /^\/api\/duties$/, (_, query) => {
+      const status = query.get('status') ?? 'all';
+      if (![...DUTY_STATUSES, 'all'].includes(status)) throw new HttpError(400, 'invalid duty status');
+      return store.listDuties({ status });
+    }],
+    ['POST', /^\/api\/duties$/, (_, __, body) => {
+      try {
+        const duty = validateDuty(body);
+        validateDutyPersona(ctx.config, duty);
+        return [201, store.createDuty(duty)];
+      }
+      catch (err) { throw new HttpError(400, err.message); }
+    }],
+    ['GET', /^\/api\/duties\/([^/]+)$/, ([id]) => {
+      const duty = dutyView(store, id);
+      if (!duty) throw new HttpError(404, `duty not found: ${id}`);
+      return duty;
+    }],
+    ['POST', /^\/api\/duties\/([^/]+)\/(pause|resume)$/, ([id, action]) => {
+      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
+      return store.setDutyStatus(id, action === 'pause' ? 'paused' : 'active');
+    }],
+    ['DELETE', /^\/api\/duties\/([^/]+)$/, ([id]) => {
+      if (!store.removeDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
+      return { id, removed: true };
+    }],
+    ['POST', /^\/api\/duties\/([^/]+)\/run$/, ([id], __, body) => {
+      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
+      if (isLockHeld(path.join(ctx.config.logsDir, 'duties', `${id}.lock`))) throw new HttpError(409, `duty ${id} is already running`);
+      const pid = ctx.spawnDuty(ctx.config, id, body.dry_run === true);
+      return [202, { started: true, duty: id, pid }];
+    }],
 
     ['GET', /^\/api\/projects$/, async () => {
       const tracker = ctx.tracker();
@@ -691,6 +732,7 @@ export async function startServer(config, {
   store = undefined,
   tracker = undefined,
   spawnRoutine = spawnRoutineProcess,
+  spawnDuty = spawnDutyProcess,
   stderr = process.stderr,
 } = {}) {
   const uiPath = ui === undefined
@@ -715,6 +757,7 @@ export async function startServer(config, {
     token: secret,
     tokenRequired,
     spawnRoutine,
+    spawnDuty,
     tracker: () => {
       activeTracker ??= makeTracker(ctx.config.tracker, ctx.config.root, { store: db });
       return activeTracker;

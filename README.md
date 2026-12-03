@@ -30,7 +30,7 @@ npx crewboss events
 - [Plug anything](#plug-anything) · [Offices](#offices)
 - [Requirements](#requirements) · [Install](#install) · [Manual setup](#manual-setup)
 - [Agents](#agents) · [Talking to your agents](#talking-to-your-agents) · [MCP clients](#use-crewboss-from-claude-code-cursor-or-codex-mcp) · [Main sessions](#main-sessions-presence)
-- [Routines](#routines) · [Tasks](#tasks) · [Memory](#memory)
+- [Routines](#routines) · [Duties](#duties) · [Tasks](#tasks) · [Memory](#memory)
 - [Mods](#mods) · [API](#api-and-offices) · [Configuration](#configuration-reference) · [Plugins](#plugins)
 - [Files crewboss writes](#files-crewboss-writes) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Releasing](#releasing) · [License](#license)
 
@@ -291,7 +291,7 @@ For clients that use an `mcpServers` configuration:
 }
 ```
 
-Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, and `personas_list`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
+Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, `duty_add`, `duty_list`, `duty_show`, `duty_pause`, `duty_resume`, `duty_remove`, `duty_run`, and `personas_list`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
 
 ## Main sessions (presence)
 
@@ -389,6 +389,21 @@ Logs of each run are in `logs/crewboss/routines/<name>/<date>/`.
 
 The scheduled job runs with the `PATH` you had when you ran `install`, so the agent CLIs must be found there.
 
+## Duties
+
+A duty is an ongoing goal. Crewboss checks it when it is due, lets an agent choose the next useful actions, and records when to check again. Create one in plain language:
+
+```bash
+crewboss duty add "Keep the open issues of this repo under 20; triage new ones daily" --mode write --size medium
+crewboss duty list --json
+crewboss duty show <id>
+crewboss duty pause <id>
+crewboss duty resume <id>
+crewboss duty run <id> --dry-run
+```
+
+New duties are due immediately. A persona given with `--persona` must exist and be valid when the duty is created, including through MCP and HTTP. An explicit `--size` takes precedence over the persona's size; without it, the duty stores `null` and uses the persona's size, or `medium` if there is no persona. `duty show` displays the goal, settings, next check, last run, and recent outcomes in local time; add `--json` for structured output. `crewboss tick` runs due active duties in sequence; `routines install` also installs a tick timer every five minutes. Each run reviews the last five outcomes, scoped memory, and open project tasks when `--project` is set. Its answer chooses a next check between 15 minutes and seven days. Without a valid choice, crewboss uses 24 hours. An error is retried in one hour. `status: done` stops future checks. A duty can save durable notes in `duty:<id>` memory and publishes findings and one report per run when it has a project. Read mode investigates and proposes; write mode may act. Duty prompts omit communication commands until duties have a conversation channel. `duty run` ignores the next check time; `--dry-run` prints its candidate and full prompt without launching an agent or recording a run. Logs are in `logs/crewboss/duties/<id>/<date>/`.
+
 ## Tasks
 
 Tasks are kept by the configured tracker: the local database by default.
@@ -421,7 +436,8 @@ Short notes that crewboss adds to prompts, so agents remember things between run
 | `global` | every prompt |
 | `persona:<name>` | that persona's agent runs |
 | `routine:<name>` | that routine's runs |
-| `project:<id>` | routines of that project |
+| `duty:<id>` | that duty's runs |
+| `project:<id>` | routines and duties of that project |
 
 ```bash
 crewboss memory add "Integration tests need the VPN" --scope persona:dev   # scope defaults to global
@@ -530,6 +546,12 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | PATCH | `/tasks/:id` | One or more of `{title?, notes?, status?, priority?, assignee?, due?}` | Updated task with `project_name`. Status: `open`, `in_progress`, `done`; priority: `high`, `medium`, `low`. |
 | POST | `/tasks/:id/comments` | `{body, author?}`; author defaults to `web` | 201 comment object. |
 | GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, project, project_name, choice, running, last, next_run}` (`mod` is null for workspace routines). |
+| GET | `/duties` | `status?` (`active`, `paused`, `done`, `all`) | Duty array. |
+| POST | `/duties` | `{goal, title?, persona?, size?, mode?, project?, assignee?}` | 201 duty object. |
+| GET | `/duties/:id` | — | Duty with its five recent runs. |
+| POST | `/duties/:id/pause` or `/duties/:id/resume` | `{}` | Updated duty. |
+| DELETE | `/duties/:id` | `{}` | `{id, removed:true}`. |
+| POST | `/duties/:id/run` | `{dry_run?}` | 202 detached run PID; 409 if locked. |
 | POST | `/routines/:name/run` | `{}` | 202 `{started:true, routine, pid}`; 409 if locked. |
 | GET | `/runs` | `kind?` (`agent` or `routine`), `name?`, `limit?` (default 50) | Run array, newest first; `task` is shortened to 300 characters. |
 | GET | `/runs/:id` | — | Run with full `task`, `answer_path`, `answer`, `answer_truncated`, `prompt`, `log_tail`, `events`. Missing files return null. |
@@ -542,7 +564,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | POST | `/memory` | `{text, scope?, author?}`; defaults `global` and `web` | 201 memory note. |
 | DELETE | `/memory/:id` | `{}` | `{id, removed:true}`; 404 if missing. |
 
-`POST /routines/:name/run` starts `crewboss routines run <name>` in the background.
+`POST /routines/:name/run` and `POST /duties/:id/run` start their respective CLI runs in the background.
 
 ## Configuration reference
 

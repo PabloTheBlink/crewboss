@@ -151,10 +151,10 @@ test('tidy systemd and launchd units install at 07:00 and uninstall', () => {
   const agentsDir = tmpDir();
   const systemctl = () => 0;
   const launchctl = () => 0;
-  assert.deepEqual(manageUnits(config, { unitDir, systemctl }).installed, ['tidy']);
+  assert.deepEqual(manageUnits(config, { unitDir, systemctl }).installed, ['tidy', 'tick']);
   assert.ok(fs.existsSync(path.join(unitDir, 'crewboss-tidy.timer')));
-  assert.deepEqual(manageUnits(config, { unitDir, systemctl, uninstall: true }).removed, ['tidy']);
-  assert.deepEqual(manageLaunchd(config, { agentsDir, launchctl }).installed, ['tidy']);
+  assert.deepEqual(manageUnits(config, { unitDir, systemctl, uninstall: true }).removed, ['tick', 'tidy']);
+  assert.deepEqual(manageLaunchd(config, { agentsDir, launchctl }).installed, ['tidy', 'tick']);
   assert.ok(fs.existsSync(path.join(agentsDir, 'crewboss-tidy.plist')));
-  assert.deepEqual(manageLaunchd(config, { agentsDir, launchctl, uninstall: true }).removed, ['tidy']);
+  assert.deepEqual(manageLaunchd(config, { agentsDir, launchctl, uninstall: true }).removed, ['tick', 'tidy']);
 });
