@@ -9,6 +9,14 @@ import { NOTIFY_ENV, RUN_ID_ENV } from './events.js';
 export const MESSAGING_SOCKET_ENV = 'CLAUDE_CODE_MESSAGING_SOCKET';
 export const MESSAGING_TOKEN_ENV = 'CLAUDE_CODE_MESSAGING_TOKEN';
 export const UDS_PREFIX = 'uds:';
+export const DUTY_PREFIX = 'duty:';
+
+/** The duty id in a `duty:<id>` notify address, or null for any other address (uds:..., a name). */
+export function dutyFromAddress(address) {
+  if (typeof address !== 'string' || !address.startsWith(DUTY_PREFIX)) return null;
+  const id = address.slice(DUTY_PREFIX.length).trim();
+  return id || null;
+}
 
 /** The address `SendMessage` accepts for the session that owns `env` (`uds:<socket path>`), or null. */
 export function sessionFromEnv(env = process.env) {

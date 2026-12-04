@@ -5,11 +5,12 @@
  * section every prompt gets. It works with any runner because it is plain terminal commands
  * plus two environment variables (CREWBOSS_RUN_ID, CREWBOSS_CONFIG) in the agent's process.
  */
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { ConfigError } from './errors.js';
 import { isValidScope } from './memory.js';
-import { sessionFromEnv } from './session.js';
+import { dutyFromAddress, sessionFromEnv } from './session.js';
 import { openStore } from './store.js';
 
 export const RUN_ID_ENV = 'CREWBOSS_RUN_ID';
@@ -76,7 +77,7 @@ export function communicationNotes(disallowedTools = []) {
 
 /** allowed_tools for `claude`: the caller's list plus the channel commands (and SendMessage with a session). */
 export function claudeAllowedTools(allowedTools = [], { notify = null } = {}) {
-  return [...new Set([...allowedTools, ...COMMUNICATION_TOOLS, ...(notify ? SESSION_TOOLS : [])])];
+  return [...new Set([...allowedTools, ...COMMUNICATION_TOOLS, ...(notify && !dutyFromAddress(notify) ? SESSION_TOOLS : [])])];
 }
 
 // ---- Prompt section ---------------------------------------------------------------------
@@ -112,8 +113,35 @@ const SECTIONS = {
 export function communicationSection(preamble = '', { notify = null, claude = false } = {}) {
   const text = SECTIONS[detectLanguage(preamble)];
   const lines = [text.title, '', text.intro, '', text.notify, text.inbox, '', text.rest];
-  if (notify && claude) lines.push('', text.session(notify));
+  if (notify && claude && !dutyFromAddress(notify)) lines.push('', text.session(notify));
   return `${lines.join('\n')}\n`;
+}
+
+// ---- Delivery to a duty (`duty:<id>` addresses) ------------------------------------------
+
+const MAX_REASON_CHARS = 1000;
+
+/**
+ * Deliver an event of `run` to its notify address when that address is `duty:<id>`: the duty is woken
+ * (Store.wakeDuty) with `text` as the reason. A missing or inactive duty is not an error for the agent:
+ * the failure is written to the run's agent.log and returned. Returns {delivered, error?}; for any other
+ * address (a live session reads the events itself) it does nothing.
+ */
+export function deliverToDuty(store, run, text) {
+  const dutyId = dutyFromAddress(run?.notify);
+  if (!dutyId) return { delivered: false, skipped: true };
+  try {
+    const reason = oneLine(text);
+    store.wakeDuty(dutyId, reason.length > MAX_REASON_CHARS ? `${reason.slice(0, MAX_REASON_CHARS)}…` : reason);
+    return { delivered: true };
+  } catch (err) {
+    try {
+      if (run.log_dir && fs.existsSync(run.log_dir)) {
+        fs.appendFileSync(path.join(run.log_dir, 'agent.log'), `\nnotify ${run.notify} not delivered: ${err.message}\n`);
+      }
+    } catch { /* Logging is best effort. */ }
+    return { delivered: false, error: err.message };
+  }
 }
 
 // ---- Automatic events -------------------------------------------------------------------
@@ -154,6 +182,9 @@ export function recordFinished(store, runId, { answerPath = null } = {}) {
     if (duration) parts.push(duration);
     if (answerPath) parts.push(`answer: ${answerPath}`);
     store.addEvent(runId, { direction: 'out', kind: 'finished', message: parts.join(', ') });
+    // A duty that launched this run hears about the end; a success and a failure read differently.
+    const outcome = run.status === 'ok' ? 'agent finished OK' : `agent FAILED (${run.status})`;
+    deliverToDuty(store, run, `${outcome}: ${runLabel(run)}, ${parts.join(', ')}`);
   } catch {
     // See recordStarted.
   }
@@ -209,6 +240,9 @@ export async function runEventsCommand(config, action, args, {
       const runId = resolveRunId(args.run, env);
       needRun(runId);
       const event = db.addEvent(runId, { direction: 'out', kind: args.kind ?? 'note', message: args.message });
+      const sender = db.getRun(runId);
+      const delivery = deliverToDuty(db, sender, `agent ${event.kind} from ${runLabel(sender)}: ${args.message}`);
+      if (delivery.error) stderr.write(`Warning: ${sender.notify} not delivered: ${delivery.error}\n`);
       stdout.write(args.json ? `${JSON.stringify(event)}\n` : `sent (event #${event.id})\n`);
       return 0;
     }

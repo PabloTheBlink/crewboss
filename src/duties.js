@@ -419,6 +419,9 @@ export function sayToDuty(config, db, dutyId, text, {
   if (duty.role === 'home' && !isLockHeld(path.join(config.logsDir, 'duties', `${duty.id}.lock`), lock)) {
     if (spawnDuty) spawnDuty(config, duty.id, false);
     else spawnDutyRun(config, duty.id, { spawn, env });
+  } else if (duty.role !== 'home' && duty.status === 'active') {
+    // No immediate round: the next tick picks it up, and the text reaches the prompt as a wake reason.
+    db.wakeDuty(duty.id, text.trim(), now);
   }
   return message;
 }
@@ -524,7 +527,7 @@ export async function runDuty(config, duty, {
           assertCommunicationAllowed(disallowedTools, `persona '${persona.name}' disallowed_tools`);
         }
         const attempt = (candidates, sess) => runners.launchWithFallback(candidates, prompt, runDir, workDir, {
-          mode: effectiveMode, allowedTools, disallowedTools, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path },
+          mode: effectiveMode, allowedTools, disallowedTools, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `duty:${duty.id}` },
           timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
           session: sess, checkStartup: true, launcher: launch, stdout, stderr,
         });
