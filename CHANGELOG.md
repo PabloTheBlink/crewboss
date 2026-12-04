@@ -24,6 +24,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Dot home prompts and responsibilities without a persona list available specialist agents and guide delegation to them.
 - Dot thread views now expose the latest finished home status, its timestamp, and the latest home message ID. Home prompts include a compact directory of other dots with guidance for looking up or messaging one when needed. JSON events include their run launcher and owning dot, where applicable.
 - Duty and dot conversations now store optional message authors (migration 18), show them in prompts, and support message cursors through CLI, MCP, and HTTP.
 - `crewboss personas list [--json]` and `GET /api/personas`: sorted persona summaries (`name`, `mod`, `mode`, `size`, `dir`, `description`) so clients can offer and validate personas; a persona that fails to load is listed with an `error` instead of stopping the listing.

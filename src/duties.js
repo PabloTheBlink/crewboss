@@ -9,7 +9,7 @@ import { assertCommunicationAllowed, detectLanguage } from './events.js';
 import { isDir } from './fsutil.js';
 import { acquireLock, isLockHeld } from './lock.js';
 import { memorySection } from './memory.js';
-import { loadConfiguredPersona } from './personas.js';
+import { describeConfiguredPersonas, loadConfiguredPersona } from './personas.js';
 import { makeQuotaChecker } from './quota.js';
 import { runPlugin } from './plugin.js';
 import { newRunDir } from './rundir.js';
@@ -88,6 +88,17 @@ function dotFrame(dot) {
   ].join('\n'));
   parts.push(`# Watches\n\n${dot.watches?.length ? dot.watches.map((w) => `- ${w.name} (${w.id}): every ${w.every_minutes} min, last change ${w.last_change_at ?? 'never'}, last error ${w.last_error ?? 'none'} [${w.status}]`).join('\n') : 'None.'}`);
   return parts.join('\n\n');
+}
+
+function agentsSection(config) {
+  const agents = describeConfiguredPersonas(config).filter((p) => !p.error).slice(0, 20);
+  if (!agents.length) return null;
+  const lines = agents.map((p) => {
+    const description = p.description.replace(/^[#\s]+/, '');
+    const short = description.length > 100 ? `${description.slice(0, 99).trimEnd()}…` : description;
+    return `- ${p.name}: ${short}`;
+  });
+  return `# Agents\n\n${lines.join('\n')}\n\nWhen a task matches an agent's speciality (code, design, content, etc.), launch it with \`crewboss agent <name> "<task with all context it needs>"\` instead of doing the work yourself; tell the user in one short message and check the result in a later round. Do the work yourself only when it is quick or no agent fits.`;
 }
 
 function formatDotResponsibilities(responsibilities) {
@@ -375,6 +386,8 @@ export function buildDutyPrompt(config, duty, { persona = null, dot = null, othe
   if (persona?.body) parts.push(persona.body);
   if (duty.role === 'home' && dot) {
     parts.push(dotFrame(dot));
+    const agents = agentsSection(config);
+    if (agents) parts.push(agents);
     const peers = otherDots.filter((other) => other.id !== dot.id).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 12);
     if (peers.length) {
       const directory = peers.map((other) => `- ${other.name}: ${other.status || 'no recent activity'}`.replace(/\s+/g, ' ').slice(0, 160)).join('\n');
@@ -394,6 +407,10 @@ export function buildDutyPrompt(config, duty, { persona = null, dot = null, othe
       ? `${top}\n\n${MESSAGE_STYLE}\n\n${RESPONSIBILITY_NOTE}\n\n# Rules\n\n${dot.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.\n\n${FRAME_APPROVAL}`
       : `${top}\n\n${MESSAGE_STYLE}\n\n${dot ? `${RESPONSIBILITY_NOTE}\n\n` : ''}${FRAME_APPROVAL}`;
     parts.push(frame, `# Goal\n\n${duty.goal}`);
+    if (dot && !persona && !duty.persona && !dot.persona) {
+      const agents = agentsSection(config);
+      if (agents) parts.push(agents);
+    }
   }
   if (memory.trim()) parts.push(memory.trim());
   if (duty.role !== 'home' && runs.length) {

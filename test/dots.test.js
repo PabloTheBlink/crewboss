@@ -409,6 +409,78 @@ test('home rounds schedule an omitted interval and show heartbeat guidance only 
   f.db.close();
 });
 
+test('home prompt lists sorted workspace and mod agents with descriptions and delegation guidance', () => {
+  const ws = makeWorkspace({ mods: { alpha: {} } });
+  const modDir = path.join(ws.root, '.crewboss/mods/alpha');
+  fs.mkdirSync(path.join(modDir, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(modDir, 'crewboss-mod.json'), JSON.stringify({ name: 'alpha', personas: 'agents' }));
+  fs.writeFileSync(path.join(modDir, 'agents/artist.md'), '---\nname: artist\nsize: small\n---\n# Designs visual assets.\n');
+  fs.writeFileSync(path.join(ws.root, 'agents/writer.md'), `---\nname: writer\nsize: small\n---\n## ${'Writes useful content. '.repeat(8)}\n`);
+  const prompt = buildDutyPrompt(loadConfig(ws.configPath), { role: 'home', mode: 'write' },
+    { dot: { id: 'dot1', name: 'Nova' }, now: new Date(at) });
+  const section = prompt.split('# Agents\n\n')[1].split('\n\nWhen a task')[0];
+  const lines = section.split('\n');
+  assert.deepEqual(lines.map((line) => line.split(':')[0]), ['- alpha/artist', '- dev', '- writer']);
+  assert.equal(lines[0], '- alpha/artist: Designs visual assets.');
+  assert.equal(lines[1], '- dev: Executing dev soul.');
+  assert.ok(lines[2].startsWith('- writer: Writes useful content.'));
+  assert.ok(lines[2].split(': ')[1].length <= 100);
+  assert.match(prompt, /crewboss agent <name> "<task with all context it needs>"/);
+  assert.match(prompt, /tell the user in one short message and check the result in a later round/);
+  assert.match(prompt, /Do the work yourself only when it is quick or no agent fits/);
+});
+
+test('home prompt omits Agents section when no personas are configured', () => {
+  const ws = makeWorkspace();
+  fs.rmSync(path.join(ws.root, 'agents/dev.md'));
+  const prompt = buildDutyPrompt(loadConfig(ws.configPath), { role: 'home', mode: 'write' },
+    { dot: { id: 'dot1', name: 'Nova' }, now: new Date(at) });
+  assert.doesNotMatch(prompt, /# Agents\n/);
+});
+
+test('responsibility without a persona gets the Agents section', () => {
+  const f = fixture();
+  const dot = { id: 'dot1', name: 'Nova' };
+  const duty = { role: 'responsibility', goal: 'Keep docs accurate', mode: 'write', persona: null };
+  const prompt = buildDutyPrompt(f.config, duty, { dot, now: new Date(at) });
+  assert.match(prompt, /# Agents\n\n- dev: Executing dev soul\./);
+  assert.match(prompt, /crewboss agent <name> "<task with all context it needs>"/);
+  f.db.close();
+});
+
+test('responsibility with its own or inherited persona omits Agents section', () => {
+  const f = fixture();
+  const duty = { role: 'responsibility', goal: 'Keep docs accurate', mode: 'write', persona: null };
+  const dot = { id: 'dot1', name: 'Nova' };
+  assert.doesNotMatch(buildDutyPrompt(f.config, { ...duty, persona: 'dev' }, { dot, now: new Date(at) }), /# Agents\n/);
+  assert.doesNotMatch(buildDutyPrompt(f.config, duty, { dot: { ...dot, persona: 'dev' }, now: new Date(at) }), /# Agents\n/);
+  f.db.close();
+});
+
+test('home prompt skips a persona that fails to load', () => {
+  const ws = makeWorkspace();
+  fs.writeFileSync(path.join(ws.root, 'agents/broken.md'), '---\nname: broken\nsize: invalid\n---\nBroken agent.\n');
+  const prompt = buildDutyPrompt(loadConfig(ws.configPath), { role: 'home', mode: 'write' },
+    { dot: { id: 'dot1', name: 'Nova' }, now: new Date(at) });
+  assert.match(prompt, /# Agents\n\n- dev: Executing dev soul\./);
+  assert.doesNotMatch(prompt, /- broken:/);
+});
+
+test('home prompt limits the Agents directory to 20 names', () => {
+  const ws = makeWorkspace();
+  for (let i = 0; i < 21; i++) {
+    const name = `agent${String(i).padStart(2, '0')}`;
+    fs.writeFileSync(path.join(ws.root, `agents/${name}.md`), `---\nname: ${name}\nsize: small\n---\nHandles tasks.\n`);
+  }
+  const prompt = buildDutyPrompt(loadConfig(ws.configPath), { role: 'home', mode: 'write' },
+    { dot: { id: 'dot1', name: 'Nova' }, now: new Date(at) });
+  const section = prompt.split('# Agents\n\n')[1].split('\n\nWhen a task')[0];
+  assert.equal(section.split('\n').length, 20);
+  assert.match(section, /- agent00: Handles tasks/);
+  assert.doesNotMatch(section, /- agent20:/);
+  assert.doesNotMatch(section, /- dev:/);
+});
+
 test('responsibility prompts include dot rules above approval guidance, inherit persona, and read dot memory', async () => {
   const f = fixture();
   const dot = f.db.createDot({
