@@ -102,7 +102,48 @@ test('low findings never create tasks nor read open tasks', async () => {
   assert.deepEqual(tracker.calls.map(([op]) => op), ['publishReport']);
 });
 
-test('publishes each supported report status', async () => {
+const created = (tracker) => tracker.calls.filter(([op]) => op === 'createTask').map(([, a]) => a);
+const opened = (tracker) => tracker.calls.filter(([op]) => op === 'openTasks').map(([, a]) => a.project);
+
+test('a finding without project goes to the routine project', async () => {
+  const tracker = fakeTracker();
+  await publishRoutineReport(tracker, ROUTINE, { status: 'issues', summary: 's', findings: [finding('A')] },
+    { title: TITLE, body: '', status: 'issues' });
+  assert.deepEqual(created(tracker).map((a) => a.project), ['project-20']);
+});
+
+test('a finding with project goes to that project and is deduplicated there', async () => {
+  const tracker = fakeTracker([{ id: 'known', title: 'B', assignee: '12', project: 'web' }]);
+  const findings = [{ ...finding('A'), project: 'web' }, { ...finding('B'), project: 'web' }];
+  await publishRoutineReport(tracker, ROUTINE, { status: 'issues', summary: 's', findings }, { title: TITLE, body: '', status: 'issues' });
+  assert.deepEqual(created(tracker).map((a) => [a.project, a.title]), [['web', 'A']]);
+  assert.deepEqual(opened(tracker), ['web']);
+  const published = tracker.reports()[0];
+  assert.equal(published.project, 'project-20', 'the report stays with the routine');
+  assert.deepEqual(published.findings.map((f) => f.task), ['task-2', 'known']);
+});
+
+test('findings of two projects create each task in its own project, reading each project once', async () => {
+  const tracker = fakeTracker();
+  const findings = [
+    { ...finding('A'), project: 'web' }, { ...finding('B'), project: 'api' }, { ...finding('C'), project: 'web' }, finding('D'),
+  ];
+  await publishRoutineReport(tracker, ROUTINE, { status: 'issues', summary: 's', findings }, { title: TITLE, body: '', status: 'issues' });
+  assert.deepEqual(opened(tracker), ['web', 'api', 'project-20']);
+  assert.deepEqual(created(tracker).map((a) => [a.project, a.title]),
+    [['web', 'A'], ['api', 'B'], ['web', 'C'], ['project-20', 'D']]);
+});
+
+test('an invalid finding project falls back to the routine project', async () => {
+  for (const bad of ['', ' web', 'web ', 42, null, {}]) {
+    const tracker = fakeTracker();
+    await publishRoutineReport(tracker, ROUTINE, { status: 'issues', summary: 's', findings: [{ ...finding('A'), project: bad }] },
+      { title: TITLE, body: '', status: 'issues' });
+    assert.deepEqual(created(tracker).map((a) => a.project), ['project-20'], JSON.stringify(bad));
+  }
+});
+
+test('publishes each supported report status',async () => {
   for (const status of ['ok', 'issues', 'error', 'skipped']) {
     const tracker = fakeTracker();
     await publishRoutineReport(tracker, ROUTINE, { status, summary: 'Result', findings: [] }, { title: TITLE, body: 'Body', status });

@@ -363,6 +363,8 @@ then end with:
 
 `memory` is optional, and may only use `routine:<name>` or `project:<project>` scopes.
 
+A finding may also carry an optional `"project": "<project>"`: its task is then deduplicated and created in that project instead of the routine's `project` (a nonempty string without leading or trailing spaces; anything else is ignored). The report itself is always published under the routine's `project`.
+
 ```bash
 crewboss routines list                       # every routine with its last run
 crewboss routines run deps-audit --dry-run   # runs collector and agent (read mode), prints the report, publishes nothing

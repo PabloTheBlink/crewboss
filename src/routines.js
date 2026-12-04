@@ -87,23 +87,38 @@ function taskNotes(finding) {
   return `Evidence: ${finding.evidence}\n\nProposal: ${finding.proposal}`;
 }
 
-const taskKey = (title, assignee) => JSON.stringify([title, assignee]);
+const taskKey = (project, title, assignee) => JSON.stringify([project ?? null, title, assignee]);
+
+/** A finding's own project when valid (nonempty, no edge whitespace); otherwise the routine's. */
+export function findingProject(finding, defaultProject) {
+  const own = finding.project;
+  return typeof own === 'string' && own !== '' && own === own.trim() ? own : defaultProject;
+}
 
 /**
- * Decide which high/medium findings need a new task. Dedup is by (title, assignee)
+ * Decide which high/medium findings need a new task. Dedup is by (project, title, assignee)
  * against open tasks and within the report. Findings matching an open task get its id.
+ * `openTasks` is the open-task list of `project` (the routine's), or a Map project -> list
+ * when findings may carry their own project.
  */
-export function planTasks(findings, openTasks, assignee) {
-  const existing = new Map(openTasks.map((task) => [taskKey(task.title, task.assignee), task.id]));
+export function planTasks(findings, openTasks, assignee, project) {
+  const byProject = openTasks instanceof Map ? openTasks : new Map([[project, openTasks]]);
+  const existing = new Map();
+  for (const [proj, tasks] of byProject) {
+    for (const task of tasks) existing.set(taskKey(proj, task.title, task.assignee), task.id);
+  }
   const pending = new Map();
   const planned = findings.map((finding) => ({ ...finding }));
   for (const finding of planned) {
     if (!TASK_SEVERITIES.has(finding.severity)) continue;
-    const key = taskKey(finding.title, assignee);
+    const proj = findingProject(finding, project);
+    const key = taskKey(proj, finding.title, assignee);
     if (existing.has(key)) {
       if (existing.get(key)) finding.task = existing.get(key);
     } else if (!pending.has(key)) {
-      pending.set(key, { title: finding.title, notes: taskNotes(finding), priority: finding.severity, assignee });
+      pending.set(key, {
+        title: finding.title, notes: taskNotes(finding), priority: finding.severity, assignee, ...(proj !== project && { project: proj }),
+      });
     }
   }
   return { findings: planned, pending: [...pending.values()] };
@@ -111,23 +126,31 @@ export function planTasks(findings, openTasks, assignee) {
 
 /**
  * Create the pending tasks, link them to their findings and publish the report.
+ * Each finding goes to its own `project` when it carries a valid one, else the routine's;
+ * open tasks are read once per distinct project. The report itself belongs to the routine's project.
  * With dryRun, only read open tasks. Resolves with {lines, findings}: the lines describing
  * what was (or would be) written, and the findings with the ids of their tasks.
  */
 export async function publishRoutineReport(tracker, routine, report, { dryRun = false, title, body, status }) {
   const { name, project, assignee } = routine;
-  const needsTasks = report.findings.some((finding) => TASK_SEVERITIES.has(finding.severity));
-  const openTasks = needsTasks ? await tracker.openTasks(project) : [];
-  const { findings, pending } = planTasks(report.findings, openTasks, assignee);
+  const openByProject = new Map();
+  for (const finding of report.findings) {
+    if (!TASK_SEVERITIES.has(finding.severity)) continue;
+    const proj = findingProject(finding, project);
+    if (!openByProject.has(proj)) openByProject.set(proj, await tracker.openTasks(proj));
+  }
+  const { findings, pending } = planTasks(report.findings, openByProject, assignee, project);
+  const projectOf = (task) => task.project ?? project;
   const lines = [
     `report ${name}: ${title} [${status}]\nSummary: ${report.summary}\n\n${body}`,
-    ...pending.map((task) => `task project ${project}: ${task.title} (assignee ${task.assignee})\n${task.notes}`),
+    ...pending.map((task) => `task project ${projectOf(task)}: ${task.title} (assignee ${task.assignee})\n${task.notes}`),
   ];
   if (dryRun) return { lines, findings };
   for (const task of pending) {
-    const id = await tracker.createTask(project, task.title, task.notes, task.priority, task.assignee);
+    const id = await tracker.createTask(projectOf(task), task.title, task.notes, task.priority, task.assignee);
     for (const finding of findings) {
-      if (TASK_SEVERITIES.has(finding.severity) && finding.title === task.title && !finding.task) finding.task = id;
+      if (TASK_SEVERITIES.has(finding.severity) && finding.title === task.title && !finding.task
+          && findingProject(finding, project) === projectOf(task)) finding.task = id;
     }
   }
   await tracker.publishReport(project, name, title, status, report.summary, body, findings);
