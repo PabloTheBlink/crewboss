@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - La home duty del dot programa un heartbeat a los 180 minutos cuando `next_check_in_minutes` falta o es `null`. En ese turno, si no hay mensajes sin leer, motivos de despertar ni resumen diario, revisa responsabilidades y objetivos, mueve algo útil y comunica brevemente qué hace. El dot comunica cada resultado concreto de sus responsabilidades en una sola frase, agrupa varios cambios y envía como máximo un mensaje proactivo por ronda.
 
+### Añadido
+
+- Watches de dots (migración 17): comandos de solo lectura con línea base, detección de cambios, diff compacto, intervalos configurables, aviso tras tres errores, pausa y ejecución manual. CLI, MCP y API HTTP permiten gestionarlos. El marco del dot incluye los watches y la regla de anticipar vencimientos dentro de unas 48 horas.
+
 ### Corregido
 
 - La unidad systemd de `tick` usa `KillMode=process` para que las ejecuciones desacopladas de duties y dots sobrevivan al fin del proceso oneshot.

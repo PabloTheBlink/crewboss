@@ -21,6 +21,7 @@ import { openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
 import { filterDoneSince, parseDoneSince } from './task-time.js';
+import { runWatch, validateWatch } from './watches.js';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -82,6 +83,14 @@ const TOOLS = [
     id: str('Dot ID or name.'), with_duties: bool('Also remove all responsibilities owned by this dot.'),
   }, ['id'])],
   ['dot_say', 'Send a message to a dot and trigger an immediate turn.', schema({ id: str('Dot ID or name.'), text }, ['id', 'text'])],
+  ['watch_add', 'Add a read-only shell signal for a dot.', schema({ dot: str('Dot ID or name.'), name: text, command: text, every_minutes: num('Minutes between checks, 5 to 1440.', { minimum: 5, maximum: 1440 }) }, ['dot', 'name', 'command'])],
+  ['watch_list', 'List watches.', schema({ dot: str('Dot ID or name.') })],
+  ['watch_show', 'Show a watch.', schema({ id: str('Watch ID.') }, ['id'])],
+  ['watch_update', 'Change a watch.', schema({ id: str('Watch ID.'), name: text, command: text, every_minutes: num('Minutes, 5 to 1440.', { minimum: 5, maximum: 1440 }), status: str('Watch status.', { enum: ['active', 'paused'] }) }, ['id'])],
+  ['watch_pause', 'Pause a watch.', schema({ id: str('Watch ID.') }, ['id'])],
+  ['watch_resume', 'Resume a watch.', schema({ id: str('Watch ID.') }, ['id'])],
+  ['watch_remove', 'Remove a watch.', schema({ id: str('Watch ID.') }, ['id'])],
+  ['watch_run', 'Run a watch now without waking its dot.', schema({ id: str('Watch ID.') }, ['id'])],
   ['duty_add', 'Create an ongoing duty.', schema({ goal: text, title: text, persona: text, size: str('Tier.', { enum: TIER_SIZES }), mode: str('Mode.', { enum: PERSONA_MODES }), project: text, assignee: text, dot: str('Dot ID or name.'),
     deep_size: str('Tier for deep rounds; omit to never escalate.', { enum: TIER_SIZES }),
     deep_allow_paid: bool('Let deep rounds use paid candidates (default false).'),
@@ -340,6 +349,33 @@ export async function startMcpServer(config, {
       case 'dot_say': {
         const dot = resolveDot(db, a.id);
         return sayToDuty(current, db, dot.home_duty_id, a.text, { spawn, env });
+      }
+      case 'watch_add': return db.createWatch({ dot_id: resolveDot(db, a.dot).id, ...validateWatch(a) });
+      case 'watch_list': return db.listWatches({ dotId: a.dot ? resolveDot(db, a.dot).id : null });
+      case 'watch_show': {
+        const watch = db.getWatch(a.id);
+        if (!watch) throw new Error(`watch not found: ${a.id}`);
+        return watch;
+      }
+      case 'watch_update': {
+        const { id, ...changes } = a;
+        if (!db.getWatch(id)) throw new Error(`watch not found: ${id}`);
+        return db.updateWatch(id, validateWatch(changes, { partial: true }));
+      }
+      case 'watch_pause':
+      case 'watch_resume': {
+        if (!db.getWatch(a.id)) throw new Error(`watch not found: ${a.id}`);
+        return db.updateWatch(a.id, { status: name === 'watch_pause' ? 'paused' : 'active' });
+      }
+      case 'watch_remove':
+        if (!db.removeWatch(a.id)) throw new Error(`watch not found: ${a.id}`);
+        return { id: a.id, removed: true };
+      case 'watch_run': {
+        const watch = db.getWatch(a.id);
+        if (!watch) throw new Error(`watch not found: ${a.id}`);
+        const result = await runWatch(current, db, watch, { wake: false, stderr, env });
+        if (result.error) throw new Error(result.error);
+        return result;
       }
       case 'duty_add': {
         const duty = validateDuty(a);

@@ -19,6 +19,7 @@ import { openStore, storePath } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
 import { writeJson } from './fsutil.js';
+import { runWatch } from './watches.js';
 
 export const DUTY_STATUSES = ['active', 'paused', 'done'];
 const MINUTES = 60_000;
@@ -68,6 +69,10 @@ function dotFrame(dot) {
     'You can manage your responsibilities and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
     `- crewboss duty add "<goal>" --dot ${dot.id} [--mode read|write] [--title "..."] [--persona P] [--size S] [--project P] [--assignee A]`,
     `- crewboss duty list --dot ${dot.id}`,
+    `- crewboss watch add --dot ${dot.id} --name "Signal" --every 15 "read-only command"`,
+    `- crewboss watch list --dot ${dot.id} | crewboss watch show|pause|resume|rm <id>`,
+    'Create watches yourself for signals that matter to the user’s goals: sales, signups, traffic, errors, new comments, deadlines. Use read-only commands that print a short stable summary; omit timestamps that change on every run. Remove noisy watches.',
+    'On every round, check dates and deadlines in your responsibilities’ goals, memory and conversation. If anything is due within about 48 hours, act now or ask for approval now instead of waiting.',
     '- crewboss duty show|update|pause|resume|rm <id>',
     '- crewboss duty say <id> "<text>"',
     '- crewboss agent <persona> "<task>"',
@@ -81,6 +86,7 @@ function dotFrame(dot) {
     '{"summary":"...","actions":["..."],"messages":["reply to the user"],"question":"optional question","memory":["PREFERENCE: ..."],"next_check_in_minutes":null,"status":"active"}',
     'next_check_in_minutes is optional for the home conversation (omit or null for a 180-minute heartbeat; otherwise 15 minutes to 7 days). actions, memory, question, and findings are optional.',
   ].join('\n'));
+  parts.push(`# Watches\n\n${dot.watches?.length ? dot.watches.map((w) => `- ${w.name} (${w.id}): every ${w.every_minutes} min, last change ${w.last_change_at ?? 'never'}, last error ${w.last_error ?? 'none'} [${w.status}]`).join('\n') : 'None.'}`);
   return parts.join('\n\n');
 }
 
@@ -358,7 +364,7 @@ export function dotView(db, idOrName) {
     waiting_question: d.awaiting_reply ? (waitingQuestions.get(d.id) ?? null) : null,
   }));
   const messages = dot.home_duty_id ? db.listDutyMessages(dot.home_duty_id, 10) : [];
-  return { ...dot, responsibilities, messages };
+  return { ...dot, responsibilities, messages, watches: db.listWatches({ dotId: dot.id }) };
 }
 
 export function buildDutyPrompt(config, duty, { persona = null, dot = null, responsibilities = [], brief = false,
@@ -556,7 +562,8 @@ export async function runDuty(config, duty, {
     // Wake reasons go into this round's prompt and are cleared as the round starts (a dry run only reads them).
     const current = db.getDuty(duty.id) ?? duty;
     const wakeReasons = dryRun ? (current.wake_reasons ?? []) : db.takeWakeReasons(duty.id);
-    const dot = duty.dot_id ? db.getDot(duty.dot_id) : null;
+    const rawDot = duty.dot_id ? db.getDot(duty.dot_id) : null;
+    const dot = rawDot ? { ...rawDot, watches: db.listWatches({ dotId: rawDot.id }) } : null;
     const isHome = duty.role === 'home';
     let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
     let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = []; let updateIds = []; let brief = false;
@@ -742,6 +749,11 @@ export async function tick(config, options = {}) {
     await deliverDutyMessages(config, db, options);
     const now = nowDate(options.clock ?? Date.now);
     const nowIso = now.toISOString();
+    for (const watch of db.listWatches({ due: nowIso })) {
+      await runWatch(config, db, watch, { now, stderr: options.stderr ?? process.stderr,
+        ...(options.watchSpawn ? { spawnProcess: options.watchSpawn } : {}),
+        ...(options.watchKill ? { kill: options.watchKill } : {}), env: options.env ?? process.env });
+    }
     const dueHomes = new Map();
     for (const home of db.listDuties({ status: 'active', due: nowIso, role: 'home' })) {
       dueHomes.set(home.id, home);

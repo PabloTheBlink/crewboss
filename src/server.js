@@ -30,6 +30,7 @@ import { EVENT_DIRECTIONS, openStore, TASK_PRIORITIES, TASK_STATUSES } from './s
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
 import { filterDoneSince, parseDoneSince } from './task-time.js';
+import { validateWatch } from './watches.js';
 
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
@@ -400,6 +401,33 @@ export function makeRoutes(ctx) {
       tracker: ctx.config.tracker.type, routines: ctx.config.routines.length, fullTextSearch: store.fts,
     })],
     ['GET', /^\/api\/dots$/, () => store.listDots()],
+    ['GET', /^\/api\/watches$/, (_, query) => {
+      const dot = query.get('dot');
+      if (dot && !store.getDot(dot)) throw new HttpError(404, `dot not found: ${dot}`);
+      return store.listWatches({ dotId: dot ? store.getDot(dot).id : null });
+    }],
+    ['POST', /^\/api\/watches$/, (_, __, body) => {
+      try {
+        if (!nonEmpty(body.dot)) throw new HttpError(400, 'dot is required');
+        const dot = store.getDot(body.dot);
+        if (!dot) throw new HttpError(404, `dot not found: ${body.dot}`);
+        return [201, store.createWatch({ dot_id: dot.id, ...validateWatch(body) })];
+      } catch (err) { if (err instanceof HttpError) throw err; throw new HttpError(400, err.message); }
+    }],
+    ['GET', /^\/api\/watches\/([^/]+)$/, ([id]) => {
+      const watch = store.getWatch(id);
+      if (!watch) throw new HttpError(404, `watch not found: ${id}`);
+      return watch;
+    }],
+    ['PATCH', /^\/api\/watches\/([^/]+)$/, ([id], __, body) => {
+      if (!store.getWatch(id)) throw new HttpError(404, `watch not found: ${id}`);
+      try { return store.updateWatch(id, validateWatch(body, { partial: true })); }
+      catch (err) { throw new HttpError(400, err.message); }
+    }],
+    ['DELETE', /^\/api\/watches\/([^/]+)$/, ([id]) => {
+      if (!store.removeWatch(id)) throw new HttpError(404, `watch not found: ${id}`);
+      return { id, removed: true };
+    }],
     ['POST', /^\/api\/dots$/, (_, __, body) => {
       try {
         const dot = validateDot(body);

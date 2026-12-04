@@ -30,6 +30,7 @@ import { startMcpServer } from './mcp.js';
 import { manageSchedules } from './schedule.js';
 import { runModCommand } from './mods.js';
 import { NOTIFY_KINDS, openStore } from './store.js';
+import { runWatch, validateWatch } from './watches.js';
 
 export const USAGE = `usage: crewboss [--config PATH] <command> ...
 
@@ -55,6 +56,9 @@ commands:
   dot update <name|id> [--name N] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--brief-at HH:MM|--no-brief] [--rules TEXT|--no-rules] [--json]
   dot rm <name|id> [--with-duties] [--json]
   dot say <name|id> "<text>" [--json]
+  watch add --dot D --name N [--every M] "<command>"
+  watch list [--dot D] [--json]
+  watch show|pause|resume|rm|run <id> [--json]
   duty add "<goal>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--dot D] [--timeout-minutes N]
       [--deep-size small|medium|large] [--deep-allow-paid|--no-deep-allow-paid] [--deep-max-per-hour N] [--json]
   duty update <id> [--title T] [--goal G] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--project P|--no-project] [--assignee A|--no-assignee] [--dot D|--no-dot] [--timeout-minutes N|--no-timeout-minutes]
@@ -161,6 +165,9 @@ function formatDot(view) {
     lines.push(`  ${r.id} [${state}] ${r.title} (next: ${local(r.next_check_at)}, last: ${last})`);
     if (r.waiting_question) lines.push(`    Waiting: ${r.waiting_question.text}`);
   }
+  lines.push('Watches:');
+  if (!view.watches.length) lines.push('  none');
+  for (const w of view.watches) lines.push(`  ${w.id} [${w.status}] ${w.name} (every ${w.every_minutes} min, last change: ${local(w.last_change_at)}, last error: ${w.last_error ?? 'none'})`);
   lines.push('Recent messages:');
   if (!view.messages.length) lines.push('  none');
   for (const m of view.messages) lines.push(`  ${local(m.at)} ${m.direction} ${m.kind}: ${m.text}`);
@@ -344,6 +351,22 @@ function parseRoutines(rest) {
   if (action === 'run' && positionals.length !== 1) throw new UsageError('routines run needs <name>');
   if (action !== 'run' && positionals.length) throw new UsageError(`routines ${action} takes no arguments`);
   return { action, name: positionals[0], dryRun: values['dry-run'] ?? false };
+}
+
+function parseWatch(rest) {
+  const [action, ...args] = rest;
+  if (!['add', 'list', 'show', 'pause', 'resume', 'rm', 'run'].includes(action)) throw new UsageError('watch needs add, list, show, pause, resume, rm, or run');
+  const options = { json: { type: 'boolean' }, dot: { type: 'string' }, name: { type: 'string' }, every: { type: 'string' } };
+  const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
+  const expected = action === 'list' ? 0 : 1;
+  if (positionals.length !== expected) throw new UsageError(`watch ${action} needs ${action === 'add' ? '<command>' : action === 'list' ? 'no arguments' : '<id>'}`);
+  if (action === 'add') {
+    if (!values.dot?.trim()) throw new UsageError('watch add needs --dot');
+    const every_minutes = values.every === undefined ? 15 : Number(values.every);
+    try { validateWatch({ name: values.name, command: positionals[0], every_minutes }); }
+    catch (err) { throw new UsageError(err.message); }
+  }
+  return { action, watchArgs: { ...values, target: positionals[0] } };
 }
 
 function parsePersonas(rest) {
@@ -575,6 +598,7 @@ function parseCommand(argv) {
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
   if (global.command === 'personas') return { ...global, ...parsePersonas(global.rest) };
   if (global.command === 'dot') return { ...global, ...parseDot(global.rest) };
+  if (global.command === 'watch') return { ...global, ...parseWatch(global.rest) };
   if (global.command === 'duty') return { ...global, ...parseDuty(global.rest) };
   if (global.command === 'tick') {
     if (global.rest.length) throw new UsageError('tick takes no arguments');
@@ -711,6 +735,33 @@ export async function main(argv, {
       return await runRoutinesCommand(config, parsed, { ...deps, stdout, stderr });
     }
     if (parsed.command === 'tick') return await tick(config, { ...deps, env, stdout, stderr });
+    if (parsed.command === 'watch') {
+      const db = deps.store ?? openStore(config.root);
+      try {
+        const { action, watchArgs: args } = parsed;
+        const now = new Date((deps.now ?? Date.now)());
+        const print = (value) => stdout.write(`${args.json ? JSON.stringify(value, null, 2) : Array.isArray(value)
+          ? value.map((w) => `${w.id} ${w.status} ${w.name} (${w.every_minutes} min)`).join('\n')
+          : `${value.id} ${value.status ?? ''} ${value.name ?? ''}`.trim()}\n`);
+        if (action === 'add') {
+          const dot = resolveDot(db, args.dot);
+          print(db.createWatch({ dot_id: dot.id, ...validateWatch({ name: args.name, command: args.target, every_minutes: Number(args.every ?? 15) }) }, now.toISOString()));
+          return 0;
+        }
+        if (action === 'list') { print(db.listWatches({ dotId: args.dot ? resolveDot(db, args.dot).id : null })); return 0; }
+        const watch = db.getWatch(args.target);
+        if (!watch) throw new Error(`watch not found: ${args.target}`);
+        if (action === 'show') { print(watch); return 0; }
+        if (action === 'pause' || action === 'resume') { print(db.updateWatch(watch.id, { status: action === 'pause' ? 'paused' : 'active' }, now.toISOString())); return 0; }
+        if (action === 'rm') { db.removeWatch(watch.id); print({ id: watch.id, removed: true }); return 0; }
+        if (action === 'run') {
+          const result = await runWatch(config, db, watch, { now, wake: false, stderr, env });
+          if (result.error) { stderr.write(`crewboss: watch run failed: ${result.error}\n`); return 1; }
+          stdout.write(args.json ? `${JSON.stringify(result, null, 2)}\n` : result.output);
+          return 0;
+        }
+      } finally { if (!deps.store) db.close(); }
+    }
     if (parsed.command === 'dot') {
       const db = deps.store ?? openStore(config.root);
       try {

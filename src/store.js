@@ -318,6 +318,31 @@ export const MIGRATIONS = [
       ALTER TABLE duty_runs ADD COLUMN model TEXT;
     `,
   },
+  {
+    version: 17,
+    sql: `
+      CREATE TABLE watches (
+        id TEXT PRIMARY KEY,
+        dot_id TEXT NOT NULL REFERENCES dots(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        command TEXT NOT NULL,
+        every_minutes INTEGER NOT NULL DEFAULT 15 CHECK (every_minutes BETWEEN 5 AND 1440),
+        last_output TEXT,
+        last_hash TEXT,
+        last_run_at TEXT,
+        next_run_at TEXT,
+        last_error TEXT,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        failure_notified INTEGER NOT NULL DEFAULT 0,
+        last_change_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused'))
+      );
+      CREATE INDEX watches_due ON watches (status, next_run_at);
+      CREATE INDEX watches_dot ON watches (dot_id);
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -640,6 +665,57 @@ export class Store {
       FROM dots d LEFT JOIN duties h ON h.dot_id = d.id AND h.role = 'home'
       ORDER BY d.created_at, d.id`).all().map((row) => ({ ...row }));
   }
+
+  createWatch({ dot_id, name, command, every_minutes = 15 }, now = new Date().toISOString()) {
+    const insert = this.db.prepare(`INSERT INTO watches
+      (id, dot_id, name, command, every_minutes, next_run_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (;;) {
+      const id = randomUUID().replaceAll('-', '').slice(0, 8);
+      try {
+        insert.run(id, dot_id, name, command, every_minutes, now, now, now);
+        return this.getWatch(id);
+      } catch (err) {
+        if (!/UNIQUE constraint failed: watches\.id/.test(err.message)) throw err;
+      }
+    }
+  }
+
+  getWatch(id) { return this.db.prepare('SELECT * FROM watches WHERE id = ?').get(id) ?? null; }
+
+  listWatches({ dotId = null, due = null } = {}) {
+    return this.db.prepare(`SELECT * FROM watches WHERE (? IS NULL OR dot_id = ?)
+      AND (? IS NULL OR (status = 'active' AND julianday(next_run_at) <= julianday(?)))
+      ORDER BY created_at, id`).all(dotId, dotId, due, due);
+  }
+
+  updateWatch(id, changes, now = new Date().toISOString()) {
+    if (!this.getWatch(id)) return null;
+    const fields = ['name', 'command', 'every_minutes', 'status'].filter((f) => changes[f] !== undefined);
+    if (!fields.length) return this.getWatch(id);
+    const resume = changes.status === 'active' ? ', next_run_at = ?' : '';
+    this.db.prepare(`UPDATE watches SET ${fields.map((f) => `${f} = ?`).join(', ')}${resume}, updated_at = ? WHERE id = ?`)
+      .run(...fields.map((f) => changes[f]), ...(resume ? [now] : []), now, id);
+    return this.getWatch(id);
+  }
+
+  recordWatchRun(id, { output, hash, error = null, changed = false }, now = new Date().toISOString()) {
+    const watch = this.getWatch(id);
+    if (!watch) return null;
+    const count = error ? watch.error_count + 1 : 0;
+    this.db.prepare(`UPDATE watches SET last_output = ?, last_hash = ?, last_run_at = ?, next_run_at = ?,
+      last_error = ?, error_count = ?, failure_notified = ?, last_change_at = ?, updated_at = ? WHERE id = ?`)
+      .run(error ? watch.last_output : output, error ? watch.last_hash : hash, now,
+        new Date(Date.parse(now) + watch.every_minutes * 60_000).toISOString(), error, count,
+        error ? watch.failure_notified : 0, changed ? now : watch.last_change_at, now, id);
+    return this.getWatch(id);
+  }
+
+  markWatchFailureNotified(id) {
+    this.db.prepare('UPDATE watches SET failure_notified = 1 WHERE id = ?').run(id);
+  }
+
+  removeWatch(id) { return this.db.prepare('DELETE FROM watches WHERE id = ?').run(id).changes > 0; }
 
   updateDot(idOrName, changes, now = new Date().toISOString()) {
     const existing = this.getDot(idOrName);
