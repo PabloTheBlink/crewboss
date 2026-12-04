@@ -159,6 +159,7 @@ export function renderPlist(config, routine, { env = process.env, nodeCommand = 
   const logFile = path.join(config.logsDir, routine.service ? 'services' : 'routines', `${routine.name}.log`);
   const args = routine.service ? serviceCommand(routine, { env, nodeCommand }) : [...nodeCommand, binPath, '--config', config.path,
     ...(routine.tick ? ['tick'] : routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])];
+  // Detached duty runs use their own process group, so launchd stopping tick does not target them.
   const intervals = (routine.service || routine.tick ? [] : onCalendarToLaunchd(routine.schedule)).map((entry) => [
     '      <dict>',
     ...Object.entries(entry).map(([key, value]) => `        <key>${key}</key><integer>${value}</integer>`),

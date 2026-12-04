@@ -68,6 +68,10 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
     '',
     '[Service]',
     'Type=oneshot',
+    ...(routine.tick ? [
+      // Tick launches detached duty runs that must survive the oneshot process exiting.
+      'KillMode=process',
+    ] : []),
     `Environment=${quote(`PATH=${env.PATH ?? ''}`)}`,
     `Environment=${quote(`HOME=${env.HOME ?? os.homedir()}`)}`,
     `WorkingDirectory=${escapeSpecifiers(config.root)}`,

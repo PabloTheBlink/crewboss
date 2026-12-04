@@ -56,6 +56,12 @@ test('renders the service and timer for a routine', () => {
   ].join('\n'));
 });
 
+test('tick unit lets detached duty runs outlive the oneshot process', () => {
+  const { config } = setup();
+  const tick = { name: 'tick', tick: true, schedule: '*-*-* *:00/5:00' };
+  assert.match(renderUnits(config, tick, PATHS).service, /^KillMode=process$/m);
+});
+
 test('renders a mod service with resolved argv, restart policy and no timer', () => {
   const { config, root, configPath } = setup();
   const modDir = path.join(root, '.crewboss/mods/alpha');
