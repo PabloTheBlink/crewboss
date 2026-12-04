@@ -306,7 +306,7 @@ export async function startMcpServer(config, {
         if (r.enabled) {
           try { nextRun = nextRunAt(r.schedule, new Date())?.toISOString() ?? null; } catch { /* Some schedules cannot be expressed on this platform. */ }
         }
-        return { name: r.name, mod: r.mod ?? null, enabled: r.enabled, schedule: r.schedule, mode: r.mode, project: r.project,
+        return { name: r.name, mod: r.mod ?? null, enabled: r.enabled, schedule: r.schedule, mode: r.mode, dot: r.dot ?? null, project: r.project,
           project_name: projectNames.get(String(r.project)) ?? String(r.project),
           choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
           running: isLockHeld(path.join(current.logsDir, 'routines', `${r.name}.lock`)),

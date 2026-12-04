@@ -343,7 +343,8 @@ A routine asks an agent to review something on a schedule and report back. Add i
       "collect": "npm outdated --json || true",
       "timeout_minutes": 20,
       "project": "my-project",
-      "assignee": "me"
+      "assignee": "me",
+      "dot": "Nova"
     }
   ]
 }
@@ -358,17 +359,20 @@ then end with:
 ```json
 {"status": "ok or issues",
  "summary": "one line",
- "findings": [{"severity": "high, medium or low", "title": "...", "evidence": "...", "proposal": "..."}],
+ "findings": [{"severity": "critical, high, medium or low", "title": "...", "evidence": "...", "proposal": "..."}],
  "memory": [{"scope": "routine:deps-audit", "text": "something worth remembering next time"}]}
 ```
 ````
 
 `memory` is optional, and may only use `routine:<name>` or `project:<project>` scopes.
 
+`dot` is optional in workspace and mod routines and names the dot (or its ID) responsible for the area. After a non-dry run, the routine sends one message to that dot when `notify.send` is true or any finding is high or critical. The message uses `notify.message` when requested; otherwise it summarizes the urgent findings. A tracker report reference is included when available. The message starts the dot's home round. If the dot is missing or delivery fails, the report remains published and a warning is recorded in the run log.
+
 A finding may also carry an optional `"project": "<project>"`: its task is then deduplicated and created in that project instead of the routine's `project` (a nonempty string without leading or trailing spaces; anything else is ignored). The report itself is always published under the routine's `project`.
 
 ```bash
 crewboss routines list                       # every routine with its last run
+crewboss routines list --json                # structured routine list, including dot
 crewboss routines run deps-audit --dry-run   # runs collector and agent (read mode), prints the report, publishes nothing
 crewboss routines run deps-audit             # runs it and publishes the report
 crewboss routines install                    # schedules every enabled routine (systemd or launchd)
@@ -381,7 +385,7 @@ What a run does:
 2. Picks a model like `crewboss agent` does, but never a paid one. A routine may set `tool` and `model` instead of `size`.
 3. Runs `collect` (if set) in the workspace and gives its output to the agent; output above about 60 KB is passed as a file.
 4. Builds the prompt: preamble, routine prompt, the project's open tasks (so the agent does not report them again), memory notes, collected data, and an instruction: read-only, or, with `"mode": "write"`, allowed to fix things (`write_instructions` is added). `--dry-run` always uses read mode.
-5. Turns `high` and `medium` findings into tasks for the routine's `project` and `assignee`, unless an open task with the same title and assignee already exists.
+5. Turns `critical`, `high` and `medium` findings into tasks for the routine's `project` and `assignee` (critical tasks use high priority), unless an open task with the same title and assignee already exists.
 6. Publishes **exactly one report** per run, also when something fails (`error`, with the end of the logs) or nothing could run (`skipped`).
 
 Logs of each run are in `logs/crewboss/routines/<name>/<date>/`.
@@ -591,7 +595,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | GET | `/tasks/:id` | — | Task object with `project_name`, or 404. |
 | PATCH | `/tasks/:id` | One or more of `{title?, notes?, status?, priority?, assignee?, due?}` | Updated task with `project_name`. Status: `open`, `in_progress`, `done`; priority: `high`, `medium`, `low`. |
 | POST | `/tasks/:id/comments` | `{body, author?}`; author defaults to `web` | 201 comment object. |
-| GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, project, project_name, choice, running, last, next_run}` (`mod` is null for workspace routines). |
+| GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, dot, project, project_name, choice, running, last, next_run}` (`mod` is null for workspace routines). |
 | GET | `/personas` | — | Array of `{name, mod, mode, size, dir, description}` like `crewboss personas list --json`; a persona that fails to load has an `error` field. |
 | GET | `/dots` | — | Dot array. |
 | POST | `/dots` | `{name, persona?, size?, mode?, brief_at?, rules?}` | 201 dot object (creates its home duty); 409 if name exists. |

@@ -48,7 +48,7 @@ commands:
   say <run id> "<message>" [--no-remember] [--json]                          (for the launcher: answer an agent)
   presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for main session hooks)
   personas list [--json]
-  routines list
+  routines list [--json]
   routines run <name> [--dry-run]
   routines install | uninstall
   dot add <name> [--persona P] [--size small|medium|large] [--mode read|write] [--brief-at HH:MM] [--rules TEXT] [--json]
@@ -360,12 +360,12 @@ function parseRoutines(rest) {
   if (!ROUTINE_ACTIONS.includes(action)) throw new UsageError(`routines needs one of: ${ROUTINE_ACTIONS.join(', ')}`);
   const options = action === 'run'
     ? { 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } }
-    : { help: { type: 'boolean', short: 'h' } };
+    : { ...(action === 'list' && { json: { type: 'boolean' } }), help: { type: 'boolean', short: 'h' } };
   const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
   if (values.help) return { help: true };
   if (action === 'run' && positionals.length !== 1) throw new UsageError('routines run needs <name>');
   if (action !== 'run' && positionals.length) throw new UsageError(`routines ${action} takes no arguments`);
-  return { action, name: positionals[0], dryRun: values['dry-run'] ?? false };
+  return { action, name: positionals[0], dryRun: values['dry-run'] ?? false, json: values.json ?? false };
 }
 
 function parseWatch(rest) {
@@ -635,7 +635,7 @@ function parseCommand(argv) {
 async function runRoutinesCommand(config, parsed, deps) {
   const { stdout } = deps;
   if (parsed.action === 'list') {
-    listRoutines(config, { stdout });
+    listRoutines(config, { stdout, json: parsed.json });
     return 0;
   }
   if (parsed.action === 'run') {

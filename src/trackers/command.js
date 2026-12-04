@@ -71,7 +71,7 @@ export class CommandTracker {
   }
 
   async publishReport(project, source, title, status, summary, body, findings) {
-    await this.call('publish_report', { project, source, title, status, summary, body, findings });
+    return this.call('publish_report', { project, source, title, status, summary, body, findings });
   }
 
   // Task CLI (optional operations).

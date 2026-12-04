@@ -623,6 +623,7 @@ export function makeRoutes(ctx) {
         enabled: r.enabled,
         schedule: r.schedule,
         mode: r.mode,
+        dot: r.dot ?? null,
         project: r.project,
         project_name: projects.get(String(r.project)) ?? String(r.project),
         choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,

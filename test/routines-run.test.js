@@ -5,6 +5,7 @@ import { test } from 'node:test';
 
 import { loadConfig } from '../src/config.js';
 import { listRoutines, runRoutine } from '../src/routines.js';
+import { openStore } from '../src/store.js';
 import { FileTracker } from '../src/trackers/file.js';
 import { ROUTINE, answerWith, fakeLaunch, fakeTracker, makeRoutineWorkspace, onlyRunDir, sink } from './helpers.js';
 
@@ -34,6 +35,95 @@ function run(ctx, opts = {}) {
 }
 
 const runDirOf = (ctx) => onlyRunDir(path.join(ctx.config.logsDir, 'routines', ctx.routine.name));
+
+function dotMessages(ctx, dot) {
+  const db = openStore(ctx.root);
+  try { return db.listDutyMessages(dot.home_duty_id); }
+  finally { db.close(); }
+}
+
+function createDot(ctx, name = 'Nova') {
+  const db = openStore(ctx.root);
+  try { return db.createDot({ name }); }
+  finally { db.close(); }
+}
+
+test('notify.send alerts the configured dot once with the routine author and tracker reference', async () => {
+  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
+  const dot = createDot(ctx);
+  const rounds = [];
+  ctx.tracker.publishReport = async () => ({ url: 'https://tracker.example/report/42' });
+  const answer = answerWith({ status: 'issues', summary: 'All good',
+    findings: [{ title: 'Broken build', severity: 'high', evidence: 'e', proposal: 'p' }],
+    notify: { send: true, message: 'Please review this' } });
+  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }), spawnDuty: (_, id) => rounds.push(id) }), 0);
+  const messages = dotMessages(ctx, dot);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].text, 'Please review this\nReport: https://tracker.example/report/42');
+  assert.equal(messages[0].author, 'routine audit');
+  assert.deepEqual(rounds, [dot.home_duty_id]);
+});
+
+test('a high finding alerts the dot with a clipped summary when notify.send is false', async () => {
+  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
+  const dot = createDot(ctx);
+  const answer = answerWith({ status: 'issues', summary: 'Attention',
+    findings: [{ title: 'Broken build', severity: 'high', evidence: 'e', proposal: 'p' }],
+    notify: { send: false, message: 'Ignore me' } });
+  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }), spawnDuty: () => {} }), 0);
+  assert.equal(dotMessages(ctx, dot)[0].text, 'Attention — 1 high findings: Broken build…');
+});
+
+test('critical findings alert the dot and create high-priority tasks', async () => {
+  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
+  const dot = createDot(ctx);
+  const answer = answerWith({ status: 'issues', summary: 'Urgent',
+    findings: [{ title: 'Outage', severity: 'critical', evidence: 'e', proposal: 'p' }] });
+  await run(ctx, { launch: fakeLaunch({ answer }), spawnDuty: () => {} });
+  assert.equal(dotMessages(ctx, dot)[0].text, 'Urgent — 1 high findings: Outage…');
+  assert.equal(ctx.tracker.calls.find(([op]) => op === 'createTask')[1].priority, 'high');
+});
+
+test('low findings or a routine without dot send no messages', async () => {
+  const low = setup({ ...ROUTINE, dot: 'Nova' });
+  const dot = createDot(low);
+  const answer = answerWith({ status: 'issues', summary: 'Minor',
+    findings: [{ title: 'Cosmetic', severity: 'low', evidence: 'e', proposal: 'p' }] });
+  await run(low, { launch: fakeLaunch({ answer }), spawnDuty: () => assert.fail('unexpected round') });
+  assert.deepEqual(dotMessages(low, dot), []);
+  const noDot = setup();
+  const idleDot = createDot(noDot);
+  await run(noDot, { launch: fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Alert', findings: [], notify: { send: true, message: 'Hi' } }) }),
+    spawnDuty: () => assert.fail('unexpected round') });
+  assert.deepEqual(dotMessages(noDot, idleDot), []);
+});
+
+test('a missing dot warns in stderr and the run log without failing the run', async () => {
+  const ctx = setup({ ...ROUTINE, dot: 'Missing' });
+  const answer = answerWith({ status: 'ok', summary: 'All good', findings: [], notify: { send: true, message: 'Hi' } });
+  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }) }), 0);
+  assert.match(ctx.stderr.text(), /dot alert warning: dot not found: Missing/);
+  assert.match(fs.readFileSync(path.join(runDirOf(ctx), 'agent.log'), 'utf8'), /dot alert warning: dot not found: Missing/);
+  assert.equal(ctx.tracker.reports().length, 1);
+});
+
+test('a failed dot round warns without failing the routine report', async () => {
+  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
+  createDot(ctx);
+  const answer = answerWith({ status: 'ok', summary: 'All good', findings: [], notify: { send: true, message: 'Hi' } });
+  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }), spawnDuty: () => { throw new Error('launcher unavailable'); } }), 0);
+  assert.match(ctx.stderr.text(), /dot alert warning: launcher unavailable/);
+  assert.match(fs.readFileSync(path.join(runDirOf(ctx), 'agent.log'), 'utf8'), /dot alert warning: launcher unavailable/);
+  assert.equal(ctx.tracker.reports().length, 1);
+});
+
+test('a dry run never sends a dot alert', async () => {
+  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
+  const dot = createDot(ctx);
+  const answer = answerWith({ status: 'ok', summary: 'All good', findings: [], notify: { send: true, message: 'Hi' } });
+  await run(ctx, { dryRun: true, launch: fakeLaunch({ answer }), spawnDuty: () => assert.fail('unexpected round') });
+  assert.deepEqual(dotMessages(ctx, dot), []);
+});
 
 test('a routine with size runs the agent read-only and publishes one ok report', async () => {
   const ctx = setup(sizedRoutine());

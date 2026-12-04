@@ -151,7 +151,7 @@ export function loadChannel(data) {
 
 const ROUTINE_KEYS = new Set([
   'name', 'enabled', 'schedule', 'mode', 'size', 'tool', 'model', 'effort', 'prompt', 'collect',
-  'collect_timeout_minutes', 'timeout_minutes', 'project', 'assignee', 'allowed_tools', 'disallowed_tools', 'options',
+  'collect_timeout_minutes', 'timeout_minutes', 'project', 'assignee', 'dot', 'allowed_tools', 'disallowed_tools', 'options',
 ]);
 export const ROUTINE_MODES = ['read', 'write'];
 const MAX_MINUTES = 1440;
@@ -205,6 +205,7 @@ function validateRoutine(routine, seen, root) {
   }
   if (!nonEmptyString(routine.project)) throw new ConfigError(`${where}: project must be a nonempty string`);
   if (!nonEmptyString(routine.assignee)) throw new ConfigError(`${where}: assignee must be a nonempty string`);
+  if ('dot' in routine && !nonEmptyString(routine.dot)) throw new ConfigError(`${where}: dot must be a nonempty string`);
   const toolList = (key) => {
     const list = routine[key] ?? [];
     if (!Array.isArray(list) || !list.every(nonEmptyString)) throw new ConfigError(`${where}: ${key} must be a list of names`);

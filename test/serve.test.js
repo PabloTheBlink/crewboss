@@ -186,7 +186,7 @@ test('API lists projects and adds project_name to tasks and routines', async (t)
     async getTask() { return null; }, async updateTask() {}, async commentTask() {},
   };
   const projectId = '01m7x20s0mgk68grscr1vtf6ar';
-  const { srv } = await serve(t, { tracker, config: { routines: [{ ...ROUTINE, project: projectId }] } });
+  const { srv } = await serve(t, { tracker, config: { routines: [{ ...ROUTINE, project: projectId, dot: 'Nova' }] } });
   const projects = await request(srv, 'GET', '/api/projects');
   assert.deepEqual(projects.json, [{ id: projectId, name: 'Planning' }]);
   const tasks = await request(srv, 'GET', '/api/tasks');
@@ -194,6 +194,7 @@ test('API lists projects and adds project_name to tasks and routines', async (t)
   assert.equal(projectLookups, 2);
   const routines = await request(srv, 'GET', '/api/routines');
   assert.equal(routines.json[0].project_name, 'Planning');
+  assert.equal(routines.json[0].dot, 'Nova');
   assert.equal(projectLookups, 3);
 });
 

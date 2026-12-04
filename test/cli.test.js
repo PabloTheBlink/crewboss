@@ -70,6 +70,16 @@ test('routines list prints the configured routines', async () => {
   assert.match(out, /^audit\s+on\s+tool=claude model=sonnet {2}hourly {2}- {2}-$/m);
 });
 
+test('routines list shows dot in text and JSON', async () => {
+  const { root } = makeRoutineWorkspace([{ ...ROUTINE, dot: 'Nova' }]);
+  const textResult = await run(['routines', 'list'], { cwd: root });
+  assert.equal(textResult.code, 0);
+  assert.match(textResult.out, /dot=Nova/);
+  const jsonResult = await run(['routines', 'list', '--json'], { cwd: root });
+  assert.equal(jsonResult.code, 0);
+  assert.equal(JSON.parse(jsonResult.out)[0].dot, 'Nova');
+});
+
 test('routines run --dry-run prints the report and writes nothing to the file tracker', async () => {
   const { root } = makeRoutineWorkspace();
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Fine', findings: [] }) });

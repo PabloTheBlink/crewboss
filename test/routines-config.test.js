@@ -24,6 +24,13 @@ test('loads a valid routine with a size', () => {
   assert.equal(load([sized])[0].size, 'medium');
 });
 
+test('routine dot accepts a name or ID and rejects empty or non-string values', () => {
+  for (const dot of ['Nova', 'abc12345']) assert.equal(load([{ ...ROUTINE, dot }])[0].dot, dot);
+  for (const dot of ['', '  ', 12, null]) {
+    assert.throws(() => load([{ ...ROUTINE, dot }]), /dot must be a nonempty string/);
+  }
+});
+
 test('rejects an invalid size and mixing size with tool or model', () => {
   assert.throws(() => load([{ ...sized, size: 'huge' }]), /invalid size/);
   assert.throws(() => load([{ ...sized, tool: 'claude' }]), /either size or tool \+ model/);

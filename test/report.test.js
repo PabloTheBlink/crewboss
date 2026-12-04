@@ -36,9 +36,14 @@ test('rejects invalid findings, summaries and notify', () => {
   const bad = (report) => () => parseReport(answerWith({ status: 'ok', summary: 's', findings: [], ...report }));
   assert.throws(bad({ summary: ' ' }), /summary/);
   assert.throws(bad({ findings: {} }), /findings array/);
-  assert.throws(bad({ findings: [{ ...finding('x'), severity: 'critical' }] }), /invalid finding/);
+  assert.throws(bad({ findings: [{ ...finding('x'), severity: 'urgent' }] }), /invalid finding/);
   assert.throws(bad({ findings: [{ ...finding('x'), evidence: '' }] }), /invalid finding/);
   assert.throws(bad({ notify: { send: 'yes', message: 'x' } }), /notify/);
+});
+
+test('parses critical findings for dot alerts', () => {
+  const report = parseReport(answerWith({ status: 'issues', summary: 'Urgent', findings: [finding('Outage', 'critical')] }));
+  assert.equal(report.findings[0].severity, 'critical');
 });
 
 test('agentMarkdown drops the JSON block', () => {

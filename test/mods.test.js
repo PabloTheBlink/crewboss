@@ -179,6 +179,14 @@ test('mod routines activate by selection, use qualified names and mod prompts', 
   assert.deepEqual(config.routines, []);
 });
 
+test('mod routine dot is validated and retained when selected', () => {
+  const f = fixture();
+  f.saveManifest({ ...f.manifest, routines: [{ ...f.manifest.routines[0], dot: 'Nova' }] });
+  assert.equal(loadConfig(f.configPath).routines[0].dot, 'Nova');
+  f.saveManifest({ ...f.manifest, routines: [{ ...f.manifest.routines[0], dot: '' }] });
+  assert.throws(() => loadConfig(f.configPath), /dot must be a nonempty string/);
+});
+
 test('mod routine selection rejects unknown names and workspace naming clashes', () => {
   const f = fixture();
   f.saveConfig({ mods: { alpha: { routines: ['unknown'] } } });

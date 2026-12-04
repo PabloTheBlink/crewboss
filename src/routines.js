@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { formatCandidateLabel, selectCandidates } from './candidates.js';
 import { collectData } from './collect.js';
+import { resolveDot, sayToDuty } from './duties.js';
 import {
   assertCommunicationAllowed, communicationSection, recordFinished, recordStarted, runEnv,
 } from './events.js';
@@ -18,8 +19,8 @@ import { makeTracker } from './trackers/index.js';
 
 export const JSON_BLOCK_RE = /```json\s*([\s\S]*?)\s*```/gi;
 const AGENT_STATUSES = ['ok', 'issues'];
-const SEVERITIES = ['high', 'medium', 'low'];
-const TASK_SEVERITIES = new Set(['high', 'medium']);
+const SEVERITIES = ['critical', 'high', 'medium', 'low'];
+const TASK_SEVERITIES = new Set(['critical', 'high', 'medium']);
 const OK_STATUSES = new Set(['ok', 'issues', 'skipped']);
 const INLINE_COLLECT_BYTES = 60_000;
 const DETAILS_BYTES = 50_000;
@@ -117,7 +118,8 @@ export function planTasks(findings, openTasks, assignee, project) {
       if (existing.get(key)) finding.task = existing.get(key);
     } else if (!pending.has(key)) {
       pending.set(key, {
-        title: finding.title, notes: taskNotes(finding), priority: finding.severity, assignee, ...(proj !== project && { project: proj }),
+        title: finding.title, notes: taskNotes(finding), priority: finding.severity === 'critical' ? 'high' : finding.severity,
+        assignee, ...(proj !== project && { project: proj }),
       });
     }
   }
@@ -128,8 +130,8 @@ export function planTasks(findings, openTasks, assignee, project) {
  * Create the pending tasks, link them to their findings and publish the report.
  * Each finding goes to its own `project` when it carries a valid one, else the routine's;
  * open tasks are read once per distinct project. The report itself belongs to the routine's project.
- * With dryRun, only read open tasks. Resolves with {lines, findings}: the lines describing
- * what was (or would be) written, and the findings with the ids of their tasks.
+ * With dryRun, only read open tasks. Resolves with {lines, findings, reference}: the lines
+ * describing what was (or would be) written, the findings with task ids, and any tracker reference.
  */
 export async function publishRoutineReport(tracker, routine, report, { dryRun = false, title, body, status }) {
   const { name, project, assignee } = routine;
@@ -153,8 +155,22 @@ export async function publishRoutineReport(tracker, routine, report, { dryRun = 
           && findingProject(finding, project) === projectOf(task)) finding.task = id;
     }
   }
-  await tracker.publishReport(project, name, title, status, report.summary, body, findings);
-  return { lines, findings };
+  const reference = await tracker.publishReport(project, name, title, status, report.summary, body, findings);
+  return { lines, findings, reference };
+}
+
+function reportReference(value) {
+  const ref = value && typeof value === 'object' ? value.url ?? value.ref ?? value.id : value;
+  return (typeof ref === 'string' || typeof ref === 'number') && String(ref).trim() ? String(ref) : null;
+}
+
+function routineAlert(report, reference) {
+  const urgent = report.findings.filter((finding) => finding.severity === 'high' || finding.severity === 'critical');
+  if (!report.notify?.send && !urgent.length) return null;
+  const text = report.notify?.send ? report.notify.message
+    : `${report.summary} — ${urgent.length} high findings: ${urgent[0].title}…`.slice(0, 1000);
+  const ref = reportReference(reference);
+  return ref ? `${text}\nReport: ${ref}` : text;
 }
 
 function truncateBytes(text, maxBytes) {
@@ -266,6 +282,7 @@ async function runWithHistory(config, routine, history, {
   lock = {},
   stdout = process.stdout,
   stderr = process.stderr,
+  spawnDuty = undefined,
 } = {}) {
   const { name } = routine;
   const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: history });
@@ -274,6 +291,7 @@ async function runWithHistory(config, routine, history, {
   const base = path.join(config.logsDir, 'routines');
   const title = `${name} ${humanStamp()}`;
   const print = (line) => stdout.write(`${line}\n`);
+  let publishedReference;
 
   /** Publish to the tracker, then keep the report in the local history (not on dry runs). */
   const publish = async (report, body, status, runId) => {
@@ -282,13 +300,16 @@ async function runWithHistory(config, routine, history, {
     try {
       const result = await publishRoutineReport(activeTracker, routine, report, { dryRun, title, body, status });
       findings = result.findings;
+      publishedReference = result.reference;
       for (const line of result.lines) print(`${dryRun ? 'DRY RUN' : 'POSTED'} ${line}`);
     } catch (err) {
       stderr.write(`${name}: reporting error: ${err.message}\n`);
       published = false;
     }
     if (!dryRun) {
-      history.recordReport({ runId, project: routine.project, source: name, title, status, summary: report.summary, body, findings });
+      // The local report schema stores high/medium/low; critical findings keep high task priority.
+      history.recordReport({ runId, project: routine.project, source: name, title, status, summary: report.summary, body,
+        findings: findings.map((finding) => finding.severity === 'critical' ? { ...finding, severity: 'high' } : finding) });
     }
     return published;
   };
@@ -392,6 +413,19 @@ async function runWithHistory(config, routine, history, {
       body = reportBody(markdown, collected, report.notify);
     }
     const published = await publish(report, body, status, runId);
+    if (!dryRun && routine.dot && status !== 'error' && status !== 'skipped') {
+      const alert = routineAlert(report, publishedReference);
+      if (alert !== null) {
+        try {
+          const dot = resolveDot(history, routine.dot);
+          sayToDuty(config, history, dot.home_duty_id, alert, { author: `routine ${name}`.slice(0, 80), spawnDuty });
+        } catch (err) {
+          const warning = `${name}: dot alert warning: ${err.message}\n`;
+          stderr.write(warning);
+          fs.appendFileSync(agentLog, warning, 'utf8');
+        }
+      }
+    }
     for (const note of report.memory ?? []) {
       if (dryRun) print(`DRY RUN memory [${note.scope}] ${note.text}`);
       else history.addMemory({ scope: note.scope, text: note.text, author: `routine:${name}` });
@@ -407,9 +441,10 @@ async function runWithHistory(config, routine, history, {
 }
 
 /** One line per routine: name, on/off, model choice, schedule, last run time and status. */
-export function listRoutines(config, { stdout = process.stdout } = {}) {
+export function listRoutines(config, { stdout = process.stdout, json = false } = {}) {
+  const rows = [];
   if (config.tasks?.stale_after_days !== undefined) {
-    stdout.write(`tidy             on  task tidy  *-*-* 07:00:00  -  -\n`);
+    if (!json) stdout.write(`tidy             on  task tidy  *-*-* 07:00:00  -  -\n`);
   }
   for (const routine of config.routines) {
     const base = path.join(config.logsDir, 'routines', routine.name);
@@ -419,7 +454,10 @@ export function listRoutines(config, { stdout = process.stdout } = {}) {
       if (runs.length) last = JSON.parse(fs.readFileSync(path.join(base, runs[0], 'status.json'), 'utf8'));
     }
     const choice = 'size' in routine ? `size=${routine.size}` : `tool=${routine.tool} model=${routine.model}`;
-    stdout.write(`${routine.name.padEnd(16)} ${(routine.enabled ? 'on' : 'off').padEnd(3)} ${choice}  ${routine.mod ? `mod=${routine.mod}  ` : ''}`
-      + `${routine.schedule}  ${last.time ?? '-'}  ${last.status ?? '-'}\n`);
+    rows.push({ name: routine.name, enabled: routine.enabled, choice, mod: routine.mod ?? null,
+      dot: routine.dot ?? null, schedule: routine.schedule, last: last.time ?? null, status: last.status ?? null });
+    if (!json) stdout.write(`${routine.name.padEnd(16)} ${(routine.enabled ? 'on' : 'off').padEnd(3)} ${choice}  ${routine.mod ? `mod=${routine.mod}  ` : ''}`
+      + `${routine.dot ? `dot=${routine.dot}  ` : ''}${routine.schedule}  ${last.time ?? '-'}  ${last.status ?? '-'}\n`);
   }
+  if (json) stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
 }
