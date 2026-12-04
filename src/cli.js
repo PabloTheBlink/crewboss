@@ -55,8 +55,10 @@ commands:
   dot update <name|id> [--name N] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--brief-at HH:MM|--no-brief] [--rules TEXT|--no-rules] [--json]
   dot rm <name|id> [--with-duties] [--json]
   dot say <name|id> "<text>" [--json]
-  duty add "<goal>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--dot D] [--timeout-minutes N] [--json]
-  duty update <id> [--title T] [--goal G] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--project P|--no-project] [--assignee A|--no-assignee] [--dot D|--no-dot] [--timeout-minutes N|--no-timeout-minutes] [--json]
+  duty add "<goal>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--dot D] [--timeout-minutes N]
+      [--deep-size small|medium|large] [--deep-allow-paid|--no-deep-allow-paid] [--deep-max-per-hour N] [--json]
+  duty update <id> [--title T] [--goal G] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--project P|--no-project] [--assignee A|--no-assignee] [--dot D|--no-dot] [--timeout-minutes N|--no-timeout-minutes]
+      [--deep-size S|--no-deep-size] [--deep-allow-paid|--no-deep-allow-paid] [--deep-max-per-hour N] [--json]
   duty list [--status active|paused|done|all] [--dot D] [--json]
   duty show|pause|resume|rm <id> [--json]
   duty run <id> [--dry-run] [--json]
@@ -108,11 +110,16 @@ const AGENT_OPTIONS = {
 };
 const ROUTINE_ACTIONS = ['list', 'run', 'install', 'uninstall'];
 const DUTY_SPECS = {
-  add: { positions: ['goal'], options: ['title', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout-minutes'] },
+  add: {
+    positions: ['goal'],
+    options: ['title', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout-minutes', 'deep-size', 'deep-max-per-hour'],
+    flags: ['deep-allow-paid', 'no-deep-allow-paid'],
+  },
   update: {
     positions: ['id'],
-    options: ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout-minutes'],
-    flags: ['no-persona', 'no-size', 'no-project', 'no-assignee', 'no-dot', 'no-timeout-minutes'],
+    options: ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout-minutes', 'deep-size', 'deep-max-per-hour'],
+    flags: ['no-persona', 'no-size', 'no-project', 'no-assignee', 'no-dot', 'no-timeout-minutes', 'no-deep-size',
+      'deep-allow-paid', 'no-deep-allow-paid'],
   },
   list: { positions: [], options: ['status', 'dot'] },
   show: { positions: ['id'], options: [] }, pause: { positions: ['id'], options: [] },
@@ -217,6 +224,7 @@ function formatDuty(duty) {
     `Project: ${duty.project ?? 'none'}`,
     ...(duty.dot_id ? [`Dot: ${duty.dot_id}`] : []),
     `Round timeout: ${duty.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES} min${duty.timeout_minutes ? '' : ' (default)'}`,
+    `Deep rounds: ${duty.deep_size ? `${duty.deep_size}${duty.deep_allow_paid ? ', paid models allowed' : ', no paid models'}, at most ${duty.deep_max_per_hour ?? 4} per hour` : 'off'}`,
     ...(duty.wake_reasons?.length ? ['Pending wake reasons:', ...duty.wake_reasons.map((r) => `  - ${r}`)] : []),
     `Next check: ${local(duty.next_check_at)}`,
     `Last run: ${local(duty.last_run_at)}`,
@@ -225,7 +233,8 @@ function formatDuty(duty) {
   ];
   if (!duty.runs.length) lines.push('  none');
   for (const run of duty.runs) {
-    lines.push(`  ${local(run.started_at)} [${run.status}] ${run.summary || '(no summary)'}`);
+    const plan = run.model || run.tier ? ` (${run.deep ? 'deep' : 'sweep'}, ${run.tier ?? '?'}, ${run.model ?? 'no model'})` : '';
+    lines.push(`  ${local(run.started_at)} [${run.status}]${plan} ${run.summary || '(no summary)'}`);
     lines.push(`    Actions: ${run.actions.length ? run.actions.join('; ') : 'none'}`);
   }
   lines.push('Recent messages:');
@@ -247,6 +256,11 @@ function parseDuty(rest) {
   const dutyArgs = { ...values };
   (action === 'say' && values.ref ? ['text'] : spec.positions).forEach((key, index) => { dutyArgs[key] = positionals[index]; });
   if (values['timeout-minutes'] !== undefined) dutyArgs.timeout_minutes = values['timeout-minutes'];
+  if (values['deep-size'] !== undefined) dutyArgs.deep_size = values['deep-size'];
+  if (values['deep-max-per-hour'] !== undefined) dutyArgs.deep_max_per_hour = values['deep-max-per-hour'];
+  if (values['deep-allow-paid'] && values['no-deep-allow-paid']) throw new UsageError('--deep-allow-paid and --no-deep-allow-paid cannot be combined');
+  if (values['deep-allow-paid']) dutyArgs.deep_allow_paid = true;
+  if (values['no-deep-allow-paid']) dutyArgs.deep_allow_paid = false;
   if (action === 'add') {
     try { validateDuty(dutyArgs); } catch (err) { throw new UsageError(err.message); }
   }
@@ -256,6 +270,7 @@ function parseDuty(rest) {
   if (action === 'update') {
     const changes = {};
     for (const key of DUTY_UPDATE_FIELDS) {
+      if (key === 'deep_allow_paid') { if (dutyArgs.deep_allow_paid !== undefined) changes[key] = dutyArgs.deep_allow_paid; continue; }
       const flag = key.replaceAll('_', '-');
       const clearFlag = `no-${flag}`;
       if (values[clearFlag] && values[flag] !== undefined) throw new UsageError(`--${flag} and --${clearFlag} cannot be combined`);
