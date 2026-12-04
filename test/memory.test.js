@@ -108,9 +108,22 @@ test('the memory section lists the newest notes of its scopes within the byte ca
     s.addMemory({ scope: 'persona:dev', text: 'multi\nline note' });
     assert.equal(memorySection(s, ['global', 'persona:dev']), '# Memory\n\n- [persona:dev] multi line note\n- [global] old note\n');
     const firstLine = Buffer.byteLength('- [persona:dev] multi line note\n');
-    assert.equal(memorySection(s, ['global', 'persona:dev'], firstLine), '# Memory\n\n- [persona:dev] multi line note\n');
-    assert.equal(memorySection(s, ['global', 'persona:dev'], firstLine - 1), '');
+    assert.match(memorySection(s, ['global', 'persona:dev'], firstLine), /^# Memory\n\n- \[persona:dev\] multi line note\nMemory is over its limit:/);
+    assert.match(memorySection(s, ['global', 'persona:dev'], firstLine - 1), /^# Memory\n\nMemory is over its limit:/);
     assert.equal(memorySection(s, ['global', 'persona:dev'], 0), '');
+  });
+});
+
+test('memory over-limit hint appears only when notes were dropped', () => {
+  withStore(tmpDir(), {}, (s) => {
+    s.addMemory({ scope: 'global', text: 'APPROVED: keep the current plan' });
+    const full = memorySection(s, ['global'], 1000);
+    assert.doesNotMatch(full, /Memory is over its limit/);
+    s.addMemory({ scope: 'global', text: 'PREFERENCE: send brief updates' });
+    const capped = memorySection(s, ['global'], Buffer.byteLength('- [global] PREFERENCE: send brief updates\n'));
+    assert.match(capped, /Memory is over its limit: merge duplicate or outdated notes/);
+    assert.match(capped, /keep APPROVED\/DENIED\/PREFERENCE notes/);
+    assert.doesNotMatch(capped, /APPROVED: keep the current plan/);
   });
 });
 

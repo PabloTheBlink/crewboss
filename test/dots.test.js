@@ -385,6 +385,21 @@ test('dot frame includes responsibilities, rules, unread messages, CLI instructi
   f.db.close();
 });
 
+test('home duty keeps its rolling digest across rounds', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Helper' }, at);
+  const home = f.db.getDuty(dot.home_duty_id);
+  const first = fakeLaunch({ answer: dotResponse({ digest: 'Decision: keep reports brief' }) });
+  assert.equal(await runDuty(f.config, home, { store: f.db, clock, launch: first, stdout: sink() }), 0);
+  assert.match(first.calls[0].prompt, /"digest":"rolling conversation summary"/);
+  assert.equal(f.db.getDuty(home.id).digest, 'Decision: keep reports brief');
+  const second = fakeLaunch({ answer: dotResponse({ digest: null }) });
+  assert.equal(await runDuty(f.config, home, { store: f.db, clock, launch: second, stdout: sink() }), 0);
+  assert.match(second.calls[0].prompt, /Summary so far: Decision: keep reports brief/);
+  assert.equal(f.db.getDuty(home.id).digest, 'Decision: keep reports brief');
+  f.db.close();
+});
+
 test('home rounds schedule an omitted interval and show heartbeat guidance only without messages, wakes or brief', async () => {
   const f = fixture();
   const dot = f.db.createDot({ name: 'Nova' }, at);

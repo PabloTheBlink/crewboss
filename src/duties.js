@@ -34,8 +34,8 @@ export const DEFAULT_ROUND_TIMEOUT_MINUTES = 60;
 export const MAX_ROUND_TIMEOUT_MINUTES = 24 * 60;
 const MAX_WAKE_REASON_CHARS = 2000;
 const DAY = 24 * 60;
-const RECENT_MESSAGE_LIMIT = 30;
-const CONVERSATION_BYTES = 8192;
+const RECENT_MESSAGE_LIMIT = 10;
+const CONVERSATION_BYTES = 4096;
 const TRUNCATED = ' [truncated]';
 const BRIEF_AT_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
 const FRAME_TOP = `# Ongoing duty
@@ -48,7 +48,8 @@ const MESSAGE_STYLE = `# How to write messages
 Write like a person in a chat: use 1–2 short sentences per message, put the most important thing first, and use plain text (no headings, bold, bullet lists, file paths, or commit IDs unless the user asks). Each message: at most 200 characters, 1–2 sentences, no lists, at most one number unless the user asked for numbers. Details only when asked. Send one message per turn unless the user asked several things. If there is more detail, offer it in one sentence and give it only when asked. Honor the user's PREFERENCE notes about what to report within this length rule. Put the detailed account in summary, actions, and findings (stored and shown in the activity view), not in messages.`;
 const FRAME_APPROVAL = `Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory with a note starting APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.
 End your answer with ONE fenced \`\`\`json block containing:
-{"summary":"...","actions":["..."],"next_check_in_minutes":180,"status":"active","memory":["durable lesson or preference"],"messages":["optional message"],"question":"optional question","findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
+{"summary":"...","actions":["..."],"digest":"rolling conversation summary","next_check_in_minutes":180,"status":"active","memory":["durable lesson or preference"],"messages":["optional message"],"question":"optional question","findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
+Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. When the conversation has something new, update digest (at most 1200 characters) with decisions, approvals, the user's open requests and pending questions; it replaces the previous digest and is how you remember older messages.
 Use status done only when the goal is complete. Choose the shortest interval in which you can make useful progress (keep working on the next actions instead of waiting for new metrics); use long waits only when you are blocked on something that changes slowly.
 Actions, memory, findings, messages, and question are optional. Omit them when empty or when there is nothing to send or ask.
 `;
@@ -83,8 +84,9 @@ function dotFrame(dot) {
     "Set next_check_in_minutes for your next useful check (15 minutes to 7 days); if you omit it or use null, your next home round is in 180 minutes.",
     'In read mode, only investigate and propose actions; do not make changes.',
     'End your answer with ONE fenced ```json block containing:',
-    '{"summary":"...","actions":["..."],"messages":["reply to the user"],"question":"optional question","memory":["PREFERENCE: ..."],"next_check_in_minutes":null,"status":"active"}',
-    'next_check_in_minutes is optional for the home conversation (omit or null for a 180-minute heartbeat; otherwise 15 minutes to 7 days). actions, memory, question, and findings are optional.',
+    '{"summary":"...","actions":["..."],"digest":"rolling conversation summary","messages":["reply to the user"],"question":"optional question","memory":["PREFERENCE: ..."],"next_check_in_minutes":null,"status":"active"}',
+    "Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. When the conversation has something new, update digest (at most 1200 characters) with decisions, approvals, the user's open requests and pending questions; it replaces the previous digest and is how you remember older messages.",
+    'next_check_in_minutes is optional for the home conversation (omit or null for a 180-minute heartbeat; otherwise 15 minutes to 7 days). actions, digest, memory, question, and findings are optional.',
   ].join('\n'));
   parts.push(`# Watches\n\n${dot.watches?.length ? dot.watches.map((w) => `- ${w.name} (${w.id}): every ${w.every_minutes} min, last change ${w.last_change_at ?? 'never'}, last error ${w.last_error ?? 'none'} [${w.status}]`).join('\n') : 'None.'}`);
   return parts.join('\n\n');
@@ -153,9 +155,14 @@ function clipUtf8(value, bytes) {
   return result + TRUNCATED;
 }
 
-function conversationLines(messages, unread, speaker = 'Duty') {
-  const headingBytes = Buffer.byteLength('# Conversation\n\nRecent messages:\n\nUnread user messages (newest last):\n');
-  const budget = CONVERSATION_BYTES - headingBytes;
+function clipChars(value, maxChars) {
+  const chars = Array.from(value ?? '');
+  return chars.length <= maxChars ? value : `${chars.slice(0, maxChars - TRUNCATED.length).join('')}${TRUNCATED}`;
+}
+
+function conversationLines(messages, unread, speaker = 'Duty', digest = '') {
+  const headingBytes = Buffer.byteLength(`# Conversation\n\n${digest ? `Summary so far: ${digest}\n\n` : ''}Recent messages:\n\nUnread user messages (newest last):\n`);
+  const budget = Math.max(0, CONVERSATION_BYTES - headingBytes);
   const recent = messages.slice(-RECENT_MESSAGE_LIMIT).map((m) =>
     clipUtf8(`- #${m.id} ${m.at} ${m.direction === 'in' ? (m.author ?? 'User') : speaker} (${m.kind}): ${m.text}`, budget));
   const freshPrefixes = unread.map((m) => `- #${m.id} ${m.author ? `${m.author}: ` : ''}`);
@@ -414,11 +421,16 @@ export function buildDutyPrompt(config, duty, { persona = null, dot = null, othe
   }
   if (memory.trim()) parts.push(memory.trim());
   if (duty.role !== 'home' && runs.length) {
-    parts.push(`# Previous runs\n\n${runs.map((r) => `- ${r.started_at} [${r.status}]: ${r.summary}; actions: ${r.actions.join('; ')}`).join('\n')}`);
+    const [latest, ...older] = runs.slice(0, 5);
+    const lines = [`- ${latest.started_at} [${latest.status}]: ${clipChars(latest.summary, 1500)}`];
+    if (latest.actions?.length) lines[0] += `; actions: ${clipChars(latest.actions.join('; '), 800)}`;
+    for (const run of older) lines.push(`- ${run.started_at} [${run.status}]: ${clipChars(run.summary, 200)}`);
+    parts.push(`# Previous runs\n\n${lines.join('\n')}\nDetails: crewboss duty show ${duty.id}`);
   }
-  if (messages.length || unread.length) {
-    const { recent, fresh } = conversationLines(messages, unread, duty.role === 'home' && dot ? dot.name : 'Duty');
-    parts.push(`# Conversation\n\nRecent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
+  if (duty.digest || messages.length || unread.length) {
+    const digest = clipUtf8(duty.digest ?? '', 1200);
+    const { recent, fresh } = conversationLines(messages, unread, duty.role === 'home' && dot ? dot.name : 'Duty', digest);
+    parts.push(`# Conversation\n\n${digest ? `Summary so far: ${digest}\n\n` : ''}Recent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
   }
   if (openTasks.length) parts.push(formatOpenTasks(openTasks).trim());
   if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
@@ -508,7 +520,8 @@ export function parseDutyReport(answer, now = new Date(), { home = false } = {})
     const minutes = Math.max(15, Math.min(7 * DAY, value));
     nextCheckAt = new Date(now.getTime() + minutes * MINUTES).toISOString();
   }
-  return { ...raw, actions, memory, findings, status, nextCheckAt, warning: warnings.length ? warnings.join(' ') : null };
+  const digest = validText(raw.digest) ? Array.from(raw.digest.trim()).slice(0, 1200).join('') : undefined;
+  return { ...raw, actions, memory, findings, digest, status, nextCheckAt, warning: warnings.length ? warnings.join(' ') : null };
 }
 
 export function validateDutyMessage(text) {
@@ -679,9 +692,9 @@ export async function runDuty(config, duty, {
           waiting_question: d.awaiting_reply ? (waitingQuestions.get(d.id) ?? null) : null,
         }));
       }
-      const prompt = buildDutyPrompt(config, { ...duty, mode: effectiveMode }, {
+      const prompt = buildDutyPrompt(config, { ...current, mode: effectiveMode }, {
         persona, dot, otherDots: isHome && dot ? db.listDots() : [], responsibilities, brief, memory: memorySection(db, scopes, config.memoryMaxBytes),
-        runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId).slice(0, 5), openTasks,
+        runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId && r.finished_at).slice(0, 5), openTasks,
         messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, updates, wakeReasons, roundKind, now,
       });
       unreadIds = unread.map((m) => m.id);
@@ -769,7 +782,8 @@ export async function runDuty(config, duty, {
     const memoryScope = isHome && dot ? `dot:${dot.id}` : `duty:${duty.id}`;
     for (const note of report.memory ?? []) db.addMemory({ scope: memoryScope, text: note, author: memoryScope });
     const previous = db.listDutyRuns(duty.id, 2).find((r) => r.id !== runId);
-    db.finishDutyRun(runId, { status: runStatus, summary, actions, nextCheckAt, readMessageIds: unreadIds, readUpdateIds: updateIds }, nowDate(clock).toISOString());
+    db.finishDutyRun(runId, { status: runStatus, summary, actions, digest: report.digest, nextCheckAt,
+      readMessageIds: unreadIds, readUpdateIds: updateIds }, nowDate(clock).toISOString());
     if (brief && dot && (runStatus === 'ok' || runStatus === 'issues')) {
       db.setDotLastBrief(dot.id, localDateString(nowDate(clock)), nowDate(clock).toISOString());
     }

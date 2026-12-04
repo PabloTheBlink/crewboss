@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Duty and dot rounds keep a rolling conversation digest on each duty (migration 19) and warn when scoped memory notes exceed the prompt limit.
 - Duty round feed across CLI (`duty runs`), HTTP (`GET /api/duty-runs`) and MCP (`duty_runs`), with dot filtering, ID cursor and started/finished time polling.
 - Routines can name a dot to receive their requested notifications and high or critical findings after a run.
 
@@ -26,6 +27,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Duty and dot prompts use compact previous runs, the last 10 conversation messages within 4 KB, and report summaries of at most 600 characters.
 - Dot and duty prompts require messages of at most 200 characters, 1–2 sentences, no lists, and at most one number unless asked. Daily briefs follow the same limit; outgoing messages over 300 characters are logged without truncation.
 - Dot responsibilities now store `messages` as private `update` notes (migration 15). Each note wakes the dot, which reads unread notes and decides whether to send one short user message; the daily brief also reads them. Questions and errors still go directly through the channel.
 
@@ -38,7 +40,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - Dots (migration 13): personal assistants built on top of duties with a dedicated home conversation duty (`duties.role`, `duties.dot_id`), immediate detached replies on `dot say` / `duty say` to a home duty, non-blocking home-duty dispatch in `tick`, per-dot rules injected above generic approval guidance, persona inheritance and `dot:<id>` memory scope, daily briefs (`brief_at` / `last_brief_on`), idle read-only help with optional `next_check_in_minutes`, activity view (`dot show`), CLI (`dot add|list|show|update|rm|say` and `duty add|list|update --dot`), MCP (`dot_add`, `dot_list`, `dot_show`, `dot_update`, `dot_remove`, `dot_say`), and HTTP API (`/api/dots`, `/api/dots/:id`, `/api/dots/:id/messages`).
 - `duty update` across the store (`updateDuty`), CLI (`duty update <id>` with `--no-persona`, `--no-size`, `--no-project`, and `--no-assignee`), MCP (`duty_update`), and HTTP API (`PATCH /api/duties/:id`), reusing duty validation and persona checks.
 - Opt-in mod services with validated argv commands, command review, and managed long running systemd or launchd units.
-- Duty prompts now include up to 30 recent messages within an approximate 8 KB conversation budget while retaining unread messages.
 - Duty conversations and approvals (migration 12): incoming and outgoing messages, question-based waiting, replies that wake or reopen duties, CLI/MCP/HTTP read and reply operations, and an optional channel plugin with delivery refs and retries.
 - `events` now shows by default only the runs launched from the calling session (its `uds:<socket>` address, never inside an agent), so two Claude Code sessions no longer see each other's events. New `--session ADDR` and `--all-sessions` options; an explicit `--run` skips the default filter.
 - Ongoing duties with a local goal and run history (migration 11), scoped memory, due checks via a five-minute tick unit, CLI, MCP tools, and HTTP endpoints.

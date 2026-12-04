@@ -10,7 +10,7 @@ import { buildDutyPrompt, parseDutyReport, runDuty, tick } from '../src/duties.j
 import { startMcpServer } from '../src/mcp.js';
 import { makeRoutes } from '../src/server.js';
 import { renderPlist } from '../src/launchd.js';
-import { isValidScope } from '../src/memory.js';
+import { isValidScope, memorySection } from '../src/memory.js';
 import { MIGRATIONS, ORPHAN_SUMMARY, migrate, openStore } from '../src/store.js';
 import { renderUnits } from '../src/units.js';
 import { answerWith, fakeLaunch, fakeTracker, json, makeWorkspace, pluginSpawn, runCli, sink, tmpDir } from './helpers.js';
@@ -53,6 +53,19 @@ test('duty migrations 11 and 12 apply to a phase-1 database and a fresh database
     }
     db.close();
   }
+});
+
+test('migration 19 adds a nullable digest to an existing duty store', () => {
+  const db = new DatabaseSync(path.join(tmpDir(), 'digest.db'));
+  db.exec('PRAGMA foreign_keys = ON');
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 18)), 18);
+  db.prepare("INSERT INTO duties (id, title, goal, created_at, updated_at) VALUES ('old-duty', 'Old', 'Keep going', ?, ?)").run(at, at);
+  assert.equal(migrate(db), 19);
+  assert.equal(db.prepare("SELECT digest FROM duties WHERE id = 'old-duty'").get().digest, null);
+  db.prepare("UPDATE duties SET digest = 'Decision retained' WHERE id = 'old-duty'").run();
+  assert.equal(db.prepare("SELECT digest FROM duties WHERE id = 'old-duty'").get().digest, 'Decision retained');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  db.close();
 });
 
 test('duty CLI add list show pause resume and rm support JSON', async () => {
@@ -216,6 +229,29 @@ test('duty prompt includes goal previous actions and duty memory', () => {
   f.db.close();
 });
 
+test('previous runs keep one clipped latest result and four one-line older summaries', () => {
+  const f = fixture(); const duty = add(f.db);
+  const runs = Array.from({ length: 6 }, (_, i) => ({
+    started_at: `2026-12-03T0${i}:00:00.000Z`, status: 'ok',
+    summary: `${i}: ${'s'.repeat(3000)}`, actions: [`${i}: ${'a'.repeat(1200)}`],
+  }));
+  const prompt = buildDutyPrompt(f.config, duty, { runs });
+  const section = prompt.split('# Previous runs\n\n')[1].split('\n\nCurrent local time:')[0];
+  const lines = section.split('\n');
+  assert.equal(lines.length, 6);
+  assert.match(lines[0], /actions: 0:/);
+  assert.ok(lines[0].split('; actions: ')[0].split(']: ')[1].length <= 1500);
+  assert.ok(lines[0].split('; actions: ')[1].length <= 800);
+  for (const line of lines.slice(1, 5)) {
+    assert.ok(line.length <= 240);
+    assert.doesNotMatch(line, /actions:/);
+    assert.match(line, /\[truncated\]/);
+  }
+  assert.equal(lines[5], `Details: crewboss duty show ${duty.id}`);
+  assert.doesNotMatch(section, /0[5]:00:00/);
+  f.db.close();
+});
+
 test('store updateDuty changes fields, clears nullable fields with null, and updates updated_at', () => {
   const f = fixture();
   const later = '2026-12-03T11:00:00.000Z';
@@ -303,12 +339,12 @@ test('duty CLI test without --config never touches a store named by an inherited
   assert.equal(fs.existsSync(path.join(inherited.root, '.crewboss', 'crewboss.db')), false);
 });
 
-test('duty prompt keeps the last 30 recent messages', () => {
+test('duty prompt keeps the last 10 recent messages', () => {
   const f = fixture(); const duty = add(f.db);
   const messages = Array.from({ length: 35 }, (_, i) => ({ id: i + 1, at, direction: 'out', kind: 'message', text: `message ${i + 1}` }));
   const prompt = buildDutyPrompt(f.config, duty, { messages });
-  assert.doesNotMatch(prompt, /#5 /);
-  assert.match(prompt, /#6 .*message 6/);
+  assert.doesNotMatch(prompt, /#25 /);
+  assert.match(prompt, /#26 .*message 26/);
   assert.match(prompt, /#35 .*message 35/);
   f.db.close();
 });
@@ -318,7 +354,7 @@ test('duty prompt caps conversation bytes and truncates a huge message', () => {
   const messages = [{ id: 1, at, direction: 'out', kind: 'message', text: 'é'.repeat(10_000) }];
   const prompt = buildDutyPrompt(f.config, duty, { messages });
   const section = prompt.split('# Conversation\n\n')[1].split('\n\nCurrent local time:')[0];
-  assert.ok(Buffer.byteLength(section) <= 8192);
+  assert.ok(Buffer.byteLength(section) <= 4096);
   assert.match(section, /\[truncated\]/);
   f.db.close();
 });
@@ -332,6 +368,36 @@ test('duty prompt preserves unread user messages when dropping old context', () 
   assert.match(prompt, /#32 .*\[truncated\]/);
   assert.doesNotMatch(prompt, /#1 2026/);
   f.db.close();
+});
+
+test('conversation shows a digest, ten recent messages, and every unread message', () => {
+  const f = fixture(); const duty = add(f.db);
+  const messages = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, at, direction: 'out', kind: 'message', text: `message ${i + 1}` }));
+  const unread = [{ id: 31, text: 'First unread' }, { id: 32, text: 'Second unread' }];
+  const prompt = buildDutyPrompt(f.config, { ...duty, digest: 'Approved the review; answer still pending' }, { messages, unread });
+  const section = prompt.split('# Conversation\n\n')[1].split('\n\nCurrent local time:')[0];
+  assert.match(section, /^Summary so far: Approved the review; answer still pending/);
+  assert.doesNotMatch(section, /#20 /);
+  assert.match(section, /#21 .*message 21/);
+  assert.match(section, /#30 .*message 30/);
+  assert.match(section, /#31 First unread/);
+  assert.match(section, /#32 Second unread/);
+  assert.ok(Buffer.byteLength(section) <= 4096);
+  f.db.close();
+});
+
+test('five long runs, thirty messages, and near-cap memory fit under 16 KB', () => {
+  const ws = makeWorkspace({ memory_max_bytes: 5120 });
+  const config = loadConfig(ws.configPath); const db = openStore(ws.root);
+  const duty = add(db);
+  for (let i = 0; i < 26; i++) db.addMemory({ scope: `duty:${duty.id}`, text: `Memory ${i}: ${'m'.repeat(180)}` });
+  const runs = Array.from({ length: 5 }, (_, i) => ({ started_at: at, status: 'ok',
+    summary: `Run ${i}: ${'s'.repeat(3000)}`, actions: Array.from({ length: 10 }, (_, j) => `Action ${j}: ${'a'.repeat(120)}`) }));
+  const messages = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, at, direction: 'in', kind: 'message', text: `Message ${i}: ${'c'.repeat(260)}` }));
+  const prompt = buildDutyPrompt(config, duty, { runs, messages,
+    memory: memorySection(db, [`duty:${duty.id}`], config.memoryMaxBytes), now: new Date(at) });
+  assert.ok(Buffer.byteLength(prompt) < 16 * 1024, `prompt was ${Buffer.byteLength(prompt)} bytes`);
+  db.close();
 });
 
 test('duty explicit size overrides persona size and write instructions shape the run prompt', async () => {
@@ -444,6 +510,28 @@ test('duty report defaults omitted findings memory and actions to empty arrays',
   assert.deepEqual(parsed.findings, []);
   assert.deepEqual(parsed.memory, []);
   assert.deepEqual(parsed.actions, []);
+});
+
+test('duty report clips valid digest and ignores empty or invalid digest', () => {
+  const parsed = parseDutyReport(response({ digest: 'D'.repeat(1300) }), new Date(at));
+  assert.equal(parsed.digest, 'D'.repeat(1200));
+  for (const digest of ['', '   ', null, 42, { note: 'wrong type' }]) {
+    assert.equal(parseDutyReport(response({ digest }), new Date(at)).digest, undefined);
+  }
+  assert.equal(parseDutyReport(response({ summary: 'S'.repeat(2000) }), new Date(at)).summary.length, 2000);
+});
+
+test('duty digest is stored with the full summary and appears in the next round', async () => {
+  const f = fixture(); const duty = add(f.db);
+  const first = fakeLaunch({ answer: response({ summary: 'S'.repeat(2000), digest: 'Decision: review approved' }) });
+  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: first, stdout: sink() }), 0);
+  assert.equal(f.db.listDutyRuns(duty.id)[0].summary.length, 2000);
+  assert.equal(f.db.getDuty(duty.id).digest, 'Decision: review approved');
+  const second = fakeLaunch({ answer: response({ digest: '' }) });
+  assert.equal(await runDuty(f.config, f.db.getDuty(duty.id), { store: f.db, clock, launch: second, stdout: sink() }), 0);
+  assert.match(second.calls[0].prompt, /Summary so far: Decision: review approved/);
+  assert.equal(f.db.getDuty(duty.id).digest, 'Decision: review approved');
+  f.db.close();
 });
 
 test('duty run accepts a report without findings memory or actions', async () => {

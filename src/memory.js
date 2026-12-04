@@ -7,6 +7,7 @@ import { openStore } from './store.js';
 
 export const MEMORY_ACTIONS = ['add', 'list', 'search', 'rm'];
 export const DEFAULT_MEMORY_MAX_BYTES = 8192;
+const OVER_LIMIT_HINT = 'Memory is over its limit: merge duplicate or outdated notes with `crewboss memory rm <id>` and `crewboss memory add` (keep APPROVED/DENIED/PREFERENCE notes).';
 /** How many recent notes are considered for a prompt before the byte cap applies. */
 const PROMPT_CANDIDATES = 500;
 
@@ -38,14 +39,15 @@ export function memorySection(store, scopes, maxBytes = DEFAULT_MEMORY_MAX_BYTES
   if (!maxBytes) return '';
   const lines = [];
   let used = 0;
+  let dropped = false;
   for (const note of store.listMemory({ scopes, limit: PROMPT_CANDIDATES })) {
     const line = `- [${note.scope}] ${note.text.replace(/\s*\n\s*/g, ' ')}`;
     const size = Buffer.byteLength(`${line}\n`, 'utf8');
-    if (used + size > maxBytes) break;
+    if (used + size > maxBytes) { dropped = true; break; }
     lines.push(line);
     used += size;
   }
-  return lines.length ? `# Memory\n\n${lines.join('\n')}\n` : '';
+  return lines.length || dropped ? `# Memory\n\n${lines.length ? `${lines.join('\n')}\n` : ''}${dropped ? `${OVER_LIMIT_HINT}\n` : ''}` : '';
 }
 
 function formatNote(note) {

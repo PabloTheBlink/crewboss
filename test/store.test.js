@@ -25,7 +25,7 @@ test('migration 18 keeps existing duty messages with null authors', () => {
     .run('2026-12-03T10:00:00.000Z', '2026-12-03T10:00:00.000Z');
   db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES ('duty', ?, 'in', 'message', 'Existing')")
     .run('2026-12-03T10:00:00.000Z');
-  assert.equal(migrate(db), 18);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 18)), 18);
   assert.equal(db.prepare("SELECT author FROM duty_messages WHERE duty_id = 'duty'").get().author, null);
   db.close();
 });

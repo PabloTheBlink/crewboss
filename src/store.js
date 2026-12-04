@@ -347,6 +347,10 @@ export const MIGRATIONS = [
     version: 18,
     sql: 'ALTER TABLE duty_messages ADD COLUMN author TEXT;',
   },
+  {
+    version: 19,
+    sql: 'ALTER TABLE duties ADD COLUMN digest TEXT;',
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -825,11 +829,12 @@ export class Store {
     return Number(result.lastInsertRowid);
   }
 
-  finishDutyRun(runId, { status, summary, actions = [], nextCheckAt, readMessageIds = [], readUpdateIds = [] }, now = new Date().toISOString()) {
+  finishDutyRun(runId, { status, summary, actions = [], digest, nextCheckAt, readMessageIds = [], readUpdateIds = [] }, now = new Date().toISOString()) {
     return inTransaction(this.db, () => {
       const row = this.db.prepare('SELECT duty_id FROM duty_runs WHERE id = ?').get(runId);
       this.db.prepare(`UPDATE duty_runs SET finished_at = ?, status = ?, summary = ?, actions = ?, next_check_at = ? WHERE id = ?`)
         .run(now, status, summary, JSON.stringify(actions), nextCheckAt, runId);
+      if (digest !== undefined) this.db.prepare('UPDATE duties SET digest = ? WHERE id = ?').run(digest, row.duty_id);
       const markRead = this.db.prepare("UPDATE duty_messages SET read_at = ? WHERE id = ? AND duty_id = ? AND direction = 'in' AND read_at IS NULL");
       for (const id of readMessageIds) markRead.run(now, id, row.duty_id);
       const markUpdateRead = this.db.prepare(`UPDATE duty_messages SET read_at = ? WHERE id = ? AND direction = 'out'
