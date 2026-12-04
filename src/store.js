@@ -281,6 +281,32 @@ export const MIGRATIONS = [
       ALTER TABLE duties ADD COLUMN timeout_minutes INTEGER;
     `,
   },
+  {
+    version: 15,
+    sql: `
+      CREATE TABLE duty_messages_v15 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        duty_id TEXT NOT NULL REFERENCES duties (id) ON DELETE CASCADE,
+        at TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+        kind TEXT NOT NULL CHECK (kind IN ('message', 'update', 'question', 'error')),
+        text TEXT NOT NULL,
+        ref TEXT,
+        delivered_at TEXT,
+        read_at TEXT
+      );
+      INSERT INTO duty_messages_v15 (id, duty_id, at, direction, kind, text, ref, delivered_at, read_at)
+        SELECT id, duty_id, at, direction, kind, text, ref, delivered_at, read_at FROM duty_messages;
+      DROP TABLE duty_messages;
+      ALTER TABLE duty_messages_v15 RENAME TO duty_messages;
+      UPDATE duty_messages SET kind = 'update' WHERE direction = 'out' AND kind = 'message'
+        AND delivered_at IS NULL AND duty_id IN
+        (SELECT id FROM duties WHERE dot_id IS NOT NULL AND role = 'responsibility');
+      CREATE INDEX duty_messages_duty ON duty_messages (duty_id, id);
+      CREATE INDEX duty_messages_ref ON duty_messages (ref);
+      CREATE INDEX duty_messages_pending ON duty_messages (direction, delivered_at, id);
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -675,13 +701,17 @@ export class Store {
     return Number(result.lastInsertRowid);
   }
 
-  finishDutyRun(runId, { status, summary, actions = [], nextCheckAt, readMessageIds = [] }, now = new Date().toISOString()) {
+  finishDutyRun(runId, { status, summary, actions = [], nextCheckAt, readMessageIds = [], readUpdateIds = [] }, now = new Date().toISOString()) {
     return inTransaction(this.db, () => {
       const row = this.db.prepare('SELECT duty_id FROM duty_runs WHERE id = ?').get(runId);
       this.db.prepare(`UPDATE duty_runs SET finished_at = ?, status = ?, summary = ?, actions = ?, next_check_at = ? WHERE id = ?`)
         .run(now, status, summary, JSON.stringify(actions), nextCheckAt, runId);
       const markRead = this.db.prepare("UPDATE duty_messages SET read_at = ? WHERE id = ? AND duty_id = ? AND direction = 'in' AND read_at IS NULL");
       for (const id of readMessageIds) markRead.run(now, id, row.duty_id);
+      const markUpdateRead = this.db.prepare(`UPDATE duty_messages SET read_at = ? WHERE id = ? AND direction = 'out'
+        AND kind = 'update' AND read_at IS NULL AND duty_id IN
+        (SELECT id FROM duties WHERE dot_id = (SELECT dot_id FROM duties WHERE id = ?) AND role = 'responsibility')`);
+      for (const id of readUpdateIds) markUpdateRead.run(now, id, row.duty_id);
       this.db.prepare(`UPDATE duties SET last_run_at = ?,
         next_check_at = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
           OR wake_reasons <> '[]' THEN ? ELSE ? END,
@@ -710,6 +740,13 @@ export class Store {
 
   unreadDutyMessages(id) {
     return this.db.prepare("SELECT * FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL ORDER BY id").all(id);
+  }
+
+  unreadDotUpdates(dotId) {
+    return this.db.prepare(`SELECT m.*, d.title AS duty_title FROM duty_messages m
+      JOIN duties d ON d.id = m.duty_id
+      WHERE d.dot_id = ? AND d.role = 'responsibility' AND m.direction = 'out'
+        AND m.kind = 'update' AND m.read_at IS NULL ORDER BY m.id`).all(dotId);
   }
 
   markDutyMessagesRead(ids, now = new Date().toISOString()) {
@@ -741,7 +778,8 @@ export class Store {
       FROM duty_messages m
       JOIN duties d ON d.id = m.duty_id
       LEFT JOIN dots dt ON dt.id = d.dot_id
-      WHERE m.direction = 'out' AND m.delivered_at IS NULL
+      WHERE m.direction = 'out' AND m.kind <> 'update' AND m.delivered_at IS NULL
+        AND NOT (d.dot_id IS NOT NULL AND d.role = 'responsibility' AND m.kind = 'message')
       ORDER BY m.id`).all().map((row) => ({ ...row }));
   }
 

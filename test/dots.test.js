@@ -95,6 +95,26 @@ test('migration 13 upgrades a pre-13 database and applies cleanly to a fresh dat
   }
 });
 
+test('migration 15 preserves duty messages and accepts private updates', () => {
+  const db = new DatabaseSync(path.join(tmpDir(), 'updates.db'));
+  db.exec('PRAGMA foreign_keys = ON');
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 14)), 14);
+  db.prepare("INSERT INTO duties (id, title, goal, created_at, updated_at) VALUES ('old-duty', 'Old', 'Keep going', ?, ?)").run(at, at);
+  db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text, ref) VALUES ('old-duty', ?, 'out', 'question', 'Ready?', 'old-ref')").run(at);
+  db.prepare("INSERT INTO dots (id, name, created_at, updated_at) VALUES ('old-dot', 'Old Dot', ?, ?)").run(at, at);
+  db.prepare("INSERT INTO duties (id, title, goal, dot_id, created_at, updated_at) VALUES ('old-resp', 'Watch', 'Watch', 'old-dot', ?, ?)").run(at, at);
+  db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES ('old-resp', ?, 'out', 'message', 'Pending note')").run(at);
+  assert.equal(migrate(db), 15);
+  assert.equal(db.prepare("SELECT ref FROM duty_messages WHERE duty_id = 'old-duty'").get().ref, 'old-ref');
+  assert.equal(db.prepare("SELECT kind FROM duty_messages WHERE duty_id = 'old-resp'").get().kind, 'update');
+  db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES ('old-duty', ?, 'out', 'update', 'Done')").run(at);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  db.prepare("DELETE FROM duties WHERE id = 'old-duty'").run();
+  db.prepare("DELETE FROM duties WHERE id = 'old-resp'").run();
+  assert.equal(db.prepare('SELECT count(*) AS n FROM duty_messages').get().n, 0);
+  db.close();
+});
+
 test('dot add creates its home duty and keeps it separate from responsibility lists', () => {
   const f = fixture();
   const dot = f.db.createDot({ name: 'Nova', rules: 'allow: publish locally', brief_at: '09:00' }, at);
@@ -259,7 +279,7 @@ test('dot frame includes responsibilities, rules, unread messages, CLI instructi
     'crewboss memory',
     'PREFERENCE:',
     'How to write messages',
-    '1–3 short sentences',
+    'at most 200 characters, 1–2 sentences',
     'plain text',
     'detailed account in summary, actions, and findings',
     'APPROVED:',
@@ -341,6 +361,56 @@ test('outgoing messages carry dot info for home duties and responsibilities and 
   f.db.close();
 });
 
+test('responsibility updates stay private, wake the dot, and are read only after its real round', async () => {
+  const f = fixture({ channel: { command: ['channel'] } });
+  const dot = f.db.createDot({ name: 'Nova' }, at);
+  const a = f.db.createDuty({ goal: 'Watch traffic', title: 'Traffic', dot_id: dot.id }, at);
+  const b = f.db.createDuty({ goal: 'Watch releases', title: 'Releases', dot_id: dot.id }, at);
+  const solo = f.db.createDuty({ goal: 'Watch queue', title: 'Queue' }, at);
+  const sent = pluginSpawn(({ args }) => json({ result: { ref: `ref-${args.message_id}` } }));
+  for (const [duty, note] of [[a, 'Traffic changed enough to review.'], [b, 'Release shipped.']]) {
+    const responsibilityLaunch = fakeLaunch({ answer: answerWith({ summary: note, messages: [note], status: 'active', next_check_in_minutes: 60 }) });
+    await runDuty(f.config, duty, { store: f.db, clock, channelSpawn: sent,
+      launch: responsibilityLaunch, stdout: sink() });
+    assert.match(responsibilityLaunch.calls[0].prompt, /Your messages go to your dot, not directly to the user/);
+  }
+  await runDuty(f.config, solo, { store: f.db, clock, channelSpawn: sent,
+    launch: fakeLaunch({ answer: answerWith({ summary: 'Queue checked', messages: ['Queue checked.'], status: 'active', next_check_in_minutes: 60 }) }), stdout: sink() });
+  const updates = f.db.unreadDotUpdates(dot.id);
+  assert.deepEqual(updates.map((m) => [m.kind, m.duty_title, m.text]), [
+    ['update', 'Traffic', 'Traffic changed enough to review.'], ['update', 'Releases', 'Release shipped.'],
+  ]);
+  assert.equal(f.db.listDutyMessages(a.id)[0].delivered_at, null);
+  assert.deepEqual(sent.calls.map((c) => JSON.parse(c.input).args.text), ['Queue checked.']);
+  assert.deepEqual(f.db.getDuty(dot.home_duty_id).wake_reasons, ['update from Traffic', 'update from Releases']);
+  const dry = sink();
+  await runDuty(f.config, f.db.getDuty(dot.home_duty_id), { store: f.db, clock, dryRun: true, stdout: dry });
+  assert.match(dry.text(), /Unread responsibility updates.*Traffic changed enough to review.*Release shipped/s);
+  assert.equal(f.db.unreadDotUpdates(dot.id).length, 2);
+  const launch = fakeLaunch({ answer: dotResponse({ messages: ['The release shipped, and I’m reviewing traffic.'] }) });
+  await runDuty(f.config, f.db.getDuty(dot.home_duty_id), { store: f.db, clock, launch, channelSpawn: sent, stdout: sink() });
+  assert.match(launch.calls[0].prompt, /Traffic changed enough to review.*Release shipped/s);
+  assert.equal(f.db.unreadDotUpdates(dot.id).length, 0);
+  assert.deepEqual(sent.calls.map((c) => JSON.parse(c.input).args.text), ['Queue checked.', 'The release shipped, and I’m reviewing traffic.']);
+  assert.ok(f.db.listDutyMessages(a.id).some((m) => m.kind === 'update'));
+  f.db.close();
+});
+
+test('responsibility questions and errors still reach the channel with the dot label', async () => {
+  const f = fixture({ channel: { command: ['channel'] } });
+  const dot = f.db.createDot({ name: 'Nova' }, at);
+  const resp = f.db.createDuty({ goal: 'Watch traffic', title: 'Traffic', dot_id: dot.id }, at);
+  const sent = pluginSpawn(({ args }) => json({ result: { ref: `ref-${args.message_id}` } }));
+  await runDuty(f.config, resp, { store: f.db, clock, channelSpawn: sent,
+    launch: fakeLaunch({ answer: answerWith({ summary: 'Need approval', question: 'May I publish?', status: 'active', next_check_in_minutes: 60 }) }), stdout: sink() });
+  await runDuty(f.config, resp, { store: f.db, clock, channelSpawn: sent,
+    launch: fakeLaunch({ error: new Error('Runner broke') }), stdout: sink(), stderr: sink() });
+  const delivered = sent.calls.map((c) => JSON.parse(c.input).args);
+  assert.deepEqual(delivered.map((m) => m.kind), ['question', 'error']);
+  assert.ok(delivered.every((m) => m.dot.id === dot.id && m.dot.name === 'Nova'));
+  f.db.close();
+});
+
 test('daily brief runs once per local day at or after brief_at and not before', async () => {
   const f = fixture();
   const dot = f.db.createDot({ name: 'Nova', brief_at: '09:00' }, at);
@@ -366,11 +436,14 @@ test('daily brief runs once per local day at or after brief_at and not before', 
   assert.deepEqual(spawnAt.calls[0].args.slice(-3), ['duty', 'run', dot.home_duty_id]);
 
   // Execute the home duty turn at 09:00 local: prompt carries daily brief instruction & responsibility summary, updates last_brief_on.
+  f.db.addDutyMessage(resp.id, 'out', 'update', 'Conversion completed; traffic rose.', at);
   const briefLaunch = fakeLaunch({ answer: dotResponse({ messages: ['Daily brief: Traffic up 12%.'] }) });
   assert.equal(await runDuty(f.config, f.db.getDuty(dot.home_duty_id), { store: f.db, clock: atBrief, launch: briefLaunch, stdout: sink() }), 0);
   assert.match(briefLaunch.calls[0].prompt, /# Daily brief/);
-  assert.match(briefLaunch.calls[0].prompt, /no more than 5 short lines, in plain text/);
+  assert.match(briefLaunch.calls[0].prompt, /ONE concise message within the 200-character rule/);
   assert.match(briefLaunch.calls[0].prompt, /Traffic up 12%/);
+  assert.match(briefLaunch.calls[0].prompt, /Conversion completed; traffic rose/);
+  assert.equal(f.db.unreadDotUpdates(dot.id).length, 0);
   assert.equal(f.db.getDot(dot.id).last_brief_on, '2026-12-03');
 
   // At 09:05 same day: tick does NOT trigger another brief.

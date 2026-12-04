@@ -41,9 +41,10 @@ const FRAME_TOP = `# Ongoing duty
 
 You own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes.
 After every run in which you did something or learned something new, send ONE short message with what you did, what you found (with numbers when you have them), and what you will do next. Stay silent only when nothing happened. The user's stated preferences about how often or how much to report override this; record them in memory with a note starting PREFERENCE: and follow them.`;
+const RESPONSIBILITY_NOTE = `Your messages go to your dot, not directly to the user. Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings. Use question when you need the user's answer.`;
 const MESSAGE_STYLE = `# How to write messages
 
-Write like a person in a chat: use 1–3 short sentences per message, put the most important thing first, and use plain text (no headings, bold, bullet lists, file paths, or commit IDs unless the user asks). Send one message per turn unless the user asked several things. If there is more detail, offer it in one sentence and give it only when asked. The user's PREFERENCE notes override this. Put the detailed account in summary, actions, and findings (stored and shown in the activity view), not in messages.`;
+Write like a person in a chat: use 1–2 short sentences per message, put the most important thing first, and use plain text (no headings, bold, bullet lists, file paths, or commit IDs unless the user asks). Each message: at most 200 characters, 1–2 sentences, no lists, at most one number unless the user asked for numbers. Details only when asked. Send one message per turn unless the user asked several things. If there is more detail, offer it in one sentence and give it only when asked. Honor the user's PREFERENCE notes about what to report within this length rule. Put the detailed account in summary, actions, and findings (stored and shown in the activity view), not in messages.`;
 const FRAME_APPROVAL = `Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory with a note starting APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.
 End your answer with ONE fenced \`\`\`json block containing:
 {"summary":"...","actions":["..."],"next_check_in_minutes":180,"status":"active","memory":["durable lesson or preference"],"messages":["optional message"],"question":"optional question","findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
@@ -62,6 +63,7 @@ function dotFrame(dot) {
   parts.push([
     MESSAGE_STYLE,
     'Answer every unread user message now; always send at least one item in messages back when replying to the user.',
+    'When woken by responsibility updates, read the unread updates below. Tell the user in ONE short message only if a result, a meaningful change in numbers, or something they asked for matters to them; otherwise stay silent. You are the single voice for your responsibilities.',
     'Decide what to do: answer from what you know, take on a new ongoing responsibility, change/pause/stop one, launch an agent, manage tasks, or remember a preference.',
     'You can manage your responsibilities and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
     `- crewboss duty add "<goal>" --dot ${dot.id} [--mode read|write] [--title "..."] [--persona P] [--size S] [--project P] [--assignee A]`,
@@ -336,20 +338,22 @@ export function dotView(db, idOrName) {
 }
 
 export function buildDutyPrompt(config, duty, { persona = null, dot = null, responsibilities = [], brief = false,
-  memory = '', runs = [], openTasks = [], messages = [], unread = [], wakeReasons = [], now = new Date() } = {}) {
+  memory = '', runs = [], openTasks = [], messages = [], unread = [], updates = [], wakeReasons = [], now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
   if (duty.role === 'home' && dot) {
     parts.push(dotFrame(dot));
     if (brief) {
-      parts.push(`# Daily brief\n\nIt is time for your daily brief${dot.last_brief_on ? ` (last brief: ${dot.last_brief_on})` : ''}. Send ONE concise message of no more than 5 short lines, in plain text, covering:\n- What each responsibility did since the last brief\n- What is currently in progress\n- What needs the user's decision (waiting questions or approvals)`);
+      parts.push(`# Daily brief\n\nIt is time for your daily brief${dot.last_brief_on ? ` (last brief: ${dot.last_brief_on})` : ''}. Use the unread responsibility updates and recent runs to send ONE concise message within the 200-character rule. Mention the most relevant completed work, progress, or decision needed; omit minor details.`);
     }
     parts.push(formatDotResponsibilities(responsibilities));
+    if (updates.length) parts.push(`# Unread responsibility updates (newest last)\n\n${updates.map((m) => `- ${m.at} ${m.duty_title}: ${m.text}`).join('\n')}`);
   } else {
+    const top = dot ? `# Ongoing responsibility\n\nYou own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes. After a run with meaningful work or a new finding, write a short note for your dot in messages. Stay silent only when nothing happened.` : FRAME_TOP;
     const frame = dot?.rules?.trim()
-      ? `${FRAME_TOP}\n\n${MESSAGE_STYLE}\n\n# Rules\n\n${dot.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.\n\n${FRAME_APPROVAL}`
-      : `${FRAME_TOP}\n\n${MESSAGE_STYLE}\n${FRAME_APPROVAL}`;
+      ? `${top}\n\n${MESSAGE_STYLE}\n\n${RESPONSIBILITY_NOTE}\n\n# Rules\n\n${dot.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.\n\n${FRAME_APPROVAL}`
+      : `${top}\n\n${MESSAGE_STYLE}\n\n${dot ? `${RESPONSIBILITY_NOTE}\n\n` : ''}${FRAME_APPROVAL}`;
     parts.push(frame, `# Goal\n\n${duty.goal}`);
   }
   if (memory.trim()) parts.push(memory.trim());
@@ -473,7 +477,7 @@ export async function runDuty(config, duty, {
     const dot = duty.dot_id ? db.getDot(duty.dot_id) : null;
     const isHome = duty.role === 'home';
     let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
-    let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = []; let brief = false;
+    let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = []; let updateIds = []; let brief = false;
     try {
       const effectiveMode = isHome ? (dot?.mode ?? duty.mode) : duty.mode;
       const effectivePersonaName = isHome ? (dot?.persona ?? duty.persona) : (duty.persona ?? dot?.persona ?? null);
@@ -487,6 +491,7 @@ export async function runDuty(config, duty, {
         : ['global', `duty:${duty.id}`, ...(dot ? [`dot:${dot.id}`] : []), ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : []), ...(duty.project ? [`project:${duty.project}`] : [])];
       const openTasks = duty.project ? await activeTracker.openTasks(duty.project) : [];
       const unread = db.unreadDutyMessages(duty.id);
+      const updates = isHome && dot ? db.unreadDotUpdates(dot.id) : [];
       const now = nowDate(clock);
       brief = Boolean(isHome && dot && (forceBrief || (unread.length === 0 && isBriefDue(dot, now))));
       let responsibilities = [];
@@ -506,9 +511,10 @@ export async function runDuty(config, duty, {
       const prompt = buildDutyPrompt(config, { ...duty, mode: effectiveMode }, {
         persona, dot, responsibilities, brief, memory: memorySection(db, scopes, config.memoryMaxBytes),
         runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId).slice(0, 5), openTasks,
-        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, wakeReasons, now,
+        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, updates, wakeReasons, now,
       });
       unreadIds = unread.map((m) => m.id);
+      updateIds = updates.map((m) => m.id);
       const lastRun = db.listDutyRuns(duty.id, 3).find((r) => r.id !== runId && r.finished_at);
       let session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
       if (dryRun) {
@@ -580,13 +586,13 @@ export async function runDuty(config, duty, {
     const memoryScope = isHome && dot ? `dot:${dot.id}` : `duty:${duty.id}`;
     for (const note of report.memory ?? []) db.addMemory({ scope: memoryScope, text: note, author: memoryScope });
     const previous = db.listDutyRuns(duty.id, 2).find((r) => r.id !== runId);
-    db.finishDutyRun(runId, { status: runStatus, summary, actions, nextCheckAt, readMessageIds: unreadIds }, nowDate(clock).toISOString());
+    db.finishDutyRun(runId, { status: runStatus, summary, actions, nextCheckAt, readMessageIds: unreadIds, readUpdateIds: updateIds }, nowDate(clock).toISOString());
     if (brief && dot && (runStatus === 'ok' || runStatus === 'issues')) {
       db.setDotLastBrief(dot.id, localDateString(nowDate(clock)), nowDate(clock).toISOString());
     }
     const pendingReply = db.unreadDutyMessages(duty.id).length > 0;
     const outgoing = [];
-    for (const message of report.messages ?? []) outgoing.push(db.addDutyMessage(duty.id, 'out', 'message', message, nowDate(clock).toISOString()));
+    for (const message of report.messages ?? []) outgoing.push(db.addDutyMessage(duty.id, 'out', dot && !isHome ? 'update' : 'message', message, nowDate(clock).toISOString()));
     if (report.question) {
       outgoing.push(db.addDutyMessage(duty.id, 'out', 'question', report.question, nowDate(clock).toISOString()));
       if (!pendingReply) db.setDutyAwaitingReply(duty.id, true, nowDate(clock).toISOString());
@@ -595,7 +601,11 @@ export async function runDuty(config, duty, {
       outgoing.push(db.addDutyMessage(duty.id, 'out', 'error', summary, nowDate(clock).toISOString()));
     }
     for (const message of outgoing) {
-      if (message.text.length > 700) fs.appendFileSync(path.join(runDir, 'agent.log'), `long message: ${message.text.length} chars\n`);
+      if (message.text.length > 300) fs.appendFileSync(path.join(runDir, 'agent.log'), `long message: ${message.text.length} chars\n`);
+    }
+    if (dot && !isHome && outgoing.some((message) => message.kind === 'update')) {
+      const home = db.getDuty(dot.home_duty_id);
+      if (home?.status === 'active') db.wakeDuty(home.id, `update from ${duty.title}`, nowDate(clock).toISOString());
     }
     if (status === 'done' && !isHome && !pendingReply) db.setDutyStatus(duty.id, 'done', nowDate(clock).toISOString());
     await deliverDutyMessages(config, db, { clock, stderr, channelSpawn });

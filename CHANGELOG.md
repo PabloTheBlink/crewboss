@@ -6,7 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
-- Dot and duty messages now use a concise conversational style; daily briefs are limited to five short lines, and outgoing messages over 700 characters are logged without truncation.
+- Dot and duty prompts require messages of at most 200 characters, 1–2 sentences, no lists, and at most one number unless asked. Daily briefs follow the same limit; outgoing messages over 300 characters are logged without truncation.
+- Dot responsibilities now store `messages` as private `update` notes (migration 15). Each note wakes the dot, which reads unread notes and decides whether to send one short user message; the daily brief also reads them. Questions and errors still go directly through the channel.
 
 ### Added
 
