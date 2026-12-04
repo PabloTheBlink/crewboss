@@ -104,7 +104,7 @@ test('migration 15 preserves duty messages and accepts private updates', () => {
   db.prepare("INSERT INTO dots (id, name, created_at, updated_at) VALUES ('old-dot', 'Old Dot', ?, ?)").run(at, at);
   db.prepare("INSERT INTO duties (id, title, goal, dot_id, created_at, updated_at) VALUES ('old-resp', 'Watch', 'Watch', 'old-dot', ?, ?)").run(at, at);
   db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES ('old-resp', ?, 'out', 'message', 'Pending note')").run(at);
-  assert.equal(migrate(db), 15);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 15)), 15);
   assert.equal(db.prepare("SELECT ref FROM duty_messages WHERE duty_id = 'old-duty'").get().ref, 'old-ref');
   assert.equal(db.prepare("SELECT kind FROM duty_messages WHERE duty_id = 'old-resp'").get().kind, 'update');
   db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES ('old-duty', ?, 'out', 'update', 'Done')").run(at);
