@@ -78,7 +78,7 @@ test('migration 13 upgrades a pre-13 database and applies cleanly to a fresh dat
       db.prepare("INSERT INTO duties (id, title, goal, next_check_at, created_at, updated_at) VALUES ('pre13dut', 'Existing', 'Keep running', ?, ?, ?)").run(at, at, at);
       db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES ('pre13dut', ?, 'out', 'message', 'Hi')").run(at);
     }
-    assert.equal(migrate(db), 13);
+    assert.equal(migrate(db, MIGRATIONS.slice(0, 13)), 13);
     assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dots'").get());
     db.prepare("INSERT INTO dots (id, name, created_at, updated_at) VALUES ('11111111', 'Nova', ?, ?)").run(at, at);
     db.prepare("INSERT INTO duties (id, title, goal, dot_id, role, next_check_at, created_at, updated_at) VALUES ('22222222', 'Watch', 'Watch logs', '11111111', 'responsibility', ?, ?, ?)").run(at, at, at);

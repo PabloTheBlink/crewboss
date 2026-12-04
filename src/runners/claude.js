@@ -12,7 +12,7 @@ export const SUPPORTS_TOOL_LISTS = true;
  * allowed `crewboss notify` and `crewboss inbox` (see events.js), plus SendMessage and ListAgents
  * when a live session was named with `notify`.
  */
-export function buildCommand(candidate, prompt, { mode, allowedTools = [], disallowedTools = [], notify = null } = {}) {
+export function buildCommand(candidate, prompt, { mode, allowedTools = [], disallowedTools = [], notify = null, session = null } = {}) {
   assertCommunicationAllowed(disallowedTools);
   const allowed = claudeAllowedTools(allowedTools, { notify });
   const cmd = [
@@ -21,6 +21,9 @@ export function buildCommand(candidate, prompt, { mode, allowedTools = [], disal
     '--output-format', 'text',
     '--permission-mode', mode === 'write' ? 'acceptEdits' : 'plan',
   ];
+  // `session` = {id, resume}: --session-id fixes the id of a new conversation (so crewboss knows it
+  // without parsing JSON output and answer.md stays plain text); --resume <id> continues it.
+  if (session?.id) cmd.push(session.resume ? '--resume' : '--session-id', session.id);
   cmd.push('--allowedTools', allowed.join(','));
   if (disallowedTools.length) cmd.push('--disallowedTools', disallowedTools.join(','));
   return cmd;

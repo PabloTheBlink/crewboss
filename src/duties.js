@@ -1,5 +1,6 @@
 /** Ongoing goals and dot personal assistants carried forward through scoped memory and run history. */
 import { spawn as nodeSpawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -21,6 +22,16 @@ import { writeJson } from './fsutil.js';
 
 export const DUTY_STATUSES = ['active', 'paused', 'done'];
 const MINUTES = 60_000;
+/** A round resumes the previous Claude conversation only if that round ended OK less than this long ago. */
+export const SESSION_RESUME_WINDOW_MS = 3 * 60 * MINUTES;
+/** A conversation older than this (since it was opened) is dropped and a new one starts. */
+export const SESSION_MAX_AGE_MS = 24 * 60 * MINUTES;
+/** Statuses of a finished round that count as healthy (issues = it worked and found problems). */
+const SESSION_OK_STATUSES = ['ok', 'issues'];
+/** Time limit of one round when the duty sets no timeout_minutes of its own. */
+export const DEFAULT_ROUND_TIMEOUT_MINUTES = 60;
+export const MAX_ROUND_TIMEOUT_MINUTES = 24 * 60;
+const MAX_WAKE_REASON_CHARS = 2000;
 const DAY = 24 * 60;
 const RECENT_MESSAGE_LIMIT = 30;
 const CONVERSATION_BYTES = 8192;
@@ -149,8 +160,39 @@ function conversationLines(messages, unread, speaker = 'Duty') {
   return { recent: recent.join('\n'), fresh: fresh.join('\n') };
 }
 
-export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot'];
-const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee', 'dot'];
+/**
+ * Decide whether this round continues the previous Claude conversation. `lastRun` is the latest
+ * finished round before this one. Resume only when the duty has a session opened < 24 h ago and
+ * the last round ended healthy < 3 h ago; otherwise open a new session (id chosen here).
+ */
+export function planSession(duty, lastRun, now = new Date(), newId = randomUUID) {
+  const t = now.getTime();
+  const opened = duty.session_started_at ? Date.parse(duty.session_started_at) : NaN;
+  const finished = lastRun?.finished_at ? Date.parse(lastRun.finished_at) : NaN;
+  const resume = Boolean(duty.session_id)
+    && Number.isFinite(opened) && t - opened < SESSION_MAX_AGE_MS
+    && SESSION_OK_STATUSES.includes(lastRun?.status)
+    && Number.isFinite(finished) && t - finished < SESSION_RESUME_WINDOW_MS;
+  return resume
+    ? { id: duty.session_id, resume: true, startedAt: duty.session_started_at }
+    : { id: newId(), resume: false, startedAt: now.toISOString() };
+}
+
+export function formatWakeReasons(reasons) {
+  if (!reasons?.length) return '';
+  if (reasons.length === 1) return `Te han despertado antes de tiempo: ${reasons[0]}`;
+  return `Te han despertado antes de tiempo (${reasons.length} avisos):\n${reasons.map((r) => `- ${r}`).join('\n')}`;
+}
+
+export function validateWakeReason(reason) {
+  if (reason === undefined || reason === null) return null;
+  if (typeof reason !== 'string') throw new Error('wake reason must be a string');
+  if (reason.length > MAX_WAKE_REASON_CHARS) throw new Error(`wake reason is longer than ${MAX_WAKE_REASON_CHARS} characters`);
+  return reason.trim() || null;
+}
+
+export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout_minutes'];
+const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee', 'dot', 'timeout_minutes'];
 export const DOT_UPDATE_FIELDS = ['name', 'persona', 'size', 'mode', 'rules', 'brief_at'];
 const DOT_CLEARABLE_FIELDS = ['persona', 'size', 'rules', 'brief_at'];
 
@@ -164,6 +206,13 @@ function validateDutyField(key, value, { nullable = false } = {}) {
     if (!['read', 'write'].includes(value)) throw new Error('duty mode must be read or write');
     return value;
   }
+  if (key === 'timeout_minutes') {
+    const n = typeof value === 'string' && /^[0-9]+$/.test(value) ? Number(value) : value;
+    if (!Number.isInteger(n) || n < 1 || n > MAX_ROUND_TIMEOUT_MINUTES) {
+      throw new Error(`duty timeout_minutes must be an integer from 1 to ${MAX_ROUND_TIMEOUT_MINUTES}`);
+    }
+    return n;
+  }
   if (!validText(value)) throw new Error(`duty ${key} must not be empty`);
   return value;
 }
@@ -176,7 +225,9 @@ export function validateDuty(input) {
   for (const key of ['persona', 'project', 'assignee', 'dot']) {
     if (input[key] !== undefined && input[key] !== null) validateDutyField(key, input[key]);
   }
-  return { ...input, title: input.title ?? input.goal.trim().slice(0, 80), size: input.size ?? null, mode: input.mode ?? 'read' };
+  const timeout = input.timeout_minutes === undefined || input.timeout_minutes === null
+    ? null : validateDutyField('timeout_minutes', input.timeout_minutes);
+  return { ...input, timeout_minutes: timeout, title: input.title ?? input.goal.trim().slice(0, 80), size: input.size ?? null, mode: input.mode ?? 'read' };
 }
 
 export function validateDutyUpdate(changes) {
@@ -285,7 +336,7 @@ export function dotView(db, idOrName) {
 }
 
 export function buildDutyPrompt(config, duty, { persona = null, dot = null, responsibilities = [], brief = false,
-  memory = '', runs = [], openTasks = [], messages = [], unread = [], now = new Date() } = {}) {
+  memory = '', runs = [], openTasks = [], messages = [], unread = [], wakeReasons = [], now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
@@ -310,6 +361,7 @@ export function buildDutyPrompt(config, duty, { persona = null, dot = null, resp
     parts.push(`# Conversation\n\nRecent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
   }
   if (openTasks.length) parts.push(formatOpenTasks(openTasks).trim());
+  if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
   if (duty.mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
   parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
   return `${parts.join('\n\n')}\n`;
@@ -412,6 +464,9 @@ export async function runDuty(config, duty, {
       fs.writeFileSync(path.join(runDir, 'answer.md'), '');
     }
     const runId = dryRun ? null : db.startDutyRun(duty.id, runDir, nowDate(clock).toISOString());
+    // Wake reasons go into this round's prompt and are cleared as the round starts (a dry run only reads them).
+    const current = db.getDuty(duty.id) ?? duty;
+    const wakeReasons = dryRun ? (current.wake_reasons ?? []) : db.takeWakeReasons(duty.id);
     const dot = duty.dot_id ? db.getDot(duty.dot_id) : null;
     const isHome = duty.role === 'home';
     let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
@@ -448,11 +503,13 @@ export async function runDuty(config, duty, {
       const prompt = buildDutyPrompt(config, { ...duty, mode: effectiveMode }, {
         persona, dot, responsibilities, brief, memory: memorySection(db, scopes, config.memoryMaxBytes),
         runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId).slice(0, 5), openTasks,
-        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, now,
+        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, wakeReasons, now,
       });
       unreadIds = unread.map((m) => m.id);
+      const lastRun = db.listDutyRuns(duty.id, 3).find((r) => r.id !== runId && r.finished_at);
+      let session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
       if (dryRun) {
-        stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, skipped, prompt }, null, 2)}\n`);
+        stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, skipped, session: session && { id: session.id, resume: session.resume }, prompt }, null, 2)}\n`);
         return 0;
       }
       fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt);
@@ -466,10 +523,31 @@ export async function runDuty(config, duty, {
         if (persona && usable.some((c) => c.tool === 'claude')) {
           assertCommunicationAllowed(disallowedTools, `persona '${persona.name}' disallowed_tools`);
         }
-        const result = await runners.launchWithFallback(usable, prompt, runDir, workDir, {
+        const attempt = (candidates, sess) => runners.launchWithFallback(candidates, prompt, runDir, workDir, {
           mode: effectiveMode, allowedTools, disallowedTools, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path },
-          timeoutSeconds: 20 * 60, checkStartup: true, launcher: launch, stdout, stderr,
+          timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
+          session: sess, checkStartup: true, launcher: launch, stdout, stderr,
         });
+        const failed = (r) => !r.chosen || r.error || r.proc?.returncode;
+        let result;
+        if (session?.resume) {
+          // Resuming only makes sense on claude: no fallback to other tools on this attempt.
+          result = await attempt([usable[0]], session);
+          if (failed(result)) {
+            const note = `Resuming session ${session.id} failed; retrying once with a new session`;
+            fs.appendFileSync(path.join(runDir, 'agent.log'), `\n${note}\n`);
+            stderr.write(`duty ${duty.id}: ${note}\n`);
+            session = { id: randomUUID(), resume: false, startedAt: nowDate(clock).toISOString() };
+            result = await attempt(usable, session);
+          }
+        } else {
+          result = await attempt(usable, session);
+        }
+        // Remember the conversation only if claude ran it; any other tool leaves nothing to resume.
+        if (result.chosen) {
+          if (result.chosen.tool === 'claude' && session) db.setDutySession(duty.id, session.id, session.startedAt);
+          else db.setDutySession(duty.id, null, null);
+        }
         if (!result.chosen) throw new Error('all candidates failed at startup');
         if (result.error) throw result.error;
         if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}`);

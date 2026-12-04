@@ -29,13 +29,14 @@ export function getRunner(tool) {
 
 export function buildCommand(candidate, prompt, {
   runDir, workDir, storeDir = null, mode = 'write', attachment = null, allowedTools = [], disallowedTools = [], notify = null,
+  session = null,
 } = {}) {
   if (!MODES.has(mode)) throw new Error(`invalid mode '${mode}'`);
   const resolvedStoreDir = storeDir ?? (
     candidate.tool === 'codex' && mode === 'write' && workDir ? path.dirname(storePath(workDir)) : null
   );
   return getRunner(candidate.tool).buildCommand(candidate, prompt, {
-    runDir, workDir, storeDir: resolvedStoreDir, mode, attachment, allowedTools, disallowedTools, notify,
+    runDir, workDir, storeDir: resolvedStoreDir, mode, attachment, allowedTools, disallowedTools, notify, session,
   });
 }
 
@@ -67,6 +68,7 @@ export async function launch(candidate, prompt, runDir, workDir, {
   storeDir = null,
   env = {},
   timeoutSeconds = null,
+  session = null,
   spawn = nodeSpawn,
   which = findBinary,
   kill = process.kill.bind(process),
@@ -76,7 +78,7 @@ export async function launch(candidate, prompt, runDir, workDir, {
   if (!binary) {
     throw new Error(`Required binary '${candidate.tool}' not found in PATH: ${process.env.PATH ?? ''}`);
   }
-  const cmd = buildCommand(candidate, prompt, { runDir, workDir, storeDir, mode, attachment, allowedTools, disallowedTools, notify });
+  const cmd = buildCommand(candidate, prompt, { runDir, workDir, storeDir, mode, attachment, allowedTools, disallowedTools, notify, session });
   cmd[0] = binary;
 
   const answerPath = path.join(runDir, 'answer.md');
@@ -154,6 +156,7 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
   storeDir = null,
   env = {},
   timeoutSeconds = null,
+  session = null,
   checkStartup = true,
   launcher = launch,
   clock = () => performance.now(),
@@ -175,6 +178,8 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     try {
       proc = await launcher(candidate, prompt, runDir, workDir, {
         mode, attachment, allowedTools, disallowedTools, notify, storeDir, env, timeoutSeconds,
+        // Sessions only exist for claude; other fallback candidates start fresh.
+        session: candidate.tool === 'claude' ? session : null,
       });
     } catch (err) {
       error = err;

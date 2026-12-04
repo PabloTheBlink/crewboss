@@ -272,6 +272,15 @@ export const MIGRATIONS = [
       CREATE INDEX duties_dot ON duties (dot_id, role);
     `,
   },
+  {
+    version: 14,
+    sql: `
+      ALTER TABLE duties ADD COLUMN session_id TEXT;
+      ALTER TABLE duties ADD COLUMN session_started_at TEXT;
+      ALTER TABLE duties ADD COLUMN wake_reasons TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE duties ADD COLUMN timeout_minutes INTEGER;
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -329,7 +338,15 @@ const NOTE_COLUMNS = 'memory.id, memory.scope, memory.text, memory.author, memor
 export const TASK_STATUSES = ['open', 'in_progress', 'done'];
 export const TASK_PRIORITIES = ['high', 'medium', 'low'];
 const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee', 'due'];
-const DUTY_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot_id'];
+const DUTY_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot_id', 'timeout_minutes'];
+
+/** Duty rows carry wake_reasons as JSON text; callers get an array. */
+function dutyRow(row) {
+  if (!row) return null;
+  let reasons = [];
+  try { reasons = JSON.parse(row.wake_reasons ?? '[]'); } catch { /* keep empty */ }
+  return { ...row, wake_reasons: Array.isArray(reasons) ? reasons : [] };
+}
 const DOT_FIELDS = ['name', 'persona', 'size', 'mode', 'rules', 'brief_at'];
 export const ORPHAN_SUMMARY = 'process gone';
 
@@ -434,15 +451,15 @@ export class Store {
   }
 
   createDuty({ goal, title, persona = null, size = null, mode = 'read', project = null, assignee = null, dot_id = null,
-    role = 'responsibility', next_check_at = undefined }, now = new Date().toISOString()) {
+    role = 'responsibility', next_check_at = undefined, timeout_minutes = null }, now = new Date().toISOString()) {
     const nextCheck = next_check_at === undefined ? now : next_check_at;
     const insert = this.db.prepare(`INSERT INTO duties
-      (id, title, goal, persona, size, mode, project, assignee, dot_id, role, next_check_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      (id, title, goal, persona, size, mode, project, assignee, dot_id, role, next_check_at, created_at, updated_at, timeout_minutes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     for (;;) {
       const id = randomUUID().replaceAll('-', '').slice(0, 8);
       try {
-        insert.run(id, title, goal, persona, size, mode, project, assignee, dot_id, role, nextCheck, now, now);
+        insert.run(id, title, goal, persona, size, mode, project, assignee, dot_id, role, nextCheck, now, now, timeout_minutes);
         return this.getDuty(id);
       } catch (err) {
         if (!/UNIQUE constraint failed: duties\.id/.test(err.message)) throw err;
@@ -451,8 +468,37 @@ export class Store {
   }
 
   getDuty(id) {
-    const row = this.db.prepare('SELECT * FROM duties WHERE id = ?').get(id);
-    return row ? { ...row } : null;
+    return dutyRow(this.db.prepare('SELECT * FROM duties WHERE id = ?').get(id));
+  }
+
+  /**
+   * Wake an active duty: its next check becomes now and the reason (if any) is kept for the
+   * next round's prompt. A pending question no longer blocks the check.
+   */
+  wakeDuty(id, reason = null, now = new Date().toISOString()) {
+    return inTransaction(this.db, () => {
+      const duty = this.getDuty(id);
+      if (!duty) throw new StoreError(`duty not found: ${id}`);
+      if (duty.status !== 'active') throw new StoreError(`duty ${id} is ${duty.status}; only active duties can be woken`);
+      const reasons = typeof reason === 'string' && reason.trim() ? [...duty.wake_reasons, reason.trim()] : duty.wake_reasons;
+      this.db.prepare('UPDATE duties SET next_check_at = ?, awaiting_reply = 0, wake_reasons = ?, updated_at = ? WHERE id = ?')
+        .run(now, JSON.stringify(reasons), now, id);
+      return this.getDuty(id);
+    });
+  }
+
+  /** Return the pending wake reasons and clear them. */
+  takeWakeReasons(id) {
+    return inTransaction(this.db, () => {
+      const duty = this.getDuty(id);
+      if (!duty) return [];
+      if (duty.wake_reasons.length) this.db.prepare("UPDATE duties SET wake_reasons = '[]' WHERE id = ?").run(id);
+      return duty.wake_reasons;
+    });
+  }
+
+  setDutySession(id, sessionId, startedAt) {
+    this.db.prepare('UPDATE duties SET session_id = ?, session_started_at = ? WHERE id = ?').run(sessionId, startedAt, id);
   }
 
   listDuties({ status = 'all', due = null, dotId = null, role = 'responsibility' } = {}) {
@@ -462,7 +508,7 @@ export class Store {
         AND (? IS NULL OR dot_id = ?)
         AND (? IS NULL OR (awaiting_reply = 0 AND julianday(next_check_at) <= julianday(?)))
       ORDER BY next_check_at, created_at, id`)
-      .all(status, status, role, role, dotId, dotId, due, due).map((row) => ({ ...row }));
+      .all(status, status, role, role, dotId, dotId, due, due).map(dutyRow);
   }
 
   setDutyStatus(id, status, now = new Date().toISOString()) {
@@ -638,7 +684,7 @@ export class Store {
       for (const id of readMessageIds) markRead.run(now, id, row.duty_id);
       this.db.prepare(`UPDATE duties SET last_run_at = ?,
         next_check_at = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
-          THEN ? ELSE ? END,
+          OR wake_reasons <> '[]' THEN ? ELSE ? END,
         awaiting_reply = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
           THEN 0 ELSE awaiting_reply END,
         status = CASE WHEN ? = 'done' THEN 'done' ELSE status END,

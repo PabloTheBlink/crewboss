@@ -5,9 +5,9 @@ import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
 import {
-  dotView, DUTY_STATUSES, DUTY_UPDATE_FIELDS, dutyView, resolveDot, runDuty, sayToDuty, tick,
+  DEFAULT_ROUND_TIMEOUT_MINUTES, dotView, DUTY_STATUSES, DUTY_UPDATE_FIELDS, dutyView, resolveDot, runDuty, sayToDuty, tick,
   validateDot, validateDotPersona, validateDotUpdate, validateDuty, validateDutyMessage, validateDutyPersona,
-  validateDutyUpdate,
+  validateDutyUpdate, validateWakeReason,
 } from './duties.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
@@ -55,11 +55,12 @@ commands:
   dot update <name|id> [--name N] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--brief-at HH:MM|--no-brief] [--rules TEXT|--no-rules] [--json]
   dot rm <name|id> [--with-duties] [--json]
   dot say <name|id> "<text>" [--json]
-  duty add "<goal>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--dot D] [--json]
-  duty update <id> [--title T] [--goal G] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--project P|--no-project] [--assignee A|--no-assignee] [--dot D|--no-dot] [--json]
+  duty add "<goal>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--dot D] [--timeout-minutes N] [--json]
+  duty update <id> [--title T] [--goal G] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--project P|--no-project] [--assignee A|--no-assignee] [--dot D|--no-dot] [--timeout-minutes N|--no-timeout-minutes] [--json]
   duty list [--status active|paused|done|all] [--dot D] [--json]
   duty show|pause|resume|rm <id> [--json]
   duty run <id> [--dry-run] [--json]
+  duty wake <id> [--reason "<text>"] [--json]
   duty say <id> "<text>" [--json] | duty say --ref <ref> "<text>" [--json]
   duty messages <id> [--limit N] [--json]
   tick
@@ -107,16 +108,17 @@ const AGENT_OPTIONS = {
 };
 const ROUTINE_ACTIONS = ['list', 'run', 'install', 'uninstall'];
 const DUTY_SPECS = {
-  add: { positions: ['goal'], options: ['title', 'persona', 'size', 'mode', 'project', 'assignee', 'dot'] },
+  add: { positions: ['goal'], options: ['title', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout-minutes'] },
   update: {
     positions: ['id'],
-    options: ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot'],
-    flags: ['no-persona', 'no-size', 'no-project', 'no-assignee', 'no-dot'],
+    options: ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout-minutes'],
+    flags: ['no-persona', 'no-size', 'no-project', 'no-assignee', 'no-dot', 'no-timeout-minutes'],
   },
   list: { positions: [], options: ['status', 'dot'] },
   show: { positions: ['id'], options: [] }, pause: { positions: ['id'], options: [] },
   resume: { positions: ['id'], options: [] }, rm: { positions: ['id'], options: [] },
   run: { positions: ['id'], options: ['dry-run'] },
+  wake: { positions: ['id'], options: ['reason'] },
   say: { positions: ['id', 'text'], options: ['ref'] },
   messages: { positions: ['id'], options: ['limit'] },
 };
@@ -214,6 +216,8 @@ function formatDuty(duty) {
     `Persona: ${duty.persona ?? 'none'}`,
     `Project: ${duty.project ?? 'none'}`,
     ...(duty.dot_id ? [`Dot: ${duty.dot_id}`] : []),
+    `Round timeout: ${duty.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES} min${duty.timeout_minutes ? '' : ' (default)'}`,
+    ...(duty.wake_reasons?.length ? ['Pending wake reasons:', ...duty.wake_reasons.map((r) => `  - ${r}`)] : []),
     `Next check: ${local(duty.next_check_at)}`,
     `Last run: ${local(duty.last_run_at)}`,
     `Goal: ${duty.goal}`,
@@ -242,14 +246,21 @@ function parseDuty(rest) {
   if (positionals.length !== expected) throw new UsageError(`duty ${action} needs ${values.ref ? '<text>' : spec.positions.map((p) => `<${p}>`).join(' ') || 'no arguments'}`);
   const dutyArgs = { ...values };
   (action === 'say' && values.ref ? ['text'] : spec.positions).forEach((key, index) => { dutyArgs[key] = positionals[index]; });
-  if (action === 'add') validateDuty(dutyArgs);
+  if (values['timeout-minutes'] !== undefined) dutyArgs.timeout_minutes = values['timeout-minutes'];
+  if (action === 'add') {
+    try { validateDuty(dutyArgs); } catch (err) { throw new UsageError(err.message); }
+  }
+  if (action === 'wake') {
+    try { dutyArgs.reason = validateWakeReason(values.reason); } catch (err) { throw new UsageError(err.message); }
+  }
   if (action === 'update') {
     const changes = {};
     for (const key of DUTY_UPDATE_FIELDS) {
-      const clearFlag = `no-${key}`;
-      if (values[clearFlag] && values[key] !== undefined) throw new UsageError(`--${key} and --${clearFlag} cannot be combined`);
+      const flag = key.replaceAll('_', '-');
+      const clearFlag = `no-${flag}`;
+      if (values[clearFlag] && values[flag] !== undefined) throw new UsageError(`--${flag} and --${clearFlag} cannot be combined`);
       if (values[clearFlag]) changes[key] = null;
-      else if (values[key] !== undefined) changes[key] = values[key];
+      else if (values[flag] !== undefined) changes[key] = values[flag];
     }
     try { dutyArgs.changes = validateDutyUpdate(changes); }
     catch (err) { throw new UsageError(err.message); }
@@ -760,6 +771,10 @@ export async function main(argv, {
         if (action === 'messages') {
           const messages = db.listDutyMessages(duty.id, Number(args.limit ?? 50));
           stdout.write(`${args.json ? JSON.stringify(messages, null, 2) : messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind}: ${m.text}`).join('\n')}\n`);
+          return 0;
+        }
+        if (action === 'wake') {
+          print(db.wakeDuty(duty.id, args.reason, new Date((deps.now ?? Date.now)()).toISOString()));
           return 0;
         }
         if (action === 'show') { print(dutyView(db, duty.id)); return 0; }
