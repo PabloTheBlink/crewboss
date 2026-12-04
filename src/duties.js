@@ -146,8 +146,9 @@ function conversationLines(messages, unread, speaker = 'Duty') {
   const headingBytes = Buffer.byteLength('# Conversation\n\nRecent messages:\n\nUnread user messages (newest last):\n');
   const budget = CONVERSATION_BYTES - headingBytes;
   const recent = messages.slice(-RECENT_MESSAGE_LIMIT).map((m) =>
-    clipUtf8(`- #${m.id} ${m.at} ${m.direction === 'in' ? 'User' : speaker} (${m.kind}): ${m.text}`, budget));
-  const fresh = unread.map((m) => clipUtf8(`- #${m.id} ${m.text}`, budget));
+    clipUtf8(`- #${m.id} ${m.at} ${m.direction === 'in' ? (m.author ?? 'User') : speaker} (${m.kind}): ${m.text}`, budget));
+  const freshPrefixes = unread.map((m) => `- #${m.id} ${m.author ? `${m.author}: ` : ''}`);
+  const fresh = unread.map((m, i) => clipUtf8(`${freshPrefixes[i]}${m.text}`, budget));
   const size = () => Buffer.byteLength(`${recent.join('\n')}\n${fresh.join('\n')}`);
   while (size() > budget && recent.length > 1) recent.shift();
   if (size() > budget && recent.length) {
@@ -159,7 +160,7 @@ function conversationLines(messages, unread, speaker = 'Duty') {
     const index = fresh.reduce((best, line, i) => Buffer.byteLength(line) > Buffer.byteLength(fresh[best]) ? i : best, 0);
     const current = fresh[index];
     const marker = current.endsWith(TRUNCATED) ? '' : TRUNCATED;
-    const prefix = current.match(/^- #\d+ /)?.[0] ?? '';
+    const prefix = freshPrefixes[index];
     const minimum = Buffer.byteLength(prefix + TRUNCATED);
     if (Buffer.byteLength(current) <= minimum) break;
     fresh[index] = clipUtf8(marker ? current : current.slice(0, -TRUNCATED.length),
@@ -494,6 +495,23 @@ export function validateDutyMessage(text) {
   return text.trim();
 }
 
+export function validateDutyMessageAuthor(author) {
+  if (author === undefined) return null;
+  if (typeof author !== 'string' || !author.trim() || author.trim().length > 80
+    || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(author)) {
+    throw new Error('duty message author must be a non-empty string of at most 80 characters without newlines or control characters');
+  }
+  return author.trim();
+}
+
+export function validateDutyMessageAfter(after) {
+  if (after === undefined || after === null) return null;
+  if (!/^[1-9][0-9]*$/.test(String(after)) || !Number.isSafeInteger(Number(after))) {
+    throw new Error('after must be a positive integer');
+  }
+  return Number(after);
+}
+
 export function spawnDutyRun(config, dutyId, { dryRun = false, spawn = nodeSpawn, env = process.env } = {}) {
   const args = [BIN_PATH, '--config', config.path, 'duty', 'run', dutyId, ...(dryRun ? ['--dry-run'] : [])];
   const child = spawn(process.execPath, args, { cwd: config.root, stdio: 'ignore', detached: true, env });
@@ -503,11 +521,11 @@ export function spawnDutyRun(config, dutyId, { dryRun = false, spawn = nodeSpawn
 }
 
 export function sayToDuty(config, db, dutyId, text, {
-  now = new Date().toISOString(), spawn = nodeSpawn, spawnDuty = undefined, env = process.env, lock = {},
+  now = new Date().toISOString(), author = undefined, spawn = nodeSpawn, spawnDuty = undefined, env = process.env, lock = {},
 } = {}) {
   const duty = db.getDuty(dutyId);
   if (!duty) throw new Error(`duty not found: ${dutyId}`);
-  const message = db.sayToDuty(duty.id, validateDutyMessage(text), now);
+  const message = db.sayToDuty(duty.id, validateDutyMessage(text), now, validateDutyMessageAuthor(author));
   if (duty.role === 'home' && !isLockHeld(path.join(config.logsDir, 'duties', `${duty.id}.lock`), lock)) {
     if (spawnDuty) spawnDuty(config, duty.id, false);
     else spawnDutyRun(config, duty.id, { spawn, env });

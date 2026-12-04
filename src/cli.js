@@ -6,7 +6,8 @@ import { parseArgs } from 'node:util';
 import { runAgent } from './agent.js';
 import {
   DEFAULT_ROUND_TIMEOUT_MINUTES, dotView, DUTY_STATUSES, DUTY_UPDATE_FIELDS, dutyView, resolveDot, runDuty, sayToDuty, tick,
-  validateDot, validateDotPersona, validateDotUpdate, validateDuty, validateDutyMessage, validateDutyPersona,
+  validateDot, validateDotPersona, validateDotUpdate, validateDuty, validateDutyMessage, validateDutyMessageAfter,
+  validateDutyMessageAuthor, validateDutyPersona,
   validateDutyUpdate, validateWakeReason,
 } from './duties.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
@@ -55,7 +56,8 @@ commands:
   dot show <name|id> [--json]
   dot update <name|id> [--name N] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--brief-at HH:MM|--no-brief] [--rules TEXT|--no-rules] [--json]
   dot rm <name|id> [--with-duties] [--json]
-  dot say <name|id> "<text>" [--json]
+  dot say <name|id> "<text>" [--author NAME] [--json]
+  dot messages <name|id> [--after ID] [--limit N] [--json]
   watch add --dot D --name N [--every M] "<command>"
   watch list [--dot D] [--json]
   watch show|pause|resume|rm|run <id> [--json]
@@ -67,8 +69,8 @@ commands:
   duty show|pause|resume|rm <id> [--json]
   duty run <id> [--dry-run] [--json]
   duty wake <id> [--reason "<text>"] [--json]
-  duty say <id> "<text>" [--json] | duty say --ref <ref> "<text>" [--json]
-  duty messages <id> [--limit N] [--json]
+  duty say <id> "<text>" [--author NAME] [--json] | duty say --ref <ref> "<text>" [--author NAME] [--json]
+  duty messages <id> [--after ID] [--limit N] [--json]
   tick
   mod add <source> [--ref REF] [--yes] [--json]
   mod search [query] [--json] [--limit N]
@@ -130,8 +132,8 @@ const DUTY_SPECS = {
   resume: { positions: ['id'], options: [] }, rm: { positions: ['id'], options: [] },
   run: { positions: ['id'], options: ['dry-run'] },
   wake: { positions: ['id'], options: ['reason'] },
-  say: { positions: ['id', 'text'], options: ['ref'] },
-  messages: { positions: ['id'], options: ['limit'] },
+  say: { positions: ['id', 'text'], options: ['ref', 'author'] },
+  messages: { positions: ['id'], options: ['after', 'limit'] },
 };
 const DOT_SPECS = {
   add: { positions: ['name'], options: ['persona', 'size', 'mode', 'brief-at', 'rules'] },
@@ -143,7 +145,8 @@ const DOT_SPECS = {
     flags: ['no-persona', 'no-size', 'no-brief', 'no-rules'],
   },
   rm: { positions: ['target'], options: [], flags: ['with-duties'] },
-  say: { positions: ['target', 'text'], options: [] },
+  say: { positions: ['target', 'text'], options: ['author'] },
+  messages: { positions: ['target'], options: ['after', 'limit'] },
 };
 
 function formatDot(view) {
@@ -170,7 +173,7 @@ function formatDot(view) {
   for (const w of view.watches) lines.push(`  ${w.id} [${w.status}] ${w.name} (every ${w.every_minutes} min, last change: ${local(w.last_change_at)}, last error: ${w.last_error ?? 'none'})`);
   lines.push('Recent messages:');
   if (!view.messages.length) lines.push('  none');
-  for (const m of view.messages) lines.push(`  ${local(m.at)} ${m.direction} ${m.kind}: ${m.text}`);
+  for (const m of view.messages) lines.push(`  ${local(m.at)} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`);
   return lines.join('\n');
 }
 
@@ -214,7 +217,12 @@ function parseDot(rest) {
     catch (err) { throw new UsageError(err.message); }
   }
   if (action === 'say') {
-    try { dotArgs.text = validateDutyMessage(dotArgs.text); }
+    try { dotArgs.text = validateDutyMessage(dotArgs.text); validateDutyMessageAuthor(dotArgs.author); }
+    catch (err) { throw new UsageError(err.message); }
+  }
+  if (action === 'messages') {
+    if (dotArgs.limit !== undefined && (!/^[1-9][0-9]*$/.test(dotArgs.limit) || Number(dotArgs.limit) > 500)) throw new UsageError('limit must be from 1 to 500');
+    try { dotArgs.after = validateDutyMessageAfter(dotArgs.after); }
     catch (err) { throw new UsageError(err.message); }
   }
   return { action, dotArgs };
@@ -246,7 +254,7 @@ function formatDuty(duty) {
   }
   lines.push('Recent messages:');
   if (!duty.messages.length) lines.push('  none');
-  for (const message of duty.messages) lines.push(`  ${local(message.at)} ${message.direction} ${message.kind}: ${message.text}`);
+  for (const message of duty.messages) lines.push(`  ${local(message.at)} ${message.direction} ${message.kind}${message.author ? ` [${message.author}]` : ''}: ${message.text}`);
   return lines.join('\n');
 }
 
@@ -290,7 +298,14 @@ function parseDuty(rest) {
   if (action === 'list' && dutyArgs.status && ![...DUTY_STATUSES, 'all'].includes(dutyArgs.status)) throw new UsageError('invalid duty status');
   if (action === 'list' && dutyArgs.dot !== undefined && !dutyArgs.dot.trim()) throw new UsageError('--dot must not be empty');
   if (action === 'messages' && dutyArgs.limit !== undefined && (!/^[1-9][0-9]*$/.test(dutyArgs.limit) || Number(dutyArgs.limit) > 500)) throw new UsageError('limit must be from 1 to 500');
-  if (action === 'say') validateDutyMessage(dutyArgs.text);
+  if (action === 'messages') {
+    try { dutyArgs.after = validateDutyMessageAfter(dutyArgs.after); }
+    catch (err) { throw new UsageError(err.message); }
+  }
+  if (action === 'say') {
+    try { validateDutyMessage(dutyArgs.text); validateDutyMessageAuthor(dutyArgs.author); }
+    catch (err) { throw new UsageError(err.message); }
+  }
   return { action, dutyArgs };
 }
 
@@ -801,8 +816,14 @@ export async function main(argv, {
         if (action === 'say') {
           const dot = resolveDot(db, args.target);
           const message = sayToDuty(config, db, dot.home_duty_id, args.text,
-            { now: nowIso, spawn: deps.spawn, env, lock: deps.lock });
+            { now: nowIso, author: args.author, spawn: deps.spawn, env, lock: deps.lock });
           stdout.write(`${args.json ? JSON.stringify(message, null, 2) : `Message #${message.id} sent to dot ${dot.name}`}\n`);
+          return 0;
+        }
+        if (action === 'messages') {
+          const dot = resolveDot(db, args.target);
+          const messages = db.listDutyMessages(dot.home_duty_id, Number(args.limit ?? 50), args.after);
+          stdout.write(`${args.json ? JSON.stringify(messages, null, 2) : messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`).join('\n')}\n`);
           return 0;
         }
       } finally { if (!deps.store) db.close(); }
@@ -830,13 +851,13 @@ export async function main(argv, {
         if (!duty) throw new Error(`duty not found: ${dutyId}`);
         if (action === 'say') {
           const message = sayToDuty(config, db, duty.id, args.text,
-            { now: new Date((deps.now ?? Date.now)()).toISOString(), spawn: deps.spawn, env, lock: deps.lock });
+            { now: new Date((deps.now ?? Date.now)()).toISOString(), author: args.author, spawn: deps.spawn, env, lock: deps.lock });
           stdout.write(`${args.json ? JSON.stringify(message, null, 2) : `Message #${message.id} sent to duty ${duty.id}`}\n`);
           return 0;
         }
         if (action === 'messages') {
-          const messages = db.listDutyMessages(duty.id, Number(args.limit ?? 50));
-          stdout.write(`${args.json ? JSON.stringify(messages, null, 2) : messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind}: ${m.text}`).join('\n')}\n`);
+          const messages = db.listDutyMessages(duty.id, Number(args.limit ?? 50), args.after);
+          stdout.write(`${args.json ? JSON.stringify(messages, null, 2) : messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`).join('\n')}\n`);
           return 0;
         }
         if (action === 'wake') {

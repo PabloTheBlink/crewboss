@@ -7,7 +7,7 @@ import readline from 'node:readline';
 import { parseModelArg } from './candidates.js';
 import {
   dotView, DUTY_STATUSES, dutyView, resolveDot, sayToDuty, validateDot, validateDotPersona, validateDotUpdate,
-  validateDuty, validateDutyPersona, validateDutyUpdate, validateWakeReason,
+  validateDuty, validateDutyMessageAfter, validateDutyPersona, validateDutyUpdate, validateWakeReason,
 } from './duties.js';
 import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
@@ -82,7 +82,8 @@ const TOOLS = [
   ['dot_remove', 'Remove a dot (refuses while it owns active responsibilities unless with_duties is true).', schema({
     id: str('Dot ID or name.'), with_duties: bool('Also remove all responsibilities owned by this dot.'),
   }, ['id'])],
-  ['dot_say', 'Send a message to a dot and trigger an immediate turn.', schema({ id: str('Dot ID or name.'), text }, ['id', 'text'])],
+  ['dot_say', 'Send a message to a dot and trigger an immediate turn.', schema({ id: str('Dot ID or name.'), text, author: str('Message author, at most 80 characters.') }, ['id', 'text'])],
+  ['dot_messages', 'List a dot home conversation.', schema({ id: str('Dot ID or name.'), after: num('Return messages after this ID.', { minimum: 1 }), limit }, ['id'])],
   ['watch_add', 'Add a read-only shell signal for a dot.', schema({ dot: str('Dot ID or name.'), name: text, command: text, every_minutes: num('Minutes between checks, 5 to 1440.', { minimum: 5, maximum: 1440 }) }, ['dot', 'name', 'command'])],
   ['watch_list', 'List watches.', schema({ dot: str('Dot ID or name.') })],
   ['watch_show', 'Show a watch.', schema({ id: str('Watch ID.') }, ['id'])],
@@ -109,8 +110,8 @@ const TOOLS = [
   }, ['id'])],
   ['duty_list', 'List duties.', schema({ status: str('Duty status.', { enum: [...DUTY_STATUSES, 'all'] }), dot: str('Filter by dot ID or name.') })],
   ['duty_show', 'Show a duty and recent runs.', schema({ id: taskId }, ['id'])],
-  ['duty_messages', 'List a duty conversation.', schema({ id: taskId, limit }, ['id'])],
-  ['duty_say', 'Send a message to a duty.', schema({ id: taskId, text }, ['id', 'text'])],
+  ['duty_messages', 'List a duty conversation.', schema({ id: taskId, after: num('Return messages after this ID.', { minimum: 1 }), limit }, ['id'])],
+  ['duty_say', 'Send a message to a duty.', schema({ id: taskId, text, author: str('Message author, at most 80 characters.') }, ['id', 'text'])],
   ['duty_pause', 'Pause a duty.', schema({ id: taskId }, ['id'])],
   ['duty_resume', 'Resume a duty now.', schema({ id: taskId }, ['id'])],
   ['duty_wake', 'Wake an active duty now, optionally leaving a reason for its next round.', schema({ id: taskId, reason: str('Why it is being woken.') }, ['id'])],
@@ -348,7 +349,11 @@ export async function startMcpServer(config, {
       }
       case 'dot_say': {
         const dot = resolveDot(db, a.id);
-        return sayToDuty(current, db, dot.home_duty_id, a.text, { spawn, env });
+        return sayToDuty(current, db, dot.home_duty_id, a.text, { author: a.author, spawn, env });
+      }
+      case 'dot_messages': {
+        const dot = resolveDot(db, a.id);
+        return db.listDutyMessages(dot.home_duty_id, a.limit ?? 50, validateDutyMessageAfter(a.after));
       }
       case 'watch_add': return db.createWatch({ dot_id: resolveDot(db, a.dot).id, ...validateWatch(a) });
       case 'watch_list': return db.listWatches({ dotId: a.dot ? resolveDot(db, a.dot).id : null });
@@ -408,9 +413,9 @@ export async function startMcpServer(config, {
       }
       case 'duty_messages':
         if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
-        return db.listDutyMessages(a.id, a.limit ?? 50);
+        return db.listDutyMessages(a.id, a.limit ?? 50, validateDutyMessageAfter(a.after));
       case 'duty_say':
-        return sayToDuty(current, db, a.id, a.text, { spawn, env });
+        return sayToDuty(current, db, a.id, a.text, { author: a.author, spawn, env });
       case 'duty_pause':
       case 'duty_resume': {
         if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);

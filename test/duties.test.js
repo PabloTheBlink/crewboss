@@ -575,6 +575,20 @@ test('duty say and messages CLI use a real store and wake a waiting or done duty
   db.close();
 });
 
+test('duty messages after returns only newer messages in order and respects limit', async () => {
+  const f = fixture(); const duty = add(f.db);
+  const ids = ['First', 'Second', 'Third'].map((text) => f.db.sayToDuty(duty.id, text, at).id);
+  const stdout = sink(); const stderr = sink();
+  assert.equal(await runCli(['duty', 'messages', duty.id, '--after', String(ids[0]), '--limit', '2', '--json'],
+    { cwd: f.root, store: f.db, stdout, stderr }), 0, stderr.text());
+  assert.deepEqual(JSON.parse(stdout.text()).map((m) => m.id), ids.slice(1));
+  for (const after of ['0', '-1', '1.2', '99999999999999999999']) {
+    assert.equal(await runCli(['duty', 'messages', duty.id, '--after', after],
+      { cwd: f.root, store: f.db, stdout: sink(), stderr: sink() }), 2);
+  }
+  f.db.close();
+});
+
 test('duty say --ref routes replies and rejects unknown refs', async () => {
   const f = fixture(); const first = add(f.db); const second = add(f.db);
   const outbound = f.db.addDutyMessage(second.id, 'out', 'question', 'Continue?', at);
@@ -728,14 +742,19 @@ test('duty MCP say and messages expose the stored conversation', async () => {
   const f = fixture(); const duty = add(f.db); f.db.close();
   const stdin = new PassThrough(); const stdout = sink();
   const done = startMcpServer(f.config, { stdin, stdout, stderr: sink() });
-  for (const [id, name, args] of [[1, 'duty_say', { id: duty.id, text: 'Go ahead' }],
-    [2, 'duty_messages', { id: duty.id }]]) {
+  for (const [id, name, args] of [[1, 'duty_say', { id: duty.id, text: 'Go ahead', author: 'Team member' }],
+    [2, 'duty_messages', { id: duty.id }],
+    [3, 'duty_say', { id: duty.id, text: 'Follow up' }],
+    [4, 'duty_messages', { id: duty.id, after: 1 }]]) {
     stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
   }
   stdin.end(); await done;
-  const [said, listed] = stdout.text().trim().split('\n').map(JSON.parse);
+  const [said, listed, followup, newer] = stdout.text().trim().split('\n').map(JSON.parse);
   assert.equal(said.result.structuredContent.direction, 'in');
+  assert.equal(said.result.structuredContent.author, 'Team member');
   assert.equal(listed.result.structuredContent.items[0].text, 'Go ahead');
+  assert.equal(followup.result.structuredContent.author, null);
+  assert.deepEqual(newer.result.structuredContent.items.map((m) => m.text), ['Follow up']);
 });
 
 test('duty API say and messages routes validate and store replies', async () => {
@@ -751,5 +770,25 @@ test('duty API say and messages routes validate and store replies', async () => 
   assert.equal(message.direction, 'in');
   assert.equal(invoke('GET', `/api/duties/${duty.id}/messages`)[0].text, 'Proceed');
   assert.throws(() => invoke('POST', `/api/duties/${duty.id}/messages`, { text: 'x'.repeat(10_001) }), /10000/);
+  f.db.close();
+});
+
+test('duty API stores authors, rejects invalid authors, and pages after a message ID', () => {
+  const f = fixture(); const duty = add(f.db);
+  const routes = makeRoutes({ config: f.config, store: f.db, tracker: () => fakeTracker() });
+  const invoke = (method, body = {}, query = new URLSearchParams()) => {
+    const url = `/api/duties/${duty.id}/messages`;
+    const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
+    return route[2]([duty.id], query, body, {});
+  };
+  const first = invoke('POST', { text: 'First', author: 'Team member' })[1];
+  const second = invoke('POST', { text: 'Second' })[1];
+  assert.equal(first.author, 'Team member');
+  assert.equal(second.author, null);
+  assert.deepEqual(invoke('GET', {}, new URLSearchParams(`after=${first.id}&limit=1`)).map((m) => m.id), [second.id]);
+  for (const author of ['Line\nbreak', '  ', 'x'.repeat(81)]) {
+    assert.throws(() => invoke('POST', { text: 'Invalid', author }), (err) => err.status === 400);
+  }
+  assert.throws(() => invoke('GET', {}, new URLSearchParams('after=0')), (err) => err.status === 400);
   f.db.close();
 });

@@ -16,7 +16,7 @@ import path from 'node:path';
 import { loadConfig, validateUi } from './config.js';
 import {
   dotView, DUTY_STATUSES, dutyView, resolveDot, sayToDuty, spawnDutyRun, validateDot, validateDotPersona,
-  validateDotUpdate, validateDuty, validateDutyPersona, validateDutyUpdate, validateWakeReason,
+  validateDotUpdate, validateDuty, validateDutyMessageAfter, validateDutyPersona, validateDutyUpdate, validateWakeReason,
 } from './duties.js';
 import { isDue } from './due.js';
 import { sayToRun } from './events.js';
@@ -464,14 +464,17 @@ export function makeRoutes(ctx) {
       if (!dot) throw new HttpError(404, `dot not found: ${id}`);
       const raw = query.get('limit');
       if (raw !== null && (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > 500)) throw new HttpError(400, 'limit must be from 1 to 500');
-      return store.listDutyMessages(dot.home_duty_id, Number(raw ?? 50));
+      let after;
+      try { after = validateDutyMessageAfter(query.get('after')); }
+      catch (err) { throw new HttpError(400, err.message); }
+      return store.listDutyMessages(dot.home_duty_id, Number(raw ?? 50), after);
     }],
     ['POST', /^\/api\/dots\/([^/]+)\/messages$/, ([id], __, body) => {
       const dot = store.getDot(id);
       if (!dot) throw new HttpError(404, `dot not found: ${id}`);
       try {
         return [201, sayToDuty(ctx.config, store, dot.home_duty_id, body.text,
-          { spawnDuty: ctx.spawnDuty, spawn: ctx.spawn, env: ctx.env })];
+          { author: body.author, spawnDuty: ctx.spawnDuty, spawn: ctx.spawn, env: ctx.env })];
       } catch (err) { throw new HttpError(400, err.message); }
     }],
     ['GET', /^\/api\/duties$/, (_, query) => {
@@ -519,13 +522,16 @@ export function makeRoutes(ctx) {
       if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
       const raw = query.get('limit');
       if (raw !== null && (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > 500)) throw new HttpError(400, 'limit must be from 1 to 500');
-      return store.listDutyMessages(id, Number(raw ?? 50));
+      let after;
+      try { after = validateDutyMessageAfter(query.get('after')); }
+      catch (err) { throw new HttpError(400, err.message); }
+      return store.listDutyMessages(id, Number(raw ?? 50), after);
     }],
     ['POST', /^\/api\/duties\/([^/]+)\/messages$/, ([id], __, body) => {
       if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
       try {
         return [201, sayToDuty(ctx.config, store, id, body.text,
-          { spawnDuty: ctx.spawnDuty, spawn: ctx.spawn, env: ctx.env })];
+          { author: body.author, spawnDuty: ctx.spawnDuty, spawn: ctx.spawn, env: ctx.env })];
       }
       catch (err) { throw new HttpError(400, err.message); }
     }],

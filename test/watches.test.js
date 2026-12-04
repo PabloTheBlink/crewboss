@@ -32,7 +32,7 @@ test('migration 17 upgrades an existing store and cascades dot watches', () => {
   const db = new DatabaseSync(path.join(tmpDir(), 'watch.db'));
   db.exec('PRAGMA foreign_keys = ON');
   assert.equal(migrate(db, MIGRATIONS.slice(0, 16)), 16);
-  assert.equal(migrate(db), 17);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 17)), 17);
   db.prepare("INSERT INTO dots (id, name, created_at, updated_at) VALUES ('11111111', 'Nova', ?, ?)").run(at, at);
   db.prepare("INSERT INTO watches (id, dot_id, name, command, created_at, updated_at) VALUES ('22222222', '11111111', 'Sales', 'true', ?, ?)").run(at, at);
   assert.equal(db.prepare("SELECT every_minutes FROM watches WHERE id = '22222222'").get().every_minutes, 15);

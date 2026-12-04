@@ -343,6 +343,10 @@ export const MIGRATIONS = [
       CREATE INDEX watches_dot ON watches (dot_id);
     `,
   },
+  {
+    version: 18,
+    sql: 'ALTER TABLE duty_messages ADD COLUMN author TEXT;',
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -844,13 +848,15 @@ export class Store {
       .get(id, exceptRunId, since));
   }
 
-  addDutyMessage(id, direction, kind, message, now = new Date().toISOString()) {
-    const result = this.db.prepare('INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES (?, ?, ?, ?, ?)')
-      .run(id, now, direction, kind, message);
+  addDutyMessage(id, direction, kind, message, now = new Date().toISOString(), author = null) {
+    const result = this.db.prepare('INSERT INTO duty_messages (duty_id, at, direction, kind, text, author) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, now, direction, kind, message, author);
     return this.db.prepare('SELECT * FROM duty_messages WHERE id = ?').get(Number(result.lastInsertRowid));
   }
 
-  listDutyMessages(id, limit = 50) {
+  listDutyMessages(id, limit = 50, after = null) {
+    if (after !== null) return this.db.prepare('SELECT * FROM duty_messages WHERE duty_id = ? AND id > ? ORDER BY id LIMIT ?')
+      .all(id, after, limit);
     return this.db.prepare('SELECT * FROM (SELECT * FROM duty_messages WHERE duty_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id')
       .all(id, limit);
   }
@@ -871,10 +877,10 @@ export class Store {
     inTransaction(this.db, () => { for (const id of ids) mark.run(now, id); });
   }
 
-  sayToDuty(id, text, now = new Date().toISOString()) {
+  sayToDuty(id, text, now = new Date().toISOString(), author = null) {
     if (!this.getDuty(id)) throw new StoreError(`duty not found: ${id}`);
     return inTransaction(this.db, () => {
-      const message = this.addDutyMessage(id, 'in', 'message', text, now);
+      const message = this.addDutyMessage(id, 'in', 'message', text, now, author);
       this.db.prepare("UPDATE duties SET awaiting_reply = 0, status = 'active', next_check_at = ?, updated_at = ? WHERE id = ?")
         .run(now, now, id);
       return message;

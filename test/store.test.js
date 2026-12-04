@@ -18,6 +18,18 @@ test('migrations are numbered 1..n without gaps', () => {
   assert.deepEqual(MIGRATIONS.map((m) => m.version), MIGRATIONS.map((_, i) => i + 1));
 });
 
+test('migration 18 keeps existing duty messages with null authors', () => {
+  const db = new DatabaseSync(path.join(tmpDir(), 'messages.db'));
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 17)), 17);
+  db.prepare("INSERT INTO duties (id, title, goal, created_at, updated_at) VALUES ('duty', 'Duty', 'Goal', ?, ?)")
+    .run('2026-12-03T10:00:00.000Z', '2026-12-03T10:00:00.000Z');
+  db.prepare("INSERT INTO duty_messages (duty_id, at, direction, kind, text) VALUES ('duty', ?, 'in', 'message', 'Existing')")
+    .run('2026-12-03T10:00:00.000Z');
+  assert.equal(migrate(db), 18);
+  assert.equal(db.prepare("SELECT author FROM duty_messages WHERE duty_id = 'duty'").get().author, null);
+  db.close();
+});
+
 test('opening a root creates .crewboss/crewboss.db with WAL, foreign keys and the latest schema', () => {
   const root = tmpDir();
   const s = openStore(root);

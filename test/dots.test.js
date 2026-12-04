@@ -10,7 +10,7 @@ import { loadConfig } from '../src/config.js';
 import { buildDutyPrompt, parseDutyReport, runDuty, sayToDuty, tick } from '../src/duties.js';
 import { startMcpServer } from '../src/mcp.js';
 import { isValidScope } from '../src/memory.js';
-import { startServer } from '../src/server.js';
+import { makeRoutes, startServer } from '../src/server.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
 import { answerWith, fakeLaunch, json, makeWorkspace, pluginSpawn, runCli, sink, tmpDir } from './helpers.js';
 
@@ -113,6 +113,75 @@ test('migration 15 preserves duty messages and accepts private updates', () => {
   db.prepare("DELETE FROM duties WHERE id = 'old-resp'").run();
   assert.equal(db.prepare('SELECT count(*) AS n FROM duty_messages').get().n, 0);
   db.close();
+});
+
+test('dot say author appears in the home prompt while unlabelled messages remain User', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Helper' }, at);
+  const spawn = fakeDetachedSpawn();
+  const call = async (args) => {
+    const stdout = sink(); const stderr = sink();
+    assert.equal(await runCli(['dot', 'say', 'Helper', ...args, '--json'],
+      { cwd: f.root, store: f.db, stdout, stderr, now: clock, spawn }), 0, stderr.text());
+    return JSON.parse(stdout.text());
+  };
+  const named = await call(['First', '--author', 'Team member']);
+  const plain = await call(['Second']);
+  assert.equal(named.author, 'Team member');
+  assert.equal(plain.author, null);
+  const messages = f.db.listDutyMessages(dot.home_duty_id);
+  const prompt = buildDutyPrompt(f.config, f.db.getDuty(dot.home_duty_id),
+    { dot, messages, unread: messages });
+  assert.match(prompt, new RegExp(`#${named.id} .*Team member \\(message\\): First`));
+  assert.match(prompt, new RegExp(`#${plain.id} .*User \\(message\\): Second`));
+  assert.match(prompt, new RegExp(`#${named.id} Team member: First`));
+  assert.match(prompt, new RegExp(`#${plain.id} Second`));
+  f.db.close();
+});
+
+test('dot and duty CLI reject invalid message authors', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Helper' }, at);
+  const commands = [['dot', 'say', 'Helper', 'Hello'], ['duty', 'say', dot.home_duty_id, 'Hello']];
+  for (const command of commands) for (const author of ['Line\nbreak', '  ', 'x'.repeat(81)]) {
+    const stderr = sink();
+    assert.equal(await runCli([...command, '--author', author], { cwd: f.root, store: f.db, stdout: sink(), stderr }), 2);
+    assert.match(stderr.text(), /author/);
+  }
+  assert.deepEqual(f.db.listDutyMessages(dot.home_duty_id), []);
+  f.db.close();
+});
+
+test('dot messages after lists newer home messages in order', async () => {
+  const f = fixture(); const dot = f.db.createDot({ name: 'Helper' }, at);
+  const ids = ['First', 'Second', 'Third'].map((text) => f.db.sayToDuty(dot.home_duty_id, text, at).id);
+  const stdout = sink(); const stderr = sink();
+  assert.equal(await runCli(['dot', 'messages', 'Helper', '--after', String(ids[0]), '--limit', '2', '--json'],
+    { cwd: f.root, store: f.db, stdout, stderr }), 0, stderr.text());
+  assert.deepEqual(JSON.parse(stdout.text()).map((m) => m.id), ids.slice(1));
+  assert.equal(await runCli(['dot', 'messages', 'Helper', '--after', '0'],
+    { cwd: f.root, store: f.db, stdout: sink(), stderr: sink() }), 2);
+  f.db.close();
+});
+
+test('dot API stores authors, rejects invalid authors, and pages after a message ID', () => {
+  const f = fixture(); const dot = f.db.createDot({ name: 'Helper' }, at);
+  const routes = makeRoutes({ config: f.config, store: f.db, spawnDuty: () => 1 });
+  const url = `/api/dots/${dot.id}/messages`;
+  const invoke = (method, body = {}, query = new URLSearchParams()) => {
+    const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
+    return route[2]([dot.id], query, body, {});
+  };
+  const first = invoke('POST', { text: 'First', author: 'Team member' })[1];
+  const second = invoke('POST', { text: 'Second' })[1];
+  assert.equal(first.author, 'Team member');
+  assert.equal(second.author, null);
+  assert.deepEqual(invoke('GET', {}, new URLSearchParams(`after=${first.id}&limit=1`)).map((m) => m.id), [second.id]);
+  for (const author of ['Line\nbreak', '  ', 'x'.repeat(81)]) {
+    assert.throws(() => invoke('POST', { text: 'Invalid', author }), (err) => err.status === 400);
+  }
+  assert.throws(() => invoke('GET', {}, new URLSearchParams('after=0')), (err) => err.status === 400);
+  f.db.close();
 });
 
 test('dot add creates its home duty and keeps it separate from responsibility lists', () => {
