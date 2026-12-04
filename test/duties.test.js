@@ -361,15 +361,45 @@ test('duty run accepts a report without findings memory or actions', async () =>
   f.db.close();
 });
 
-test('duty report rejects invalid optional findings memory and actions', () => {
+test('duty report drops invalid entries while keeping report arrays validated', () => {
   const base = { summary: 'Checked progress', status: 'active', next_check_in_minutes: 60 };
   for (const [key, value, message] of [
     ['findings', null, /report needs findings array/],
-    ['findings', [{}], /invalid finding/],
     ['memory', 'remember', /duty report needs memory array/],
-    ['actions', [null], /duty report needs actions array/],
+    ['actions', null, /duty report needs actions array/],
   ]) {
     assert.throws(() => parseDutyReport(answerWith({ ...base, [key]: value }), new Date(at)), message);
+  }
+  const parsed = parseDutyReport(answerWith({ ...base, findings: ['Minor observation', {}], memory: [null, 'Useful'], actions: [4, 'Checked'] }), new Date(at));
+  assert.deepEqual(parsed.findings, [{ severity: 'low', title: 'Minor observation', evidence: '', proposal: '' }]);
+  assert.deepEqual(parsed.memory, ['Useful']);
+  assert.deepEqual(parsed.actions, ['Checked']);
+  assert.match(parsed.warning, /dropped 1 invalid findings/);
+  assert.match(parsed.warning, /dropped 1 invalid actions/);
+  assert.match(parsed.warning, /dropped 1 invalid memory entries/);
+});
+
+test('duty run delivers after string finding and logs dropped finding', async () => {
+  const f = fixture(); const dot = f.db.createDot({ name: 'Nova' }, at); const duty = f.db.getDuty(dot.home_duty_id);
+  const answer = response({ messages: ['Your visits are up today.'], findings: ['Últimas 24h: 8 visitas…', {}] });
+  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer }), stdout: sink() }), 0);
+  assert.equal(f.db.listDutyRuns(duty.id)[0].status, 'issues');
+  assert.equal(f.db.listDutyMessages(duty.id).find((m) => m.direction === 'out').text, 'Your visits are up today.');
+  assert.match(fs.readFileSync(path.join(f.db.listDutyRuns(duty.id)[0].log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid findings/);
+  f.db.close();
+});
+
+test('failed duty notice follows the latest incoming language and keeps the raw failure in the run', async () => {
+  for (const [incoming, expected] of [
+    ['Please review the queue', "I couldn't finish that; I'll retry shortly."],
+    ['Por favor, revisa la cola', 'No he podido terminarlo; lo reintento en un rato.'],
+  ]) {
+    const f = fixture(); const dot = f.db.createDot({ name: 'Nova' }, at); const duty = f.db.getDuty(dot.home_duty_id);
+    f.db.addDutyMessage(duty.id, 'in', 'message', incoming, at);
+    await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ error: new Error('invalid finding') }), stdout: sink() });
+    assert.equal(f.db.listDutyMessages(duty.id).find((m) => m.kind === 'error').text, expected);
+    assert.match(f.db.listDutyRuns(duty.id)[0].summary, /all candidates failed at startup/);
+    f.db.close();
   }
 });
 

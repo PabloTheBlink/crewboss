@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Corregido
+
+- Las rondas de duties y dots conservan los mensajes válidos si el agente devuelve hallazgos como texto o entradas inválidas: convierten el texto a hallazgos de severidad baja, descartan entradas no válidas y registran avisos en `agent.log`. Las notificaciones de error al usuario usan un texto breve sin detalles técnicos; las rutinas mantienen su validación estricta.
+
 ### Changed
 
 - Dot and duty prompts require messages of at most 200 characters, 1–2 sentences, no lists, and at most one number unless asked. Daily briefs follow the same limit; outgoing messages over 300 characters are logged without truncation.

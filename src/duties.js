@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { formatCandidateLabel, selectCandidates } from './candidates.js';
-import { assertCommunicationAllowed } from './events.js';
+import { assertCommunicationAllowed, detectLanguage } from './events.js';
 import { isDir } from './fsutil.js';
 import { acquireLock, isLockHeld } from './lock.js';
 import { memorySection } from './memory.js';
@@ -378,26 +378,47 @@ export function parseDutyReport(answer, now = new Date(), { home = false } = {})
   try { raw = JSON.parse(blocks.at(-1)[1]); } catch (err) { throw new Error(`malformed JSON report: ${err.message}`); }
   const status = raw?.status ?? (home ? 'active' : undefined);
   if (!raw || typeof raw !== 'object' || !['active', 'done'].includes(status)) throw new Error('duty report needs status active|done');
-  if (raw.actions !== undefined && (!Array.isArray(raw.actions) || !raw.actions.every(validText))) throw new Error('duty report needs actions array');
-  if (raw.memory !== undefined && (!Array.isArray(raw.memory) || !raw.memory.every(validText))) throw new Error('duty report needs memory array');
+  if (raw.actions !== undefined && !Array.isArray(raw.actions)) throw new Error('duty report needs actions array');
+  if (raw.memory !== undefined && !Array.isArray(raw.memory)) throw new Error('duty report needs memory array');
   if (raw.messages !== undefined && (!Array.isArray(raw.messages) || !raw.messages.every(validText))) throw new Error('duty report needs messages array');
   if (raw.question !== undefined && !validText(raw.question)) throw new Error('duty report question must not be empty');
   if (raw.question && status === 'done') throw new Error('duty cannot be done while asking a question');
-  const findings = raw.findings === undefined ? [] : raw.findings;
-  parseReport(`\`\`\`json\n${JSON.stringify({ status: findings?.length ? 'issues' : 'ok', summary: raw.summary, findings })}\n\`\`\``);
+  const rawFindings = raw.findings === undefined ? [] : raw.findings;
+  if (!Array.isArray(rawFindings)) throw new Error('report needs findings array');
+  parseReport(`\`\`\`json\n${JSON.stringify({ status: 'ok', summary: raw.summary, findings: [] })}\n\`\`\``);
+  let droppedFindings = 0;
+  const findings = [];
+  for (const item of rawFindings) {
+    if (typeof item === 'string') {
+      findings.push({ severity: 'low', title: item, evidence: '', proposal: '' });
+      continue;
+    }
+    const candidate = item;
+    try {
+      parseReport(`\`\`\`json\n${JSON.stringify({ status: 'issues', summary: raw.summary, findings: [candidate] })}\n\`\`\``);
+      findings.push(candidate);
+    } catch { droppedFindings++; }
+  }
+  const actions = (raw.actions ?? []).filter(validText);
+  const memory = (raw.memory ?? []).filter(validText);
+  const droppedActions = (raw.actions?.length ?? 0) - actions.length;
+  const droppedMemory = (raw.memory?.length ?? 0) - memory.length;
   const value = raw.next_check_in_minutes;
   let nextCheckAt;
-  let warning = null;
+  const warnings = [];
+  if (droppedFindings) warnings.push(`dropped ${droppedFindings} invalid findings`);
+  if (droppedActions) warnings.push(`dropped ${droppedActions} invalid actions`);
+  if (droppedMemory) warnings.push(`dropped ${droppedMemory} invalid memory entries`);
   if (home && (value === undefined || value === null)) {
     nextCheckAt = null;
   } else if (!Number.isFinite(value) || value <= 0) {
-    warning = home ? 'Invalid next_check_in_minutes; leaving unscheduled.' : 'Invalid or missing next_check_in_minutes; using 24 hours.';
+    warnings.push(home ? 'Invalid next_check_in_minutes; leaving unscheduled.' : 'Invalid or missing next_check_in_minutes; using 24 hours.');
     nextCheckAt = home ? null : new Date(now.getTime() + DAY * MINUTES).toISOString();
   } else {
     const minutes = Math.max(15, Math.min(7 * DAY, value));
     nextCheckAt = new Date(now.getTime() + minutes * MINUTES).toISOString();
   }
-  return { ...raw, actions: raw.actions ?? [], memory: raw.memory ?? [], findings, status, nextCheckAt, warning };
+  return { ...raw, actions, memory, findings, status, nextCheckAt, warning: warnings.length ? warnings.join(' ') : null };
 }
 
 export function validateDutyMessage(text) {
@@ -598,7 +619,11 @@ export async function runDuty(config, duty, {
       if (!pendingReply) db.setDutyAwaitingReply(duty.id, true, nowDate(clock).toISOString());
     }
     if (status === 'error' && previous?.status !== 'error') {
-      outgoing.push(db.addDutyMessage(duty.id, 'out', 'error', summary, nowDate(clock).toISOString()));
+      const latestIncoming = db.listDutyMessages(duty.id).reverse().find((message) => message.direction === 'in');
+      const retryNotice = detectLanguage(latestIncoming?.text ?? duty.goal) === 'es'
+        ? 'No he podido terminarlo; lo reintento en un rato.'
+        : "I couldn't finish that; I'll retry shortly.";
+      outgoing.push(db.addDutyMessage(duty.id, 'out', 'error', retryNotice, nowDate(clock).toISOString()));
     }
     for (const message of outgoing) {
       if (message.text.length > 300) fs.appendFileSync(path.join(runDir, 'agent.log'), `long message: ${message.text.length} chars\n`);
