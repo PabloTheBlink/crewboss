@@ -199,12 +199,12 @@ test('locked home duty keeps incoming message unread and picks it up after the c
   assert.equal(tickSpawn.calls.length, 1);
   assert.deepEqual(tickSpawn.calls[0].args.slice(-3), ['duty', 'run', home.id]);
 
-  // Running that turn delivers the unread message and clears next_check_at when omitted.
+  // Running that turn delivers the unread message and schedules the next heartbeat.
   const secondLaunch = fakeLaunch({ answer: dotResponse({ messages: ['Got second'] }) });
   assert.equal(await runDuty(f.config, f.db.getDuty(home.id), { store: f.db, clock, launch: secondLaunch, stdout: sink() }), 0);
   assert.match(secondLaunch.calls[0].prompt, /Second message during turn/);
   assert.equal(f.db.unreadDutyMessages(home.id).length, 0);
-  assert.equal(f.db.getDuty(home.id).next_check_at, null);
+  assert.equal(f.db.getDuty(home.id).next_check_at, new Date(clock() + 180 * 60_000).toISOString());
   f.db.close();
 });
 
@@ -284,7 +284,10 @@ test('dot frame includes responsibilities, rules, unread messages, CLI instructi
     'detailed account in summary, actions, and findings',
     'APPROVED:',
     'DENIED:',
-    'read-only investigation',
+    'Relay every concrete result to the user',
+    'something published or shipped, a metric that moved, money, a blocker, or a decision needed',
+    'Merge several updates into one message',
+    'at most one proactive (unprompted) message per dot round',
     'Releases',
     'All 3 packages green',
     'May I tag v1.4?',
@@ -301,12 +304,39 @@ test('dot frame includes responsibilities, rules, unread messages, CLI instructi
   assert.ok(dotNotes.some((n) => n.text === 'PREFERENCE: send release updates as bullets'));
   assert.equal(f.db.getDuty(dot.home_duty_id).next_check_at, new Date(clock() + 120 * 60_000).toISOString());
 
-  // Omitted next_check_in_minutes on home duty leaves it unscheduled with no warning.
-  const unscheduled = parseDutyReport(dotResponse(), new Date(at), { home: true });
-  assert.equal(unscheduled.nextCheckAt, null);
-  assert.equal(unscheduled.warning, null);
+  // An omitted or null home interval gets a three-hour heartbeat without a warning.
+  const heartbeatAt = new Date(clock() + 180 * 60_000).toISOString();
+  for (const answer of [dotResponse(), dotResponse({ next_check_in_minutes: null })]) {
+    const parsed = parseDutyReport(answer, new Date(at), { home: true });
+    assert.equal(parsed.nextCheckAt, heartbeatAt);
+    assert.equal(parsed.warning, null);
+  }
   const clamped = parseDutyReport(dotResponse({ next_check_in_minutes: 2 }), new Date(at), { home: true });
   assert.equal(clamped.nextCheckAt, new Date(clock() + 15 * 60_000).toISOString());
+  f.db.close();
+});
+
+test('home rounds schedule an omitted interval and show heartbeat guidance only without messages, wakes or brief', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Nova' }, at);
+  const home = f.db.getDuty(dot.home_duty_id);
+  const launch = fakeLaunch({ answer: dotResponse({ messages: ['I am reviewing your goals.'] }) });
+  assert.equal(await runDuty(f.config, home, { store: f.db, clock, launch, stdout: sink() }), 0);
+  assert.equal(f.db.getDuty(home.id).next_check_at, new Date(clock() + 180 * 60_000).toISOString());
+  assert.match(launch.calls[0].prompt, /# Heartbeat round/);
+  assert.match(launch.calls[0].prompt, /Review your responsibilities and the user's goals/);
+  assert.match(launch.calls[0].prompt, /Relay every concrete result to the user/);
+
+  const options = { dot, now: new Date(at) };
+  for (const variant of [
+    { unread: [{ id: 1, text: 'Hello' }] },
+    { wakeReasons: ['update from Releases'] },
+    { brief: true },
+  ]) {
+    const prompt = buildDutyPrompt(f.config, home, { ...options, ...variant });
+    assert.doesNotMatch(prompt, /# Heartbeat round/);
+    assert.match(prompt, /Relay every concrete result to the user/);
+  }
   f.db.close();
 });
 

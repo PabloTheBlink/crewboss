@@ -63,7 +63,7 @@ function dotFrame(dot) {
   parts.push([
     MESSAGE_STYLE,
     'Answer every unread user message now; always send at least one item in messages back when replying to the user.',
-    'When woken by responsibility updates, read the unread updates below. Tell the user in ONE short message only if a result, a meaningful change in numbers, or something they asked for matters to them; otherwise stay silent. You are the single voice for your responsibilities.',
+    'You are the single voice for your responsibilities. Relay every concrete result to the user in ONE short sentence: something published or shipped, a metric that moved, money, a blocker, or a decision needed. Merge several updates into one message. Stay silent only in rounds with no result. Send at most one proactive (unprompted) message per dot round.',
     'Decide what to do: answer from what you know, take on a new ongoing responsibility, change/pause/stop one, launch an agent, manage tasks, or remember a preference.',
     'You can manage your responsibilities and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
     `- crewboss duty add "<goal>" --dot ${dot.id} [--mode read|write] [--title "..."] [--persona P] [--size S] [--project P] [--assignee A]`,
@@ -75,11 +75,11 @@ function dotFrame(dot) {
     `- crewboss memory add "<text>" --scope dot:${dot.id} | crewboss memory list|search|rm ...`,
     'Record user preferences in memory starting with PREFERENCE:.',
     "Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory starting with APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.",
-    "When you have nothing pending, you may look for ways to help toward the user's goals using read-only investigation and propose them; schedule an idle check via next_check_in_minutes (15 minutes to 7 days), or omit it for no scheduled check.",
+    "Set next_check_in_minutes for your next useful check (15 minutes to 7 days); if you omit it or use null, your next home round is in 180 minutes.",
     'In read mode, only investigate and propose actions; do not make changes.',
     'End your answer with ONE fenced ```json block containing:',
     '{"summary":"...","actions":["..."],"messages":["reply to the user"],"question":"optional question","memory":["PREFERENCE: ..."],"next_check_in_minutes":null,"status":"active"}',
-    'next_check_in_minutes is optional for the home conversation (omit or null for no scheduled check; otherwise 15 minutes to 7 days). actions, memory, question, and findings are optional.',
+    'next_check_in_minutes is optional for the home conversation (omit or null for a 180-minute heartbeat; otherwise 15 minutes to 7 days). actions, memory, question, and findings are optional.',
   ].join('\n'));
   return parts.join('\n\n');
 }
@@ -368,6 +368,9 @@ export function buildDutyPrompt(config, duty, { persona = null, dot = null, resp
   if (persona?.body) parts.push(persona.body);
   if (duty.role === 'home' && dot) {
     parts.push(dotFrame(dot));
+    if (!brief && unread.length === 0 && wakeReasons.length === 0) {
+      parts.push("# Heartbeat round\n\nReview your responsibilities and the user's goals. Pick something useful to move forward: start or adjust a responsibility, launch an agent, or propose an idea. Tell the user in one short message what you are doing. Stay silent only if there is truly nothing useful.");
+    }
     if (brief) {
       parts.push(`# Daily brief\n\nIt is time for your daily brief${dot.last_brief_on ? ` (last brief: ${dot.last_brief_on})` : ''}. Use the unread responsibility updates and recent runs to send ONE concise message within the 200-character rule. Mention the most relevant completed work, progress, or decision needed; omit minor details.`);
     }
@@ -468,7 +471,7 @@ export function parseDutyReport(answer, now = new Date(), { home = false } = {})
   if (droppedActions) warnings.push(`dropped ${droppedActions} invalid actions`);
   if (droppedMemory) warnings.push(`dropped ${droppedMemory} invalid memory entries`);
   if (home && (value === undefined || value === null)) {
-    nextCheckAt = null;
+    nextCheckAt = new Date(now.getTime() + 180 * MINUTES).toISOString();
   } else if (!Number.isFinite(value) || value <= 0) {
     warnings.push(home ? 'Invalid next_check_in_minutes; leaving unscheduled.' : 'Invalid or missing next_check_in_minutes; using 24 hours.');
     nextCheckAt = home ? null : new Date(now.getTime() + DAY * MINUTES).toISOString();
