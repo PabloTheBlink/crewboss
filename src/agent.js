@@ -158,6 +158,17 @@ export async function runAgent(config, personaName, task, {
       summary = result.error.message;
     } else {
       exitCode = result.proc.returncode;
+      // A forced model has no fallback, but an empty answer must still fail the run.
+      if (forced && exitCode === 0) {
+        const answer = fs.readFileSync(path.join(runDir, 'answer.md'), 'utf8');
+        const log = fs.existsSync(path.join(runDir, 'agent.log'))
+          ? fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8') : '';
+        if (!answer.trim() || /no output produced/i.test(log)) {
+          summary = !answer.trim() ? 'empty answer' : 'no output produced';
+          stderr.write(`agent produced no usable answer: ${summary}\n`);
+          exitCode = 1;
+        }
+      }
     }
     writeJson(choiceFile, {
       ...base,

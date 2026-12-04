@@ -363,6 +363,20 @@ test('a routine falls back to the next candidate when the first fails at startup
   assert.match(ctx.stderr.text(), /Failed at startup: claude:sonnet \(log contains '429'\) -> trying claude:opus@high/);
 });
 
+test('a routine retries an empty first answer and publishes the next candidate report', async () => {
+  const ctx = setup(sizedRoutine());
+  const tried = [];
+  const launch = async (candidate, prompt, runDir) => {
+    tried.push(candidate.model);
+    fs.writeFileSync(path.join(runDir, 'answer.md'), candidate.model === 'sonnet' ? ' \n ' : OK);
+    return { returncode: 0, duration: 90 };
+  };
+  assert.equal(await run(ctx, { launch }), 0);
+  assert.deepEqual(tried, ['sonnet', 'opus']);
+  assert.equal(ctx.tracker.reports()[0].status, 'ok');
+  assert.match(ctx.stderr.text(), /Failed at startup: claude:sonnet \(empty answer\) -> trying claude:opus@high/);
+});
+
 test('dry run of a write routine launches the agent in read mode', async () => {
   const ctx = setup({ ...ROUTINE, mode: 'write' }, { write_instructions: 'Fix things.' });
   const launch = fakeLaunch({ answer: OK });

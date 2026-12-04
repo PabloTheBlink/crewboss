@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { runAgent } from '../src/agent.js';
 import { loadConfig } from '../src/config.js';
 import { buildCommand, isStartupFailure, launch, launchWithFallback } from '../src/runners/index.js';
-import { MIXED_TIERS, fakeSpawn, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { MIXED_TIERS, fakeLaunch, fakeSpawn, makeWorkspace, sink, tmpDir } from './helpers.js';
 
 const run = '/run';
 const root = '/root';
@@ -45,9 +45,12 @@ test('read mode commands for every CLI', () => {
   assert.deepEqual(codex.slice(at + 1, at + 5), ['-c', 'features.apps=false', '-c', 'model_reasoning_effort=medium']);
   assert.deepEqual(codex.slice(-2), [path.join(run, 'answer.md'), 'My Prompt']);
 
-  assert.deepEqual(cmd({ tool: 'agy', model: 'pro', effort: 'high' }, 'read'), [
-    'agy', '-p', 'My Prompt', '--model', 'pro', '--mode', 'plan', '--sandbox', '--output-format', 'text', '--effort', 'high',
+  const agy = cmd({ tool: 'agy', model: 'pro', effort: 'high' }, 'read');
+  assert.deepEqual(agy, [
+    'agy', '-p', 'My Prompt', '--model', 'pro', '--sandbox', '--settings',
+    '{"permissions":{"allow":["command(*)"]}}', '--output-format', 'text', '--effort', 'high',
   ]);
+  assert.ok(!agy.includes('--dangerously-skip-permissions'));
   assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read'), ['opencode', 'run', '-m', 'beam-free', '--agent', 'plan', 'My Prompt']);
   assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read', { attachment: '/run/collect.txt' }).slice(-3),
     ['My Prompt', '-f', '/run/collect.txt']);
@@ -89,6 +92,20 @@ test('agy and opencode launches close stdin and capture stdout as the answer', a
   }
 });
 
+test('agy read-mode launch passes session permission rules to the CLI', async () => {
+  const runDir = tmpDir();
+  const spawn = fakeSpawn({ stdout: 'answer text' });
+  await launch({ tool: 'agy', model: 'pro' }, 'Prompt', runDir, tmpDir(), {
+    mode: 'read', spawn, which: () => '/bin/agy',
+  });
+  const { args } = spawn.calls[0];
+  assert.ok(!args.includes('--mode'));
+  assert.ok(args.includes('--sandbox'));
+  assert.ok(!args.includes('--dangerously-skip-permissions'));
+  const rules = JSON.parse(args[args.indexOf('--settings') + 1]).permissions.allow;
+  assert.deepEqual(rules, ['command(*)']);
+});
+
 test('startup failure is recognized by error strings', () => {
   for (const err of ['429', 'model_not_found', 'Free usage limit', 'quota']) {
     const [failed, reason] = isStartupFailure(0, 5, `Some log with ${err} inside`);
@@ -101,6 +118,11 @@ test('startup failure is recognized by error strings', () => {
 test('a long run with error strings is not a startup failure', () => {
   assert.deepEqual(isStartupFailure(0, 65, 'Log with 429 and quota limits mentioned'), [false, '']);
   assert.equal(isStartupFailure(1, 70, 'Log with 429 and quota')[0], false);
+});
+
+test('empty answer and agy no output produced are startup failures after 60 seconds', () => {
+  assert.deepEqual(isStartupFailure(0, 90, 'normal log', ' \n\t'), [true, 'empty answer']);
+  assert.deepEqual(isStartupFailure(0, 90, 'jetski: no output produced', 'answer'), [true, "log contains 'no output produced'"]);
 });
 
 test('a short run with model_not_found is a startup failure', () => {
@@ -135,6 +157,7 @@ test('only the log written by the current candidate counts', async () => {
   const launcher = async (candidate, prompt, dir) => {
     tried.push(candidate.tool);
     fs.appendFileSync(path.join(dir, 'agent.log'), candidate.tool === 'agy' ? 'Error 429\n' : 'fine\n');
+    fs.writeFileSync(path.join(dir, 'answer.md'), 'answer');
     return { returncode: 0, duration: 5 };
   };
   const result = await launchWithFallback([{ tool: 'agy', model: 'a' }, { tool: 'codex', model: 'b' }], 'p', runDir, tmpDir(), {
@@ -142,6 +165,42 @@ test('only the log written by the current candidate counts', async () => {
   });
   assert.deepEqual(tried, ['agy', 'codex']);
   assert.equal(result.chosen.tool, 'codex');
+});
+
+test('empty answer retries the next candidate even after a long run', async () => {
+  const runDir = tmpDir();
+  const tried = [];
+  const stderr = sink();
+  const launcher = async (candidate, prompt, dir) => {
+    tried.push(candidate.tool);
+    fs.writeFileSync(path.join(dir, 'answer.md'), candidate.tool === 'agy' ? ' \n ' : 'Final answer');
+    return { returncode: 0, duration: 90 };
+  };
+  const result = await launchWithFallback([{ tool: 'agy', model: 'a' }, { tool: 'codex', model: 'b' }], 'p', runDir, tmpDir(), {
+    launcher, stdout: sink(), stderr,
+  });
+  assert.deepEqual(tried, ['agy', 'codex']);
+  assert.equal(result.chosen.tool, 'codex');
+  assert.equal(fs.readFileSync(path.join(runDir, 'answer.md'), 'utf8'), 'Final answer');
+  assert.match(stderr.text(), /Failed at startup: agy:a \(empty answer\) -> trying codex:b/);
+});
+
+test('agy no output produced retries even when answer is nonempty', async () => {
+  const runDir = tmpDir();
+  const tried = [];
+  const stderr = sink();
+  const launcher = async (candidate, prompt, dir) => {
+    tried.push(candidate.tool);
+    fs.appendFileSync(path.join(dir, 'agent.log'), candidate.tool === 'agy' ? 'jetski: no output produced\n' : 'fine\n');
+    fs.writeFileSync(path.join(dir, 'answer.md'), 'answer');
+    return { returncode: 0, duration: 90 };
+  };
+  const result = await launchWithFallback([{ tool: 'agy', model: 'a' }, { tool: 'codex', model: 'b' }], 'p', runDir, tmpDir(), {
+    launcher, stdout: sink(), stderr,
+  });
+  assert.deepEqual(tried, ['agy', 'codex']);
+  assert.equal(result.chosen.tool, 'codex');
+  assert.match(stderr.text(), /Failed at startup: agy:a \(log contains 'no output produced'\) -> trying codex:b/);
 });
 
 test('without checkStartup a failing candidate is not retried', async () => {
@@ -172,6 +231,7 @@ test('startup failure falls back within the same tier, never to another', async 
     attempts.push(candidate.tool);
     if (candidate.tool === 'agy') {
       fs.writeFileSync(path.join(runDir, 'agent.log'), 'Failed early\n');
+      fs.writeFileSync(path.join(runDir, 'answer.md'), 'partial output');
       return { returncode: 1, duration: 5 };
     }
     fs.writeFileSync(path.join(runDir, 'agent.log'), 'Success\n');
@@ -204,6 +264,7 @@ test('the agent skips candidates over quota and records them in choice.json', as
   const launcher = async (candidate, prompt, runDir) => {
     tried.push(candidate.tool);
     fs.writeFileSync(path.join(runDir, 'agent.log'), 'ok\n');
+    fs.writeFileSync(path.join(runDir, 'answer.md'), 'answer');
     return { returncode: 0, duration: 5 };
   };
   const quota = async (candidate) => (candidate.tool === 'agy' ? 'weekly 95%' : null);
@@ -225,6 +286,18 @@ test('a forced model warns about quota and is never retried', async () => {
   assert.equal(code, 1);
   assert.equal(calls, 1);
   assert.match(stderr.text(), /warning: quota limit exceeded: 5h 92% for codex:gpt-sol@high/);
+});
+
+test('a forced model with an empty answer is not retried', async () => {
+  const { config, stdout, stderr } = mixedWorkspace();
+  const launcher = fakeLaunch({ answer: ' \n ', duration: 90 });
+  const code = await runAgent(config, 'dev', 'Task', {
+    model: 'codex:gpt-sol@high', launch: launcher, quota: null, stdout, stderr,
+  });
+  assert.equal(code, 1);
+  assert.equal(launcher.calls.length, 1);
+  assert.doesNotMatch(stderr.text(), /Failed at startup/);
+  assert.match(stderr.text(), /agent produced no usable answer: empty answer/);
 });
 
 test('the attachment is named in the prompt and passed to the launcher for every CLI', async () => {

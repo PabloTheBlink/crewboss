@@ -70,6 +70,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Runner fallback now retries the next candidate after a whitespace-only answer or agy's `no output produced` log message, even after 60 seconds; each attempt starts with a clear answer file. A forced `--model` still has no retry and reports an error for unusable output.
+- Agy read mode uses session-only `permissions.allow: ["command(*)"]` with `--sandbox`; agy's sandbox enforces read-only access, and may block `crewboss notify` because it writes the store.
 - Git mod operations disable interactive credential prompts, close stdin, and time out by killing their process group. Authentication failures when cloning GitHub or HTTPS sources explain how to use credentials or an SSH URL.
 - systemd units and launchd agents no longer store the versioned path of Node (they stopped starting after updating Node with mise, nvm or Homebrew); they store a stable one instead: the `node` on the stored PATH that is the same file as the running Node or lives in a `shims` directory, or `/usr/bin/env node` otherwise.
 - `crewboss … | head -1` no longer fails with "Error: write EPIPE": a closed stdout makes crewboss exit silently with code 0.

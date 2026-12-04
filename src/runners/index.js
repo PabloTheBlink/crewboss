@@ -112,18 +112,21 @@ export async function launch(candidate, prompt, runDir, workDir, {
 }
 
 /**
- * A run failed at startup if it ended within 60 s and either its log shows a known
- * startup error (429, model_not_found, Free usage limit, quota) or it exited non-zero.
- * Only the log is inspected, never answer.md. Returns [failed, reason].
+ * Empty answers and agy's "no output produced" are startup failures at any duration.
+ * Other recognized errors and non-zero exits only count within 60 s. The optional
+ * answer text is supplied by launchWithFallback, never searched for error strings.
  */
-export function isStartupFailure(returncode, duration, logText) {
-  if (duration > STARTUP_WINDOW_SECONDS) return [false, ''];
-  for (const err of STARTUP_ERROR_STRINGS) {
-    if (logText.includes(err) || (err === 'quota' && logText.toLowerCase().includes('quota'))) {
-      return [true, `log contains '${err}'`];
+export function isStartupFailure(returncode, duration, logText, answerText = null) {
+  if (/no output produced/i.test(logText)) return [true, "log contains 'no output produced'"];
+  if (duration <= STARTUP_WINDOW_SECONDS) {
+    for (const err of STARTUP_ERROR_STRINGS) {
+      if (logText.includes(err) || (err === 'quota' && logText.toLowerCase().includes('quota'))) {
+        return [true, `log contains '${err}'`];
+      }
     }
+    if (returncode !== 0) return [true, `non-zero exit ${returncode} within 60 s (${duration.toFixed(1)}s)`];
   }
-  if (returncode !== 0) return [true, `non-zero exit ${returncode} within 60 s (${duration.toFixed(1)}s)`];
+  if (answerText !== null && !answerText.trim()) return [true, 'empty answer'];
   return [false, ''];
 }
 
@@ -158,6 +161,7 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
   stderr = process.stderr,
 } = {}) {
   const logPath = path.join(runDir, 'agent.log');
+  const answerPath = path.join(runDir, 'answer.md');
   const skipped = [];
   for (const candidate of candidates) {
     const label = formatCandidateLabel(candidate);
@@ -165,6 +169,7 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     const offset = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
     const startTime = isoNow();
     const started = clock();
+    fs.writeFileSync(answerPath, '', 'utf8');
     let proc = null;
     let error = null;
     try {
@@ -178,7 +183,8 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     const duration = proc?.duration ?? (clock() - started) / 1000;
     const returncode = proc ? proc.returncode : 1;
     if (checkStartup) {
-      const [failed, reason] = isStartupFailure(returncode, duration, readLogFrom(logPath, offset));
+      const answer = proc ? fs.readFileSync(answerPath, 'utf8') : null;
+      const [failed, reason] = isStartupFailure(returncode, duration, readLogFrom(logPath, offset), answer);
       if (failed) {
         skipped.push({ candidate, reason: `startup failure: ${reason}` });
         const next = candidates[candidates.indexOf(candidate) + 1];
