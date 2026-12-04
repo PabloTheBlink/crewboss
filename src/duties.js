@@ -28,6 +28,9 @@ const FRAME_TOP = `# Ongoing duty
 
 You own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes.
 After every run in which you did something or learned something new, send ONE short message with what you did, what you found (with numbers when you have them), and what you will do next. Stay silent only when nothing happened. The user's stated preferences about how often or how much to report override this; record them in memory with a note starting PREFERENCE: and follow them.`;
+const MESSAGE_STYLE = `# How to write messages
+
+Write like a person in a chat: use 1–3 short sentences per message, put the most important thing first, and use plain text (no headings, bold, bullet lists, file paths, or commit IDs unless the user asks). Send one message per turn unless the user asked several things. If there is more detail, offer it in one sentence and give it only when asked. The user's PREFERENCE notes override this. Put the detailed account in summary, actions, and findings (stored and shown in the activity view), not in messages.`;
 const FRAME_APPROVAL = `Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory with a note starting APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.
 End your answer with ONE fenced \`\`\`json block containing:
 {"summary":"...","actions":["..."],"next_check_in_minutes":180,"status":"active","memory":["durable lesson or preference"],"messages":["optional message"],"question":"optional question","findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
@@ -44,6 +47,7 @@ function dotFrame(dot) {
     parts.push(`# Rules\n\n${dot.rules.trim()}\n\nAlways follow these rules above any general guidance below.`);
   }
   parts.push([
+    MESSAGE_STYLE,
     'Answer every unread user message now; always send at least one item in messages back when replying to the user.',
     'Decide what to do: answer from what you know, take on a new ongoing responsibility, change/pause/stop one, launch an agent, manage tasks, or remember a preference.',
     'You can manage your responsibilities and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
@@ -286,13 +290,13 @@ export function buildDutyPrompt(config, duty, { persona = null, dot = null, resp
   if (duty.role === 'home' && dot) {
     parts.push(dotFrame(dot));
     if (brief) {
-      parts.push(`# Daily brief\n\nIt is time for your daily brief${dot.last_brief_on ? ` (last brief: ${dot.last_brief_on})` : ''}. Send ONE concise message covering:\n- What each responsibility did since the last brief\n- What is currently in progress\n- What needs the user's decision (waiting questions or approvals)`);
+      parts.push(`# Daily brief\n\nIt is time for your daily brief${dot.last_brief_on ? ` (last brief: ${dot.last_brief_on})` : ''}. Send ONE concise message of no more than 5 short lines, in plain text, covering:\n- What each responsibility did since the last brief\n- What is currently in progress\n- What needs the user's decision (waiting questions or approvals)`);
     }
     parts.push(formatDotResponsibilities(responsibilities));
   } else {
     const frame = dot?.rules?.trim()
-      ? `${FRAME_TOP}\n\n# Rules\n\n${dot.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.\n\n${FRAME_APPROVAL}`
-      : `${FRAME_TOP}\n${FRAME_APPROVAL}`;
+      ? `${FRAME_TOP}\n\n${MESSAGE_STYLE}\n\n# Rules\n\n${dot.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.\n\n${FRAME_APPROVAL}`
+      : `${FRAME_TOP}\n\n${MESSAGE_STYLE}\n${FRAME_APPROVAL}`;
     parts.push(frame, `# Goal\n\n${duty.goal}`);
   }
   if (memory.trim()) parts.push(memory.trim());
@@ -491,13 +495,17 @@ export async function runDuty(config, duty, {
       db.setDotLastBrief(dot.id, localDateString(nowDate(clock)), nowDate(clock).toISOString());
     }
     const pendingReply = db.unreadDutyMessages(duty.id).length > 0;
-    for (const message of report.messages ?? []) db.addDutyMessage(duty.id, 'out', 'message', message, nowDate(clock).toISOString());
+    const outgoing = [];
+    for (const message of report.messages ?? []) outgoing.push(db.addDutyMessage(duty.id, 'out', 'message', message, nowDate(clock).toISOString()));
     if (report.question) {
-      db.addDutyMessage(duty.id, 'out', 'question', report.question, nowDate(clock).toISOString());
+      outgoing.push(db.addDutyMessage(duty.id, 'out', 'question', report.question, nowDate(clock).toISOString()));
       if (!pendingReply) db.setDutyAwaitingReply(duty.id, true, nowDate(clock).toISOString());
     }
     if (status === 'error' && previous?.status !== 'error') {
-      db.addDutyMessage(duty.id, 'out', 'error', summary, nowDate(clock).toISOString());
+      outgoing.push(db.addDutyMessage(duty.id, 'out', 'error', summary, nowDate(clock).toISOString()));
+    }
+    for (const message of outgoing) {
+      if (message.text.length > 700) fs.appendFileSync(path.join(runDir, 'agent.log'), `long message: ${message.text.length} chars\n`);
     }
     if (status === 'done' && !isHome && !pendingReply) db.setDutyStatus(duty.id, 'done', nowDate(clock).toISOString());
     await deliverDutyMessages(config, db, { clock, stderr, channelSpawn });

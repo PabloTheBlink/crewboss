@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- Dot and duty messages now use a concise conversational style; daily briefs are limited to five short lines, and outgoing messages over 700 characters are logged without truncation.
+
 ### Added
 
 - Dots (migration 13): personal assistants built on top of duties with a dedicated home conversation duty (`duties.role`, `duties.dot_id`), immediate detached replies on `dot say` / `duty say` to a home duty, non-blocking home-duty dispatch in `tick`, per-dot rules injected above generic approval guidance, persona inheritance and `dot:<id>` memory scope, daily briefs (`brief_at` / `last_brief_on`), idle read-only help with optional `next_check_in_minutes`, activity view (`dot show`), CLI (`dot add|list|show|update|rm|say` and `duty add|list|update --dot`), MCP (`dot_add`, `dot_list`, `dot_show`, `dot_update`, `dot_remove`, `dot_say`), and HTTP API (`/api/dots`, `/api/dots/:id`, `/api/dots/:id/messages`).

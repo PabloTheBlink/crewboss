@@ -106,6 +106,8 @@ test('duty prompt includes goal previous actions and duty memory', () => {
     runs: [{ started_at: at, status: 'ok', summary: 'Earlier check', actions: ['Closed duplicate'] }], now: new Date(at) });
   for (const phrase of [
     'Keep queue short', 'Earlier check', 'Closed duplicate', 'Check the oldest first',
+    'How to write messages', '1–3 short sentences', 'plain text', 'PREFERENCE notes override this',
+    'detailed account in summary, actions, and findings',
     'ONE short message', 'Stay silent only when nothing happened', 'PREFERENCE:',
     "leaves the user's own systems or cannot be undone",
     'sending anything to third parties or posting on external platforms, spending money, deleting data',
@@ -605,6 +607,22 @@ test('duty run delivers newly reported messages through the channel', async () =
   const message = f.db.listDutyMessages(duty.id)[0];
   assert.equal(message.ref, `ref-${message.id}`);
   assert.equal(message.delivered_at, at);
+  f.db.close();
+});
+
+test('long outgoing messages are logged and delivered intact', async () => {
+  const f = fixture(); const duty = add(f.db);
+  f.config.channel = { command: ['channel'], options: {}, timeout_seconds: 30 };
+  const longText = 'x'.repeat(701);
+  const spawn = pluginSpawn(({ args }) => {
+    assert.equal(args.text, longText);
+    return json({ result: { ref: 'long-ref' } });
+  });
+  await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer: response({ messages: [longText] }) }),
+    channelSpawn: spawn, stdout: sink() });
+  const run = f.db.listDutyRuns(duty.id)[0];
+  assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /long message: 701 chars/);
+  assert.equal(f.db.listDutyMessages(duty.id)[0].text, longText);
   f.db.close();
 });
 

@@ -258,6 +258,10 @@ test('dot frame includes responsibilities, rules, unread messages, CLI instructi
     'crewboss task',
     'crewboss memory',
     'PREFERENCE:',
+    'How to write messages',
+    '1–3 short sentences',
+    'plain text',
+    'detailed account in summary, actions, and findings',
     'APPROVED:',
     'DENIED:',
     'read-only investigation',
@@ -365,6 +369,7 @@ test('daily brief runs once per local day at or after brief_at and not before', 
   const briefLaunch = fakeLaunch({ answer: dotResponse({ messages: ['Daily brief: Traffic up 12%.'] }) });
   assert.equal(await runDuty(f.config, f.db.getDuty(dot.home_duty_id), { store: f.db, clock: atBrief, launch: briefLaunch, stdout: sink() }), 0);
   assert.match(briefLaunch.calls[0].prompt, /# Daily brief/);
+  assert.match(briefLaunch.calls[0].prompt, /no more than 5 short lines, in plain text/);
   assert.match(briefLaunch.calls[0].prompt, /Traffic up 12%/);
   assert.equal(f.db.getDot(dot.id).last_brief_on, '2026-12-03');
 
