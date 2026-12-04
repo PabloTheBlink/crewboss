@@ -70,6 +70,31 @@ test('MCP duty tools cover add list show pause resume remove and detached run', 
   assert.equal(results[6].result.structuredContent.removed, true);
 });
 
+test('MCP duty_wake wakes an active duty, accumulates reasons and rejects missing or paused duties', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const duty = db.createDuty({ goal: 'Watch queue', title: 'Queue' });
+  const paused = db.createDuty({ goal: 'Paused one', title: 'Paused' });
+  db.setDutyStatus(paused.id, 'paused');
+  db.close();
+  const results = await f.ask([
+    f.call('duty_wake', { id: duty.id }, 1),
+    f.call('duty_wake', { id: duty.id, reason: 'queue grew' }, 2),
+    f.call('duty_wake', { id: duty.id, reason: 'deploy done' }, 3),
+    f.call('duty_wake', { id: 'nope' }, 4),
+    f.call('duty_wake', { id: paused.id, reason: 'x' }, 5),
+    f.call('duty_wake', { id: duty.id, reason: 5 }, 6),
+  ]);
+  assert.deepEqual(results[0].result.structuredContent.wake_reasons, []);
+  assert.deepEqual(results[1].result.structuredContent.wake_reasons, ['queue grew']);
+  assert.deepEqual(results[2].result.structuredContent.wake_reasons, ['queue grew', 'deploy done']);
+  assert.equal(results[3].result.isError, true);
+  assert.match(results[3].result.structuredContent.error, /duty not found: nope/);
+  assert.equal(results[4].result.isError, true);
+  assert.match(results[4].result.structuredContent.error, /only active duties can be woken/);
+  assert.ok(results[5].error || results[5].result.isError);
+});
+
 test('MCP duty_add rejects a missing persona before creation', async () => {
   const f = fixture();
   const [res] = await f.ask([f.call('duty_add', { goal: 'Watch queue', persona: 'nobody' })]);
@@ -130,7 +155,7 @@ test('MCP initialize defaults unsupported protocol versions to the latest', asyn
 test('MCP tools/list exposes complete strict input schemas', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
-  assert.equal(res.result.tools.length, 35);
+  assert.equal(res.result.tools.length, 36);
   for (const tool of res.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.ok(Array.isArray(tool.inputSchema.required), tool.name);

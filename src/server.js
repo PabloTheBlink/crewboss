@@ -16,7 +16,7 @@ import path from 'node:path';
 import { loadConfig, validateUi } from './config.js';
 import {
   dotView, DUTY_STATUSES, dutyView, resolveDot, sayToDuty, spawnDutyRun, validateDot, validateDotPersona,
-  validateDotUpdate, validateDuty, validateDutyPersona, validateDutyUpdate,
+  validateDotUpdate, validateDuty, validateDutyPersona, validateDutyUpdate, validateWakeReason,
 } from './duties.js';
 import { isDue } from './due.js';
 import { sayToRun } from './events.js';
@@ -504,6 +504,12 @@ export function makeRoutes(ctx) {
     ['POST', /^\/api\/duties\/([^/]+)\/(pause|resume)$/, ([id, action]) => {
       if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
       return store.setDutyStatus(id, action === 'pause' ? 'paused' : 'active');
+    }],
+    ['POST', /^\/api\/duties\/([^/]+)\/wake$/, ([id], __, body) => {
+      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
+      let reason;
+      try { reason = validateWakeReason(body.reason); } catch (err) { throw new HttpError(400, err.message); }
+      try { return store.wakeDuty(id, reason); } catch (err) { throw new HttpError(409, err.message); }
     }],
     ['DELETE', /^\/api\/duties\/([^/]+)$/, ([id]) => {
       let removed;

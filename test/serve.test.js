@@ -91,6 +91,27 @@ test('API duty endpoints cover create list show pause resume delete and detached
   assert.throws(() => call('GET', `/api/duties/${id}`), /duty not found/);
 });
 
+test('API POST /api/duties/:id/wake accumulates reasons and answers 404, 409 and 400', (t) => {
+  const ws = makeRoutineWorkspace();
+  const db = openStore(ws.root);
+  t.after(() => db.close());
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
+  const call = (url, body = {}) => {
+    const route = routes.find(([m, pattern]) => m === 'POST' && pattern.test(url));
+    assert.ok(route, url);
+    return route[2](route[1].exec(url).slice(1), new URLSearchParams(), body, {});
+  };
+  const duty = db.createDuty({ goal: 'Watch queue', title: 'Queue' });
+  const paused = db.createDuty({ goal: 'Paused one', title: 'Paused' });
+  db.setDutyStatus(paused.id, 'paused');
+  assert.deepEqual(call(`/api/duties/${duty.id}/wake`).wake_reasons, []);
+  assert.deepEqual(call(`/api/duties/${duty.id}/wake`, { reason: 'queue grew' }).wake_reasons, ['queue grew']);
+  assert.deepEqual(call(`/api/duties/${duty.id}/wake`, { reason: 'deploy done' }).wake_reasons, ['queue grew', 'deploy done']);
+  assert.throws(() => call('/api/duties/nope/wake'), (err) => err.status === 404 && /duty not found/.test(err.message));
+  assert.throws(() => call(`/api/duties/${paused.id}/wake`), (err) => err.status === 409 && /only active duties/.test(err.message));
+  assert.throws(() => call(`/api/duties/${duty.id}/wake`, { reason: 5 }), (err) => err.status === 400);
+});
+
 test('API duty creation rejects a missing persona with a client error', (t) => {
   const ws = makeRoutineWorkspace();
   const db = openStore(ws.root);

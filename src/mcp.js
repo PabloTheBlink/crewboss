@@ -7,7 +7,7 @@ import readline from 'node:readline';
 import { parseModelArg } from './candidates.js';
 import {
   dotView, DUTY_STATUSES, dutyView, resolveDot, sayToDuty, validateDot, validateDotPersona, validateDotUpdate,
-  validateDuty, validateDutyPersona, validateDutyUpdate,
+  validateDuty, validateDutyPersona, validateDutyUpdate, validateWakeReason,
 } from './duties.js';
 import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
@@ -98,6 +98,7 @@ const TOOLS = [
   ['duty_say', 'Send a message to a duty.', schema({ id: taskId, text }, ['id', 'text'])],
   ['duty_pause', 'Pause a duty.', schema({ id: taskId }, ['id'])],
   ['duty_resume', 'Resume a duty now.', schema({ id: taskId }, ['id'])],
+  ['duty_wake', 'Wake an active duty now, optionally leaving a reason for its next round.', schema({ id: taskId, reason: str('Why it is being woken.') }, ['id'])],
   ['duty_remove', 'Remove a duty.', schema({ id: taskId }, ['id'])],
   ['duty_run', 'Start a detached duty run.', schema({ id: taskId, dry_run: bool('Show candidate and prompt only.') }, ['id'])],
   ['personas_list', 'List usable personas.', schema({})],
@@ -372,6 +373,10 @@ export async function startMcpServer(config, {
       case 'duty_resume': {
         if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
         return db.setDutyStatus(a.id, name === 'duty_pause' ? 'paused' : 'active');
+      }
+      case 'duty_wake': {
+        if (!db.getDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
+        return db.wakeDuty(a.id, validateWakeReason(a.reason));
       }
       case 'duty_remove':
         if (!db.removeDuty(a.id)) throw new Error(`duty not found: ${a.id}`);
