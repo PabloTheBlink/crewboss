@@ -439,11 +439,14 @@ crewboss duty pause <id>
 crewboss duty resume <id>
 crewboss duty run <id> --dry-run
 crewboss duty messages <id> --after 12 --limit 20
+crewboss duty runs --dot <name|id> --changed-since 2026-12-03T10:00:00Z --json
 crewboss duty say <id> "Yes, you may proceed" --author "Team member"
 crewboss duty say --ref <external-message-id> "No, stop there" --author "Team member"
 ```
 
 `--author NAME` identifies the sender in the duty prompt; without it, the sender is `User`. `duty messages --after ID` lists only newer messages in ID order, up to `--limit N` (default 50). Both message commands support `--json`.
+
+`duty runs` lists rounds across all duties, including dots' home conversations and responsibilities. It returns the latest 100 rounds in ID order, oldest first; `--limit N` accepts 1–500. `--after ID` selects newer IDs, while `--dot NAME|ID` limits the feed to a dot. `--changed-since ISO` selects rounds started or finished at or after a timestamp with timezone, so polling also catches a previously seen running round when it finishes. Filters combine; use `--changed-since` without `--after` to see updates to older IDs. `--json` includes each run's duty (`id`, `title`, `role`, `persona`) and dot (`id`, `name`, or `null`). MCP exposes the same feed as `duty_runs` with `after`, `dot`, `limit`, and `changed_since`.
 
 New duties are due immediately. Use `duty update <id>` (with `--title`, `--goal`, `--persona`/`--no-persona`, `--size`/`--no-size`, `--mode`, `--project`/`--no-project`, `--assignee`/`--no-assignee`) to edit a duty in place without deleting it. A persona given with `--persona` must exist and be valid when the duty is created or updated, including through MCP and HTTP. An explicit `--size` takes precedence over the persona's size; without it, the duty stores `null` and uses the persona's size, or `medium` if there is no persona. `duty show` displays the goal, settings, next check, last run, and recent outcomes in local time; add `--json` for structured output. `crewboss tick` runs due active duties in sequence; `routines install` also installs a tick timer every five minutes. Each run reviews the last five outcomes, scoped memory, recent messages, and open project tasks when `--project` is set. Its answer chooses a next check between 15 minutes and seven days. Without a valid choice, crewboss uses 24 hours. An error is retried in one hour. `status: done` stops future checks. A duty can save durable notes in `duty:<id>` memory and publishes findings and one report per run when it has a project. Read mode investigates and proposes; write mode may act. `duty run` ignores the next check time; `--dry-run` prints its candidate and full prompt without launching an agent or recording a run. Logs are in `logs/crewboss/duties/<id>/<date>/`.
 
@@ -605,6 +608,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | GET | `/dots/:id/messages` | `limit?` (1–500), `after?` (positive message ID) | Home conversation messages, oldest first; `after` returns only newer messages. |
 | POST | `/dots/:id/messages` | `{text, author?}` (text nonempty, at most 10,000 characters; author at most 80 characters) | 201 incoming message; starts a detached dot turn immediately. |
 | GET | `/duties` | `status?` (`active`, `paused`, `done`, `all`), `dot?` | Duty array. |
+| GET | `/duty-runs` | `after?` (non-negative ID), `dot?` (name or ID), `limit?` (1–500, default 100), `changed_since?` (ISO datetime with timezone) | Duty rounds with duty and dot metadata, oldest first; without `after`, the latest matching rounds. Invalid values return 400. |
 | POST | `/duties` | `{goal, title?, persona?, size?, mode?, project?, assignee?, dot?}` | 201 duty object. |
 | GET | `/duties/:id` | — | Duty with its five recent runs and messages. |
 | PATCH | `/duties/:id` | One or more of `{title?, goal?, persona?, size?, mode?, project?, assignee?, dot?}` (`null` clears persona, size, project, assignee, or dot) | Updated duty. |

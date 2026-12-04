@@ -70,6 +70,25 @@ test('MCP duty tools cover add list show pause resume remove and detached run', 
   assert.equal(results[6].result.structuredContent.removed, true);
 });
 
+test('MCP duty_runs filters dot rounds and includes a previously started run when it finishes', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const dot = db.createDot({ name: 'Test dot' });
+  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', dot_id: dot.id });
+  const old = db.startDutyRun(duty.id, null, '2026-12-03T09:00:00.000Z');
+  db.startDutyRun(duty.id, null, '2026-12-03T09:05:00.000Z');
+  db.db.prepare('UPDATE duty_runs SET status = ?, finished_at = ? WHERE id = ?')
+    .run('ok', '2026-12-03T10:05:00.000Z', old);
+  db.close();
+  const [res, invalid] = await f.ask([
+    f.call('duty_runs', { dot: dot.id, changed_since: '2026-12-03T10:00:00Z' }, 1),
+    f.call('duty_runs', { limit: 501 }, 2),
+  ]);
+  assert.deepEqual(res.result.structuredContent.items.map((run) => run.id), [old]);
+  assert.deepEqual(res.result.structuredContent.items[0].dot, { id: dot.id, name: dot.name });
+  assert.ok(invalid.error || invalid.result.isError);
+});
+
 test('MCP duty_wake wakes an active duty, accumulates reasons and rejects missing or paused duties', async () => {
   const f = fixture();
   const db = openStore(f.root);
@@ -155,7 +174,7 @@ test('MCP initialize defaults unsupported protocol versions to the latest', asyn
 test('MCP tools/list exposes complete strict input schemas', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
-  assert.equal(res.result.tools.length, 45);
+  assert.equal(res.result.tools.length, 46);
   for (const tool of res.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.ok(Array.isArray(tool.inputSchema.required), tool.name);

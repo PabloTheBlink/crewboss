@@ -17,6 +17,7 @@ import { loadConfig, validateUi } from './config.js';
 import {
   dotView, DUTY_STATUSES, dutyView, resolveDot, sayToDuty, spawnDutyRun, validateDot, validateDotPersona,
   validateDotUpdate, validateDuty, validateDutyMessageAfter, validateDutyPersona, validateDutyUpdate, validateWakeReason,
+  validateDutyRunsOptions,
 } from './duties.js';
 import { isDue } from './due.js';
 import { eventView, sayToRun } from './events.js';
@@ -488,6 +489,17 @@ export function makeRoutes(ctx) {
         dotId = dot.id;
       }
       return store.listDuties({ status, dotId });
+    }],
+    ['GET', /^\/api\/duty-runs$/, (_, query) => {
+      let options;
+      try { options = validateDutyRunsOptions({ after: query.get('after'), limit: query.get('limit'),
+        changedSince: query.get('changed_since') }); }
+      catch (err) { throw new HttpError(400, err.message); }
+      const dotRef = query.get('dot');
+      if (dotRef !== null && !dotRef.trim()) throw new HttpError(400, 'dot must not be empty');
+      const dot = dotRef === null ? null : store.getDot(dotRef);
+      if (dotRef !== null && !dot) throw new HttpError(404, `dot not found: ${dotRef}`);
+      return store.listDutyRunsFeed({ ...options, dotId: dot?.id ?? null });
     }],
     ['POST', /^\/api\/duties$/, (_, __, body) => {
       try {

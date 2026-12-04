@@ -534,6 +534,30 @@ export function validateDutyMessageAfter(after) {
   return Number(after);
 }
 
+/** Validate the shared CLI, HTTP and MCP duty-run feed cursors. */
+export function validateDutyRunsOptions({ after = null, limit = null, changedSince = null } = {}) {
+  if (after !== null && (!/^(0|[1-9][0-9]*)$/.test(String(after)) || !Number.isSafeInteger(Number(after)))) {
+    throw new Error('after must be a non-negative integer');
+  }
+  if (limit !== null && (!/^[1-9][0-9]*$/.test(String(limit)) || !Number.isSafeInteger(Number(limit)) || Number(limit) > 500)) {
+    throw new Error('limit must be from 1 to 500');
+  }
+  if (changedSince !== null) {
+    const match = typeof changedSince === 'string'
+      ? /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/i.exec(changedSince) : null;
+    if (!match || Number(match[2]) < 1 || Number(match[2]) > 12 || Number(match[3]) < 1
+      || Number(match[3]) > new Date(Date.UTC(Number(match[1]), Number(match[2]), 0)).getUTCDate()
+      || Number(match[4]) > 23 || Number(match[5]) > 59 || Number(match[6]) > 59
+      || (match[7] !== undefined && (Number(match[7]) > 23 || Number(match[8]) > 59))
+      || !Number.isFinite(Date.parse(changedSince))) throw new Error('changed-since must be an ISO datetime with timezone');
+  }
+  return {
+    after: after === null ? null : Number(after),
+    limit: limit === null ? 100 : Number(limit),
+    changedSince: changedSince === null ? null : new Date(changedSince).toISOString(),
+  };
+}
+
 export function spawnDutyRun(config, dutyId, { dryRun = false, spawn = nodeSpawn, env = process.env } = {}) {
   const args = [BIN_PATH, '--config', config.path, 'duty', 'run', dutyId, ...(dryRun ? ['--dry-run'] : [])];
   const child = spawn(process.execPath, args, { cwd: config.root, stdio: 'ignore', detached: true, env });

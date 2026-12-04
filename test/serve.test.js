@@ -91,6 +91,30 @@ test('API duty endpoints cover create list show pause resume delete and detached
   assert.throws(() => call('GET', `/api/duties/${id}`), /duty not found/);
 });
 
+test('API duty-runs returns joined rounds and rejects invalid cursors, limits, dates and dots', async (t) => {
+  const ws = makeRoutineWorkspace();
+  const db = openStore(ws.root);
+  t.after(() => db.close());
+  const dot = db.createDot({ name: 'Test dot' });
+  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', dot_id: dot.id });
+  const old = db.startDutyRun(duty.id, null, '2026-12-03T09:00:00.000Z');
+  db.startDutyRun(duty.id, null, '2026-12-03T09:05:00.000Z');
+  db.db.prepare('UPDATE duty_runs SET status = ?, finished_at = ? WHERE id = ?')
+    .run('ok', '2026-12-03T10:05:00.000Z', old);
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
+  const route = routes.find(([method, pattern]) => method === 'GET' && pattern.test('/api/duty-runs'));
+  const call = (query) => route[2]([], new URLSearchParams(query), {}, {});
+  const [run] = call(new URLSearchParams({ dot: dot.name, changed_since: '2026-12-03T10:00:00Z' }));
+  assert.equal(run.id, old);
+  assert.deepEqual(call(new URLSearchParams({ changed_since: '2026-12-03T11:00:00+01:00' })).map((row) => row.id), [old]);
+  assert.deepEqual(run.dot, { id: dot.id, name: dot.name });
+  assert.deepEqual(run.duty, { id: duty.id, title: 'Queue', role: 'responsibility', persona: null });
+  for (const query of ['after=-1', 'after=1.5', 'limit=0', 'limit=501', 'changed_since=tomorrow',
+    'changed_since=2026-02-30T10:00:00Z', 'dot=']) {
+    assert.throws(() => call(query), (err) => err.status === 400, query);
+  }
+});
+
 test('API POST /api/duties/:id/wake accumulates reasons and answers 404, 409 and 400', (t) => {
   const ws = makeRoutineWorkspace();
   const db = openStore(ws.root);

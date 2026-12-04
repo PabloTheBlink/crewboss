@@ -76,6 +76,53 @@ test('duty CLI add list show pause resume and rm support JSON', async () => {
   assert.equal((await call('list')).length, 0);
 });
 
+test('duty runs CLI orders after and recent limits oldest first with joined duty and dot fields', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Test dot', persona: 'helper' }, at);
+  const responsibility = add(f.db, { title: 'Review queue', dot_id: dot.id });
+  const standalone = add(f.db, { title: 'Check logs' });
+  const first = f.db.startDutyRun(dot.home_duty_id, null, at);
+  const second = f.db.startDutyRun(responsibility.id, null, '2026-12-03T10:01:00.000Z');
+  const third = f.db.startDutyRun(standalone.id, null, '2026-12-03T10:02:00.000Z');
+  f.db.setDutyRunPlan(second, { deep: true, tier: 'large', model: 'example:model' });
+  f.db.db.prepare('UPDATE duty_runs SET status = ?, summary = ?, actions = ?, finished_at = ? WHERE id = ?')
+    .run('ok', 'Reviewed the queue', '["Checked items"]', '2026-12-03T10:03:00.000Z', second);
+  const call = async (...argv) => {
+    const stdout = sink(); const stderr = sink();
+    const code = await runCli(['duty', 'runs', ...argv, '--json'], { cwd: f.root, stdout, stderr, now: clock });
+    assert.equal(code, 0, stderr.text());
+    return JSON.parse(stdout.text());
+  };
+  assert.deepEqual((await call('--limit', '2')).map((run) => run.id), [second, third]);
+  assert.deepEqual((await call('--after', String(first), '--limit', '1')).map((run) => run.id), [second]);
+  assert.deepEqual((await call('--dot', dot.name)).map((run) => run.id), [first, second]);
+  assert.deepEqual((await call('--dot', dot.id)).map((run) => run.id), [first, second]);
+  const [run] = await call('--after', String(first), '--limit', '1');
+  assert.deepEqual(run.duty, { id: responsibility.id, title: 'Review queue', role: 'responsibility', persona: null });
+  assert.deepEqual(run.dot, { id: dot.id, name: dot.name });
+  assert.deepEqual(run.actions, ['Checked items']);
+  assert.equal(run.deep, true);
+  assert.equal(run.tier, 'large');
+  assert.equal(run.model, 'example:model');
+  assert.equal((await call('--after', String(second)))[0].dot, null);
+  const stdout = sink(); const stderr = sink();
+  assert.equal(await runCli(['duty', 'runs', '--after', String(first)], { cwd: f.root, stdout, stderr }), 0);
+  assert.match(stdout.text(), new RegExp(`#${second} Test dot · Review queue \\[ok\\]`));
+});
+
+test('duty runs changed-since returns an older run finished after the poll time', async () => {
+  const f = fixture();
+  const duty = add(f.db);
+  const old = f.db.startDutyRun(duty.id, null, '2026-12-03T09:00:00.000Z');
+  f.db.startDutyRun(duty.id, null, '2026-12-03T09:10:00.000Z');
+  f.db.db.prepare('UPDATE duty_runs SET status = ?, finished_at = ? WHERE id = ?')
+    .run('ok', '2026-12-03T10:05:00.000Z', old);
+  const stdout = sink(); const stderr = sink();
+  assert.equal(await runCli(['duty', 'runs', '--changed-since', '2026-12-03T10:00:00Z', '--json'],
+    { cwd: f.root, stdout, stderr }), 0, stderr.text());
+  assert.deepEqual(JSON.parse(stdout.text()).map((run) => run.id), [old]);
+});
+
 test('tick runs only due active duties and respects both locks', async () => {
   const f = fixture();
   const due = add(f.db);

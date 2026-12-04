@@ -851,6 +851,29 @@ export class Store {
       .map(dutyRunRow);
   }
 
+  listDutyRunsFeed({ after = null, dotId = null, limit = 100, changedSince = null } = {}) {
+    const where = [];
+    const params = [];
+    if (after !== null) { where.push('r.id > ?'); params.push(after); }
+    if (dotId !== null) { where.push('d.dot_id = ?'); params.push(dotId); }
+    if (changedSince !== null) {
+      where.push('(r.started_at >= ? OR r.finished_at >= ?)');
+      params.push(changedSince, changedSince);
+    }
+    const rows = this.db.prepare(`SELECT r.*, d.title AS duty_title, d.role AS duty_role,
+      d.persona AS duty_persona, dot.id AS dot_meta_id, dot.name AS dot_name
+      FROM duty_runs r JOIN duties d ON d.id = r.duty_id
+      LEFT JOIN dots dot ON dot.id = d.dot_id
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY r.id ${after === null ? 'DESC' : 'ASC'} LIMIT ?`).all(...params, limit);
+    if (after === null) rows.reverse();
+    return rows.map(({ duty_title, duty_role, duty_persona, dot_meta_id, dot_name, ...row }) => ({
+      ...dutyRunRow(row),
+      duty: { id: row.duty_id, title: duty_title, role: duty_role, persona: duty_persona },
+      dot: dot_meta_id === null ? null : { id: dot_meta_id, name: dot_name },
+    }));
+  }
+
   /** Record how a round runs: whether it is deep, and the tier and model chosen for it. */
   setDutyRunPlan(runId, { deep, tier, model }) {
     this.db.prepare('UPDATE duty_runs SET deep = ?, tier = ?, model = ? WHERE id = ?').run(deep ? 1 : 0, tier, model, runId);

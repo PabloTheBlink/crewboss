@@ -9,6 +9,7 @@ import {
   validateDot, validateDotPersona, validateDotUpdate, validateDuty, validateDutyMessage, validateDutyMessageAfter,
   validateDutyMessageAuthor, validateDutyPersona,
   validateDutyUpdate, validateWakeReason,
+  validateDutyRunsOptions,
 } from './duties.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
@@ -71,6 +72,7 @@ commands:
   duty wake <id> [--reason "<text>"] [--json]
   duty say <id> "<text>" [--author NAME] [--json] | duty say --ref <ref> "<text>" [--author NAME] [--json]
   duty messages <id> [--after ID] [--limit N] [--json]
+  duty runs [--after ID] [--dot D] [--limit N] [--changed-since ISO] [--json]
   tick
   mod add <source> [--ref REF] [--yes] [--json]
   mod search [query] [--json] [--limit N]
@@ -134,6 +136,7 @@ const DUTY_SPECS = {
   wake: { positions: ['id'], options: ['reason'] },
   say: { positions: ['id', 'text'], options: ['ref', 'author'] },
   messages: { positions: ['id'], options: ['after', 'limit'] },
+  runs: { positions: [], options: ['after', 'dot', 'limit', 'changed-since'] },
 };
 const DOT_SPECS = {
   add: { positions: ['name'], options: ['persona', 'size', 'mode', 'brief-at', 'rules'] },
@@ -300,6 +303,12 @@ function parseDuty(rest) {
   if (action === 'messages' && dutyArgs.limit !== undefined && (!/^[1-9][0-9]*$/.test(dutyArgs.limit) || Number(dutyArgs.limit) > 500)) throw new UsageError('limit must be from 1 to 500');
   if (action === 'messages') {
     try { dutyArgs.after = validateDutyMessageAfter(dutyArgs.after); }
+    catch (err) { throw new UsageError(err.message); }
+  }
+  if (action === 'runs') {
+    if (dutyArgs.dot !== undefined && !dutyArgs.dot.trim()) throw new UsageError('--dot must not be empty');
+    try { dutyArgs.runsOptions = validateDutyRunsOptions({ after: dutyArgs.after ?? null, limit: dutyArgs.limit ?? null,
+      changedSince: dutyArgs['changed-since'] ?? null }); }
     catch (err) { throw new UsageError(err.message); }
   }
   if (action === 'say') {
@@ -843,6 +852,12 @@ export async function main(argv, {
         if (action === 'list') {
           const dotId = args.dot !== undefined ? resolveDot(db, args.dot).id : null;
           print(db.listDuties({ status: args.status ?? 'all', dotId }));
+          return 0;
+        }
+        if (action === 'runs') {
+          const dotId = args.dot !== undefined ? resolveDot(db, args.dot).id : null;
+          const runs = db.listDutyRunsFeed({ ...args.runsOptions, dotId });
+          stdout.write(`${args.json ? JSON.stringify(runs, null, 2) : runs.map((run) => `#${run.id} ${run.dot?.name ?? '—'} · ${run.duty.title} [${run.status}] ${run.started_at}→${run.finished_at ?? '—'} ${(run.summary ?? '').replace(/\s+/g, ' ').slice(0, 100)}`).join('\n')}\n`);
           return 0;
         }
         const dutyId = action === 'say' && args.ref ? db.dutyIdForRef(args.ref) : args.id;

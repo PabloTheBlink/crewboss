@@ -8,6 +8,7 @@ import { parseModelArg } from './candidates.js';
 import {
   dotView, DUTY_STATUSES, dutyView, resolveDot, sayToDuty, validateDot, validateDotPersona, validateDotUpdate,
   validateDuty, validateDutyMessageAfter, validateDutyPersona, validateDutyUpdate, validateWakeReason,
+  validateDutyRunsOptions,
 } from './duties.js';
 import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
@@ -109,6 +110,10 @@ const TOOLS = [
     deep_max_per_hour: num('Deep rounds allowed per hour, 0 to 100.', { minimum: 0, maximum: 100 }),
   }, ['id'])],
   ['duty_list', 'List duties.', schema({ status: str('Duty status.', { enum: [...DUTY_STATUSES, 'all'] }), dot: str('Filter by dot ID or name.') })],
+  ['duty_runs', 'List duty rounds, oldest first; changed_since includes newly started or finished rounds.', schema({
+    after: num('Return rounds after this ID.', { minimum: 0 }), dot: str('Filter by dot ID or name.'), limit,
+    changed_since: str('ISO datetime with timezone; include rounds started or finished since then.'),
+  })],
   ['duty_show', 'Show a duty and recent runs.', schema({ id: taskId }, ['id'])],
   ['duty_messages', 'List a duty conversation.', schema({ id: taskId, after: num('Return messages after this ID.', { minimum: 1 }), limit }, ['id'])],
   ['duty_say', 'Send a message to a duty.', schema({ id: taskId, text, author: str('Message author, at most 80 characters.') }, ['id', 'text'])],
@@ -402,6 +407,11 @@ export async function startMcpServer(config, {
       case 'duty_list': {
         const dotId = a.dot !== undefined ? resolveDot(db, a.dot).id : null;
         return db.listDuties({ status: a.status ?? 'all', dotId });
+      }
+      case 'duty_runs': {
+        const dotId = a.dot !== undefined ? resolveDot(db, a.dot).id : null;
+        return db.listDutyRunsFeed({ ...validateDutyRunsOptions({ after: a.after ?? null, limit: a.limit ?? null,
+          changedSince: a.changed_since ?? null }), dotId });
       }
       case 'duty_show': {
         const duty = dutyView(db, a.id);

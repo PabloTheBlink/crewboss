@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Duty round feed across CLI (`duty runs`), HTTP (`GET /api/duty-runs`) and MCP (`duty_runs`), with dot filtering, ID cursor and started/finished time polling.
 - Routines can name a dot to receive their requested notifications and high or critical findings after a run.
 
 ### Cambiado
