@@ -226,6 +226,22 @@ test('MCP run_show and runs_list expose preflight status with events and say', a
   notes.close();
 });
 
+test('MCP events include launcher notify and owning dot', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const dot = db.createDot({ name: 'Alpha' });
+  const notify = `duty:${dot.home_duty_id}`;
+  const dutyRun = db.startRun({ kind: 'agent', name: 'dev', notify });
+  const sessionRun = db.startRun({ kind: 'agent', name: 'dev', notify: 'uds:/tmp/test-session.sock' });
+  db.addEvent(dutyRun, { direction: 'out', kind: 'note', message: 'Dot update' });
+  db.addEvent(sessionRun, { direction: 'out', kind: 'note', message: 'Session update' });
+  db.close();
+  const [response] = await f.ask([f.call('events')]);
+  assert.deepEqual(response.result.structuredContent.items.map(({ notify: address, dot: owner }) => [address, owner]), [
+    [notify, { id: dot.id, name: dot.name }], ['uds:/tmp/test-session.sock', null],
+  ]);
+});
+
 test('MCP say remember:false opts out of answer memory', async () => {
   const f = fixture();
   const db = openStore(f.root);

@@ -417,6 +417,9 @@ How a dot works:
 - **Idle help:** When nothing is pending, a dot may schedule an optional read-only check (`next_check_in_minutes`, 15 minutes to 7 days) to look for useful ways to help toward your goals and propose them; omitting it leaves the home conversation unscheduled until you message it or the next brief is due.
 - **Chat style:** Each dot message is at most 200 characters and 1–2 sentences, with no lists and at most one number unless you asked for numbers. The dot keeps details in its activity and shares them when asked.
 - **Activity view:** `crewboss dot show <name|id>` displays the dot's rules, brief schedule, recent conversation, and every responsibility with its status, next check, latest run summary, and waiting questions.
+- **Thread status:** `dot list --json`, `dot show --json`, MCP, and `/api/dots` expose `status` (the latest finished home round summary, one line and at most 200 characters), `status_at`, and `last_message_id`. A client can show one thread per dot and use the message ID to check for newer conversation messages.
+- **Other dots:** Each home round sees a short directory of other dots and their status lines. Conversations stay separate; a dot opens another dot's activity or messages only when the user's request needs it, and can send work or a question with `dot say`.
+- **Event routing:** JSON events from CLI, MCP, and `/api/events` include the run's `notify` address (or `null`) and `dot` (`{id, name}` or `null`) when a `duty:<id>` launcher belongs to a dot.
 
 ## Duties
 

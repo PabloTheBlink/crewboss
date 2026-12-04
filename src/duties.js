@@ -368,13 +368,18 @@ export function dotView(db, idOrName) {
   return { ...dot, responsibilities, messages, watches: db.listWatches({ dotId: dot.id }) };
 }
 
-export function buildDutyPrompt(config, duty, { persona = null, dot = null, responsibilities = [], brief = false,
+export function buildDutyPrompt(config, duty, { persona = null, dot = null, otherDots = [], responsibilities = [], brief = false,
   memory = '', runs = [], openTasks = [], messages = [], unread = [], updates = [], wakeReasons = [], roundKind = null, now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
   if (duty.role === 'home' && dot) {
     parts.push(dotFrame(dot));
+    const peers = otherDots.filter((other) => other.id !== dot.id).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 12);
+    if (peers.length) {
+      const directory = peers.map((other) => `- ${other.name}: ${other.status || 'no recent activity'}`.replace(/\s+/g, ' ').slice(0, 160)).join('\n');
+      parts.push(`# Other dots\n\n${directory}\n\nTheir conversations are separate and are not in your context. Look at one only when the user's request needs it, with \`crewboss dot show <name>\` or \`crewboss dot messages <name> --limit 20\`. To hand work or a question to another dot, run \`crewboss dot say <name> "<text>" --author "<your name>"\`. Never copy another dot's conversation into yours.`);
+    }
     if (!brief && unread.length === 0 && wakeReasons.length === 0) {
       parts.push("# Heartbeat round\n\nReview your responsibilities and the user's goals. Pick something useful to move forward: start or adjust a responsibility, launch an agent, or propose an idea. Tell the user in one short message what you are doing. Stay silent only if there is truly nothing useful.");
     }
@@ -634,7 +639,7 @@ export async function runDuty(config, duty, {
         }));
       }
       const prompt = buildDutyPrompt(config, { ...duty, mode: effectiveMode }, {
-        persona, dot, responsibilities, brief, memory: memorySection(db, scopes, config.memoryMaxBytes),
+        persona, dot, otherDots: isHome && dot ? db.listDots() : [], responsibilities, brief, memory: memorySection(db, scopes, config.memoryMaxBytes),
         runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId).slice(0, 5), openTasks,
         messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, updates, wakeReasons, roundKind, now,
       });

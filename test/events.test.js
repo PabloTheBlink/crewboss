@@ -15,7 +15,7 @@ import {
 import { runRoutine } from '../src/routines.js';
 import { buildCommand, launch } from '../src/runners/index.js';
 import { withoutSessionCredentials } from '../src/session.js';
-import { startServer } from '../src/server.js';
+import { makeRoutes, startServer } from '../src/server.js';
 import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
 import { BIN_PATH } from '../src/units.js';
 import {
@@ -289,7 +289,7 @@ test('events lists out events as one short line each, with --since, --run, --all
 
   const json = (await cli(['events', '--json', '--all'], { env })).out.trimEnd().split('\n').map((l) => JSON.parse(l));
   assert.equal(json.length, 3);
-  assert.deepEqual(json[0], { ...a, run_name: 'dev', repo: 'shop' });
+  assert.deepEqual(json[0], { ...a, run_name: 'dev', repo: 'shop', notify: null, dot: null });
   assert.equal(json[2].repo, 'api');
   assert.equal((await cli(['events', '--limit', '1'], { env })).out.trimEnd().split('\n').length, 1);
   assert.equal((await cli(['events', '--since', 'x'], { env })).code, 2);
@@ -340,6 +340,40 @@ test('events --follow starts from now, prints new events as they arrive and stop
   assert.equal(await running, 0);
   assert.match(stdout.text(), /question: new news\n$/);
   assert.ok(!stdout.text().includes('old news') && !stdout.text().includes('not for the watcher'));
+  store.close();
+});
+
+test('CLI JSON events and follow identify a dot duty launcher and leave session events unassigned', async () => {
+  const { config, store, cli, agentEnv } = setup();
+  const dot = store.createDot({ name: 'Alpha' });
+  const notify = `duty:${dot.home_duty_id}`;
+  const launcher = fakeLaunch({ answer: 'Done.' });
+  assert.equal(await runAgent(config, 'dev', 'Check the task', { notify, launch: launcher, stdout: sink(), stderr: sink() }), 0);
+  const run = store.listRuns({ kind: 'agent' }).find((item) => item.notify === notify);
+  assert.ok(run);
+  const env = { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG };
+  const listed = (await cli(['events', '--json', '--run', String(run.id)], { env })).out.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(listed.map((event) => [event.notify, event.dot]), [
+    [notify, { id: dot.id, name: dot.name }], [notify, { id: dot.id, name: dot.name }],
+  ]);
+  const session = store.startRun({ kind: 'agent', name: 'dev', notify: 'uds:/tmp/test-session.sock' });
+  store.addEvent(session, { direction: 'out', kind: 'note', message: 'Session update' });
+  const sessionEvent = JSON.parse((await cli(['events', '--json', '--run', String(session)], { env })).out);
+  assert.equal(sessionEvent.notify, 'uds:/tmp/test-session.sock');
+  assert.equal(sessionEvent.dot, null);
+  const stdout = sink();
+  let stop;
+  const stopped = new Promise((resolve) => { stop = resolve; });
+  const following = runEventsCommand(config, 'events', { follow: true, json: true, since: store.lastEventId() },
+    { stdout, stopped, pollMs: 5, env });
+  store.addEvent(run.id, { direction: 'out', kind: 'note', message: 'Follow update' });
+  await new Promise((resolve) => {
+    const timer = setInterval(() => { if (stdout.text()) { clearInterval(timer); resolve(); } }, 5);
+  });
+  stop();
+  assert.equal(await following, 0);
+  assert.deepEqual(JSON.parse(stdout.text()).dot, { id: dot.id, name: dot.name });
+  assert.equal(JSON.parse(stdout.text()).notify, notify);
   store.close();
 });
 
@@ -676,6 +710,25 @@ test('GET /api/events lists events with run name and repo, filtered by since, ru
   }
   assert.equal((await request(srv, 'GET', '/api/events', { auth: false })).status, 200, 'loopback does not require a token');
   assert.equal((await request(srv, 'GET', '/api/events', { auth: false, headers: { Origin: 'http://evil.example' } })).status, 403, 'foreign Origin is still rejected');
+});
+
+test('API events identify a dot duty launcher and leave session events unassigned', () => {
+  const ws = makeWorkspace();
+  const config = loadConfig(ws.configPath);
+  const store = openStore(ws.root);
+  const dot = store.createDot({ name: 'Alpha' });
+  const notify = `duty:${dot.home_duty_id}`;
+  const dutyRun = store.startRun({ kind: 'agent', name: 'dev', notify });
+  const sessionRun = store.startRun({ kind: 'agent', name: 'dev', notify: 'uds:/tmp/test-session.sock' });
+  store.addEvent(dutyRun, { direction: 'out', kind: 'note', message: 'Dot update' });
+  store.addEvent(sessionRun, { direction: 'out', kind: 'note', message: 'Session update' });
+  const routes = makeRoutes({ config, store });
+  const route = routes.find(([method, pattern]) => method === 'GET' && pattern.test('/api/events'));
+  const rows = route[2]([], new URLSearchParams(), {}, {});
+  assert.deepEqual(rows.map(({ notify: address, dot: owner }) => [address, owner]), [
+    [notify, { id: dot.id, name: dot.name }], ['uds:/tmp/test-session.sock', null],
+  ]);
+  store.close();
 });
 
 test('GET /api/runs/<id> includes the events of the run, both directions', async (t) => {

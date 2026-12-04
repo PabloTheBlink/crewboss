@@ -24,6 +24,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Dot thread views now expose the latest finished home status, its timestamp, and the latest home message ID. Home prompts include a compact directory of other dots with guidance for looking up or messaging one when needed. JSON events include their run launcher and owning dot, where applicable.
 - Duty and dot conversations now store optional message authors (migration 18), show them in prompts, and support message cursors through CLI, MCP, and HTTP.
 - `crewboss personas list [--json]` and `GET /api/personas`: sorted persona summaries (`name`, `mod`, `mode`, `size`, `dir`, `description`) so clients can offer and validate personas; a persona that fails to load is listed with an `error` instead of stopping the listing.
 - Dots (migration 13): personal assistants built on top of duties with a dedicated home conversation duty (`duties.role`, `duties.dot_id`), immediate detached replies on `dot say` / `duty say` to a home duty, non-blocking home-duty dispatch in `tick`, per-dot rules injected above generic approval guidance, persona inheritance and `dot:<id>` memory scope, daily briefs (`brief_at` / `last_brief_on`), idle read-only help with optional `next_check_in_minutes`, activity view (`dot show`), CLI (`dot add|list|show|update|rm|say` and `duty add|list|update --dot`), MCP (`dot_add`, `dot_list`, `dot_show`, `dot_update`, `dot_remove`, `dot_say`), and HTTP API (`/api/dots`, `/api/dots/:id`, `/api/dots/:id/messages`).

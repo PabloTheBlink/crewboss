@@ -19,7 +19,7 @@ import {
   validateDotUpdate, validateDuty, validateDutyMessageAfter, validateDutyPersona, validateDutyUpdate, validateWakeReason,
 } from './duties.js';
 import { isDue } from './due.js';
-import { sayToRun } from './events.js';
+import { eventView, sayToRun } from './events.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { nextRunAt } from './launchd.js';
 import { isLockHeld } from './lock.js';
@@ -364,7 +364,7 @@ export function makeRoutes(ctx) {
     return events.map((event) => {
       if (!runs.has(event.run_id)) runs.set(event.run_id, store.getRun(event.run_id));
       const run = runs.get(event.run_id);
-      return { ...event, run_name: run?.name ?? null, repo: run?.work_dir ? path.basename(run.work_dir) : null };
+      return eventView(store, event, run);
     });
   };
 

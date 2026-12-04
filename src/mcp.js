@@ -11,7 +11,7 @@ import {
 } from './duties.js';
 import { loadConfig, TIER_SIZES } from './config.js';
 import { isDueDate } from './due.js';
-import { sayToRun } from './events.js';
+import { eventView, sayToRun } from './events.js';
 import { isValidScope } from './memory.js';
 import { listConfiguredPersonas, loadConfiguredPersona, PERSONA_MODES } from './personas.js';
 import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './server.js';
@@ -171,10 +171,7 @@ function cappedAnswer(run, config) {
 }
 function viewRun(run) { return { ...run, repo: run.work_dir ? path.basename(run.work_dir) : null }; }
 function eventViews(db, rows) {
-  return rows.map((row) => {
-    const run = db.getRun(row.run_id);
-    return { ...row, run_name: run?.name ?? null, repo: run?.work_dir ? path.basename(run.work_dir) : null };
-  });
+  return rows.map((row) => eventView(db, row));
 }
 function detached(spawn, args, config, env, onFailure = () => {}) {
   const child = spawn(process.execPath, [BIN_PATH, '--config', config.path, ...args], {

@@ -423,6 +423,14 @@ function dutyRow(row) {
 function dutyRunRow(row) {
   return { ...row, actions: JSON.parse(row.actions), ...('deep' in row ? { deep: Boolean(row.deep) } : {}) };
 }
+const DOT_SELECT = `SELECT d.*, h.id AS home_duty_id, latest.summary AS status, latest.finished_at AS status_at,
+  (SELECT MAX(id) FROM duty_messages WHERE duty_id = h.id) AS last_message_id
+  FROM dots d LEFT JOIN duties h ON h.dot_id = d.id AND h.role = 'home'
+  LEFT JOIN duty_runs latest ON latest.id = (
+    SELECT id FROM duty_runs WHERE duty_id = h.id AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1)`;
+function dotRow(row) {
+  return row ? { ...row, status: row.status === null ? null : row.status.replace(/\s+/g, ' ').trim().slice(0, 200) } : null;
+}
 const DOT_FIELDS = ['name', 'persona', 'size', 'mode', 'rules', 'brief_at'];
 export const ORPHAN_SUMMARY = 'process gone';
 
@@ -657,17 +665,13 @@ export class Store {
   }
 
   getDot(idOrName) {
-    const sql = `SELECT d.*, h.id AS home_duty_id
-      FROM dots d LEFT JOIN duties h ON h.dot_id = d.id AND h.role = 'home'`;
-    const row = this.db.prepare(`${sql} WHERE d.id = ?`).get(idOrName)
-      ?? this.db.prepare(`${sql} WHERE d.name = ?`).get(idOrName);
-    return row ? { ...row } : null;
+    const row = this.db.prepare(`${DOT_SELECT} WHERE d.id = ?`).get(idOrName)
+      ?? this.db.prepare(`${DOT_SELECT} WHERE d.name = ?`).get(idOrName);
+    return dotRow(row);
   }
 
   listDots() {
-    return this.db.prepare(`SELECT d.*, h.id AS home_duty_id
-      FROM dots d LEFT JOIN duties h ON h.dot_id = d.id AND h.role = 'home'
-      ORDER BY d.created_at, d.id`).all().map((row) => ({ ...row }));
+    return this.db.prepare(`${DOT_SELECT} ORDER BY d.created_at, d.id`).all().map(dotRow);
   }
 
   createWatch({ dot_id, name, command, every_minutes = 15 }, now = new Date().toISOString()) {

@@ -27,6 +27,16 @@ const ID_RE = /^[1-9][0-9]*$/;
 
 const oneLine = (text) => String(text).replace(/\s*\n\s*/g, ' ').trim();
 
+/** Enrich a stored event with its launcher and the dot owning a duty launcher. */
+export function eventView(db, event, run = db.getRun(event.run_id)) {
+  const notify = run?.notify ?? null;
+  const dutyId = dutyFromAddress(notify);
+  const duty = dutyId ? db.getDuty(dutyId) : null;
+  const dot = duty?.dot_id ? db.getDot(duty.dot_id) : null;
+  return { ...event, run_name: run?.name ?? null, repo: run?.work_dir ? path.basename(run.work_dir) : null,
+    notify, dot: dot ? { id: dot.id, name: dot.name } : null };
+}
+
 /** Reply to a run and retain the answer in that run's persona or routine memory. */
 export function sayToRun(store, run, message, { remember = true, memoryMaxBytes = 8192, warn = () => {} } = {}) {
   const event = store.addEvent(run.id, { direction: 'in', kind: 'reply', message });
@@ -279,7 +289,7 @@ export async function runEventsCommand(config, action, args, {
         if (!runs.has(event.run_id)) runs.set(event.run_id, db.getRun(event.run_id));
         const run = runs.get(event.run_id);
         stdout.write(args.json
-          ? `${JSON.stringify({ ...event, run_name: run?.name ?? null, repo: run?.work_dir ? path.basename(run.work_dir) : null })}\n`
+          ? `${JSON.stringify(eventView(db, event, run))}\n`
           : `${formatEventLine(event, run)}\n`);
       };
       let since = args.since === undefined ? null : Number(args.since);
