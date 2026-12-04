@@ -193,8 +193,12 @@ export function validateWakeReason(reason) {
   return reason.trim() || null;
 }
 
-export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout_minutes'];
-const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee', 'dot', 'timeout_minutes'];
+export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout_minutes',
+  'deep_size', 'deep_allow_paid', 'deep_max_per_hour'];
+const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee', 'dot', 'timeout_minutes', 'deep_size'];
+/** Deep rounds a duty may run per hour unless it says otherwise. */
+export const DEFAULT_DEEP_MAX_PER_HOUR = 4;
+export const MAX_DEEP_MAX_PER_HOUR = 100;
 export const DOT_UPDATE_FIELDS = ['name', 'persona', 'size', 'mode', 'rules', 'brief_at'];
 const DOT_CLEARABLE_FIELDS = ['persona', 'size', 'rules', 'brief_at'];
 
@@ -203,6 +207,21 @@ function validateDutyField(key, value, { nullable = false } = {}) {
   if (key === 'size') {
     if (!['small', 'medium', 'large'].includes(value)) throw new Error('duty size must be small, medium or large');
     return value;
+  }
+  if (key === 'deep_size') {
+    if (!['small', 'medium', 'large'].includes(value)) throw new Error('duty deep_size must be small, medium or large');
+    return value;
+  }
+  if (key === 'deep_allow_paid') {
+    if (typeof value !== 'boolean') throw new Error('duty deep_allow_paid must be true or false');
+    return value;
+  }
+  if (key === 'deep_max_per_hour') {
+    const n = typeof value === 'string' && /^[0-9]+$/.test(value) ? Number(value) : value;
+    if (!Number.isInteger(n) || n < 0 || n > MAX_DEEP_MAX_PER_HOUR) {
+      throw new Error(`duty deep_max_per_hour must be an integer from 0 to ${MAX_DEEP_MAX_PER_HOUR}`);
+    }
+    return n;
   }
   if (key === 'mode') {
     if (!['read', 'write'].includes(value)) throw new Error('duty mode must be read or write');
@@ -229,7 +248,12 @@ export function validateDuty(input) {
   }
   const timeout = input.timeout_minutes === undefined || input.timeout_minutes === null
     ? null : validateDutyField('timeout_minutes', input.timeout_minutes);
-  return { ...input, timeout_minutes: timeout, title: input.title ?? input.goal.trim().slice(0, 80), size: input.size ?? null, mode: input.mode ?? 'read' };
+  const deepSize = input.deep_size === undefined || input.deep_size === null ? null : validateDutyField('deep_size', input.deep_size);
+  const deepAllowPaid = input.deep_allow_paid === undefined || input.deep_allow_paid === null
+    ? false : validateDutyField('deep_allow_paid', input.deep_allow_paid);
+  const deepMax = input.deep_max_per_hour === undefined || input.deep_max_per_hour === null
+    ? DEFAULT_DEEP_MAX_PER_HOUR : validateDutyField('deep_max_per_hour', input.deep_max_per_hour);
+  return { ...input, timeout_minutes: timeout, deep_size: deepSize, deep_allow_paid: deepAllowPaid, deep_max_per_hour: deepMax, title: input.title ?? input.goal.trim().slice(0, 80), size: input.size ?? null, mode: input.mode ?? 'read' };
 }
 
 export function validateDutyUpdate(changes) {
@@ -338,7 +362,7 @@ export function dotView(db, idOrName) {
 }
 
 export function buildDutyPrompt(config, duty, { persona = null, dot = null, responsibilities = [], brief = false,
-  memory = '', runs = [], openTasks = [], messages = [], unread = [], updates = [], wakeReasons = [], now = new Date() } = {}) {
+  memory = '', runs = [], openTasks = [], messages = [], unread = [], updates = [], wakeReasons = [], roundKind = null, now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
@@ -366,9 +390,43 @@ export function buildDutyPrompt(config, duty, { persona = null, dot = null, resp
   }
   if (openTasks.length) parts.push(formatOpenTasks(openTasks).trim());
   if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
+  if (roundKind) parts.push(roundKindSection(config.preamble, roundKind));
   if (duty.mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
   parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
   return `${parts.join('\n\n')}\n`;
+}
+
+const ROUND_KIND_TEXT = {
+  en: {
+    deep: '# Round type: deep\n\nThis is a deep round. Besides the routine sweep, pick ONE issue and exhaust it: dig until you know the cause or can rule it out. Write in your report what you looked at, even if it ends in nothing.',
+    sweep: '# Round type: quick sweep\n\nThis is a quick sweep round. Be fast: do the sweep and whatever can be verified directly, and do NOT get into long investigations; a deep round comes every hour.',
+  },
+  es: {
+    deep: '# Tipo de ronda: profunda\n\nEsta es una ronda profunda. Además del barrido, coge UN asunto y agótalo: investiga hasta saber la causa o poder descartarlo. Escribe en tu informe lo que hayas mirado, aunque acabe en nada.',
+    sweep: '# Tipo de ronda: barrido rápido\n\nEsta es una ronda de barrido rápido. Sé rápida: haz el barrido y lo verificable, y NO te metas en investigaciones largas; cada hora llega una ronda profunda.',
+  },
+};
+
+/** The prompt line that tells the agent which kind of round it got ('deep', 'sweep' or null for no line). */
+export function roundKindSection(preamble, kind) {
+  if (!kind) return '';
+  return ROUND_KIND_TEXT[detectLanguage(preamble)][kind];
+}
+
+/**
+ * Decide whether a round is deep. Only duties with a deep_size can be; the round is deep when
+ * it was woken for a reason or it is the first round of the local clock hour, and the duty has
+ * not used its deep_max_per_hour in the last 60 minutes.
+ */
+export function planRound(db, duty, { wakeReasons = [], runId = null, now = new Date() } = {}) {
+  if (!duty.deep_size) return { deep: false, capped: false };
+  const hourStart = new Date(now);
+  hourStart.setMinutes(0, 0, 0);
+  const wanted = wakeReasons.length > 0 || !db.hasRunSince(duty.id, hourStart.toISOString(), runId);
+  if (!wanted) return { deep: false, capped: false };
+  const max = duty.deep_max_per_hour ?? DEFAULT_DEEP_MAX_PER_HOUR;
+  const used = db.countDeepRuns(duty.id, new Date(now.getTime() - 60 * MINUTES).toISOString());
+  return used >= max ? { deep: false, capped: true } : { deep: true, capped: false };
 }
 
 export function parseDutyReport(answer, now = new Date(), { home = false } = {}) {
@@ -506,7 +564,25 @@ export async function runDuty(config, duty, {
       const effectiveSize = isHome ? (dot?.size ?? duty.size) : duty.size;
       const size = effectiveSize ?? persona?.size ?? 'medium';
       const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
-      const { usable, skipped } = await selectCandidates(size, config.tiers, { allowPaid: false, quota: check });
+      // Normal rounds never use paid models. Only a deep round of a duty with deep_allow_paid may.
+      let { usable, skipped } = await selectCandidates(size, config.tiers, { allowPaid: false, quota: check });
+      const plan = planRound(db, current, { wakeReasons, runId, now: nowDate(clock) });
+      let deepCandidates = [];
+      let deepNote = null;
+      if (plan.deep) {
+        const deepSel = await selectCandidates(current.deep_size, config.tiers,
+          { allowPaid: current.deep_allow_paid === true, quota: check });
+        if (deepSel.usable.length) {
+          deepCandidates = deepSel.usable;
+          // The normal candidates stay behind the deep ones as startup fallback.
+          usable = [...deepSel.usable, ...usable];
+        } else {
+          deepNote = `Deep round wanted (${current.deep_size}) but no usable candidate (${deepSel.skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ')}); running as ${size}`;
+        }
+      } else if (plan.capped) {
+        deepNote = `Deep round skipped: ${current.deep_max_per_hour} deep rounds already in the last hour; running as ${size}`;
+      }
+      const roundKind = !current.deep_size ? null : deepCandidates.length ? 'deep' : 'sweep';
       const scopes = isHome
         ? ['global', ...(dot ? [`dot:${dot.id}`] : []), ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : [])]
         : ['global', `duty:${duty.id}`, ...(dot ? [`dot:${dot.id}`] : []), ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : []), ...(duty.project ? [`project:${duty.project}`] : [])];
@@ -532,17 +608,28 @@ export async function runDuty(config, duty, {
       const prompt = buildDutyPrompt(config, { ...duty, mode: effectiveMode }, {
         persona, dot, responsibilities, brief, memory: memorySection(db, scopes, config.memoryMaxBytes),
         runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId).slice(0, 5), openTasks,
-        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, updates, wakeReasons, now,
+        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, updates, wakeReasons, roundKind, now,
       });
       unreadIds = unread.map((m) => m.id);
       updateIds = updates.map((m) => m.id);
       const lastRun = db.listDutyRuns(duty.id, 3).find((r) => r.id !== runId && r.finished_at);
       let session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
       if (dryRun) {
-        stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, skipped, session: session && { id: session.id, resume: session.resume }, prompt }, null, 2)}\n`);
+        stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, deep: deepCandidates.length > 0, deep_note: deepNote, skipped, session: session && { id: session.id, resume: session.resume }, prompt }, null, 2)}\n`);
         return 0;
       }
       fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt);
+      if (deepNote) fs.appendFileSync(path.join(runDir, 'agent.log'), `${deepNote}\n`);
+      // Leave the plan on the run before launching, so a round that dies still counts against the hourly cap.
+      const recordPlan = (candidate) => {
+        const deepChosen = candidate ? deepCandidates.includes(candidate) : deepCandidates.length > 0;
+        db.setDutyRunPlan(runId, {
+          deep: deepChosen,
+          tier: deepChosen ? current.deep_size : size,
+          model: candidate ? formatCandidateLabel(candidate) : null,
+        });
+      };
+      recordPlan(usable[0] ?? null);
       if (!usable.length) {
         status = 'skipped'; summary = `No usable candidate: ${skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ')}`;
       } else {
@@ -578,6 +665,7 @@ export async function runDuty(config, duty, {
           if (result.chosen.tool === 'claude' && session) db.setDutySession(duty.id, session.id, session.startedAt);
           else db.setDutySession(duty.id, null, null);
         }
+        if (result.chosen) recordPlan(result.chosen);
         if (!result.chosen) throw new Error('all candidates failed at startup');
         if (result.error) throw result.error;
         if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}`);

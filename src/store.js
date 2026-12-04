@@ -307,6 +307,17 @@ export const MIGRATIONS = [
       CREATE INDEX duty_messages_pending ON duty_messages (direction, delivered_at, id);
     `,
   },
+  {
+    version: 16,
+    sql: `
+      ALTER TABLE duties ADD COLUMN deep_size TEXT CHECK (deep_size IN ('small', 'medium', 'large'));
+      ALTER TABLE duties ADD COLUMN deep_allow_paid INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE duties ADD COLUMN deep_max_per_hour INTEGER NOT NULL DEFAULT 4;
+      ALTER TABLE duty_runs ADD COLUMN deep INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE duty_runs ADD COLUMN tier TEXT;
+      ALTER TABLE duty_runs ADD COLUMN model TEXT;
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -364,14 +375,24 @@ const NOTE_COLUMNS = 'memory.id, memory.scope, memory.text, memory.author, memor
 export const TASK_STATUSES = ['open', 'in_progress', 'done'];
 export const TASK_PRIORITIES = ['high', 'medium', 'low'];
 const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee', 'due'];
-const DUTY_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot_id', 'timeout_minutes'];
+const DUTY_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot_id', 'timeout_minutes',
+  'deep_size', 'deep_allow_paid', 'deep_max_per_hour'];
 
 /** Duty rows carry wake_reasons as JSON text; callers get an array. */
 function dutyRow(row) {
   if (!row) return null;
   let reasons = [];
   try { reasons = JSON.parse(row.wake_reasons ?? '[]'); } catch { /* keep empty */ }
-  return { ...row, wake_reasons: Array.isArray(reasons) ? reasons : [] };
+  return {
+    ...row,
+    wake_reasons: Array.isArray(reasons) ? reasons : [],
+    ...('deep_allow_paid' in row ? { deep_allow_paid: Boolean(row.deep_allow_paid) } : {}),
+  };
+}
+
+/** Duty runs carry actions as JSON text and deep as 0/1; callers get an array and a boolean. */
+function dutyRunRow(row) {
+  return { ...row, actions: JSON.parse(row.actions), ...('deep' in row ? { deep: Boolean(row.deep) } : {}) };
 }
 const DOT_FIELDS = ['name', 'persona', 'size', 'mode', 'rules', 'brief_at'];
 export const ORPHAN_SUMMARY = 'process gone';
@@ -477,15 +498,18 @@ export class Store {
   }
 
   createDuty({ goal, title, persona = null, size = null, mode = 'read', project = null, assignee = null, dot_id = null,
-    role = 'responsibility', next_check_at = undefined, timeout_minutes = null }, now = new Date().toISOString()) {
+    role = 'responsibility', next_check_at = undefined, timeout_minutes = null,
+    deep_size = null, deep_allow_paid = false, deep_max_per_hour = 4 }, now = new Date().toISOString()) {
     const nextCheck = next_check_at === undefined ? now : next_check_at;
     const insert = this.db.prepare(`INSERT INTO duties
-      (id, title, goal, persona, size, mode, project, assignee, dot_id, role, next_check_at, created_at, updated_at, timeout_minutes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      (id, title, goal, persona, size, mode, project, assignee, dot_id, role, next_check_at, created_at, updated_at, timeout_minutes,
+       deep_size, deep_allow_paid, deep_max_per_hour)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     for (;;) {
       const id = randomUUID().replaceAll('-', '').slice(0, 8);
       try {
-        insert.run(id, title, goal, persona, size, mode, project, assignee, dot_id, role, nextCheck, now, now, timeout_minutes);
+        insert.run(id, title, goal, persona, size, mode, project, assignee, dot_id, role, nextCheck, now, now, timeout_minutes,
+          deep_size, deep_allow_paid ? 1 : 0, deep_max_per_hour);
         return this.getDuty(id);
       } catch (err) {
         if (!/UNIQUE constraint failed: duties\.id/.test(err.message)) throw err;
@@ -553,7 +577,7 @@ export class Store {
     const fields = DUTY_FIELDS.filter((field) => changes[field] !== undefined);
     if (!fields.length) return existing;
     this.db.prepare(`UPDATE duties SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
-      .run(...fields.map((f) => changes[f]), now, id);
+      .run(...fields.map((f) => (f === 'deep_allow_paid' ? (changes[f] ? 1 : 0) : changes[f])), now, id);
     return this.getDuty(id);
   }
 
@@ -665,7 +689,7 @@ export class Store {
     const rows = this.db.prepare(`SELECT r.* FROM duty_runs r
       INNER JOIN (SELECT duty_id, MAX(id) AS max_id FROM duty_runs WHERE duty_id IN (${placeholders}) GROUP BY duty_id) latest
       ON r.id = latest.max_id`).all(...dutyIds);
-    return new Map(rows.map((row) => [row.duty_id, { ...row, actions: JSON.parse(row.actions) }]));
+    return new Map(rows.map((row) => [row.duty_id, dutyRunRow(row)]));
   }
 
   listDutyRunsBatch(dutyIds, { since = null, limitPerDuty = 5 } = {}) {
@@ -678,7 +702,7 @@ export class Store {
     for (const row of rows) {
       const list = byDuty.get(row.duty_id) ?? [];
       if (list.length < limitPerDuty) {
-        list.push({ ...row, actions: JSON.parse(row.actions) });
+        list.push(dutyRunRow(row));
         byDuty.set(row.duty_id, list);
       }
     }
@@ -724,7 +748,24 @@ export class Store {
 
   listDutyRuns(id, limit = 5) {
     return this.db.prepare('SELECT * FROM duty_runs WHERE duty_id = ? ORDER BY id DESC LIMIT ?').all(id, limit)
-      .map((row) => ({ ...row, actions: JSON.parse(row.actions) }));
+      .map(dutyRunRow);
+  }
+
+  /** Record how a round runs: whether it is deep, and the tier and model chosen for it. */
+  setDutyRunPlan(runId, { deep, tier, model }) {
+    this.db.prepare('UPDATE duty_runs SET deep = ?, tier = ?, model = ? WHERE id = ?').run(deep ? 1 : 0, tier, model, runId);
+  }
+
+  /** Deep rounds of a duty started at or after `since`. */
+  countDeepRuns(id, since) {
+    return Number(this.db.prepare('SELECT COUNT(*) AS n FROM duty_runs WHERE duty_id = ? AND deep = 1 AND julianday(started_at) >= julianday(?)')
+      .get(id, since).n);
+  }
+
+  /** True if the duty has a round other than `exceptRunId` started at or after `since`. */
+  hasRunSince(id, since, exceptRunId = null) {
+    return Boolean(this.db.prepare('SELECT 1 FROM duty_runs WHERE duty_id = ? AND id IS NOT ? AND julianday(started_at) >= julianday(?) LIMIT 1')
+      .get(id, exceptRunId, since));
   }
 
   addDutyMessage(id, direction, kind, message, now = new Date().toISOString()) {
