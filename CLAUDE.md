@@ -30,6 +30,7 @@ Paquete npm con `"bin": {"crewboss": "bin/crewboss.js"}`; código en `src/`, tes
 crewboss init [--dir DIR] [--force] [--json]
 crewboss [--config PATH] agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
                [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE] [--run-id ID]
+crewboss [--config PATH] personas list [--json]
 crewboss [--config PATH] routines list
 crewboss [--config PATH] routines run <name> [--dry-run]
 crewboss [--config PATH] routines install | uninstall

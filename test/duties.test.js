@@ -264,6 +264,64 @@ test('duty without explicit size uses persona size', async () => {
   f.db.close();
 });
 
+function toolsPersona(root, extra = '') {
+  fs.mkdirSync(path.join(root, 'tools/sec'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'agents/supervisor.md'), [
+    '---', 'name: supervisor', 'size: medium', 'dir: tools/sec', 'allowed_tools:', '  - Bash(php:*)',
+    'disallowed_tools:', '  - Write', extra, '---', 'Supervisor soul.', '',
+  ].join('\n'), 'utf8');
+}
+
+test('duty with persona passes its tool lists and dir to the runner', async () => {
+  const f = fixture();
+  toolsPersona(f.root);
+  const duty = add(f.db, { persona: 'supervisor' });
+  const launch = fakeLaunch({ answer: response() });
+  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch, stdout: sink() }), 0);
+  assert.deepEqual(launch.calls[0].opts.allowedTools, ['Bash(php:*)']);
+  assert.deepEqual(launch.calls[0].opts.disallowedTools, ['Write']);
+  assert.equal(launch.calls[0].workDir, path.resolve(f.config.root, 'tools/sec'));
+  f.db.close();
+});
+
+test('duty without persona keeps empty tool lists and the workspace root', async () => {
+  const f = fixture();
+  const duty = add(f.db);
+  const launch = fakeLaunch({ answer: response() });
+  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch, stdout: sink() }), 0);
+  assert.deepEqual(launch.calls[0].opts.allowedTools, []);
+  assert.deepEqual(launch.calls[0].opts.disallowedTools, []);
+  assert.equal(launch.calls[0].workDir, f.config.root);
+  f.db.close();
+});
+
+test('duty inheriting the dot persona gets its tools and dir, on both the responsibility and the home conversation', async () => {
+  const f = fixture();
+  toolsPersona(f.root);
+  const dot = f.db.createDot({ name: 'Nova', persona: 'supervisor' }, at);
+  const resp = f.db.createDuty({ goal: 'Watch', title: 'W', dot_id: dot.id }, at);
+  const home = f.db.getDuty(dot.home_duty_id);
+  for (const d of [resp, home]) {
+    const launch = fakeLaunch({ answer: response() });
+    assert.equal(await runDuty(f.config, d, { store: f.db, clock, launch, stdout: sink(), brief: false }), 0);
+    assert.deepEqual(launch.calls[0].opts.allowedTools, ['Bash(php:*)']);
+    assert.deepEqual(launch.calls[0].opts.disallowedTools, ['Write']);
+    assert.equal(launch.calls[0].workDir, path.resolve(f.config.root, 'tools/sec'));
+  }
+  f.db.close();
+});
+
+test('duty persona forbidding crewboss communication fails visibly with claude', async () => {
+  const f = fixture();
+  toolsPersona(f.root, '  - Bash(crewboss notify:*)');
+  const duty = add(f.db, { persona: 'supervisor' });
+  const launch = fakeLaunch({ answer: response() });
+  await runDuty(f.config, duty, { store: f.db, clock, launch, stdout: sink() });
+  assert.equal(launch.calls.length, 0);
+  assert.match(f.db.listDutyRuns(duty.id, 1)[0].summary, /forbids/);
+  f.db.close();
+});
+
 test('duty quota skips candidates and paid-only tiers do not launch', async () => {
   const f = fixture();
   const medium = add(f.db);

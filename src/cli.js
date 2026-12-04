@@ -13,7 +13,7 @@ import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { UnsupportedError } from './errors.js';
 import { EVENTS_ACTIONS, resolveRunId, runEventsCommand } from './events.js';
 import { isValidScope, MEMORY_ACTIONS, runMemoryCommand } from './memory.js';
-import { PERSONA_MODES } from './personas.js';
+import { describeConfiguredPersonas, PERSONA_MODES } from './personas.js';
 import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from './presence.js';
 import { listRoutines, runRoutine } from './routines.js';
 import { resolveNotify } from './session.js';
@@ -45,6 +45,7 @@ commands:
                                                                               (for the launcher: watch the agents of this session)
   say <run id> "<message>" [--no-remember] [--json]                          (for the launcher: answer an agent)
   presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for main session hooks)
+  personas list [--json]
   routines list
   routines run <name> [--dry-run]
   routines install | uninstall
@@ -319,6 +320,17 @@ function parseRoutines(rest) {
   return { action, name: positionals[0], dryRun: values['dry-run'] ?? false };
 }
 
+function parsePersonas(rest) {
+  const [action, ...args] = rest;
+  if (action !== 'list') throw new UsageError('personas needs one of: list');
+  const { values, positionals } = parseArgs({
+    args, options: { json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } }, allowPositionals: true, strict: true,
+  });
+  if (values.help) return { help: true };
+  if (positionals.length) throw new UsageError('personas list takes no arguments');
+  return { personasJson: values.json ?? false };
+}
+
 function parseMod(rest) {
   const [action, ...remaining] = rest;
   const positions = { add: ['source'], search: [], list: [], update: ['name'], remove: ['name'], install: [] };
@@ -535,6 +547,7 @@ function parseCommand(argv) {
   if (global.command === 'init') return { ...global, ...parseInit(global.rest) };
   if (global.command === 'agent') return { ...global, ...parseAgent(global.rest) };
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
+  if (global.command === 'personas') return { ...global, ...parsePersonas(global.rest) };
   if (global.command === 'dot') return { ...global, ...parseDot(global.rest) };
   if (global.command === 'duty') return { ...global, ...parseDuty(global.rest) };
   if (global.command === 'tick') {
@@ -652,6 +665,21 @@ export async function main(argv, {
         env,
         ...(follow ? { stopped: (deps.untilStopped ?? untilStopped)(), pollMs: deps.pollMs } : {}),
       });
+    }
+    if (parsed.command === 'personas') {
+      const personas = describeConfiguredPersonas(config);
+      if (parsed.personasJson) stdout.write(`${JSON.stringify(personas, null, 2)}\n`);
+      else if (!personas.length) stdout.write('No personas.\n');
+      else {
+        const width = (key) => Math.max(...personas.map((p) => String(p[key] ?? '-').length));
+        const [nw, mw, sw, dw] = [width('name'), width('mode'), width('size'), width('dir')];
+        for (const p of personas) {
+          const line = `${p.name.padEnd(nw)}  ${String(p.mode ?? '-').padEnd(mw)}  ${String(p.size ?? '-').padEnd(sw)}  ${String(p.dir ?? '-').padEnd(dw)}`
+            + `${p.mod ? `  mod=${p.mod}` : ''}${p.error ? `  error: ${p.error}` : ''}`;
+          stdout.write(`${line.trimEnd()}\n`);
+        }
+      }
+      return 0;
     }
     if (parsed.command === 'routines') {
       return await runRoutinesCommand(config, parsed, { ...deps, stdout, stderr });

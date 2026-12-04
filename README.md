@@ -174,6 +174,8 @@ The prompt is: your `preamble` (if any), the persona, its skill files, the relev
 
 Workspace personas take precedence over mod personas for unqualified names. Use `crewboss agent <mod>/<persona> "task"` to select a mod persona explicitly. If two mods provide the same persona name, use a qualified name. A mod persona's skills are relative to its mod folder; its `dir` remains relative to the workspace root.
 
+**Listing personas.** `crewboss personas list [--json]` shows every persona (workspace and mods, sorted by name, mod personas as `<mod>/<persona>`) so a client can offer or validate them. Text output is one aligned line each with name, mode, size, working `dir` and `mod=<name>` when it comes from a mod. `--json` prints an array of `{name, mod, mode, size, dir, description}`; `mod` is `null` for workspace personas and `description` is the first non-empty line of the persona body, cut to about 120 characters. A persona that fails to load (bad front matter, unknown mode or size, empty body) does not stop the listing: it appears with `mode`, `size` and `dir` null, an empty `description` and an `error` field. With no personas it prints `No personas.` (`[]` with `--json`) and exits 0. The same array is served by `GET /api/personas`.
+
 **Persona files** (`<personas_dir>/<name>.md`, `agents/` by default) start with front matter:
 
 | Key | Meaning |
@@ -581,6 +583,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | PATCH | `/tasks/:id` | One or more of `{title?, notes?, status?, priority?, assignee?, due?}` | Updated task with `project_name`. Status: `open`, `in_progress`, `done`; priority: `high`, `medium`, `low`. |
 | POST | `/tasks/:id/comments` | `{body, author?}`; author defaults to `web` | 201 comment object. |
 | GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, project, project_name, choice, running, last, next_run}` (`mod` is null for workspace routines). |
+| GET | `/personas` | — | Array of `{name, mod, mode, size, dir, description}` like `crewboss personas list --json`; a persona that fails to load has an `error` field. |
 | GET | `/dots` | — | Dot array. |
 | POST | `/dots` | `{name, persona?, size?, mode?, brief_at?, rules?}` | 201 dot object (creates its home duty); 409 if name exists. |
 | GET | `/dots/:id` | — | Activity view: dot with responsibilities (latest run, waiting question) and recent messages. |

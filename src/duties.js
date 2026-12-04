@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { formatCandidateLabel, selectCandidates } from './candidates.js';
+import { assertCommunicationAllowed } from './events.js';
+import { isDir } from './fsutil.js';
 import { acquireLock, isLockHeld } from './lock.js';
 import { memorySection } from './memory.js';
 import { loadConfiguredPersona } from './personas.js';
@@ -457,8 +459,15 @@ export async function runDuty(config, duty, {
       if (!usable.length) {
         status = 'skipped'; summary = `No usable candidate: ${skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ')}`;
       } else {
-        const result = await runners.launchWithFallback(usable, prompt, runDir, config.root, {
-          mode: effectiveMode, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path },
+        const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
+        if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
+        const allowedTools = persona?.allowedTools ?? [];
+        const disallowedTools = persona?.disallowedTools ?? [];
+        if (persona && usable.some((c) => c.tool === 'claude')) {
+          assertCommunicationAllowed(disallowedTools, `persona '${persona.name}' disallowed_tools`);
+        }
+        const result = await runners.launchWithFallback(usable, prompt, runDir, workDir, {
+          mode: effectiveMode, allowedTools, disallowedTools, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path },
           timeoutSeconds: 20 * 60, checkStartup: true, launcher: launch, stdout, stderr,
         });
         if (!result.chosen) throw new Error('all candidates failed at startup');

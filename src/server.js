@@ -24,6 +24,7 @@ import { TrackerError, UnsupportedError } from './errors.js';
 import { nextRunAt } from './launchd.js';
 import { isLockHeld } from './lock.js';
 import { isValidScope } from './memory.js';
+import { describeConfiguredPersonas } from './personas.js';
 import { livePresence, presenceLabel } from './presence.js';
 import { EVENT_DIRECTIONS, openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
 import { makeTracker } from './trackers/index.js';
@@ -590,6 +591,7 @@ export function makeRoutes(ctx) {
         next_run: nextRunOf(r),
       }));
     }],
+    ['GET', /^\/api\/personas$/, () => describeConfiguredPersonas(ctx.config)],
     ['POST', /^\/api\/routines\/([^/]+)\/run$/, ([name]) => {
       routine(name);
       if (isLockHeld(lockFile(name))) throw new HttpError(409, `routine ${name} is already running`);

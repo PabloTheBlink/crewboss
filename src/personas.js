@@ -148,17 +148,46 @@ export function loadConfiguredPersona(config, name, { runMode = null } = {}) {
   return loadPersona(name, config.personasDir, config.root, { runMode });
 }
 
-/** List each mod persona by its qualified name, including shadowed ones. */
-export function listConfiguredPersonas(config) {
+/** Every persona file of the workspace and the mods (mod personas included even if shadowed). */
+function personaSources(config) {
   const files = (dir) => fs.readdirSync(dir).filter((file) => file.endsWith('.md') && NAME_RE.test(file.slice(0, -3)));
-  const result = files(config.personasDir).map((file) => loadPersona(file.slice(0, -3), config.personasDir, config.root));
+  const sources = files(config.personasDir).map((file) => ({ name: file.slice(0, -3), dir: config.personasDir, mod: null, skillsRoot: config.root }));
   for (const entry of Object.values(config.mods ?? {})) {
     if (!entry.personasDir) continue;
     for (const file of files(entry.personasDir)) {
-      result.push(loadPersona(file.slice(0, -3), entry.personasDir, config.root, { mod: entry.name, skillsRoot: entry.dir }));
+      sources.push({ name: file.slice(0, -3), dir: entry.personasDir, mod: entry.name, skillsRoot: entry.dir });
     }
   }
-  return result;
+  return sources;
+}
+
+/** List each mod persona by its qualified name, including shadowed ones. */
+export function listConfiguredPersonas(config) {
+  return personaSources(config).map((s) => loadPersona(s.name, s.dir, config.root, { mod: s.mod, skillsRoot: s.skillsRoot }));
+}
+
+const DESCRIPTION_MAX = 120;
+
+/** First non-empty line of a persona body, cut to about 120 characters. */
+function describeBody(body) {
+  const line = (body ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? '';
+  return line.length > DESCRIPTION_MAX ? `${line.slice(0, DESCRIPTION_MAX - 1).trimEnd()}…` : line;
+}
+
+/**
+ * Sorted summaries of every persona for clients: {name, mod, mode, size, dir, description}.
+ * A persona that fails to load does not stop the listing: it appears with an `error` instead.
+ */
+export function describeConfiguredPersonas(config) {
+  const out = personaSources(config).map((s) => {
+    try {
+      const p = loadPersona(s.name, s.dir, config.root, { mod: s.mod, skillsRoot: s.skillsRoot });
+      return { name: p.name, mod: p.mod, mode: p.mode, size: p.size, dir: p.dir, description: describeBody(p.body) };
+    } catch (err) {
+      return { name: s.mod ? `${s.mod}/${s.name}` : s.name, mod: s.mod, mode: null, size: null, dir: null, description: '', error: err.message };
+    }
+  });
+  return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
 /** Prompt = preamble + persona body + each skill file + memory section (if any) + communication section (if any) + the task. */
