@@ -786,6 +786,7 @@ export async function tick(config, options = {}) {
   const release = acquireLock(path.join(config.logsDir, 'duties', 'tick.lock'), options.lock ?? {});
   try {
     if (!release) return 0;
+    db.reapOrphanDutyRuns(config.logsDir, options.lock ?? {});
     await deliverDutyMessages(config, db, options);
     const now = nowDate(options.clock ?? Date.now);
     const nowIso = now.toISOString();

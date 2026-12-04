@@ -42,6 +42,8 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
       '',
       '[Service]',
       'Type=simple',
+      // Service commands may launch detached duty rounds that must survive a restart.
+      'KillMode=process',
       'Restart=always',
       'RestartSec=10',
       `Environment=${quote(`PATH=${env.PATH ?? ''}`)}`,

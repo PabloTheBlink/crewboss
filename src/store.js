@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { StoreError } from './errors.js';
 import { isDue } from './due.js';
-import { processAlive } from './lock.js';
+import { isLockHeld, processAlive } from './lock.js';
 import { isoNow } from './rundir.js';
 import { filterDoneSince } from './task-time.js';
 
@@ -511,6 +511,7 @@ export class Store {
     try {
       this.version = migrate(this.db, migrations);
       if (this.version >= 2) this.reapOrphanRuns(isAlive);
+      if (this.version >= 11) this.reapOrphanDutyRuns();
       this.fts = this.version >= 3 ? ensureMemoryIndex(this.db, fts5 ?? hasFts5(this.db)) : false;
     } catch (err) {
       this.close();
@@ -526,6 +527,21 @@ export class Store {
     const mark = this.db.prepare("UPDATE runs SET status = 'error', summary = ?, ended_at = ? WHERE id = ? AND status = 'running'");
     for (const row of orphans) mark.run(ORPHAN_SUMMARY, isoNow(), row.id);
     return orphans.length;
+  }
+
+  /** Mark interrupted duty rounds whose per-duty lock is no longer held. */
+  reapOrphanDutyRuns(logsDir = null, lock = {}) {
+    const running = this.db.prepare("SELECT id, duty_id, log_dir FROM duty_runs WHERE status = 'running'").all();
+    const mark = this.db.prepare("UPDATE duty_runs SET status = 'error', summary = ?, finished_at = ? WHERE id = ? AND status = 'running'");
+    let reaped = 0;
+    for (const row of running) {
+      // Existing rounds store their log directory; tick also knows the current logs directory.
+      if (!logsDir && !row.log_dir) continue;
+      const base = logsDir ? path.join(logsDir, 'duties') : path.dirname(path.dirname(row.log_dir));
+      if (isLockHeld(path.join(base, `${row.duty_id}.lock`), lock)) continue;
+      reaped += mark.run(ORPHAN_SUMMARY, isoNow(), row.id).changes;
+    }
+    return reaped;
   }
 
   close() {

@@ -62,6 +62,12 @@ test('tick unit lets detached duty runs outlive the oneshot process', () => {
   assert.match(renderUnits(config, tick, PATHS).service, /^KillMode=process$/m);
 });
 
+test('mod service unit lets detached duty runs survive a service restart', () => {
+  const { config } = setup();
+  const entry = { name: 'service-alpha-listen', service: true, modDir: config.root, command: ['/opt/worker'] };
+  assert.match(renderUnits(config, entry, PATHS).service, /^KillMode=process$/m);
+});
+
 test('renders a mod service with resolved argv, restart policy and no timer', () => {
   const { config, root, configPath } = setup();
   const modDir = path.join(root, '.crewboss/mods/alpha');

@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Corregido
 
+- Las unidades systemd de servicios conservan las rondas desacopladas de duties y dots al reiniciarse.
+- Las rondas de duties y dots interrumpidas se marcan como error al desaparecer su proceso, sin bloquear turnos futuros.
 - La unidad systemd de `tick` usa `KillMode=process` para que las ejecuciones desacopladas de duties y dots sobrevivan al fin del proceso oneshot.
 - Las rondas de duties y dots conservan los mensajes válidos si el agente devuelve hallazgos como texto o entradas inválidas: convierten el texto a hallazgos de severidad baja, descartan entradas no válidas y registran avisos en `agent.log`. Las notificaciones de error al usuario usan un texto breve sin detalles técnicos; las rutinas mantienen su validación estricta.
 

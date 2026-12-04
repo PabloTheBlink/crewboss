@@ -11,7 +11,7 @@ import { startMcpServer } from '../src/mcp.js';
 import { makeRoutes } from '../src/server.js';
 import { renderPlist } from '../src/launchd.js';
 import { isValidScope } from '../src/memory.js';
-import { MIGRATIONS, migrate, openStore } from '../src/store.js';
+import { MIGRATIONS, ORPHAN_SUMMARY, migrate, openStore } from '../src/store.js';
 import { renderUnits } from '../src/units.js';
 import { answerWith, fakeLaunch, fakeTracker, json, makeWorkspace, pluginSpawn, runCli, sink, tmpDir } from './helpers.js';
 
@@ -96,6 +96,53 @@ test('tick runs only due active duties and respects both locks', async () => {
   assert.equal(await runDuty(f.config, due, { store: f.db, clock, launch, stdout: sink() }), 0);
   assert.equal(launch.calls.length, 1);
   f.db.close();
+});
+
+test('tick marks an orphaned running duty round as error and can run the duty again', async () => {
+  const f = fixture();
+  const duty = add(f.db);
+  const interrupted = f.db.startDutyRun(duty.id, path.join(f.config.logsDir, 'duties', duty.id, 'interrupted'), at);
+  const launch = fakeLaunch({ answer: response() });
+  assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);
+  const runs = f.db.listDutyRuns(duty.id);
+  const orphan = runs.find((run) => run.id === interrupted);
+  assert.equal(orphan.status, 'error');
+  assert.equal(orphan.summary, ORPHAN_SUMMARY);
+  assert.match(orphan.finished_at, /T/);
+  assert.equal(launch.calls.length, 1);
+  assert.equal(f.db.getDuty(duty.id).status, 'active');
+  f.db.close();
+});
+
+test('tick leaves a running duty round alone while its lock is held', async () => {
+  const f = fixture();
+  const duty = add(f.db);
+  const running = f.db.startDutyRun(duty.id, path.join(f.config.logsDir, 'duties', duty.id, 'running'), at);
+  const lockFile = path.join(f.config.logsDir, 'duties', `${duty.id}.lock`);
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  fs.writeFileSync(lockFile, `${process.pid}\n`);
+  const launch = fakeLaunch({ answer: response() });
+  assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);
+  assert.equal(launch.calls.length, 0);
+  const [run] = f.db.listDutyRuns(duty.id);
+  assert.equal(run.id, running);
+  assert.equal(run.status, 'running');
+  assert.equal(run.finished_at, null);
+  f.db.close();
+});
+
+test('opening the store reconciles an orphaned duty round from its log directory', () => {
+  const f = fixture();
+  const duty = add(f.db);
+  const running = f.db.startDutyRun(duty.id, path.join(f.config.logsDir, 'duties', duty.id, 'interrupted'), at);
+  f.db.close();
+  const reopened = openStore(f.root);
+  const [run] = reopened.listDutyRuns(duty.id);
+  assert.equal(run.id, running);
+  assert.equal(run.status, 'error');
+  assert.equal(run.summary, ORPHAN_SUMMARY);
+  assert.match(run.finished_at, /T/);
+  reopened.close();
 });
 
 test('duty prompt includes goal previous actions and duty memory', () => {
