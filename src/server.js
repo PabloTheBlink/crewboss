@@ -14,7 +14,7 @@ import http from 'node:http';
 import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
-import { spawnDutyRun } from './duties.js';
+import { spawnDutyRun, spawnTeamRun } from './duties.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { buildHttpRoutes, OperationError, ParamsError } from './operations.js';
 import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './rundir.js';
@@ -163,6 +163,10 @@ function spawnDutyProcess(config, id, dryRun = false) {
   return spawnDutyRun(config, id, { dryRun });
 }
 
+function spawnTeamProcess(config, id, dryRun = false) {
+  return spawnTeamRun(config, id, { dryRun });
+}
+
 function send(res, status, body, headers = {}) {
   res.writeHead(status, { ...SECURITY_HEADERS, ...headers });
   res.end(body);
@@ -225,6 +229,7 @@ export function makeRoutes(ctx) {
     spawn: ctx.spawn ?? nodeSpawn,
     spawnRoutine: ctx.spawnRoutine,
     spawnDuty: ctx.spawnDuty,
+    spawnTeam: ctx.spawnTeam,
     env: ctx.env ?? process.env,
     stderr: ctx.stderr ?? process.stderr,
   }));
@@ -360,6 +365,7 @@ export async function startServer(config, {
   tracker = undefined,
   spawnRoutine = spawnRoutineProcess,
   spawnDuty = spawnDutyProcess,
+  spawnTeam = spawnTeamProcess,
   spawn = nodeSpawn,
   stderr = process.stderr,
 } = {}) {
@@ -387,6 +393,7 @@ export async function startServer(config, {
     env,
     spawnRoutine,
     spawnDuty,
+    spawnTeam,
     spawn,
     stderr,
     tracker: () => {

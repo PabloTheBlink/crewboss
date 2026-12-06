@@ -260,10 +260,10 @@ test('GET /api/presence: live presences with the running agents that have them a
   store.finishRun(finished, { status: 'ok', exitCode: 0 });
   const other = store.startRun({ kind: 'agent', name: 'dev', notify: 'somebody-else' });
   const dry = store.startRun({ kind: 'agent', name: 'dev', dryRun: true, notify: 'workspace-fd' });
-  store.addEvent(mine, { direction: 'out', kind: 'started', message: 'dev@shop: task' });
-  store.addEvent(mine, { direction: 'in', kind: 'reply', message: 'goes to the agent: not shown' });
-  store.addEvent(other, { direction: 'out', kind: 'note', message: 'not mine' });
-  store.addEvent(finished, { direction: 'out', kind: 'finished', message: 'ok' });
+  store.deliver('run', mine, { direction: 'out', kind: 'started', text: 'dev@shop: task' });
+  store.deliver('run', mine, { direction: 'in', kind: 'reply', text: 'goes to the agent: not shown' });
+  store.deliver('run', other, { direction: 'out', kind: 'note', text: 'not mine' });
+  store.deliver('run', finished, { direction: 'out', kind: 'finished', text: 'ok' });
 
   const { status, json } = await get(srv, '/api/presence');
   assert.equal(status, 200);

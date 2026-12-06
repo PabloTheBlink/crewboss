@@ -17,7 +17,7 @@ export const id = num('Positive run or memory note ID.', { minimum: 1 });
 export const limit = num('Maximum results, from 1 to 500.', { minimum: 1, maximum: 500 });
 export const text = str('Nonempty text.');
 export const taskId = str('Task ID.');
-export const scope = str('Memory scope: global, persona:<name>, project:<id>, routine:<name>, duty:<id>, or dot:<id>.');
+export const scope = str('Memory scope: global, persona:<name>, project:<id>, routine:<name>, duty:<id>, or team:<id>.');
 export const status = str('Task status.', { enum: TASK_STATUSES });
 export const priority = str('Task priority.', { enum: TASK_PRIORITIES });
 export const due = str('Due date as YYYY-MM-DD.');
@@ -53,8 +53,8 @@ export const notFound = (message) => new OperationError(404, message);
 export const conflict = (message) => new OperationError(409, message);
 export const unsupported = (message) => new OperationError(501, message);
 
-const NONEMPTY_KEYS = ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal', 'dot'];
-const UPDATE_TOOLS = new Set(['task_update', 'duty_update', 'dot_update', 'watch_update']);
+const NONEMPTY_KEYS = ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal', 'team'];
+const UPDATE_TOOLS = new Set(['task_update', 'duty_update', 'team_update', 'watch_update']);
 
 /** Validate an operation's input against its JSON-schema subset and optional extra validator. */
 export function validateInput(input, inputSchema, toolName, extraValidate = null) {
@@ -108,7 +108,7 @@ export function validateInput(input, inputSchema, toolName, extraValidate = null
 export function typedOperationError(error) {
   if (error instanceof OperationError || error instanceof UnsupportedError || error instanceof TrackerError) return error;
   const msg = error?.message ?? '';
-  if (/^(?:run|task|memory note|dot|watch|duty|report|duty message ref) not found|unknown routine/i.test(msg)) {
+  if (/^(?:run|task|memory note|team|watch|duty|report|duty message ref|message ref) not found|unknown routine/i.test(msg)) {
     return notFound(msg);
   }
   if (/(?:already |only active|owns active|cannot remove)/i.test(msg)) return conflict(msg);

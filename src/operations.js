@@ -1,7 +1,7 @@
 /** Single operations registry shared by CLI, MCP, and HTTP adapters. */
 import { parseArgs } from 'node:util';
 
-import { DOT_OPERATIONS } from './operations/dots.js';
+import { TEAM_OPERATIONS } from './operations/teams.js';
 import { DUTY_OPERATIONS } from './operations/duties.js';
 import { MEMORY_OPERATIONS } from './operations/memory.js';
 import { RUN_OPERATIONS } from './operations/runs.js';
@@ -19,7 +19,7 @@ export const OPERATIONS = [
   ...TASK_OPERATIONS,
   ...MEMORY_OPERATIONS,
   ...SYSTEM_OPERATIONS,
-  ...DOT_OPERATIONS,
+  ...TEAM_OPERATIONS,
   ...WATCH_OPERATIONS,
   ...DUTY_OPERATIONS,
 ];

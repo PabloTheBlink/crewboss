@@ -94,8 +94,8 @@ test('HTTP task tidy and task done endpoints use shared task handlers', async ()
 test('HTTP watch pause, resume, run and memory search routes close REST gaps', async () => {
   const ws = makeWorkspace();
   const store = openStore(ws.root);
-  const dot = store.createDot({ name: 'Helper' });
-  const watch = store.createWatch({ dot_id: dot.id, name: 'Echo', command: 'printf hi', every_minutes: 15 });
+  const team = store.createTeam({ name: 'Helper' });
+  const watch = store.createWatch({ team_id: team.id, name: 'Echo', command: 'printf hi', every_minutes: 15 });
   const note = store.addMemory({ scope: 'global', text: 'Needle in haystack', author: 'tester' });
   const routes = makeRoutes({ config: loadConfig(ws.configPath), store, tracker: () => ({}) });
   try {
@@ -126,8 +126,8 @@ test('HTTP typed error mapping returns 400, 404, and 409 consistently', () => {
 test('CLI run start, run show, runs list, and watch update work in text and JSON', async () => {
   const ws = makeWorkspace();
   const store = openStore(ws.root);
-  const dot = store.createDot({ name: 'Helper' });
-  const watch = store.createWatch({ dot_id: dot.id, name: 'Queue', command: 'true', every_minutes: 15 });
+  const team = store.createTeam({ name: 'Helper' });
+  const watch = store.createWatch({ team_id: team.id, name: 'Queue', command: 'true', every_minutes: 15 });
   const spawned = [];
   const spawn = (_, args) => { spawned.push(args); return { pid: 4321, unref() {} }; };
   const runCli = async (argv) => {

@@ -10,12 +10,18 @@ export const MESSAGING_SOCKET_ENV = 'CLAUDE_CODE_MESSAGING_SOCKET';
 export const MESSAGING_TOKEN_ENV = 'CLAUDE_CODE_MESSAGING_TOKEN';
 export const UDS_PREFIX = 'uds:';
 export const DUTY_PREFIX = 'duty:';
+export const TEAM_PREFIX = 'team:';
 
-/** The duty id in a `duty:<id>` notify address, or null for any other address (uds:..., a name). */
-export function dutyFromAddress(address) {
-  if (typeof address !== 'string' || !address.startsWith(DUTY_PREFIX)) return null;
-  const id = address.slice(DUTY_PREFIX.length).trim();
-  return id || null;
+/** The mailbox owner in a `duty:<id>` or `team:<id>` notify address, or null for any other address. */
+export function ownerFromAddress(address) {
+  if (typeof address !== 'string') return null;
+  for (const [prefix, kind] of [[DUTY_PREFIX, 'duty'], [TEAM_PREFIX, 'team']]) {
+    if (address.startsWith(prefix)) {
+      const id = address.slice(prefix.length).trim();
+      return id ? { kind, id } : null;
+    }
+  }
+  return null;
 }
 
 /** The address `SendMessage` accepts for the session that owns `env` (`uds:<socket path>`), or null. */

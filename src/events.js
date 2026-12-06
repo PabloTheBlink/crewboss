@@ -10,7 +10,7 @@ import path from 'node:path';
 
 import { ConfigError } from './errors.js';
 import { isValidScope } from './memory.js';
-import { dutyFromAddress, sessionFromEnv } from './session.js';
+import { ownerFromAddress, sessionFromEnv } from './session.js';
 import { openStore } from './store.js';
 
 export const RUN_ID_ENV = 'CREWBOSS_RUN_ID';
@@ -27,26 +27,42 @@ const ID_RE = /^[1-9][0-9]*$/;
 
 const oneLine = (text) => String(text).replace(/\s*\n\s*/g, ' ').trim();
 
-/** Enrich a stored event with its launcher and the dot owning a duty launcher. */
+function runEvent(message) {
+  return {
+    id: message.id,
+    run_id: Number(message.owner_id),
+    at: message.at,
+    direction: message.direction,
+    kind: message.kind,
+    message: message.text,
+    read_at: message.read_at,
+  };
+}
+
+/** Enrich a stored event with its launcher and the team owning a duty or team launcher. */
 export function eventView(db, event, run = db.getRun(event.run_id)) {
   const notify = run?.notify ?? null;
-  const dutyId = dutyFromAddress(notify);
-  const duty = dutyId ? db.getDuty(dutyId) : null;
-  const dot = duty?.dot_id ? db.getDot(duty.dot_id) : null;
+  const owner = ownerFromAddress(notify);
+  let team = null;
+  if (owner?.kind === 'team') team = db.getTeam(owner.id);
+  else if (owner?.kind === 'duty') {
+    const duty = db.getDuty(owner.id);
+    if (duty?.team_id) team = db.getTeam(duty.team_id);
+  }
   return { ...event, run_name: run?.name ?? null, repo: run?.work_dir ? path.basename(run.work_dir) : null,
-    notify, dot: dot ? { id: dot.id, name: dot.name } : null };
+    notify, team: team ? { id: team.id, name: team.name } : null };
 }
 
 /** Reply to a run and retain the answer in that run's persona or routine memory. */
 export function sayToRun(store, run, message, { remember = true, memoryMaxBytes = 8192, warn = () => {} } = {}) {
-  const event = store.addEvent(run.id, { direction: 'in', kind: 'reply', message });
+  const event = runEvent(store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: message }));
   let remembered = false;
   let memoryId;
   if (remember && memoryMaxBytes > 0) {
     try {
       const scope = run.kind === 'routine' ? `routine:${run.name}` : `persona:${run.name}`;
       if (!isValidScope(scope)) throw new Error(`invalid memory scope '${scope}'`);
-      const previous = store.listEvents({ runId: run.id, direction: 'out' })
+      const previous = store.listRunEvents({ runId: run.id, direction: 'out' })
         .reverse().find((item) => item.kind === 'question' || item.kind === 'blocked');
       const text = `${previous ? `Q: ${previous.message} ` : ''}A: ${message}`;
       const note = store.addMemory({ scope, text, author: 'say' });
@@ -87,7 +103,7 @@ export function communicationNotes(disallowedTools = []) {
 
 /** allowed_tools for `claude`: the caller's list plus the channel commands (and SendMessage with a session). */
 export function claudeAllowedTools(allowedTools = [], { notify = null } = {}) {
-  return [...new Set([...allowedTools, ...COMMUNICATION_TOOLS, ...(notify && !dutyFromAddress(notify) ? SESSION_TOOLS : [])])];
+  return [...new Set([...allowedTools, ...COMMUNICATION_TOOLS, ...(notify && !ownerFromAddress(notify) ? SESSION_TOOLS : [])])];
 }
 
 // ---- Prompt section ---------------------------------------------------------------------
@@ -123,26 +139,27 @@ const SECTIONS = {
 export function communicationSection(preamble = '', { notify = null, claude = false } = {}) {
   const text = SECTIONS[detectLanguage(preamble)];
   const lines = [text.title, '', text.intro, '', text.notify, text.inbox, '', text.rest];
-  if (notify && claude && !dutyFromAddress(notify)) lines.push('', text.session(notify));
+  if (notify && claude && !ownerFromAddress(notify)) lines.push('', text.session(notify));
   return `${lines.join('\n')}\n`;
 }
 
-// ---- Delivery to a duty (`duty:<id>` addresses) ------------------------------------------
+// ---- Delivery to a duty or team (`duty:<id>` / `team:<id>` addresses) ---------------------
 
 const MAX_REASON_CHARS = 1000;
 
 /**
- * Deliver an event of `run` to its notify address when that address is `duty:<id>`: the duty is woken
- * (Store.wakeDuty) with `text` as the reason. A missing or inactive duty is not an error for the agent:
- * the failure is written to the run's agent.log and returned. Returns {delivered, error?}; for any other
- * address (a live session reads the events itself) it does nothing.
+ * Deliver an event of `run` to its notify address when that address is `duty:<id>` or `team:<id>`:
+ * the owner is woken via the mailbox with `text` as the wake message. A missing or inactive owner
+ * is not an error for the agent: the failure is written to the run's agent.log and returned.
+ * Returns {delivered, error?}; for any other address (a live session reads events itself) it does nothing.
  */
-export function deliverToDuty(store, run, text) {
-  const dutyId = dutyFromAddress(run?.notify);
-  if (!dutyId) return { delivered: false, skipped: true };
+export function deliverToOwner(store, run, text) {
+  const owner = ownerFromAddress(run?.notify);
+  if (!owner) return { delivered: false, skipped: true };
   try {
     const reason = oneLine(text);
-    store.wakeDuty(dutyId, reason.length > MAX_REASON_CHARS ? `${reason.slice(0, MAX_REASON_CHARS)}…` : reason);
+    const clipped = reason.length > MAX_REASON_CHARS ? `${reason.slice(0, MAX_REASON_CHARS)}…` : reason;
+    store.deliver(owner.kind, owner.id, { direction: 'in', kind: 'wake', text: clipped });
     return { delivered: true };
   } catch (err) {
     try {
@@ -176,7 +193,7 @@ export function recordStarted(store, runId, task = '') {
     const run = store.getRun(runId);
     const brief = oneLine(task);
     const clipped = brief.length > TASK_CHARS ? `${brief.slice(0, TASK_CHARS)}…` : brief;
-    store.addEvent(runId, { direction: 'out', kind: 'started', message: clipped ? `${runLabel(run)}: ${clipped}` : runLabel(run) });
+    store.deliver('run', runId, { direction: 'out', kind: 'started', text: clipped ? `${runLabel(run)}: ${clipped}` : runLabel(run) });
   } catch {
     // The channel is a convenience: a store without events must not stop the work.
   }
@@ -191,10 +208,10 @@ export function recordFinished(store, runId, { answerPath = null } = {}) {
     const duration = formatDuration(run.duration_ms);
     if (duration) parts.push(duration);
     if (answerPath) parts.push(`answer: ${answerPath}`);
-    store.addEvent(runId, { direction: 'out', kind: 'finished', message: parts.join(', ') });
-    // A duty that launched this run hears about the end; a success and a failure read differently.
+    store.deliver('run', runId, { direction: 'out', kind: 'finished', text: parts.join(', ') });
+    // A duty or team that launched this run hears about the end; a success and a failure read differently.
     const outcome = run.status === 'ok' ? 'agent finished OK' : `agent FAILED (${run.status})`;
-    deliverToDuty(store, run, `${outcome}: ${runLabel(run)}, ${parts.join(', ')}`);
+    deliverToOwner(store, run, `${outcome}: ${runLabel(run)}, ${parts.join(', ')}`);
   } catch {
     // See recordStarted.
   }
@@ -249,9 +266,9 @@ export async function runEventsCommand(config, action, args, {
     if (action === 'notify') {
       const runId = resolveRunId(args.run, env);
       needRun(runId);
-      const event = db.addEvent(runId, { direction: 'out', kind: args.kind ?? 'note', message: args.message });
+      const event = runEvent(db.deliver('run', runId, { direction: 'out', kind: args.kind ?? 'note', text: args.message }));
       const sender = db.getRun(runId);
-      const delivery = deliverToDuty(db, sender, `agent ${event.kind} from ${runLabel(sender)}: ${args.message}`);
+      const delivery = deliverToOwner(db, sender, `agent ${event.kind} from ${runLabel(sender)}: ${args.message}`);
       if (delivery.error) stderr.write(`Warning: ${sender.notify} not delivered: ${delivery.error}\n`);
       stdout.write(args.json ? `${JSON.stringify(event)}\n` : `sent (event #${event.id})\n`);
       return 0;
@@ -260,7 +277,7 @@ export async function runEventsCommand(config, action, args, {
     if (action === 'inbox') {
       const runId = resolveRunId(args.run, env);
       needRun(runId);
-      const events = db.takeInbox(runId);
+      const events = db.takeInbox('run', String(runId)).map(runEvent);
       if (args.json) stdout.write(`${JSON.stringify(events, null, 2)}\n`);
       else for (const event of events) stdout.write(`[#${event.id} ${event.at.slice(11, 19)}] ${event.message}\n`);
       return 0;
@@ -295,15 +312,15 @@ export async function runEventsCommand(config, action, args, {
       let since = args.since === undefined ? null : Number(args.since);
       if (!args.follow) {
         const limit = args.limit === undefined ? 100 : Number(args.limit);
-        for (const event of db.listEvents({ ...filter, since: since ?? 0, limit })) print(event);
+        for (const event of db.listRunEvents({ ...filter, since: since ?? 0, limit })) print(event);
         return 0;
       }
       // Following without --since starts from now, so a watcher does not replay the history.
-      since ??= db.lastEventId();
+      since ??= db.lastRunEventId();
       let stop = false;
       stopped.then(() => { stop = true; });
       while (!stop) {
-        for (const event of db.listEvents({ ...filter, since })) {
+        for (const event of db.listRunEvents({ ...filter, since })) {
           print(event);
           since = event.id;
         }

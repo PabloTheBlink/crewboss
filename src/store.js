@@ -402,12 +402,244 @@ export const MIGRATIONS = [
       DROP TABLE duty_runs;
     `,
   },
+  {
+    version: 22,
+    // Replace dots + home duties with teams, and unify run_events, duty_messages and wake_reasons into messages.
+    disableForeignKeys: true,
+    sql: `
+      CREATE TABLE teams (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        goal TEXT NOT NULL DEFAULT '',
+        persona TEXT,
+        size TEXT CHECK (size IN ('small', 'medium', 'large')),
+        mode TEXT NOT NULL DEFAULT 'write' CHECK (mode IN ('read', 'write')),
+        rules TEXT NOT NULL DEFAULT '',
+        brief_at TEXT,
+        last_brief_on TEXT,
+        paused_at TEXT,
+        session_id TEXT,
+        session_started_at TEXT,
+        digest TEXT,
+        next_check_at TEXT,
+        timeout_minutes INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX teams_due ON teams (paused_at, next_check_at);
+
+      INSERT INTO teams (
+        id, name, goal, persona, size, mode, rules, brief_at, last_brief_on, paused_at,
+        session_id, session_started_at, digest, next_check_at, timeout_minutes, created_at, updated_at
+      )
+      SELECT
+        d.id, d.name, '', d.persona, d.size, d.mode, d.rules, d.brief_at, d.last_brief_on, d.paused_at,
+        h.session_id, h.session_started_at, h.digest, h.next_check_at, h.timeout_minutes, d.created_at, d.updated_at
+      FROM dots d
+      LEFT JOIN duties h ON h.dot_id = d.id AND h.role = 'home';
+
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_kind TEXT NOT NULL CHECK (owner_kind IN ('run', 'duty', 'team')),
+        owner_id TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+        kind TEXT NOT NULL CHECK (kind IN ('started', 'finished', 'blocked', 'question', 'note', 'reply', 'message', 'error', 'update', 'wake')),
+        text TEXT NOT NULL,
+        author TEXT,
+        ref TEXT,
+        at TEXT NOT NULL,
+        read_at TEXT,
+        delivered_at TEXT
+      );
+      CREATE INDEX messages_owner ON messages (owner_kind, owner_id, id);
+      CREATE INDEX messages_unread ON messages (owner_kind, owner_id, direction, read_at, id);
+      CREATE INDEX messages_undelivered ON messages (direction, delivered_at, id);
+      CREATE INDEX messages_ref ON messages (ref);
+
+      INSERT INTO messages (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at, delivered_at)
+      SELECT 'run', CAST(run_id AS TEXT), direction, kind, message, NULL, NULL, at, read_at, NULL
+      FROM run_events
+      ORDER BY id;
+
+      INSERT INTO messages (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at, delivered_at)
+      SELECT
+        CASE WHEN d.role = 'home' AND d.dot_id IS NOT NULL THEN 'team' ELSE 'duty' END,
+        CASE WHEN d.role = 'home' AND d.dot_id IS NOT NULL THEN d.dot_id ELSE m.duty_id END,
+        m.direction, m.kind, m.text, m.author, m.ref, m.at, m.read_at, m.delivered_at
+      FROM duty_messages m
+      JOIN duties d ON d.id = m.duty_id
+      ORDER BY m.id;
+
+      INSERT INTO messages (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at, delivered_at)
+      SELECT
+        CASE WHEN d.role = 'home' AND d.dot_id IS NOT NULL THEN 'team' ELSE 'duty' END,
+        CASE WHEN d.role = 'home' AND d.dot_id IS NOT NULL THEN d.dot_id ELSE d.id END,
+        'in', 'wake', j.value, NULL, NULL, COALESCE(d.updated_at, d.created_at), NULL, NULL
+      FROM duties d
+      JOIN json_each(d.wake_reasons) j
+      WHERE json_valid(d.wake_reasons) AND json_type(d.wake_reasons) = 'array'
+        AND typeof(j.value) = 'text' AND trim(j.value) <> ''
+      ORDER BY d.id, CAST(j.key AS INTEGER);
+
+      CREATE TABLE runs_v22 (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('agent', 'routine', 'duty', 'team')),
+        name TEXT NOT NULL,
+        tool TEXT,
+        model TEXT,
+        status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'ok', 'issues', 'error', 'skipped')),
+        exit_code INTEGER,
+        dry_run INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        duration_ms INTEGER,
+        log_dir TEXT,
+        summary TEXT NOT NULL DEFAULT '',
+        pid INTEGER,
+        work_dir TEXT,
+        notify TEXT,
+        preflight_required INTEGER NOT NULL DEFAULT 0,
+        duty_id TEXT REFERENCES duties (id) ON DELETE CASCADE,
+        team_id TEXT REFERENCES teams (id) ON DELETE CASCADE,
+        actions TEXT NOT NULL DEFAULT '[]',
+        next_check_at TEXT,
+        deep INTEGER NOT NULL DEFAULT 0,
+        tier TEXT
+      );
+
+      INSERT INTO runs_v22 (
+        id, kind, name, tool, model, status, exit_code, dry_run,
+        started_at, ended_at, duration_ms, log_dir, summary, pid, work_dir, notify,
+        preflight_required, duty_id, team_id, actions, next_check_at, deep, tier
+      )
+      SELECT
+        r.id,
+        CASE WHEN r.kind = 'duty' AND h.id IS NOT NULL THEN 'team' ELSE r.kind END,
+        CASE WHEN r.kind = 'duty' AND h.id IS NOT NULL THEN COALESCE(t.name, r.name) ELSE r.name END,
+        r.tool, r.model, r.status, r.exit_code, r.dry_run,
+        r.started_at, r.ended_at, r.duration_ms, r.log_dir, r.summary, r.pid, r.work_dir,
+        CASE WHEN r.notify LIKE 'duty:%' AND EXISTS (SELECT 1 FROM duties hd WHERE hd.id = substr(r.notify, 6) AND hd.role = 'home' AND hd.dot_id IS NOT NULL)
+          THEN 'team:' || (SELECT hd.dot_id FROM duties hd WHERE hd.id = substr(r.notify, 6) AND hd.role = 'home' LIMIT 1)
+          ELSE r.notify END,
+        r.preflight_required,
+        CASE WHEN r.kind = 'duty' AND h.id IS NOT NULL THEN NULL ELSE r.duty_id END,
+        CASE WHEN r.kind = 'duty' AND h.id IS NOT NULL THEN h.dot_id ELSE NULL END,
+        r.actions, r.next_check_at, r.deep, r.tier
+      FROM runs r
+      LEFT JOIN duties h ON h.id = r.duty_id AND h.role = 'home' AND h.dot_id IS NOT NULL
+      LEFT JOIN teams t ON t.id = h.dot_id
+      ORDER BY r.id;
+
+      DROP TABLE runs;
+      ALTER TABLE runs_v22 RENAME TO runs;
+      CREATE INDEX runs_kind_name_started ON runs (kind, name, started_at);
+      CREATE INDEX runs_duty_id ON runs (duty_id, id);
+      CREATE INDEX runs_team_id ON runs (team_id, id);
+
+      CREATE TABLE duties_v22 (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        persona TEXT,
+        size TEXT CHECK (size IN ('small', 'medium', 'large')),
+        mode TEXT NOT NULL DEFAULT 'read' CHECK (mode IN ('read', 'write')),
+        project TEXT,
+        assignee TEXT,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'done')),
+        next_check_at TEXT,
+        last_run_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        awaiting_reply INTEGER NOT NULL DEFAULT 0,
+        team_id TEXT REFERENCES teams (id) ON DELETE SET NULL,
+        session_id TEXT,
+        session_started_at TEXT,
+        timeout_minutes INTEGER,
+        deep_size TEXT CHECK (deep_size IN ('small', 'medium', 'large')),
+        deep_allow_paid INTEGER NOT NULL DEFAULT 0,
+        deep_max_per_hour INTEGER NOT NULL DEFAULT 4,
+        digest TEXT
+      );
+
+      INSERT INTO duties_v22 (
+        id, title, goal, persona, size, mode, project, assignee, status,
+        next_check_at, last_run_at, created_at, updated_at, awaiting_reply,
+        team_id, session_id, session_started_at, timeout_minutes,
+        deep_size, deep_allow_paid, deep_max_per_hour, digest
+      )
+      SELECT
+        id, title, goal, persona, size, mode, project, assignee, status,
+        next_check_at, last_run_at, created_at, updated_at, awaiting_reply,
+        dot_id, session_id, session_started_at, timeout_minutes,
+        deep_size, deep_allow_paid, deep_max_per_hour, digest
+      FROM duties
+      WHERE role <> 'home';
+
+      DROP TABLE duties;
+      ALTER TABLE duties_v22 RENAME TO duties;
+      CREATE INDEX duties_due ON duties (status, next_check_at);
+      CREATE INDEX duties_team ON duties (team_id);
+
+      CREATE TABLE watches_v22 (
+        id TEXT PRIMARY KEY,
+        team_id TEXT NOT NULL REFERENCES teams (id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        command TEXT NOT NULL,
+        every_minutes INTEGER NOT NULL DEFAULT 15 CHECK (every_minutes BETWEEN 5 AND 1440),
+        last_output TEXT,
+        last_hash TEXT,
+        last_run_at TEXT,
+        next_run_at TEXT,
+        last_error TEXT,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        failure_notified INTEGER NOT NULL DEFAULT 0,
+        last_change_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused'))
+      );
+
+      INSERT INTO watches_v22 (
+        id, team_id, name, command, every_minutes, last_output, last_hash, last_run_at,
+        next_run_at, last_error, error_count, failure_notified, last_change_at,
+        created_at, updated_at, status
+      )
+      SELECT
+        id, dot_id, name, command, every_minutes, last_output, last_hash, last_run_at,
+        next_run_at, last_error, error_count, failure_notified, last_change_at,
+        created_at, updated_at, status
+      FROM watches;
+
+      DROP TABLE watches;
+      ALTER TABLE watches_v22 RENAME TO watches;
+      CREATE INDEX watches_due ON watches (status, next_run_at);
+      CREATE INDEX watches_team ON watches (team_id);
+
+      UPDATE memory SET scope = 'team:' || substr(scope, 5) WHERE scope LIKE 'dot:%';
+      UPDATE memory SET author = 'team:' || substr(author, 5) WHERE author LIKE 'dot:%';
+
+      DROP TABLE run_events;
+      DROP TABLE duty_messages;
+      DROP TABLE dots;
+
+      CREATE TRIGGER messages_delete_run AFTER DELETE ON runs BEGIN
+        DELETE FROM messages WHERE owner_kind = 'run' AND owner_id = CAST(old.id AS TEXT);
+      END;
+      CREATE TRIGGER messages_delete_duty AFTER DELETE ON duties BEGIN
+        DELETE FROM messages WHERE owner_kind = 'duty' AND owner_id = old.id;
+      END;
+      CREATE TRIGGER messages_delete_team AFTER DELETE ON teams BEGIN
+        DELETE FROM messages WHERE owner_kind = 'team' AND owner_id = old.id;
+      END;
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
 
-export const EVENT_DIRECTIONS = ['out', 'in'];
-export const EVENT_KINDS = ['started', 'finished', 'blocked', 'question', 'note', 'reply'];
+export const MESSAGE_OWNER_KINDS = ['run', 'duty', 'team'];
+export const MESSAGE_DIRECTIONS = ['out', 'in'];
+export const MESSAGE_KINDS = ['started', 'finished', 'blocked', 'question', 'note', 'reply', 'message', 'error', 'update', 'wake'];
 /** Kinds an agent can send with `crewboss notify` (started and finished are crewboss's own). */
 export const NOTIFY_KINDS = ['blocked', 'question', 'note'];
 
@@ -459,35 +691,45 @@ const NOTE_COLUMNS = 'memory.id, memory.scope, memory.text, memory.author, memor
 export const TASK_STATUSES = ['open', 'in_progress', 'done'];
 export const TASK_PRIORITIES = ['high', 'medium', 'low'];
 const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee', 'due'];
-const DUTY_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot_id', 'timeout_minutes',
+const DUTY_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'team_id', 'timeout_minutes',
   'deep_size', 'deep_allow_paid', 'deep_max_per_hour'];
 
-/** Duty rows carry wake_reasons as JSON text; callers get an array. */
-function dutyRow(row) {
+function dutyRow(row, wakeReasons = []) {
   if (!row) return null;
-  let reasons = [];
-  try { reasons = JSON.parse(row.wake_reasons ?? '[]'); } catch { /* keep empty */ }
   return {
     ...row,
-    wake_reasons: Array.isArray(reasons) ? reasons : [],
+    wake_reasons: wakeReasons,
     ...('deep_allow_paid' in row ? { deep_allow_paid: Boolean(row.deep_allow_paid) } : {}),
   };
 }
 
-/** Duty rounds carry actions as JSON text and deep as 0/1; callers get an array and a boolean. */
+/** Duty and team rounds carry actions as JSON text and deep as 0/1; callers get an array and a boolean. */
 function roundRow(row) {
   return { ...row, actions: JSON.parse(row.actions), deep: Boolean(row.deep) };
 }
-const DOT_SELECT = `SELECT d.*, h.id AS home_duty_id, latest.summary AS status, latest.ended_at AS status_at,
-  (SELECT MAX(id) FROM duty_messages WHERE duty_id = h.id) AS last_message_id
-  FROM dots d LEFT JOIN duties h ON h.dot_id = d.id AND h.role = 'home'
+
+const TEAM_SELECT = `SELECT t.*, latest.summary AS status, latest.ended_at AS status_at,
+  (SELECT MAX(id) FROM messages WHERE owner_kind = 'team' AND owner_id = t.id AND kind <> 'wake') AS last_message_id
+  FROM teams t
   LEFT JOIN runs latest ON latest.id = (
-    SELECT id FROM runs WHERE duty_id = h.id AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1)`;
-function dotRow(row) {
+    SELECT id FROM runs WHERE kind = 'team' AND team_id = t.id AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1)`;
+function teamRow(row) {
   return row ? { ...row, status: row.status === null ? null : row.status.replace(/\s+/g, ' ').trim().slice(0, 200) } : null;
 }
-const DOT_FIELDS = ['name', 'persona', 'size', 'mode', 'rules', 'brief_at'];
+const TEAM_FIELDS = ['name', 'goal', 'persona', 'size', 'mode', 'rules', 'brief_at', 'timeout_minutes'];
 export const ORPHAN_SUMMARY = 'process gone';
+
+function runEventRow(row) {
+  return {
+    id: row.id,
+    run_id: Number(row.owner_id),
+    at: row.at,
+    direction: row.direction,
+    kind: row.kind,
+    message: row.text,
+    read_at: row.read_at,
+  };
+}
 
 function readVersion(db) {
   const row = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
@@ -521,19 +763,20 @@ export function migrate(db, migrations = MIGRATIONS) {
   }
   for (const migration of migrations) {
     if (migration.version <= current) continue;
+    const disableFk = Boolean(migration.rebuildRuns || migration.disableForeignKeys);
     try {
-      if (migration.rebuildRuns) db.exec('PRAGMA foreign_keys = OFF');
+      if (disableFk) db.exec('PRAGMA foreign_keys = OFF');
       inTransaction(db, () => {
         if (readVersion(db) >= migration.version) return;
         db.exec(migration.sql);
-        if (migration.rebuildRuns && db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('foreign key check failed');
+        if (disableFk && db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('foreign key check failed');
         db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
           .run(String(migration.version));
       });
     } catch (err) {
       throw new StoreError(`schema migration ${migration.version} failed: ${err.message}`);
     } finally {
-      if (migration.rebuildRuns) db.exec('PRAGMA foreign_keys = ON');
+      if (disableFk) db.exec('PRAGMA foreign_keys = ON');
     }
   }
   return readVersion(db);
@@ -571,7 +814,7 @@ export class Store {
     try {
       this.version = migrate(this.db, migrations);
       if (reap && !process.env.CREWBOSS_RUN_ID && this.version >= 2) this.reapOrphanRuns(isAlive);
-      if (reap && !process.env.CREWBOSS_RUN_ID && this.version >= 21) this.reapOrphanDutyRounds();
+      if (reap && !process.env.CREWBOSS_RUN_ID && this.version >= 21) this.reapOrphanRounds();
       this.fts = this.version >= 3 ? ensureMemoryIndex(this.db, fts5 ?? hasFts5(this.db)) : false;
     } catch (err) {
       this.close();
@@ -589,16 +832,20 @@ export class Store {
     return orphans.length;
   }
 
-  /** Mark interrupted duty rounds whose per-duty lock is no longer held. */
-  reapOrphanDutyRounds(logsDir = null, lock = {}) {
-    const running = this.db.prepare("SELECT id, duty_id, log_dir FROM runs WHERE kind = 'duty' AND status = 'running'").all();
+  /** Mark interrupted duty or team rounds whose per-owner lock is no longer held. */
+  reapOrphanRounds(logsDir = null, lock = {}) {
+    const withTeam = this.version >= 22;
+    const running = this.db.prepare(withTeam
+      ? "SELECT id, kind, duty_id, team_id, log_dir FROM runs WHERE kind IN ('duty', 'team') AND status = 'running'"
+      : "SELECT id, kind, duty_id, log_dir FROM runs WHERE kind = 'duty' AND status = 'running'").all();
     const mark = this.db.prepare("UPDATE runs SET status = 'error', summary = ?, ended_at = ? WHERE id = ? AND status = 'running'");
     let reaped = 0;
     for (const row of running) {
-      // Existing rounds store their log directory; tick also knows the current logs directory.
       if (!logsDir && !row.log_dir) continue;
-      const base = logsDir ? path.join(logsDir, 'duties') : path.dirname(path.dirname(row.log_dir));
-      if (isLockHeld(path.join(base, `${row.duty_id}.lock`), lock)) continue;
+      const dirName = row.kind === 'team' ? 'teams' : 'duties';
+      const ownerId = row.kind === 'team' ? row.team_id : row.duty_id;
+      const base = logsDir ? path.join(logsDir, dirName) : path.dirname(path.dirname(row.log_dir));
+      if (isLockHeld(path.join(base, `${ownerId}.lock`), lock)) continue;
       reaped += mark.run(ORPHAN_SUMMARY, isoNow(), row.id).changes;
     }
     return reaped;
@@ -610,18 +857,179 @@ export class Store {
     this.closed = true;
   }
 
-  createDuty({ goal, title, persona = null, size = null, mode = 'read', project = null, assignee = null, dot_id = null,
-    role = 'responsibility', next_check_at = undefined, timeout_minutes = null,
+  // Unified mailbox (run events, duty conversations, team conversations, and wake signals).
+
+  /** Deliver a message to a run, duty, or team. Waking an owner is delivering an `in` message. */
+  deliver(ownerKind, ownerId, { direction = 'in', kind = 'message', text = '', author = null, ref = null, at = isoNow() } = {}) {
+    if (!MESSAGE_OWNER_KINDS.includes(ownerKind)) throw new StoreError(`invalid message owner kind: ${ownerKind}`);
+    if (!MESSAGE_DIRECTIONS.includes(direction)) throw new StoreError(`invalid message direction: ${direction}`);
+    if (!MESSAGE_KINDS.includes(kind)) throw new StoreError(`invalid message kind: ${kind}`);
+    const idStr = String(ownerId);
+    return inTransaction(this.db, () => {
+      if (ownerKind === 'run') {
+        if (!this.db.prepare('SELECT 1 FROM runs WHERE id = ?').get(Number(ownerId))) {
+          throw new StoreError(`cannot add message: run not found: ${ownerId}`);
+        }
+      } else if (ownerKind === 'duty') {
+        const duty = this.db.prepare('SELECT id, status FROM duties WHERE id = ?').get(idStr);
+        if (!duty) throw new StoreError(`duty not found: ${idStr}`);
+        if (direction === 'in' && kind === 'wake') {
+          if (duty.status !== 'active') throw new StoreError(`duty ${idStr} is ${duty.status}; only active duties can be woken`);
+          this.db.prepare('UPDATE duties SET awaiting_reply = 0, next_check_at = ?, updated_at = ? WHERE id = ?')
+            .run(at, at, idStr);
+        } else if (direction === 'in') {
+          this.db.prepare(`UPDATE duties SET awaiting_reply = 0,
+            status = CASE WHEN status = 'done' THEN 'active' ELSE status END,
+            next_check_at = CASE WHEN status = 'paused' THEN next_check_at ELSE ? END,
+            updated_at = ? WHERE id = ?`).run(at, at, idStr);
+        }
+      } else if (ownerKind === 'team') {
+        if (!this.db.prepare('SELECT 1 FROM teams WHERE id = ?').get(idStr)) {
+          throw new StoreError(`team not found: ${idStr}`);
+        }
+        if (direction === 'in') {
+          this.db.prepare('UPDATE teams SET next_check_at = ?, updated_at = ? WHERE id = ?').run(at, at, idStr);
+        }
+      }
+      const { lastInsertRowid } = this.db.prepare(`INSERT INTO messages
+        (owner_kind, owner_id, direction, kind, text, author, ref, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(ownerKind, idStr, direction, kind, text, author, ref, at);
+      return { ...this.db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(lastInsertRowid)) };
+    });
+  }
+
+  listMessages(ownerKind, ownerId, { limit = 50, after = null, direction = null, conversationOnly = false } = {}) {
+    const where = ['owner_kind = ?', 'owner_id = ?'];
+    const params = [ownerKind, String(ownerId)];
+    if (direction !== null) { where.push('direction = ?'); params.push(direction); }
+    if (conversationOnly) where.push("kind <> 'wake'");
+    if (after !== null) {
+      where.push('id > ?');
+      params.push(after);
+      return this.db.prepare(`SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY id LIMIT ?`)
+        .all(...params, limit).map((row) => ({ ...row }));
+    }
+    return this.db.prepare(`SELECT * FROM (SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?) ORDER BY id`)
+      .all(...params, limit).map((row) => ({ ...row }));
+  }
+
+  unreadMessages(ownerKind, ownerId, { kind = null, excludeKind = null } = {}) {
+    const where = ['owner_kind = ?', 'owner_id = ?', "direction = 'in'", 'read_at IS NULL'];
+    const params = [ownerKind, String(ownerId)];
+    if (kind !== null) { where.push('kind = ?'); params.push(kind); }
+    if (excludeKind !== null) { where.push('kind <> ?'); params.push(excludeKind); }
+    return this.db.prepare(`SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY id`)
+      .all(...params).map((row) => ({ ...row }));
+  }
+
+  pendingWakeReasons(ownerKind, ownerId) {
+    return this.db.prepare(`SELECT text FROM messages
+      WHERE owner_kind = ? AND owner_id = ? AND direction = 'in' AND kind = 'wake' AND read_at IS NULL AND trim(text) <> ''
+      ORDER BY id`).all(ownerKind, String(ownerId)).map((row) => row.text.trim());
+  }
+
+  pendingWakeReasonsBatch(ownerKind, ownerIds) {
+    const byOwner = new Map();
+    if (!ownerIds.length) return byOwner;
+    const placeholders = ownerIds.map(() => '?').join(', ');
+    const rows = this.db.prepare(`SELECT owner_id, text FROM messages
+      WHERE owner_kind = ? AND owner_id IN (${placeholders}) AND direction = 'in' AND kind = 'wake'
+        AND read_at IS NULL AND trim(text) <> ''
+      ORDER BY id`).all(ownerKind, ...ownerIds.map(String));
+    for (const row of rows) {
+      const list = byOwner.get(row.owner_id) ?? [];
+      list.push(row.text.trim());
+      byOwner.set(row.owner_id, list);
+    }
+    return byOwner;
+  }
+
+  unreadTeamUpdates(teamId) {
+    return this.db.prepare(`SELECT m.*, d.title AS duty_title FROM messages m
+      JOIN duties d ON d.id = m.owner_id
+      WHERE m.owner_kind = 'duty' AND d.team_id = ? AND m.direction = 'out'
+        AND m.kind = 'update' AND m.read_at IS NULL ORDER BY m.id`)
+      .all(teamId).map((row) => ({ ...row }));
+  }
+
+  markMessagesRead(ids, now = new Date().toISOString()) {
+    const mark = this.db.prepare("UPDATE messages SET read_at = ? WHERE id = ? AND direction = 'in' AND read_at IS NULL");
+    inTransaction(this.db, () => { for (const id of ids) mark.run(now, id); });
+  }
+
+  /** Unread `in` messages of an owner, oldest first, marking them read atomically. */
+  takeInbox(ownerKind, ownerId) {
+    return inTransaction(this.db, () => {
+      const rows = this.db.prepare("SELECT * FROM messages WHERE owner_kind = ? AND owner_id = ? AND direction = 'in' AND read_at IS NULL ORDER BY id")
+        .all(ownerKind, String(ownerId)).map((row) => ({ ...row }));
+      const readAt = isoNow();
+      const mark = this.db.prepare('UPDATE messages SET read_at = ? WHERE id = ?');
+      for (const row of rows) mark.run(readAt, row.id);
+      return rows.map((row) => ({ ...row, read_at: readAt }));
+    });
+  }
+
+  ownerForRef(ref) {
+    const row = this.db.prepare("SELECT owner_kind, owner_id FROM messages WHERE direction = 'out' AND ref = ? ORDER BY id DESC LIMIT 1").get(ref);
+    return row ? { owner_kind: row.owner_kind, owner_id: row.owner_id } : null;
+  }
+
+  undeliveredMessages() {
+    return this.db.prepare(`SELECT m.*,
+      d.title AS duty_title,
+      COALESCE(t.id, dt.id) AS team_id,
+      COALESCE(t.name, dt.name) AS team_name
+      FROM messages m
+      LEFT JOIN teams t ON m.owner_kind = 'team' AND t.id = m.owner_id
+      LEFT JOIN duties d ON m.owner_kind = 'duty' AND d.id = m.owner_id
+      LEFT JOIN teams dt ON dt.id = d.team_id
+      WHERE m.owner_kind IN ('team', 'duty')
+        AND m.direction = 'out'
+        AND m.delivered_at IS NULL
+        AND m.kind IN ('message', 'question', 'error')
+        AND NOT (m.owner_kind = 'duty' AND d.team_id IS NOT NULL AND m.kind = 'message')
+        AND ((m.owner_kind = 'team' AND t.id IS NOT NULL) OR (m.owner_kind = 'duty' AND d.id IS NOT NULL))
+      ORDER BY m.id`).all().map((row) => ({ ...row }));
+  }
+
+  markMessageDelivered(id, ref, now = new Date().toISOString()) {
+    this.db.prepare("UPDATE messages SET delivered_at = ?, ref = ? WHERE id = ? AND direction = 'out' AND delivered_at IS NULL")
+      .run(now, ref, id);
+  }
+
+  /** Run events with id > `since`, oldest first, optionally filtered by run, direction, or launcher session. */
+  listRunEvents({ since = 0, runId = null, direction = null, limit = null, notify = null } = {}) {
+    const where = ["owner_kind = 'run'", 'id > ?'];
+    const params = [since];
+    if (runId !== null) { where.push('owner_id = ?'); params.push(String(runId)); }
+    if (direction !== null) { where.push('direction = ?'); params.push(direction); }
+    if (notify !== null) { where.push('owner_id IN (SELECT CAST(id AS TEXT) FROM runs WHERE notify = ?)'); params.push(notify); }
+    const sql = `SELECT * FROM messages WHERE ${where.join(' AND ')}`;
+    const rows = limit === null
+      ? this.db.prepare(`${sql} ORDER BY id`).all(...params)
+      : this.db.prepare(`SELECT * FROM (${sql} ORDER BY id DESC LIMIT ?) ORDER BY id`).all(...params, limit);
+    return rows.map(runEventRow);
+  }
+
+  /** Id of the newest run event (0 when there are none). */
+  lastRunEventId() {
+    return Number(this.db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE owner_kind = 'run'").get().id);
+  }
+
+  // Duties (ongoing responsibilities).
+
+  createDuty({ goal, title, persona = null, size = null, mode = 'read', project = null, assignee = null, team_id = null,
+    next_check_at = undefined, timeout_minutes = null,
     deep_size = null, deep_allow_paid = false, deep_max_per_hour = 4 }, now = new Date().toISOString()) {
     const nextCheck = next_check_at === undefined ? now : next_check_at;
     const insert = this.db.prepare(`INSERT INTO duties
-      (id, title, goal, persona, size, mode, project, assignee, dot_id, role, next_check_at, created_at, updated_at, timeout_minutes,
+      (id, title, goal, persona, size, mode, project, assignee, team_id, next_check_at, created_at, updated_at, timeout_minutes,
        deep_size, deep_allow_paid, deep_max_per_hour)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     for (;;) {
       const id = randomUUID().replaceAll('-', '').slice(0, 8);
       try {
-        insert.run(id, title, goal, persona, size, mode, project, assignee, dot_id, role, nextCheck, now, now, timeout_minutes,
+        insert.run(id, title, goal, persona, size, mode, project, assignee, team_id, nextCheck, now, now, timeout_minutes,
           deep_size, deep_allow_paid ? 1 : 0, deep_max_per_hour);
         return this.getDuty(id);
       } catch (err) {
@@ -631,47 +1039,34 @@ export class Store {
   }
 
   getDuty(id) {
-    return dutyRow(this.db.prepare('SELECT * FROM duties WHERE id = ?').get(id));
+    const row = this.db.prepare('SELECT * FROM duties WHERE id = ?').get(id);
+    if (!row) return null;
+    return dutyRow(row, this.pendingWakeReasons('duty', row.id));
   }
 
-  /**
-   * Wake an active duty: its next check becomes now and the reason (if any) is kept for the
-   * next round's prompt. A pending question no longer blocks the check.
-   */
+  /** Wake an active duty by delivering an `in` wake message to its mailbox. */
   wakeDuty(id, reason = null, now = new Date().toISOString()) {
-    return inTransaction(this.db, () => {
-      const duty = this.getDuty(id);
-      if (!duty) throw new StoreError(`duty not found: ${id}`);
-      if (duty.status !== 'active') throw new StoreError(`duty ${id} is ${duty.status}; only active duties can be woken`);
-      const reasons = typeof reason === 'string' && reason.trim() ? [...duty.wake_reasons, reason.trim()] : duty.wake_reasons;
-      this.db.prepare('UPDATE duties SET next_check_at = ?, awaiting_reply = 0, wake_reasons = ?, updated_at = ? WHERE id = ?')
-        .run(now, JSON.stringify(reasons), now, id);
-      return this.getDuty(id);
-    });
-  }
-
-  /** Return the pending wake reasons and clear them. */
-  takeWakeReasons(id) {
-    return inTransaction(this.db, () => {
-      const duty = this.getDuty(id);
-      if (!duty) return [];
-      if (duty.wake_reasons.length) this.db.prepare("UPDATE duties SET wake_reasons = '[]' WHERE id = ?").run(id);
-      return duty.wake_reasons;
-    });
+    const text = typeof reason === 'string' ? reason.trim() : '';
+    this.deliver('duty', id, { direction: 'in', kind: 'wake', text, at: now });
+    return this.getDuty(id);
   }
 
   setDutySession(id, sessionId, startedAt) {
     this.db.prepare('UPDATE duties SET session_id = ?, session_started_at = ? WHERE id = ?').run(sessionId, startedAt, id);
   }
 
-  listDuties({ status = 'all', due = null, dotId = null, role = 'responsibility' } = {}) {
-    return this.db.prepare(`SELECT * FROM duties
+  listDuties({ status = 'all', due = null, teamId = null } = {}) {
+    const rows = this.db.prepare(`SELECT * FROM duties
       WHERE (? = 'all' OR status = ?)
-        AND (? = 'all' OR role = ?)
-        AND (? IS NULL OR dot_id = ?)
-        AND (? IS NULL OR (awaiting_reply = 0 AND julianday(next_check_at) <= julianday(?)))
+        AND (? IS NULL OR team_id = ?)
+        AND (? IS NULL OR (
+          EXISTS (SELECT 1 FROM messages m WHERE m.owner_kind = 'duty' AND m.owner_id = duties.id AND m.direction = 'in' AND m.read_at IS NULL)
+          OR (awaiting_reply = 0 AND next_check_at IS NOT NULL AND julianday(next_check_at) <= julianday(?))
+        ))
       ORDER BY next_check_at, created_at, id`)
-      .all(status, status, role, role, dotId, dotId, due, due).map(dutyRow);
+      .all(status, status, teamId, teamId, due, due);
+    const wakes = this.pendingWakeReasonsBatch('duty', rows.map((r) => r.id));
+    return rows.map((row) => dutyRow(row, wakes.get(row.id) ?? []));
   }
 
   setDutyStatus(id, status, now = new Date().toISOString()) {
@@ -684,9 +1079,6 @@ export class Store {
   updateDuty(id, changes, now = new Date().toISOString()) {
     const existing = this.getDuty(id);
     if (!existing) return null;
-    if (existing.role === 'home' && changes.dot_id !== undefined && changes.dot_id !== existing.dot_id) {
-      throw new StoreError("cannot reassign a dot's home duty");
-    }
     const fields = DUTY_FIELDS.filter((field) => changes[field] !== undefined);
     if (!fields.length) return existing;
     this.db.prepare(`UPDATE duties SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
@@ -695,78 +1087,113 @@ export class Store {
   }
 
   removeDuty(id) {
-    const existing = this.getDuty(id);
-    if (!existing) return false;
-    if (existing.role === 'home') throw new StoreError("cannot remove a dot's home duty directly; use dot rm");
     return this.db.prepare('DELETE FROM duties WHERE id = ?').run(id).changes > 0;
   }
 
-  // Dots (personal assistants owning a home conversation duty and responsibilities).
+  setDutyAwaitingReply(id, awaiting, now = new Date().toISOString()) {
+    this.db.prepare('UPDATE duties SET awaiting_reply = ?, next_check_at = CASE WHEN ? THEN NULL ELSE ? END, updated_at = ? WHERE id = ?')
+      .run(awaiting ? 1 : 0, awaiting ? 1 : 0, now, now, id);
+  }
 
-  createDot({ name, persona = null, size = null, mode = 'write', rules = '', brief_at = null }, now = new Date().toISOString()) {
-    const insertDot = this.db.prepare(`INSERT INTO dots
-      (id, name, persona, size, mode, rules, brief_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    const insertHome = this.db.prepare(`INSERT INTO duties
-      (id, title, goal, persona, size, mode, dot_id, role, status, next_check_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'home', 'active', NULL, ?, ?)`);
+  // Teams (departments owning a conversation thread, responsibilities, and watches).
+
+  createTeam({ name, goal = '', persona = null, size = null, mode = 'write', rules = '', brief_at = null,
+    timeout_minutes = null }, now = new Date().toISOString()) {
+    const insert = this.db.prepare(`INSERT INTO teams
+      (id, name, goal, persona, size, mode, rules, brief_at, timeout_minutes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (;;) {
+      const id = randomUUID().replaceAll('-', '').slice(0, 8);
+      try {
+        insert.run(id, name, goal, persona, size, mode, rules, brief_at, timeout_minutes, now, now);
+        return this.getTeam(id);
+      } catch (err) {
+        if (/UNIQUE constraint failed: teams\.name/.test(err.message)) throw new StoreError(`team already exists: ${name}`);
+        if (!/UNIQUE constraint failed: teams\.id/.test(err.message)) throw err;
+      }
+    }
+  }
+
+  getTeam(idOrName) {
+    const row = this.db.prepare(`${TEAM_SELECT} WHERE t.id = ?`).get(idOrName)
+      ?? this.db.prepare(`${TEAM_SELECT} WHERE t.name = ?`).get(idOrName);
+    return teamRow(row);
+  }
+
+  listTeams() {
+    return this.db.prepare(`${TEAM_SELECT} ORDER BY t.created_at, t.id`).all().map(teamRow);
+  }
+
+  listDueTeams(due) {
+    return this.db.prepare(`${TEAM_SELECT}
+      WHERE t.paused_at IS NULL AND (
+        EXISTS (SELECT 1 FROM messages m WHERE m.owner_kind = 'team' AND m.owner_id = t.id AND m.direction = 'in' AND m.read_at IS NULL)
+        OR (t.next_check_at IS NOT NULL AND julianday(t.next_check_at) <= julianday(?))
+      )
+      ORDER BY t.next_check_at, t.created_at, t.id`).all(due).map(teamRow);
+  }
+
+  setTeamPaused(idOrName, paused, now = new Date().toISOString()) {
+    const team = this.getTeam(idOrName);
+    if (!team) return null;
+    if (Boolean(team.paused_at) === paused) return team;
+    this.db.prepare('UPDATE teams SET paused_at = ?, updated_at = ? WHERE id = ?')
+      .run(paused ? now : null, now, team.id);
+    return this.getTeam(team.id);
+  }
+
+  setTeamSession(id, sessionId, startedAt) {
+    this.db.prepare('UPDATE teams SET session_id = ?, session_started_at = ? WHERE id = ?').run(sessionId, startedAt, id);
+  }
+
+  clearTeamNextCheck(id, now = new Date().toISOString()) {
+    this.db.prepare('UPDATE teams SET next_check_at = NULL, updated_at = ? WHERE id = ?').run(now, id);
+  }
+
+  updateTeam(idOrName, changes, now = new Date().toISOString()) {
+    const existing = this.getTeam(idOrName);
+    if (!existing) return null;
+    const fields = TEAM_FIELDS.filter((field) => changes[field] !== undefined);
+    if (!fields.length) return existing;
+    try {
+      this.db.prepare(`UPDATE teams SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
+        .run(...fields.map((f) => changes[f]), now, existing.id);
+    } catch (err) {
+      if (/UNIQUE constraint failed: teams\.name/.test(err.message)) throw new StoreError(`team already exists: ${changes.name}`);
+      throw err;
+    }
+    return this.getTeam(existing.id);
+  }
+
+  setTeamLastBrief(teamId, dateStr, now = new Date().toISOString()) {
+    this.db.prepare('UPDATE teams SET last_brief_on = ?, updated_at = ? WHERE id = ?').run(dateStr, now, teamId);
+    return this.getTeam(teamId);
+  }
+
+  removeTeam(idOrName, { withDuties = false } = {}) {
+    const existing = this.getTeam(idOrName);
+    if (!existing) return null;
     return inTransaction(this.db, () => {
-      let dotId;
-      for (;;) {
-        dotId = randomUUID().replaceAll('-', '').slice(0, 8);
-        try {
-          insertDot.run(dotId, name, persona, size, mode, rules, brief_at, now, now);
-          break;
-        } catch (err) {
-          if (/UNIQUE constraint failed: dots\.name/.test(err.message)) throw new StoreError(`dot already exists: ${name}`);
-          if (!/UNIQUE constraint failed: dots\.id/.test(err.message)) throw err;
-        }
+      const active = this.db.prepare("SELECT COUNT(*) AS n FROM duties WHERE team_id = ? AND status = 'active'").get(existing.id).n;
+      if (active > 0 && !withDuties) {
+        throw new StoreError(`team '${existing.name}' owns ${active} active ${active === 1 ? 'responsibility' : 'responsibilities'}; pause or remove them first, or pass --with-duties`);
       }
-      for (;;) {
-        const homeId = randomUUID().replaceAll('-', '').slice(0, 8);
-        try {
-          insertHome.run(homeId, name, `be ${name}'s home conversation`, persona, size, mode, dotId, now, now);
-          break;
-        } catch (err) {
-          if (!/UNIQUE constraint failed: duties\.id/.test(err.message)) throw err;
-        }
-      }
-      return this.getDot(dotId);
+      if (withDuties) this.db.prepare('DELETE FROM duties WHERE team_id = ?').run(existing.id);
+      this.db.prepare('DELETE FROM teams WHERE id = ?').run(existing.id);
+      return existing;
     });
   }
 
-  getDotHomeDuty(dotId) {
-    const row = this.db.prepare("SELECT * FROM duties WHERE dot_id = ? AND role = 'home'").get(dotId);
-    return row ? { ...row } : null;
-  }
+  // Watches (cheap read-only shell signals owned by teams).
 
-  getDot(idOrName) {
-    const row = this.db.prepare(`${DOT_SELECT} WHERE d.id = ?`).get(idOrName)
-      ?? this.db.prepare(`${DOT_SELECT} WHERE d.name = ?`).get(idOrName);
-    return dotRow(row);
-  }
-
-  listDots() {
-    return this.db.prepare(`${DOT_SELECT} ORDER BY d.created_at, d.id`).all().map(dotRow);
-  }
-
-  setDotPaused(idOrName, paused, now = new Date().toISOString()) {
-    const dot = this.getDot(idOrName);
-    if (!dot) return null;
-    if (Boolean(dot.paused_at) === paused) return dot;
-    this.db.prepare('UPDATE dots SET paused_at = ?, updated_at = ? WHERE id = ?')
-      .run(paused ? now : null, now, dot.id);
-    return this.getDot(dot.id);
-  }
-
-  createWatch({ dot_id, name, command, every_minutes = 15 }, now = new Date().toISOString()) {
+  createWatch({ team_id, name, command, every_minutes = 15 }, now = new Date().toISOString()) {
     const insert = this.db.prepare(`INSERT INTO watches
-      (id, dot_id, name, command, every_minutes, next_run_at, created_at, updated_at)
+      (id, team_id, name, command, every_minutes, next_run_at, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     for (;;) {
       const id = randomUUID().replaceAll('-', '').slice(0, 8);
       try {
-        insert.run(id, dot_id, name, command, every_minutes, now, now, now);
+        insert.run(id, team_id, name, command, every_minutes, now, now, now);
         return this.getWatch(id);
       } catch (err) {
         if (!/UNIQUE constraint failed: watches\.id/.test(err.message)) throw err;
@@ -776,10 +1203,10 @@ export class Store {
 
   getWatch(id) { return this.db.prepare('SELECT * FROM watches WHERE id = ?').get(id) ?? null; }
 
-  listWatches({ dotId = null, due = null } = {}) {
-    return this.db.prepare(`SELECT * FROM watches WHERE (? IS NULL OR dot_id = ?)
+  listWatches({ teamId = null, due = null } = {}) {
+    return this.db.prepare(`SELECT * FROM watches WHERE (? IS NULL OR team_id = ?)
       AND (? IS NULL OR (status = 'active' AND julianday(next_run_at) <= julianday(?)))
-      ORDER BY created_at, id`).all(dotId, dotId, due, due);
+      ORDER BY created_at, id`).all(teamId, teamId, due, due);
   }
 
   updateWatch(id, changes, now = new Date().toISOString()) {
@@ -810,48 +1237,6 @@ export class Store {
 
   removeWatch(id) { return this.db.prepare('DELETE FROM watches WHERE id = ?').run(id).changes > 0; }
 
-  updateDot(idOrName, changes, now = new Date().toISOString()) {
-    const existing = this.getDot(idOrName);
-    if (!existing) return null;
-    const fields = DOT_FIELDS.filter((field) => changes[field] !== undefined);
-    if (!fields.length) return existing;
-    return inTransaction(this.db, () => {
-      try {
-        this.db.prepare(`UPDATE dots SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
-          .run(...fields.map((f) => changes[f]), now, existing.id);
-      } catch (err) {
-        if (/UNIQUE constraint failed: dots\.name/.test(err.message)) throw new StoreError(`dot already exists: ${changes.name}`);
-        throw err;
-      }
-      const updated = this.getDot(existing.id);
-      if (updated.home_duty_id && ['name', 'persona', 'size', 'mode'].some((f) => changes[f] !== undefined)) {
-        this.db.prepare('UPDATE duties SET title = ?, goal = ?, persona = ?, size = ?, mode = ?, updated_at = ? WHERE id = ?')
-          .run(updated.name, `be ${updated.name}'s home conversation`, updated.persona, updated.size, updated.mode, now, updated.home_duty_id);
-      }
-      return updated;
-    });
-  }
-
-  setDotLastBrief(dotId, dateStr, now = new Date().toISOString()) {
-    this.db.prepare('UPDATE dots SET last_brief_on = ?, updated_at = ? WHERE id = ?').run(dateStr, now, dotId);
-    return this.getDot(dotId);
-  }
-
-  removeDot(idOrName, { withDuties = false } = {}) {
-    const existing = this.getDot(idOrName);
-    if (!existing) return null;
-    return inTransaction(this.db, () => {
-      const active = this.db.prepare("SELECT COUNT(*) AS n FROM duties WHERE dot_id = ? AND role = 'responsibility' AND status = 'active'").get(existing.id).n;
-      if (active > 0 && !withDuties) {
-        throw new StoreError(`dot '${existing.name}' owns ${active} active ${active === 1 ? 'responsibility' : 'responsibilities'}; pause or remove them first, or pass --with-duties`);
-      }
-      if (withDuties) this.db.prepare('DELETE FROM duties WHERE dot_id = ?').run(existing.id);
-      else this.db.prepare("DELETE FROM duties WHERE dot_id = ? AND role = 'home'").run(existing.id);
-      this.db.prepare('DELETE FROM dots WHERE id = ?').run(existing.id);
-      return existing;
-    });
-  }
-
   listLatestRunsByDuty(dutyIds) {
     if (!dutyIds.length) return new Map();
     const placeholders = dutyIds.map(() => '?').join(', ');
@@ -881,56 +1266,69 @@ export class Store {
   listWaitingDutyQuestions(dutyIds) {
     if (!dutyIds.length) return new Map();
     const placeholders = dutyIds.map(() => '?').join(', ');
-    const rows = this.db.prepare(`SELECT m.* FROM duty_messages m
-      INNER JOIN (SELECT duty_id, MAX(id) AS max_id FROM duty_messages
-        WHERE duty_id IN (${placeholders}) AND direction = 'out' AND kind = 'question' GROUP BY duty_id) latest
+    const rows = this.db.prepare(`SELECT m.* FROM messages m
+      INNER JOIN (SELECT owner_id, MAX(id) AS max_id FROM messages
+        WHERE owner_kind = 'duty' AND owner_id IN (${placeholders}) AND direction = 'out' AND kind = 'question' GROUP BY owner_id) latest
       ON m.id = latest.max_id`).all(...dutyIds);
-    return new Map(rows.map((row) => [row.duty_id, { ...row }]));
+    return new Map(rows.map((row) => [row.owner_id, { ...row }]));
   }
 
-  #updateDutyAfterRun(dutyId, { status, digest, nextCheckAt, readMessageIds = [], readUpdateIds = [] }, now) {
+  #updateDutyAfterRun(dutyId, { status, digest, nextCheckAt, readMessageIds = [] }, now) {
     if (digest !== undefined) this.db.prepare('UPDATE duties SET digest = ? WHERE id = ?').run(digest, dutyId);
-    const markRead = this.db.prepare("UPDATE duty_messages SET read_at = ? WHERE id = ? AND duty_id = ? AND direction = 'in' AND read_at IS NULL");
+    const markRead = this.db.prepare("UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'duty' AND owner_id = ? AND direction = 'in' AND read_at IS NULL");
     for (const id of readMessageIds) markRead.run(now, id, dutyId);
-    const markUpdateRead = this.db.prepare(`UPDATE duty_messages SET read_at = ? WHERE id = ? AND direction = 'out'
-      AND kind = 'update' AND read_at IS NULL AND duty_id IN
-      (SELECT id FROM duties WHERE dot_id = (SELECT dot_id FROM duties WHERE id = ?) AND role = 'responsibility')`);
-    for (const id of readUpdateIds) markUpdateRead.run(now, id, dutyId);
     this.db.prepare(`UPDATE duties SET last_run_at = ?,
-      next_check_at = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
-        OR wake_reasons <> '[]' THEN ? ELSE ? END,
-      awaiting_reply = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
+      next_check_at = CASE WHEN EXISTS (SELECT 1 FROM messages WHERE owner_kind = 'duty' AND owner_id = ? AND direction = 'in' AND read_at IS NULL)
+        THEN ? ELSE ? END,
+      awaiting_reply = CASE WHEN EXISTS (SELECT 1 FROM messages WHERE owner_kind = 'duty' AND owner_id = ? AND direction = 'in' AND read_at IS NULL)
         THEN 0 ELSE awaiting_reply END,
       status = CASE WHEN ? = 'done' THEN 'done' ELSE status END,
       updated_at = ? WHERE id = ?`).run(now, dutyId, now, nextCheckAt, dutyId, status, now, dutyId);
   }
 
-  listRunsFeed({ after = null, dotId = null, limit = 100, changedSince = null } = {}) {
-    const where = [];
+  #updateTeamAfterRun(teamId, { digest, nextCheckAt, readMessageIds = [], readUpdateIds = [] }, now) {
+    if (digest !== undefined) this.db.prepare('UPDATE teams SET digest = ? WHERE id = ?').run(digest, teamId);
+    const markRead = this.db.prepare("UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'team' AND owner_id = ? AND direction = 'in' AND read_at IS NULL");
+    for (const id of readMessageIds) markRead.run(now, id, teamId);
+    const markUpdateRead = this.db.prepare(`UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'duty'
+      AND direction = 'out' AND kind = 'update' AND read_at IS NULL
+      AND owner_id IN (SELECT id FROM duties WHERE team_id = ?)`);
+    for (const id of readUpdateIds) markUpdateRead.run(now, id, teamId);
+    this.db.prepare(`UPDATE teams SET
+      next_check_at = CASE WHEN EXISTS (SELECT 1 FROM messages WHERE owner_kind = 'team' AND owner_id = ? AND direction = 'in' AND read_at IS NULL)
+        THEN ? ELSE ? END,
+      updated_at = ? WHERE id = ?`).run(teamId, now, nextCheckAt, now, teamId);
+  }
+
+  listRunsFeed({ after = null, teamId = null, limit = 100, changedSince = null } = {}) {
+    const where = ["r.kind IN ('duty', 'team')"];
     const params = [];
     if (after !== null) { where.push('r.id > ?'); params.push(after); }
-    if (dotId !== null) { where.push('d.dot_id = ?'); params.push(dotId); }
+    if (teamId !== null) { where.push('COALESCE(t.id, dt.id) = ?'); params.push(teamId); }
     if (changedSince !== null) {
       where.push('(r.started_at >= ? OR r.ended_at >= ?)');
       params.push(changedSince, changedSince);
     }
-    const rows = this.db.prepare(`SELECT r.*, d.title AS duty_title, d.role AS duty_role,
-      d.persona AS duty_persona, dot.id AS dot_meta_id, dot.name AS dot_name
-      FROM runs r JOIN duties d ON d.id = r.duty_id
-      LEFT JOIN dots dot ON dot.id = d.dot_id
-      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+    const rows = this.db.prepare(`SELECT r.*, d.title AS duty_title, d.persona AS duty_persona,
+      COALESCE(t.id, dt.id) AS team_meta_id, COALESCE(t.name, dt.name) AS team_name
+      FROM runs r
+      LEFT JOIN duties d ON r.kind = 'duty' AND d.id = r.duty_id
+      LEFT JOIN teams t ON r.kind = 'team' AND t.id = r.team_id
+      LEFT JOIN teams dt ON dt.id = d.team_id
+      WHERE ${where.join(' AND ')}
       ORDER BY r.id ${after === null ? 'DESC' : 'ASC'} LIMIT ?`).all(...params, limit);
     if (after === null) rows.reverse();
-    return rows.map(({ duty_title, duty_role, duty_persona, dot_meta_id, dot_name, ...row }) => ({
+    return rows.map(({ duty_title, duty_persona, team_meta_id, team_name, ...row }) => ({
       ...roundRow(row),
-      duty: { id: row.duty_id, title: duty_title, role: duty_role, persona: duty_persona },
-      dot: dot_meta_id === null ? null : { id: dot_meta_id, name: dot_name },
+      duty: row.duty_id === null ? null : { id: row.duty_id, title: duty_title, persona: duty_persona },
+      team: team_meta_id === null ? null : { id: team_meta_id, name: team_name },
     }));
   }
 
   /** Record how a round runs: whether it is deep, and the tier and model chosen for it. */
   setRunPlan(runId, { deep, tier, model }) {
-    this.db.prepare('UPDATE runs SET deep = ?, tier = ?, model = ? WHERE id = ? AND kind = ?').run(deep ? 1 : 0, tier, model, runId, 'duty');
+    this.db.prepare("UPDATE runs SET deep = ?, tier = ?, model = ? WHERE id = ? AND kind IN ('duty', 'team')")
+      .run(deep ? 1 : 0, tier, model, runId);
   }
 
   /** Deep rounds of a duty started at or after `since`. */
@@ -943,73 +1341,6 @@ export class Store {
   hasRunSince(id, since, exceptRunId = null) {
     return Boolean(this.db.prepare("SELECT 1 FROM runs WHERE kind = 'duty' AND duty_id = ? AND id IS NOT ? AND julianday(started_at) >= julianday(?) LIMIT 1")
       .get(id, exceptRunId, since));
-  }
-
-  addDutyMessage(id, direction, kind, message, now = new Date().toISOString(), author = null) {
-    const result = this.db.prepare('INSERT INTO duty_messages (duty_id, at, direction, kind, text, author) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, now, direction, kind, message, author);
-    return this.db.prepare('SELECT * FROM duty_messages WHERE id = ?').get(Number(result.lastInsertRowid));
-  }
-
-  listDutyMessages(id, limit = 50, after = null) {
-    if (after !== null) return this.db.prepare('SELECT * FROM duty_messages WHERE duty_id = ? AND id > ? ORDER BY id LIMIT ?')
-      .all(id, after, limit);
-    return this.db.prepare('SELECT * FROM (SELECT * FROM duty_messages WHERE duty_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id')
-      .all(id, limit);
-  }
-
-  unreadDutyMessages(id) {
-    return this.db.prepare("SELECT * FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL ORDER BY id").all(id);
-  }
-
-  unreadDotUpdates(dotId) {
-    return this.db.prepare(`SELECT m.*, d.title AS duty_title FROM duty_messages m
-      JOIN duties d ON d.id = m.duty_id
-      WHERE d.dot_id = ? AND d.role = 'responsibility' AND m.direction = 'out'
-        AND m.kind = 'update' AND m.read_at IS NULL ORDER BY m.id`).all(dotId);
-  }
-
-  markDutyMessagesRead(ids, now = new Date().toISOString()) {
-    const mark = this.db.prepare("UPDATE duty_messages SET read_at = ? WHERE id = ? AND direction = 'in' AND read_at IS NULL");
-    inTransaction(this.db, () => { for (const id of ids) mark.run(now, id); });
-  }
-
-  sayToDuty(id, text, now = new Date().toISOString(), author = null) {
-    if (!this.getDuty(id)) throw new StoreError(`duty not found: ${id}`);
-    return inTransaction(this.db, () => {
-      const message = this.addDutyMessage(id, 'in', 'message', text, now, author);
-      this.db.prepare(`UPDATE duties SET awaiting_reply = 0,
-        status = CASE WHEN status = 'paused' AND EXISTS
-          (SELECT 1 FROM dots WHERE dots.id = duties.dot_id AND dots.paused_at IS NOT NULL)
-          THEN status ELSE 'active' END,
-        next_check_at = ?, updated_at = ? WHERE id = ?`)
-        .run(now, now, id);
-      return message;
-    });
-  }
-
-  dutyIdForRef(ref) {
-    return this.db.prepare("SELECT duty_id FROM duty_messages WHERE direction = 'out' AND ref = ? ORDER BY id DESC LIMIT 1").get(ref)?.duty_id ?? null;
-  }
-
-  setDutyAwaitingReply(id, awaiting, now = new Date().toISOString()) {
-    this.db.prepare('UPDATE duties SET awaiting_reply = ?, next_check_at = CASE WHEN ? THEN NULL ELSE ? END, updated_at = ? WHERE id = ?')
-      .run(awaiting ? 1 : 0, awaiting ? 1 : 0, now, now, id);
-  }
-
-  undeliveredDutyMessages() {
-    return this.db.prepare(`SELECT m.*, d.title AS duty_title, d.dot_id AS dot_id, dt.name AS dot_name
-      FROM duty_messages m
-      JOIN duties d ON d.id = m.duty_id
-      LEFT JOIN dots dt ON dt.id = d.dot_id
-      WHERE m.direction = 'out' AND m.kind <> 'update' AND m.delivered_at IS NULL
-        AND NOT (d.dot_id IS NOT NULL AND d.role = 'responsibility' AND m.kind = 'message')
-      ORDER BY m.id`).all().map((row) => ({ ...row }));
-  }
-
-  markDutyMessageDelivered(id, ref, now = new Date().toISOString()) {
-    this.db.prepare("UPDATE duty_messages SET delivered_at = ?, ref = ? WHERE id = ? AND direction = 'out' AND delivered_at IS NULL")
-      .run(now, ref, id);
   }
 
   // Tasks of the local tracker.
@@ -1146,15 +1477,18 @@ export class Store {
   // History of runs and reports.
 
   startRun({ kind, name, dryRun = false, logDir = null, workDir = null, notify = null, preflightRequired = false,
-    reserved = false, dutyId = null, startedAt = isoNow() }) {
+    reserved = false, dutyId = null, teamId = null, startedAt = isoNow() }) {
     // `notify` needs migration 6; a database opened with older migrations (tests) simply lacks it.
     const withNotify = this.version >= 6;
     const withPreflight = this.version >= 10;
     const withDuty = this.version >= 21;
-    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''}${withPreflight ? ', preflight_required' : ''}${withDuty ? ', duty_id' : ''})
-      VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''}${withPreflight ? ', ?' : ''}${withDuty ? ', ?' : ''})`)
-      .run(kind, name, dryRun ? 1 : 0, startedAt, logDir, kind === 'duty' ? null : reserved ? null : this.pid, workDir,
-        ...(withNotify ? [notify] : []), ...(withPreflight ? [preflightRequired ? 1 : 0] : []), ...(withDuty ? [dutyId] : []));
+    const withTeam = this.version >= 22;
+    const roundKind = kind === 'duty' || kind === 'team';
+    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''}${withPreflight ? ', preflight_required' : ''}${withDuty ? ', duty_id' : ''}${withTeam ? ', team_id' : ''})
+      VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''}${withPreflight ? ', ?' : ''}${withDuty ? ', ?' : ''}${withTeam ? ', ?' : ''})`)
+      .run(kind, name, dryRun ? 1 : 0, startedAt, logDir, roundKind ? null : reserved ? null : this.pid, workDir,
+        ...(withNotify ? [notify] : []), ...(withPreflight ? [preflightRequired ? 1 : 0] : []),
+        ...(withDuty ? [dutyId] : []), ...(withTeam ? [teamId] : []));
     const id = Number(lastInsertRowid);
     this.runStarts.set(id, Date.now());
     return id;
@@ -1182,22 +1516,32 @@ export class Store {
     const started = this.runStarts.get(id);
     this.runStarts.delete(id);
     const duration = started === undefined ? null : Date.now() - started;
-    const dutyId = this.version >= 21 ? this.db.prepare('SELECT duty_id FROM runs WHERE id = ?').get(id)?.duty_id : null;
+    const owner = this.version >= 22
+      ? this.db.prepare('SELECT duty_id, team_id FROM runs WHERE id = ?').get(id)
+      : this.version >= 21 ? this.db.prepare('SELECT duty_id FROM runs WHERE id = ?').get(id) : null;
+    const dutyId = owner?.duty_id ?? null;
+    const teamId = owner?.team_id ?? null;
     const finish = () => {
       this.db.prepare(`UPDATE runs SET status = ?, tool = ?, model = COALESCE(?, model), exit_code = ?, summary = ?, ended_at = ?, duration_ms = ?,
         log_dir = COALESCE(?, log_dir)${this.version >= 21 ? ', actions = COALESCE(?, actions), next_check_at = ?' : ''} WHERE id = ?`)
         .run(status, tool, model ?? null, exitCode, summary, endedAt, duration, logDir ?? null,
           ...(this.version >= 21 ? [actions === undefined ? null : JSON.stringify(actions), nextCheckAt ?? null] : []), id);
-      if (dutyId) this.#updateDutyAfterRun(dutyId, { status, digest, nextCheckAt, readMessageIds, readUpdateIds }, endedAt);
+      if (dutyId) this.#updateDutyAfterRun(dutyId, { status, digest, nextCheckAt, readMessageIds }, endedAt);
+      if (teamId) this.#updateTeamAfterRun(teamId, { digest, nextCheckAt, readMessageIds, readUpdateIds }, endedAt);
     };
-    if (dutyId) inTransaction(this.db, finish);
+    if (dutyId || teamId) inTransaction(this.db, finish);
     else finish();
   }
 
-  listRuns({ kind = null, name = null, dutyId = null, limit = 50 } = {}) {
+  listRuns({ kind = null, name = null, dutyId = null, teamId = null, limit = 50 } = {}) {
     return this.db.prepare(`SELECT * FROM runs WHERE (? IS NULL OR kind = ?) AND (? IS NULL OR name = ?)
-      ${this.version >= 21 ? 'AND (? IS NULL OR duty_id = ?)' : ''} ORDER BY id DESC LIMIT ?`)
-      .all(kind, kind, name, name, ...(this.version >= 21 ? [dutyId, dutyId] : []), limit).map((row) => this.runView(row));
+      ${this.version >= 21 ? 'AND (? IS NULL OR duty_id = ?)' : ''}
+      ${this.version >= 22 ? 'AND (? IS NULL OR team_id = ?)' : ''}
+      ORDER BY id DESC LIMIT ?`)
+      .all(kind, kind, name, name,
+        ...(this.version >= 21 ? [dutyId, dutyId] : []),
+        ...(this.version >= 22 ? [teamId, teamId] : []),
+        limit).map((row) => this.runView(row));
   }
 
   getRun(id) {
@@ -1207,44 +1551,17 @@ export class Store {
 
   runView(row) {
     const required = Boolean(row.preflight_required);
-    const planned = this.version >= 5 && Boolean(this.db.prepare(`SELECT EXISTS(
-      SELECT 1 FROM run_events WHERE run_id = ? AND direction = 'out' AND kind = 'note' AND lower(message) LIKE 'plan:%'
-    ) AS planned`).get(row.id).planned);
+    const planned = this.version >= 22
+      ? Boolean(this.db.prepare(`SELECT EXISTS(
+          SELECT 1 FROM messages WHERE owner_kind = 'run' AND owner_id = ? AND direction = 'out' AND kind = 'note' AND lower(text) LIKE 'plan:%'
+        ) AS planned`).get(String(row.id)).planned)
+      : this.version >= 5 && Boolean(this.db.prepare(`SELECT EXISTS(
+          SELECT 1 FROM run_events WHERE run_id = ? AND direction = 'out' AND kind = 'note' AND lower(message) LIKE 'plan:%'
+        ) AS planned`).get(row.id).planned);
     const { preflight_required: _stored, ...run } = row;
-    return { ...run, ...('duty_id' in row && row.kind === 'duty' ? {
+    return { ...run, ...('duty_id' in row && (row.kind === 'duty' || row.kind === 'team') ? {
       actions: JSON.parse(row.actions), deep: Boolean(row.deep),
     } : {}), preflight: { required, planned } };
-  }
-
-  // Events between a run's agent and whoever launched it.
-
-  /** Add an event to a run. Returns it. Needs migration 5. */
-  addEvent(runId, { direction, kind, message }) {
-    if (!EVENT_DIRECTIONS.includes(direction)) throw new StoreError(`invalid event direction: ${direction}`);
-    if (!EVENT_KINDS.includes(kind)) throw new StoreError(`invalid event kind: ${kind}`);
-    const at = isoNow();
-    try {
-      const { lastInsertRowid } = this.db.prepare('INSERT INTO run_events (run_id, at, direction, kind, message) VALUES (?, ?, ?, ?, ?)')
-        .run(runId, at, direction, kind, message);
-      return { id: Number(lastInsertRowid), run_id: runId, at, direction, kind, message, read_at: null };
-    } catch (err) {
-      throw new StoreError(`cannot add event: ${err.message}`);
-    }
-  }
-
-  /**
-   * Events with id > `since`, oldest first, optionally of one run and/or one direction.
-   * With `limit`, the newest `limit` events (still oldest first).
-   */
-  listEvents({ since = 0, runId = null, direction = null, limit = null, notify = null } = {}) {
-    const where = ['id > ?'];
-    const params = [since];
-    if (runId !== null) { where.push('run_id = ?'); params.push(runId); }
-    if (direction !== null) { where.push('direction = ?'); params.push(direction); }
-    if (notify !== null) { where.push('run_id IN (SELECT id FROM runs WHERE notify = ?)'); params.push(notify); }
-    const sql = `SELECT * FROM run_events WHERE ${where.join(' AND ')}`;
-    if (limit === null) return this.db.prepare(`${sql} ORDER BY id`).all(...params).map((row) => ({ ...row }));
-    return this.db.prepare(`SELECT * FROM (${sql} ORDER BY id DESC LIMIT ?) ORDER BY id`).all(...params, limit).map((row) => ({ ...row }));
   }
 
   // Presence of the main sessions. Needs migrations 6 and 7 (label).
@@ -1274,23 +1591,6 @@ export class Store {
   /** Every presence row, oldest start first (expired ones included: see livePresence). */
   listPresence() {
     return this.db.prepare('SELECT * FROM presence ORDER BY started_at, session').all().map((row) => ({ ...row }));
-  }
-
-  /** Id of the newest event (0 when there are none). */
-  lastEventId() {
-    return Number(this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM run_events').get().id);
-  }
-
-  /** Unread `in` events of a run, oldest first, marking them as read (atomically). */
-  takeInbox(runId) {
-    return inTransaction(this.db, () => {
-      const rows = this.db.prepare("SELECT * FROM run_events WHERE run_id = ? AND direction = 'in' AND read_at IS NULL ORDER BY id")
-        .all(runId).map((row) => ({ ...row }));
-      const readAt = isoNow();
-      const mark = this.db.prepare('UPDATE run_events SET read_at = ? WHERE id = ?');
-      for (const row of rows) mark.run(readAt, row.id);
-      return rows.map((row) => ({ ...row, read_at: readAt }));
-    });
   }
 
   /** Store a report and its findings (with their task ids) in one transaction. */

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 import { loadChannel, loadConfig } from '../src/config.js';
-import { buildDutyPrompt, runDuty, tick } from '../src/duties.js';
+import { buildDutyPrompt, runDuty, runTeam, tick } from '../src/duties.js';
 import { parseReport } from '../src/report-parser.js';
 import { startMcpServer } from '../src/mcp.js';
 import { makeRoutes } from '../src/server.js';
@@ -91,12 +91,12 @@ test('duty CLI add list show pause resume and rm support JSON', async () => {
   assert.equal((await call('list')).length, 0);
 });
 
-test('duty runs CLI orders after and recent limits oldest first with joined duty and dot fields', async () => {
+test('duty runs CLI orders after and recent limits oldest first with joined duty and team fields', async () => {
   const f = fixture();
-  const dot = f.db.createDot({ name: 'Test dot', persona: 'helper' }, at);
-  const responsibility = add(f.db, { title: 'Review queue', dot_id: dot.id });
+  const team = f.db.createTeam({ name: 'Test team', persona: 'helper' }, at);
+  const responsibility = add(f.db, { title: 'Review queue', team_id: team.id });
   const standalone = add(f.db, { title: 'Check logs' });
-  const first = f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: null, startedAt: at });
+  const first = f.db.startRun({ kind: 'team', teamId: team.id, name: team.name, logDir: null, startedAt: at });
   const second = f.db.startRun({ kind: 'duty', dutyId: responsibility.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T10:01:00.000Z' });
   const third = f.db.startRun({ kind: 'duty', dutyId: standalone.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T10:02:00.000Z' });
   f.db.setRunPlan(second, { deep: true, tier: 'large', model: 'example:model' });
@@ -110,19 +110,19 @@ test('duty runs CLI orders after and recent limits oldest first with joined duty
   };
   assert.deepEqual((await call('--limit', '2')).map((run) => run.id), [second, third]);
   assert.deepEqual((await call('--after', String(first), '--limit', '1')).map((run) => run.id), [second]);
-  assert.deepEqual((await call('--dot', dot.name)).map((run) => run.id), [first, second]);
-  assert.deepEqual((await call('--dot', dot.id)).map((run) => run.id), [first, second]);
+  assert.deepEqual((await call('--team', team.name)).map((run) => run.id), [first, second]);
+  assert.deepEqual((await call('--team', team.id)).map((run) => run.id), [first, second]);
   const [run] = await call('--after', String(first), '--limit', '1');
-  assert.deepEqual(run.duty, { id: responsibility.id, title: 'Review queue', role: 'responsibility', persona: null });
-  assert.deepEqual(run.dot, { id: dot.id, name: dot.name });
+  assert.deepEqual(run.duty, { id: responsibility.id, title: 'Review queue', persona: null });
+  assert.deepEqual(run.team, { id: team.id, name: team.name });
   assert.deepEqual(run.actions, ['Checked items']);
   assert.equal(run.deep, true);
   assert.equal(run.tier, 'large');
   assert.equal(run.model, 'example:model');
-  assert.equal((await call('--after', String(second)))[0].dot, null);
+  assert.equal((await call('--after', String(second)))[0].team, null);
   const stdout = sink(); const stderr = sink();
   assert.equal(await runCli(['duty', 'runs', '--after', String(first)], { cwd: f.root, stdout, stderr }), 0);
-  assert.match(stdout.text(), new RegExp(`#${second} Test dot · Review queue \\[ok\\]`));
+  assert.match(stdout.text(), new RegExp(`#${second} Test team · Review queue \\[ok\\]`));
 });
 
 test('duty runs changed-since returns an older run finished after the poll time', async () => {
@@ -457,15 +457,16 @@ test('duty without persona keeps empty tool lists and the workspace root', async
   f.db.close();
 });
 
-test('duty inheriting the dot persona gets its tools and dir, on both the responsibility and the home conversation', async () => {
+test('duty inheriting the team persona gets its tools and dir, on both the responsibility and the team round', async () => {
   const f = fixture();
   toolsPersona(f.root);
-  const dot = f.db.createDot({ name: 'Nova', persona: 'supervisor' }, at);
-  const resp = f.db.createDuty({ goal: 'Watch', title: 'W', dot_id: dot.id }, at);
-  const home = f.db.getDuty(dot.home_duty_id);
-  for (const d of [resp, home]) {
-    const launch = fakeLaunch({ answer: response() });
-    assert.equal(await runDuty(f.config, d, { store: f.db, clock, launch, stdout: sink(), brief: false }), 0);
+  const team = f.db.createTeam({ name: 'Nova', persona: 'supervisor' }, at);
+  const resp = f.db.createDuty({ goal: 'Watch', title: 'W', team_id: team.id }, at);
+  const respLaunch = fakeLaunch({ answer: response() });
+  assert.equal(await runDuty(f.config, resp, { store: f.db, clock, launch: respLaunch, stdout: sink() }), 0);
+  const teamLaunch = fakeLaunch({ answer: response() });
+  assert.equal(await runTeam(f.config, team, { store: f.db, clock, launch: teamLaunch, stdout: sink(), brief: false }), 0);
+  for (const launch of [respLaunch, teamLaunch]) {
     assert.deepEqual(launch.calls[0].opts.allowedTools, ['Bash(php:*)']);
     assert.deepEqual(launch.calls[0].opts.disallowedTools, ['Write']);
     assert.equal(launch.calls[0].workDir, path.resolve(f.config.root, 'tools/sec'));
@@ -558,26 +559,26 @@ test('duty report drops invalid entries and keeps valid actions memory and findi
   assert.match(parsed.warning, /dropped 1 invalid memory entries/);
 });
 
-test('duty run delivers after string finding and logs dropped finding', async () => {
-  const f = fixture(); const dot = f.db.createDot({ name: 'Nova' }, at); const duty = f.db.getDuty(dot.home_duty_id);
+test('team run delivers after string finding and logs dropped finding', async () => {
+  const f = fixture(); const team = f.db.createTeam({ name: 'Nova' }, at);
   const answer = response({ messages: ['Your visits are up today.'], findings: ['Últimas 24h: 8 visitas…', {}] });
-  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer }), stdout: sink() }), 0);
-  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].status, 'issues');
-  assert.equal(f.db.listDutyMessages(duty.id).find((m) => m.direction === 'out').text, 'Your visits are up today.');
-  assert.match(fs.readFileSync(path.join(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid findings/);
+  assert.equal(await runTeam(f.config, team, { store: f.db, clock, launch: fakeLaunch({ answer }), stdout: sink() }), 0);
+  assert.equal(f.db.listRuns({ kind: 'team', teamId: team.id })[0].status, 'issues');
+  assert.equal(f.db.listMessages('team', team.id, { conversationOnly: true }).find((m) => m.direction === 'out').text, 'Your visits are up today.');
+  assert.match(fs.readFileSync(path.join(f.db.listRuns({ kind: 'team', teamId: team.id })[0].log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid findings/);
   f.db.close();
 });
 
-test('failed duty notice follows the latest incoming language and keeps the raw failure in the run', async () => {
+test('failed team notice follows the latest incoming language and keeps the raw failure in the run', async () => {
   for (const [incoming, expected] of [
     ['Please review the queue', "I couldn't finish that; I'll retry shortly."],
     ['Por favor, revisa la cola', 'No he podido terminarlo; lo reintento en un rato.'],
   ]) {
-    const f = fixture(); const dot = f.db.createDot({ name: 'Nova' }, at); const duty = f.db.getDuty(dot.home_duty_id);
-    f.db.addDutyMessage(duty.id, 'in', 'message', incoming, at);
-    await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ error: new Error('invalid finding') }), stdout: sink() });
-    assert.equal(f.db.listDutyMessages(duty.id).find((m) => m.kind === 'error').text, expected);
-    assert.match(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].summary, /all candidates failed at startup/);
+    const f = fixture(); const team = f.db.createTeam({ name: 'Nova' }, at);
+    f.db.deliver('team', team.id, { direction: 'in', kind: 'message', text: incoming, at });
+    await runTeam(f.config, team, { store: f.db, clock, launch: fakeLaunch({ error: new Error('invalid finding') }), stdout: sink() });
+    assert.equal(f.db.listMessages('team', team.id, { conversationOnly: true }).find((m) => m.kind === 'error').text, expected);
+    assert.match(f.db.listRuns({ kind: 'team', teamId: team.id })[0].summary, /all candidates failed at startup/);
     f.db.close();
   }
 });
@@ -756,7 +757,7 @@ test('duty say and messages CLI use a real store and wake a waiting or done duty
 
 test('duty messages after returns only newer messages in order and respects limit', async () => {
   const f = fixture(); const duty = add(f.db);
-  const ids = ['First', 'Second', 'Third'].map((text) => f.db.sayToDuty(duty.id, text, at).id);
+  const ids = ['First', 'Second', 'Third'].map((text) => f.db.deliver('duty', duty.id, { direction: 'in', kind: 'message', text, at }).id);
   const stdout = sink(); const stderr = sink();
   assert.equal(await runCli(['duty', 'messages', duty.id, '--after', String(ids[0]), '--limit', '2', '--json'],
     { cwd: f.root, store: f.db, stdout, stderr }), 0, stderr.text());
@@ -770,18 +771,18 @@ test('duty messages after returns only newer messages in order and respects limi
 
 test('duty say --ref routes replies and rejects unknown refs', async () => {
   const f = fixture(); const first = add(f.db); const second = add(f.db);
-  const outbound = f.db.addDutyMessage(second.id, 'out', 'question', 'Continue?', at);
-  f.db.markDutyMessageDelivered(outbound.id, 'external-2', at);
+  const outbound = f.db.deliver('duty', second.id, { direction: 'out', kind: 'question', text: 'Continue?', at });
+  f.db.markMessageDelivered(outbound.id, 'external-2', at);
   f.db.close();
   const stdout = sink(); const stderr = sink();
   assert.equal(await runCli(['duty', 'say', '--ref', 'external-2', 'Yes', '--json'],
     { cwd: f.root, stdout, stderr, now: clock }), 0, stderr.text());
-  assert.equal(JSON.parse(stdout.text()).duty_id, second.id);
+  assert.equal(JSON.parse(stdout.text()).owner_id, second.id);
   const bad = sink();
   assert.equal(await runCli(['duty', 'say', '--ref', 'missing', 'No'], { cwd: f.root, stdout: sink(), stderr: bad }), 1);
   assert.match(bad.text(), /ref not found/);
   const db = openStore(f.root);
-  assert.equal(db.listDutyMessages(first.id).length, 0);
+  assert.equal(db.listMessages('duty', first.id).length, 0);
   db.close();
 });
 
@@ -789,7 +790,7 @@ test('duty reports create outbound messages and questions suspend tick until say
   const f = fixture(); const duty = add(f.db);
   const launch = fakeLaunch({ answer: response({ messages: ['A useful finding'], question: 'May I publish?' }) });
   assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);
-  assert.deepEqual(f.db.listDutyMessages(duty.id).map((m) => m.kind), ['message', 'question']);
+  assert.deepEqual(f.db.listMessages('duty', duty.id, { conversationOnly: true }).map((m) => m.kind), ['message', 'question']);
   assert.equal(f.db.getDuty(duty.id).awaiting_reply, 1);
   assert.equal(f.db.getDuty(duty.id).next_check_at, null);
   const shown = sink();
@@ -798,7 +799,7 @@ test('duty reports create outbound messages and questions suspend tick until say
   assert.match(shown.text(), /May I publish\?/);
   assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);
   assert.equal(launch.calls.length, 1);
-  f.db.sayToDuty(duty.id, 'Yes', at);
+  f.db.deliver('duty', duty.id, { direction: 'in', kind: 'message', text: 'Yes', at });
   assert.equal(await tick(f.config, { store: f.db, clock, launch: fakeLaunch({ answer: response() }), stdout: sink() }), 0);
   assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id }).length, 2);
   f.db.close();
@@ -809,25 +810,25 @@ test('duty error notification occurs once per error streak', async () => {
   const failed = fakeLaunch({ error: new Error('runner unavailable') });
   await runDuty(f.config, duty, { store: f.db, clock, launch: failed, stderr: sink(), stdout: sink() });
   await runDuty(f.config, duty, { store: f.db, clock, launch: failed, stderr: sink(), stdout: sink() });
-  assert.equal(f.db.listDutyMessages(duty.id).filter((m) => m.kind === 'error').length, 1);
+  assert.equal(f.db.listMessages('duty', duty.id).filter((m) => m.kind === 'error').length, 1);
   await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer: response() }), stdout: sink() });
   await runDuty(f.config, duty, { store: f.db, clock, launch: failed, stderr: sink(), stdout: sink() });
-  assert.equal(f.db.listDutyMessages(duty.id).filter((m) => m.kind === 'error').length, 2);
+  assert.equal(f.db.listMessages('duty', duty.id).filter((m) => m.kind === 'error').length, 2);
   f.db.close();
 });
 
 test('duty prompt includes unread messages and only a real run marks them read', async () => {
   const f = fixture(); const duty = add(f.db);
-  f.db.sayToDuty(duty.id, 'Remember this answer', at);
+  f.db.deliver('duty', duty.id, { direction: 'in', kind: 'message', text: 'Remember this answer', at });
   const dry = sink();
   await runDuty(f.config, duty, { store: f.db, clock, dryRun: true, stdout: dry });
   assert.match(dry.text(), /# Conversation/);
   assert.match(dry.text(), /Unread user messages.*Remember this answer/s);
-  assert.equal(f.db.unreadDutyMessages(duty.id).length, 1);
+  assert.equal(f.db.unreadMessages('duty', duty.id).length, 1);
   const launch = fakeLaunch({ answer: response() });
   await runDuty(f.config, duty, { store: f.db, clock, launch, stdout: sink() });
   assert.match(launch.calls[0].prompt, /Remember this answer/);
-  assert.equal(f.db.unreadDutyMessages(duty.id).length, 0);
+  assert.equal(f.db.unreadMessages('duty', duty.id).length, 0);
   assert.equal(f.db.getDuty(duty.id).next_check_at, new Date(clock() + 60 * 60_000).toISOString());
   f.db.close();
 });
@@ -836,19 +837,19 @@ test('duty reply during a run stays due and appears in the next tick prompt', as
   const f = fixture(); const duty = add(f.db);
   const first = async (candidate, prompt, dir) => {
     assert.doesNotMatch(prompt, /Reply during run/);
-    f.db.sayToDuty(duty.id, 'Reply during run', at);
+    f.db.deliver('duty', duty.id, { direction: 'in', kind: 'message', text: 'Reply during run', at });
     fs.writeFileSync(path.join(dir, 'answer.md'), response({ next_check_in_minutes: 7 * 24 * 60, question: 'Continue?' }));
     return { returncode: 0, duration: 1 };
   };
   assert.equal(await tick(f.config, { store: f.db, clock, launch: first, stdout: sink() }), 0);
   assert.equal(f.db.getDuty(duty.id).next_check_at, at);
   assert.equal(f.db.getDuty(duty.id).awaiting_reply, 0);
-  assert.equal(f.db.unreadDutyMessages(duty.id).length, 1);
+  assert.equal(f.db.unreadMessages('duty', duty.id).length, 1);
   const next = fakeLaunch({ answer: response() });
   assert.equal(await tick(f.config, { store: f.db, clock, launch: next, stdout: sink() }), 0);
   assert.equal(next.calls.length, 1);
   assert.match(next.calls[0].prompt, /Unread user messages \(newest last\):\n- #[0-9]+ Reply during run/);
-  assert.equal(f.db.unreadDutyMessages(duty.id).length, 0);
+  assert.equal(f.db.unreadMessages('duty', duty.id).length, 0);
   f.db.close();
 });
 
@@ -856,25 +857,25 @@ test('duty channel sends, stores refs, retries failures, and stays idle when abs
   const f = fixture(); const duty = add(f.db);
   f.db.setDutyStatus(duty.id, 'paused', at);
   f.config.channel = { command: ['channel'], options: { room: 'test' }, timeout_seconds: 30 };
-  const message = f.db.addDutyMessage(duty.id, 'out', 'message', 'Hello', at);
+  const message = f.db.deliver('duty', duty.id, { direction: 'out', kind: 'message', text: 'Hello', at });
   let fails = true;
   const spawn = pluginSpawn((input) => fails ? json({ error: 'unavailable' }) : json({ result: { ref: 'ref-1' } }));
   const warning = sink();
   await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stderr: warning, stdout: sink() });
   assert.match(warning.text(), /channel warning: unavailable/);
-  assert.equal(f.db.listDutyMessages(duty.id)[0].delivered_at, null);
+  assert.equal(f.db.listMessages('duty', duty.id)[0].delivered_at, null);
   fails = false;
   await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
-  const delivered = f.db.listDutyMessages(duty.id)[0];
+  const delivered = f.db.listMessages('duty', duty.id)[0];
   assert.equal(delivered.ref, 'ref-1');
   assert.equal(delivered.delivered_at, at);
   assert.deepEqual(JSON.parse(spawn.calls[0].input), { op: 'send', options: { room: 'test' },
-    args: { duty: { id: duty.id, title: duty.title }, dot: null, kind: 'message', text: 'Hello', message_id: message.id } });
+    args: { duty: { id: duty.id, title: duty.title }, team: null, kind: 'message', text: 'Hello', message_id: message.id } });
   f.config.channel = null;
-  f.db.addDutyMessage(duty.id, 'out', 'message', 'Stored only', at);
+  f.db.deliver('duty', duty.id, { direction: 'out', kind: 'message', text: 'Stored only', at });
   await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
   assert.equal(spawn.calls.length, 2);
-  assert.equal(f.db.undeliveredDutyMessages().length, 1);
+  assert.equal(f.db.undeliveredMessages().length, 1);
   f.db.close();
 });
 
@@ -885,7 +886,7 @@ test('duty run delivers newly reported messages through the channel', async () =
   await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer: response({ messages: ['A finding'] }) }),
     channelSpawn: spawn, stdout: sink() });
   assert.equal(spawn.calls.length, 1);
-  const message = f.db.listDutyMessages(duty.id)[0];
+  const message = f.db.listMessages('duty', duty.id)[0];
   assert.equal(message.ref, `ref-${message.id}`);
   assert.equal(message.delivered_at, at);
   f.db.close();
@@ -903,7 +904,7 @@ test('long outgoing messages are logged and delivered intact', async () => {
     channelSpawn: spawn, stdout: sink() });
   const run = f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0];
   assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /long message: 301 chars/);
-  assert.equal(f.db.listDutyMessages(duty.id)[0].text, longText);
+  assert.equal(f.db.listMessages('duty', duty.id)[0].text, longText);
   f.db.close();
 });
 

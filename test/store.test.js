@@ -189,7 +189,7 @@ test('migration 21 moves duty rounds into runs and preserves run references', ()
   db.prepare("INSERT INTO reports (run_id, project, source, title, status, summary, body, created_at) VALUES (10, 'p', 'dev', 'Result', 'ok', 'done', '', ?)").run('2026-12-03T09:02:00.000Z');
   db.prepare("INSERT INTO duty_runs (id, duty_id, started_at, finished_at, status, summary, actions, next_check_at, log_dir, deep, tier, model) VALUES (4, 'duty-a', ?, ?, 'ok', 'Checked', '[\"Reviewed\"]', ?, '/logs/4', 1, 'large', 'claude:opus')")
     .run('2026-12-03T09:00:00.000Z', '2026-12-03T09:05:00.000Z', '2026-12-03T10:00:00.000Z');
-  assert.equal(migrate(db), 21);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 21)), 21);
   const round = db.prepare("SELECT * FROM runs WHERE kind = 'duty'").get();
   assert.equal(round.id, 11);
   assert.equal(round.name, 'Queue');

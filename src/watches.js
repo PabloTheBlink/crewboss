@@ -1,4 +1,4 @@
-/** Cheap shell signals owned by dots. Watches never launch agents directly. */
+/** Cheap shell signals owned by teams. Watches never launch agents directly. */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { waitForExit } from './process.js';
@@ -66,8 +66,9 @@ export async function runWatch(config, db, watch, { now = new Date(), wake = tru
     const changed = watch.last_hash !== null && hash !== watch.last_hash;
     const updated = db.recordWatchRun(watch.id, { output, hash, changed }, at);
     if (changed && wake) {
-      const home = db.getDotHomeDuty(watch.dot_id);
-      if (home?.status === 'active') db.wakeDuty(home.id, `watch ${watch.name} changed:\n${watchDiff(watch.last_output, output)}`, at);
+      if (db.getTeam(watch.team_id)) {
+        db.deliver('team', watch.team_id, { direction: 'in', kind: 'wake', text: `watch ${watch.name} changed:\n${watchDiff(watch.last_output, output)}`, at });
+      }
     }
     return { watch: updated, output, changed };
   } catch (err) {
@@ -75,9 +76,8 @@ export async function runWatch(config, db, watch, { now = new Date(), wake = tru
     const updated = db.recordWatchRun(watch.id, { error }, at);
     stderr.write(`watch ${watch.id} (${watch.name}): ${error}\n`);
     if (wake && updated.error_count >= 3 && !updated.failure_notified) {
-      const home = db.getDotHomeDuty(watch.dot_id);
-      if (home?.status === 'active') {
-        db.wakeDuty(home.id, `watch ${watch.name} failing: ${error}`, at);
+      if (db.getTeam(watch.team_id)) {
+        db.deliver('team', watch.team_id, { direction: 'in', kind: 'wake', text: `watch ${watch.name} failing: ${error}`, at });
         db.markWatchFailureNotified(watch.id);
       }
     }

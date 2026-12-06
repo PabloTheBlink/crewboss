@@ -24,10 +24,10 @@ test('loads a valid routine with a size', () => {
   assert.equal(load([sized])[0].size, 'medium');
 });
 
-test('routine dot accepts a name or ID and rejects empty or non-string values', () => {
-  for (const dot of ['Nova', 'abc12345']) assert.equal(load([{ ...ROUTINE, dot }])[0].dot, dot);
-  for (const dot of ['', '  ', 12, null]) {
-    assert.throws(() => load([{ ...ROUTINE, dot }]), /dot must be a nonempty string/);
+test('routine team accepts a name or ID and rejects empty or non-string values', () => {
+  for (const team of ['Nova', 'abc12345']) assert.equal(load([{ ...ROUTINE, team }])[0].team, team);
+  for (const team of ['', '  ', 12, null]) {
+    assert.throws(() => load([{ ...ROUTINE, team }]), /team must be a nonempty string/);
   }
 });
 

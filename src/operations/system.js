@@ -58,7 +58,7 @@ function formatRoutines(routines, _input, ctx) {
     const lastStatus = r.last?.status ?? '-';
     lines.push(
       `${r.name.padEnd(16)} ${(r.enabled ? 'on' : 'off').padEnd(3)} ${choice}  `
-      + `${r.mod ? `mod=${r.mod}  ` : ''}${r.dot ? `dot=${r.dot}  ` : ''}${r.schedule}  ${lastTime}  ${lastStatus}`,
+      + `${r.mod ? `mod=${r.mod}  ` : ''}${r.team ? `team=${r.team}  ` : ''}${r.schedule}  ${lastTime}  ${lastStatus}`,
     );
   }
   return lines.length ? `${lines.join('\n')}\n` : '';
@@ -107,7 +107,7 @@ export const SYSTEM_OPERATIONS = [
           enabled: r.enabled,
           schedule: r.schedule,
           mode: r.mode,
-          dot: r.dot ?? null,
+          team: r.team ?? null,
           project: r.project,
           project_name: projectNames.get(String(r.project)) ?? String(r.project),
           choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
@@ -200,7 +200,7 @@ export const SYSTEM_OPERATIONS = [
           label: presenceLabel(row),
           agent_count: agents.length,
           agents: agents.map((run) => runView(run, ctx.config.logsDir, { taskCache: ctx.taskCache })),
-          events: db.listEvents({ notify: row.session, direction: 'out', limit: 20 })
+          events: db.listRunEvents({ notify: row.session, direction: 'out', limit: 20 })
             .map((event) => eventView(db, event)),
         };
       });

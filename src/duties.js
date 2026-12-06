@@ -1,4 +1,4 @@
-/** Ongoing goals and dot personal assistants carried forward through scoped memory and run history. */
+/** Ongoing duties and teams carried forward through scoped memory, one mailbox, and run history. */
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -6,20 +6,21 @@ import path from 'node:path';
 
 import { formatCandidateLabel } from './candidates.js';
 import { detectLanguage } from './events.js';
-import { isDir } from './fsutil.js';
+import { isDir, writeJson } from './fsutil.js';
 import { acquireLock, isLockHeld } from './lock.js';
 import { memorySection } from './memory.js';
 import { describeConfiguredPersonas, loadConfiguredPersona } from './personas.js';
+import { runPlugin } from './plugin.js';
 import { makeQuotaChecker } from './quota.js';
 import { parseReport } from './report-parser.js';
-import { runPlugin } from './plugin.js';
-import { assertRoundCommunication, beginRound, finishRound, launchRound, selectRoundCandidates, writeRoundPrompt } from './round.js';
+import {
+  assertRoundCommunication, beginRound, finishRound, launchRound, selectRoundCandidates, writeRoundPrompt,
+} from './round.js';
 import { agentMarkdown, formatOpenTasks, publishRoutineReport } from './routines.js';
 import * as runners from './runners/index.js';
 import { openStore, storePath } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
-import { writeJson } from './fsutil.js';
 import { runWatch } from './watches.js';
 
 export const DUTY_STATUSES = ['active', 'paused', 'done'];
@@ -30,11 +31,10 @@ export const SESSION_RESUME_WINDOW_MS = 3 * 60 * MINUTES;
 export const SESSION_MAX_AGE_MS = 24 * 60 * MINUTES;
 /** Statuses of a finished round that count as healthy (issues = it worked and found problems). */
 const SESSION_OK_STATUSES = ['ok', 'issues'];
-/** Time limit of one round when the duty sets no timeout_minutes of its own. */
+/** Time limit of one round when the duty or team sets no timeout_minutes of its own. */
 export const DEFAULT_ROUND_TIMEOUT_MINUTES = 60;
 export const MAX_ROUND_TIMEOUT_MINUTES = 24 * 60;
 const MAX_WAKE_REASON_CHARS = 2000;
-const DAY = 24 * 60;
 const RECENT_MESSAGE_LIMIT = 10;
 const CONVERSATION_BYTES = 4096;
 const TRUNCATED = ' [truncated]';
@@ -43,7 +43,7 @@ const FRAME_TOP = `# Ongoing duty
 
 You own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes.
 After every run in which you did something or learned something new, send ONE short message with what you did, what you found (with numbers when you have them), and what you will do next. Stay silent only when nothing happened. The user's stated preferences about how often or how much to report override this; record them in memory with a note starting PREFERENCE: and follow them.`;
-const RESPONSIBILITY_NOTE = `Your messages go to your dot, not directly to the user. Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings. Use question when you need the user's answer.`;
+const RESPONSIBILITY_NOTE = `Your messages go to your team, not directly to the user. Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings. Use question when you need the user's answer.`;
 const MESSAGE_STYLE = `# How to write messages
 
 Write like a person in a chat: use 1–2 short sentences per message, put the most important thing first, and use plain text (no headings, bold, bullet lists, file paths, or commit IDs unless the user asks). Each message: at most 200 characters, 1–2 sentences, no lists, at most one number unless the user asked for numbers. Details only when asked. Send one message per turn unless the user asked several things. If there is more detail, offer it in one sentence and give it only when asked. Honor the user's PREFERENCE notes about what to report within this length rule. Put the detailed account in summary, actions, and findings (stored and shown in the activity view), not in messages.`;
@@ -55,41 +55,44 @@ Use status done only when the goal is complete. Choose the shortest interval in 
 Actions, memory, findings, messages, and question are optional. Omit them when empty or when there is nothing to send or ask.
 `;
 
-function dotFrame(dot) {
+function teamFrame(team) {
   const parts = [
-    `# Assistant: ${dot.name}`,
-    `You are ${dot.name}, the user's personal assistant. You own ongoing responsibilities and talk directly to the user in natural language.`,
+    `# Team: ${team.name}`,
+    `You lead the ${team.name} team. You own ongoing responsibilities and talk directly to the user in natural language.`,
   ];
-  if (dot.rules?.trim()) {
-    parts.push(`# Rules\n\n${dot.rules.trim()}\n\nAlways follow these rules above any general guidance below.`);
+  if (team.goal?.trim()) {
+    parts.push(`Your team's goal: ${team.goal.trim()}`);
+  }
+  if (team.rules?.trim()) {
+    parts.push(`# Rules\n\n${team.rules.trim()}\n\nAlways follow these rules above any general guidance below.`);
   }
   parts.push([
     MESSAGE_STYLE,
     'Answer every unread user message now; always send at least one item in messages back when replying to the user.',
-    'You are the single voice for your responsibilities. Relay every concrete result to the user in ONE short sentence: something published or shipped, a metric that moved, money, a blocker, or a decision needed. Merge several updates into one message. Stay silent only in rounds with no result. Send at most one proactive (unprompted) message per dot round.',
+    'You are the single voice for your responsibilities. Relay every concrete result to the user in ONE short sentence: something published or shipped, a metric that moved, money, a blocker, or a decision needed. Merge several updates into one message. Stay silent only in rounds with no result. Send at most one proactive (unprompted) message per team round.',
     'Decide what to do: answer from what you know, take on a new ongoing responsibility, change/pause/stop one, launch an agent, manage tasks, or remember a preference.',
     'You can manage your responsibilities and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
-    `- crewboss duty add "<goal>" --dot ${dot.id} [--mode read|write] [--title "..."] [--persona P] [--size S] [--project P] [--assignee A]`,
-    `- crewboss duty list --dot ${dot.id}`,
-    `- crewboss watch add --dot ${dot.id} --name "Signal" --every 15 "read-only command"`,
-    `- crewboss watch list --dot ${dot.id} | crewboss watch show|pause|resume|rm <id>`,
+    `- crewboss duty add "<goal>" --team ${team.id} [--mode read|write] [--title "..."] [--persona P] [--size S] [--project P] [--assignee A]`,
+    `- crewboss duty list --team ${team.id}`,
+    `- crewboss watch add --team ${team.id} --name "Signal" --every 15 "read-only command"`,
+    `- crewboss watch list --team ${team.id} | crewboss watch show|pause|resume|rm <id>`,
     'Create watches yourself for signals that matter to the user’s goals: sales, signups, traffic, errors, new comments, deadlines. Use read-only commands that print a short stable summary; omit timestamps that change on every run. Remove noisy watches.',
     'On every round, check dates and deadlines in your responsibilities’ goals, memory and conversation. If anything is due within about 48 hours, act now or ask for approval now instead of waiting.',
     '- crewboss duty show|update|pause|resume|rm <id>',
     '- crewboss duty say <id> "<text>"',
     '- crewboss agent <persona> "<task>"',
     '- crewboss task list|show|add|update|done|comment ...',
-    `- crewboss memory add "<text>" --scope dot:${dot.id} | crewboss memory list|search|rm ...`,
+    `- crewboss memory add "<text>" --scope team:${team.id} | crewboss memory list|search|rm ...`,
     'Record user preferences in memory starting with PREFERENCE:.',
     "Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory starting with APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.",
-    "Set next_check_in_minutes for your next useful check (15 minutes to 7 days); if you omit it or use null, your next home round is in 180 minutes.",
+    'Set next_check_in_minutes for your next useful check (15 minutes to 7 days); if you omit it or use null, your next team round is in 180 minutes.',
     'In read mode, only investigate and propose actions; do not make changes.',
     'End your answer with ONE fenced ```json block containing:',
     '{"summary":"...","actions":["..."],"digest":"rolling conversation summary","messages":["reply to the user"],"question":"optional question","memory":["PREFERENCE: ..."],"next_check_in_minutes":null,"status":"active"}',
     "Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. When the conversation has something new, update digest (at most 1200 characters) with decisions, approvals, the user's open requests and pending questions; it replaces the previous digest and is how you remember older messages.",
-    'next_check_in_minutes is optional for the home conversation (omit or null for a 180-minute heartbeat; otherwise 15 minutes to 7 days). actions, digest, memory, question, and findings are optional.',
+    'next_check_in_minutes is optional for the team conversation (omit or null for a 180-minute heartbeat; otherwise 15 minutes to 7 days). actions, digest, memory, question, and findings are optional.',
   ].join('\n'));
-  parts.push(`# Watches\n\n${dot.watches?.length ? dot.watches.map((w) => `- ${w.name} (${w.id}): every ${w.every_minutes} min, last change ${w.last_change_at ?? 'never'}, last error ${w.last_error ?? 'none'} [${w.status}]`).join('\n') : 'None.'}`);
+  parts.push(`# Watches\n\n${team.watches?.length ? team.watches.map((w) => `- ${w.name} (${w.id}): every ${w.every_minutes} min, last change ${w.last_change_at ?? 'never'}, last error ${w.last_error ?? 'none'} [${w.status}]`).join('\n') : 'None.'}`);
   return parts.join('\n\n');
 }
 
@@ -104,7 +107,7 @@ function agentsSection(config) {
   return `# Agents\n\n${lines.join('\n')}\n\nWhen a task matches an agent's speciality (code, design, content, etc.), launch it with \`crewboss agent <name> "<task with all context it needs>"\` instead of doing the work yourself; tell the user in one short message and check the result in a later round. Do the work yourself only when it is quick or no agent fits.`;
 }
 
-function formatDotResponsibilities(responsibilities) {
+function formatTeamResponsibilities(responsibilities) {
   if (!responsibilities.length) return '# Responsibilities\n\nNone.';
   const lines = ['# Responsibilities', ''];
   for (const r of responsibilities) {
@@ -135,11 +138,11 @@ export function localTimeHHMM(date = new Date()) {
   return `${h}:${m}`;
 }
 
-export function isBriefDue(dot, now = new Date()) {
-  if (!dot?.brief_at || dot.paused_at) return false;
+export function isBriefDue(team, now = new Date()) {
+  if (!team?.brief_at || team.paused_at) return false;
   const today = localDateString(now);
-  if (dot.last_brief_on && dot.last_brief_on >= today) return false;
-  return localTimeHHMM(now) >= dot.brief_at;
+  if (team.last_brief_on && team.last_brief_on >= today) return false;
+  return localTimeHHMM(now) >= team.brief_at;
 }
 
 function nowDate(clock) { return new Date(clock()); }
@@ -190,19 +193,19 @@ function conversationLines(messages, unread, speaker = 'Duty', digest = '') {
 
 /**
  * Decide whether this round continues the previous Claude conversation. `lastRun` is the latest
- * finished round before this one. Resume only when the duty has a session opened < 24 h ago and
+ * finished round before this one. Resume only when the owner has a session opened < 24 h ago and
  * the last round ended healthy < 3 h ago; otherwise open a new session (id chosen here).
  */
-export function planSession(duty, lastRun, now = new Date(), newId = randomUUID) {
+export function planSession(owner, lastRun, now = new Date(), newId = randomUUID) {
   const t = now.getTime();
-  const opened = duty.session_started_at ? Date.parse(duty.session_started_at) : NaN;
+  const opened = owner.session_started_at ? Date.parse(owner.session_started_at) : NaN;
   const finished = lastRun?.ended_at ? Date.parse(lastRun.ended_at) : NaN;
-  const resume = Boolean(duty.session_id)
+  const resume = Boolean(owner.session_id)
     && Number.isFinite(opened) && t - opened < SESSION_MAX_AGE_MS
     && SESSION_OK_STATUSES.includes(lastRun?.status)
     && Number.isFinite(finished) && t - finished < SESSION_RESUME_WINDOW_MS;
   return resume
-    ? { id: duty.session_id, resume: true, startedAt: duty.session_started_at }
+    ? { id: owner.session_id, resume: true, startedAt: owner.session_started_at }
     : { id: newId(), resume: false, startedAt: now.toISOString() };
 }
 
@@ -219,14 +222,14 @@ export function validateWakeReason(reason) {
   return reason.trim() || null;
 }
 
-export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'dot', 'timeout_minutes',
+export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'team', 'timeout_minutes',
   'deep_size', 'deep_allow_paid', 'deep_max_per_hour'];
-const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee', 'dot', 'timeout_minutes', 'deep_size'];
+const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee', 'team', 'timeout_minutes', 'deep_size'];
 /** Deep rounds a duty may run per hour unless it says otherwise. */
 export const DEFAULT_DEEP_MAX_PER_HOUR = 4;
 export const MAX_DEEP_MAX_PER_HOUR = 100;
-export const DOT_UPDATE_FIELDS = ['name', 'persona', 'size', 'mode', 'rules', 'brief_at'];
-const DOT_CLEARABLE_FIELDS = ['persona', 'size', 'rules', 'brief_at'];
+export const TEAM_UPDATE_FIELDS = ['name', 'goal', 'persona', 'size', 'mode', 'rules', 'brief_at'];
+const TEAM_CLEARABLE_FIELDS = ['goal', 'persona', 'size', 'rules', 'brief_at'];
 
 function validateDutyField(key, value, { nullable = false } = {}) {
   if (nullable && value === null) return null;
@@ -269,7 +272,7 @@ export function validateDuty(input) {
   if (input.title !== undefined) validateDutyField('title', input.title);
   if (input.size !== undefined && input.size !== null) validateDutyField('size', input.size);
   if (input.mode !== undefined && input.mode !== null) validateDutyField('mode', input.mode);
-  for (const key of ['persona', 'project', 'assignee', 'dot']) {
+  for (const key of ['persona', 'project', 'assignee', 'team']) {
     if (input[key] !== undefined && input[key] !== null) validateDutyField(key, input[key]);
   }
   const timeout = input.timeout_minutes === undefined || input.timeout_minutes === null
@@ -300,81 +303,90 @@ export function validateDutyPersona(config, duty) {
   catch (err) { throw new Error(`duty persona '${duty.persona}': ${err.message}`); }
 }
 
-function validateDotField(key, value, { nullable = false } = {}) {
-  if (nullable && value === null) return key === 'rules' ? '' : null;
+function validateTeamField(key, value, { nullable = false } = {}) {
+  if (nullable && value === null) return key === 'rules' || key === 'goal' ? '' : null;
   if (key === 'name') {
-    if (!validText(value) || /[\r\n]/.test(value)) throw new Error('dot name must be a single nonempty line');
+    if (!validText(value) || /[\r\n]/.test(value)) throw new Error('team name must be a single nonempty line');
+    return value.trim();
+  }
+  if (key === 'goal') {
+    if (typeof value !== 'string') throw new Error('team goal must be a string');
     return value.trim();
   }
   if (key === 'size') {
-    if (!['small', 'medium', 'large'].includes(value)) throw new Error('dot size must be small, medium or large');
+    if (!['small', 'medium', 'large'].includes(value)) throw new Error('team size must be small, medium or large');
     return value;
   }
   if (key === 'mode') {
-    if (!['read', 'write'].includes(value)) throw new Error('dot mode must be read or write');
+    if (!['read', 'write'].includes(value)) throw new Error('team mode must be read or write');
     return value;
   }
   if (key === 'brief_at') {
-    if (typeof value !== 'string' || !BRIEF_AT_RE.test(value)) throw new Error('dot brief_at must be HH:MM (24-hour local time)');
+    if (typeof value !== 'string' || !BRIEF_AT_RE.test(value)) throw new Error('team brief_at must be HH:MM (24-hour local time)');
     return value;
   }
   if (key === 'rules') {
-    if (typeof value !== 'string') throw new Error('dot rules must be a string');
+    if (typeof value !== 'string') throw new Error('team rules must be a string');
     return value;
   }
-  if (!validText(value)) throw new Error(`dot ${key} must not be empty`);
+  if (!validText(value)) throw new Error(`team ${key} must not be empty`);
   return value;
 }
 
-export function validateDot(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('dot needs an object');
-  const allowed = new Set(DOT_UPDATE_FIELDS);
+export function validateTeam(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('team needs an object');
+  const allowed = new Set(TEAM_UPDATE_FIELDS);
   for (const key of Object.keys(input)) {
-    if (input[key] !== undefined && !allowed.has(key)) throw new Error(`unknown dot field: ${key}`);
+    if (input[key] !== undefined && !allowed.has(key)) throw new Error(`unknown team field: ${key}`);
   }
   return {
-    name: validateDotField('name', input.name),
-    persona: input.persona !== undefined && input.persona !== null ? validateDotField('persona', input.persona) : null,
-    size: input.size !== undefined && input.size !== null ? validateDotField('size', input.size) : null,
-    mode: input.mode !== undefined && input.mode !== null ? validateDotField('mode', input.mode) : 'write',
-    rules: input.rules !== undefined && input.rules !== null ? validateDotField('rules', input.rules) : '',
-    brief_at: input.brief_at !== undefined && input.brief_at !== null ? validateDotField('brief_at', input.brief_at) : null,
+    name: validateTeamField('name', input.name),
+    goal: input.goal !== undefined && input.goal !== null ? validateTeamField('goal', input.goal) : '',
+    persona: input.persona !== undefined && input.persona !== null ? validateTeamField('persona', input.persona) : null,
+    size: input.size !== undefined && input.size !== null ? validateTeamField('size', input.size) : null,
+    mode: input.mode !== undefined && input.mode !== null ? validateTeamField('mode', input.mode) : 'write',
+    rules: input.rules !== undefined && input.rules !== null ? validateTeamField('rules', input.rules) : '',
+    brief_at: input.brief_at !== undefined && input.brief_at !== null ? validateTeamField('brief_at', input.brief_at) : null,
   };
 }
 
-export function validateDotUpdate(changes) {
-  if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new Error('dot update needs an object');
+export function validateTeamUpdate(changes) {
+  if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new Error('team update needs an object');
   const result = {};
   for (const [key, value] of Object.entries(changes)) {
     if (value === undefined) continue;
-    if (!DOT_UPDATE_FIELDS.includes(key)) throw new Error(`unknown dot field: ${key}`);
-    result[key] = validateDotField(key, value, { nullable: DOT_CLEARABLE_FIELDS.includes(key) });
+    if (!TEAM_UPDATE_FIELDS.includes(key)) throw new Error(`unknown team field: ${key}`);
+    result[key] = validateTeamField(key, value, { nullable: TEAM_CLEARABLE_FIELDS.includes(key) });
   }
-  if (!Object.keys(result).length) throw new Error(`dot update needs at least one of ${DOT_UPDATE_FIELDS.join(', ')}`);
+  if (!Object.keys(result).length) throw new Error(`team update needs at least one of ${TEAM_UPDATE_FIELDS.join(', ')}`);
   return result;
 }
 
-export function validateDotPersona(config, dot) {
-  if (!dot.persona) return;
-  try { loadConfiguredPersona(config, dot.persona, { runMode: dot.mode }); }
-  catch (err) { throw new Error(`dot persona '${dot.persona}': ${err.message}`); }
+export function validateTeamPersona(config, team) {
+  if (!team.persona) return;
+  try { loadConfiguredPersona(config, team.persona, { runMode: team.mode }); }
+  catch (err) { throw new Error(`team persona '${team.persona}': ${err.message}`); }
 }
 
-export function resolveDot(db, ref) {
-  const dot = db.getDot(ref);
-  if (!dot) throw new Error(`dot not found: ${ref}`);
-  return dot;
+export function resolveTeam(db, ref) {
+  const team = db.getTeam(ref);
+  if (!team) throw new Error(`team not found: ${ref}`);
+  return team;
 }
 
 export function dutyView(db, id) {
   const duty = db.getDuty(id);
-  return duty ? { ...duty, runs: db.listRuns({ kind: 'duty', dutyId: id, limit: 5 }), messages: db.listDutyMessages(id, 5) } : null;
+  return duty ? {
+    ...duty,
+    runs: db.listRuns({ kind: 'duty', dutyId: id, limit: 5 }),
+    messages: db.listMessages('duty', id, { limit: 5, conversationOnly: true }),
+  } : null;
 }
 
-export function dotView(db, idOrName) {
-  const dot = db.getDot(idOrName);
-  if (!dot) return null;
-  const duties = db.listDuties({ status: 'all', dotId: dot.id, role: 'responsibility' });
+export function teamView(db, idOrName) {
+  const team = db.getTeam(idOrName);
+  if (!team) return null;
+  const duties = db.listDuties({ status: 'all', teamId: team.id });
   const ids = duties.map((d) => d.id);
   const latestRuns = db.listLatestRunsByDuty(ids);
   const waitingQuestions = db.listWaitingDutyQuestions(ids);
@@ -383,45 +395,61 @@ export function dotView(db, idOrName) {
     last_run: latestRuns.get(d.id) ?? null,
     waiting_question: d.awaiting_reply ? (waitingQuestions.get(d.id) ?? null) : null,
   }));
-  const messages = dot.home_duty_id ? db.listDutyMessages(dot.home_duty_id, 10) : [];
-  return { ...dot, responsibilities, messages, watches: db.listWatches({ dotId: dot.id }) };
+  const messages = db.listMessages('team', team.id, { limit: 10, conversationOnly: true });
+  return { ...team, responsibilities, messages, watches: db.listWatches({ teamId: team.id }) };
 }
 
-export function buildDutyPrompt(config, duty, { persona = null, dot = null, otherDots = [], responsibilities = [], brief = false,
-  memory = '', runs = [], openTasks = [], messages = [], unread = [], updates = [], wakeReasons = [], roundKind = null, now = new Date() } = {}) {
+export function buildTeamPrompt(config, team, { persona = null, otherTeams = [], responsibilities = [], brief = false,
+  memory = '', messages = [], unread = [], updates = [], wakeReasons = [], now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
-  if (duty.role === 'home' && dot) {
-    parts.push(dotFrame(dot));
+  parts.push(teamFrame(team));
+  const agents = agentsSection(config);
+  if (agents) parts.push(agents);
+  const peers = otherTeams.filter((other) => other.id !== team.id).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 12);
+  if (peers.length) {
+    const directory = peers.map((other) => `- ${other.name}${other.paused_at ? ' [paused]' : ''}: ${other.status || 'no recent activity'}`.replace(/\s+/g, ' ').slice(0, 160)).join('\n');
+    parts.push(`# Other teams\n\n${directory}\n\nTheir conversations are separate and are not in your context. Look at one only when the user's request needs it, with \`crewboss team show <name>\` or \`crewboss team messages <name> --limit 20\`. To hand work or a question to another team, run \`crewboss team say <name> "<text>" --author "<your name>"\`. Never copy another team's conversation into yours.`);
+  }
+  if (!brief && unread.length === 0 && wakeReasons.length === 0) {
+    parts.push("# Heartbeat round\n\nReview your responsibilities and the user's goals. Pick something useful to move forward: start or adjust a responsibility, launch an agent, or propose an idea. Tell the user in one short message what you are doing. Stay silent only if there is truly nothing useful.");
+  }
+  if (brief) {
+    parts.push(`# Daily brief\n\nIt is time for your daily brief${team.last_brief_on ? ` (last brief: ${team.last_brief_on})` : ''}. Use the unread responsibility updates and recent runs to send ONE concise message within the 200-character rule. Mention the most relevant completed work, progress, or decision needed; omit minor details.`);
+  }
+  parts.push(formatTeamResponsibilities(responsibilities));
+  if (updates.length) parts.push(`# Unread responsibility updates (newest last)\n\n${updates.map((m) => `- ${m.at} ${m.duty_title}: ${m.text}`).join('\n')}`);
+  if (memory.trim()) parts.push(memory.trim());
+  if (team.digest || messages.length || unread.length) {
+    const digest = clipUtf8(team.digest ?? '', 1200);
+    const { recent, fresh } = conversationLines(messages, unread, team.name, digest);
+    parts.push(`# Conversation\n\n${digest ? `Summary so far: ${digest}\n\n` : ''}Recent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
+  }
+  if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
+  if (team.mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
+  parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
+  return `${parts.join('\n\n')}\n`;
+}
+
+export function buildDutyPrompt(config, duty, { persona = null, team = null, memory = '', runs = [], openTasks = [],
+  messages = [], unread = [], wakeReasons = [], roundKind = null, now = new Date() } = {}) {
+  const parts = [];
+  if (config.preamble?.trim()) parts.push(config.preamble.trim());
+  if (persona?.body) parts.push(persona.body);
+  const top = team
+    ? `# Ongoing responsibility\n\nYou own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes. After a run with meaningful work or a new finding, write a short note for your team in messages. Stay silent only when nothing happened.`
+    : FRAME_TOP;
+  const frame = team?.rules?.trim()
+    ? `${top}\n\n${MESSAGE_STYLE}\n\n${RESPONSIBILITY_NOTE}\n\n# Rules\n\n${team.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.\n\n${FRAME_APPROVAL}`
+    : `${top}\n\n${MESSAGE_STYLE}\n\n${team ? `${RESPONSIBILITY_NOTE}\n\n` : ''}${FRAME_APPROVAL}`;
+  parts.push(frame, `# Goal\n\n${duty.goal}`);
+  if (team && !persona && !duty.persona && !team.persona) {
     const agents = agentsSection(config);
     if (agents) parts.push(agents);
-    const peers = otherDots.filter((other) => other.id !== dot.id).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 12);
-    if (peers.length) {
-      const directory = peers.map((other) => `- ${other.name}${other.paused_at ? ' [paused]' : ''}: ${other.status || 'no recent activity'}`.replace(/\s+/g, ' ').slice(0, 160)).join('\n');
-      parts.push(`# Other dots\n\n${directory}\n\nTheir conversations are separate and are not in your context. Look at one only when the user's request needs it, with \`crewboss dot show <name>\` or \`crewboss dot messages <name> --limit 20\`. To hand work or a question to another dot, run \`crewboss dot say <name> "<text>" --author "<your name>"\`. Never copy another dot's conversation into yours.`);
-    }
-    if (!brief && unread.length === 0 && wakeReasons.length === 0) {
-      parts.push("# Heartbeat round\n\nReview your responsibilities and the user's goals. Pick something useful to move forward: start or adjust a responsibility, launch an agent, or propose an idea. Tell the user in one short message what you are doing. Stay silent only if there is truly nothing useful.");
-    }
-    if (brief) {
-      parts.push(`# Daily brief\n\nIt is time for your daily brief${dot.last_brief_on ? ` (last brief: ${dot.last_brief_on})` : ''}. Use the unread responsibility updates and recent runs to send ONE concise message within the 200-character rule. Mention the most relevant completed work, progress, or decision needed; omit minor details.`);
-    }
-    parts.push(formatDotResponsibilities(responsibilities));
-    if (updates.length) parts.push(`# Unread responsibility updates (newest last)\n\n${updates.map((m) => `- ${m.at} ${m.duty_title}: ${m.text}`).join('\n')}`);
-  } else {
-    const top = dot ? `# Ongoing responsibility\n\nYou own this goal over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes. After a run with meaningful work or a new finding, write a short note for your dot in messages. Stay silent only when nothing happened.` : FRAME_TOP;
-    const frame = dot?.rules?.trim()
-      ? `${top}\n\n${MESSAGE_STYLE}\n\n${RESPONSIBILITY_NOTE}\n\n# Rules\n\n${dot.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.\n\n${FRAME_APPROVAL}`
-      : `${top}\n\n${MESSAGE_STYLE}\n\n${dot ? `${RESPONSIBILITY_NOTE}\n\n` : ''}${FRAME_APPROVAL}`;
-    parts.push(frame, `# Goal\n\n${duty.goal}`);
-    if (dot && !persona && !duty.persona && !dot.persona) {
-      const agents = agentsSection(config);
-      if (agents) parts.push(agents);
-    }
   }
   if (memory.trim()) parts.push(memory.trim());
-  if (duty.role !== 'home' && runs.length) {
+  if (runs.length) {
     const [latest, ...older] = runs.slice(0, 5);
     const lines = [`- ${latest.started_at} [${latest.status}]: ${clipChars(latest.summary, 1500)}`];
     if (latest.actions?.length) lines[0] += `; actions: ${clipChars(latest.actions.join('; '), 800)}`;
@@ -430,7 +458,7 @@ export function buildDutyPrompt(config, duty, { persona = null, dot = null, othe
   }
   if (duty.digest || messages.length || unread.length) {
     const digest = clipUtf8(duty.digest ?? '', 1200);
-    const { recent, fresh } = conversationLines(messages, unread, duty.role === 'home' && dot ? dot.name : 'Duty', digest);
+    const { recent, fresh } = conversationLines(messages, unread, 'Duty', digest);
     parts.push(`# Conversation\n\n${digest ? `Summary so far: ${digest}\n\n` : ''}Recent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
   }
   if (openTasks.length) parts.push(formatOpenTasks(openTasks).trim());
@@ -529,33 +557,47 @@ export function spawnDutyRun(config, dutyId, { dryRun = false, spawn = nodeSpawn
   return child.pid ?? null;
 }
 
-export function sayToDuty(config, db, dutyId, text, {
-  now = new Date().toISOString(), author = undefined, spawn = nodeSpawn, spawnDuty = undefined, env = process.env, lock = {},
-} = {}) {
+export function spawnTeamRun(config, teamId, { dryRun = false, spawn = nodeSpawn, env = process.env } = {}) {
+  const args = [BIN_PATH, '--config', config.path, 'team', 'run', teamId, ...(dryRun ? ['--dry-run'] : [])];
+  const child = spawn(process.execPath, args, { cwd: config.root, stdio: 'ignore', detached: true, env });
+  child.on?.('error', () => {});
+  child.unref?.();
+  return child.pid ?? null;
+}
+
+export function sayToDuty(config, db, dutyId, text, { now = new Date().toISOString(), author = undefined } = {}) {
   const duty = db.getDuty(dutyId);
   if (!duty) throw new Error(`duty not found: ${dutyId}`);
-  const message = db.sayToDuty(duty.id, validateDutyMessage(text), now, validateDutyMessageAuthor(author));
-  const dotActive = !duty.dot_id || !db.getDot(duty.dot_id)?.paused_at;
-  if (duty.role === 'home' && dotActive && !isLockHeld(path.join(config.logsDir, 'duties', `${duty.id}.lock`), lock)) {
-    if (spawnDuty) spawnDuty(config, duty.id, false);
-    else spawnDutyRun(config, duty.id, { spawn, env });
-  } else if (duty.role !== 'home' && duty.status === 'active') {
-    // No immediate round: the next tick picks it up, and the text reaches the prompt as a wake reason.
-    db.wakeDuty(duty.id, text.trim(), now);
+  return db.deliver('duty', duty.id, {
+    direction: 'in', kind: 'message', text: validateDutyMessage(text), author: validateDutyMessageAuthor(author), at: now,
+  });
+}
+
+export function sayToTeam(config, db, teamId, text, {
+  now = new Date().toISOString(), author = undefined, spawn = nodeSpawn, spawnTeam = undefined, env = process.env, lock = {},
+} = {}) {
+  const team = db.getTeam(teamId);
+  if (!team) throw new Error(`team not found: ${teamId}`);
+  const message = db.deliver('team', team.id, {
+    direction: 'in', kind: 'message', text: validateDutyMessage(text), author: validateDutyMessageAuthor(author), at: now,
+  });
+  if (!team.paused_at && !isLockHeld(path.join(config.logsDir, 'teams', `${team.id}.lock`), lock)) {
+    if (spawnTeam) spawnTeam(config, team.id, false);
+    else spawnTeamRun(config, team.id, { spawn, env });
   }
   return message;
 }
 
-export async function deliverDutyMessages(config, db, { clock = Date.now, stderr = process.stderr,
+export async function deliverMessages(config, db, { clock = Date.now, stderr = process.stderr,
   channelSpawn = undefined } = {}) {
   if (!config.channel) return;
-  for (const message of db.undeliveredDutyMessages()) {
+  for (const message of db.undeliveredMessages()) {
     try {
       const response = await runPlugin(config.channel.command, {
         op: 'send', options: config.channel.options,
         args: {
-          duty: { id: message.duty_id, title: message.duty_title },
-          dot: message.dot_id ? { id: message.dot_id, name: message.dot_name } : null,
+          duty: message.owner_kind === 'duty' ? { id: message.owner_id, title: message.duty_title } : null,
+          team: message.team_id ? { id: message.team_id, name: message.team_name } : null,
           kind: message.kind, text: message.text, message_id: message.id,
         },
       }, { cwd: config.root, timeoutSeconds: config.channel.timeout_seconds,
@@ -564,23 +606,52 @@ export async function deliverDutyMessages(config, db, { clock = Date.now, stderr
       if (!response || !response.result || !(response.result.ref === null || typeof response.result.ref === 'string')) {
         throw new Error('invalid channel result');
       }
-      db.markDutyMessageDelivered(message.id, response.result.ref, nowDate(clock).toISOString());
-    } catch (err) { stderr.write(`duty ${message.duty_id}: channel warning: ${err.message}\n`); }
+      db.markMessageDelivered(message.id, response.result.ref, nowDate(clock).toISOString());
+    } catch (err) { stderr.write(`${message.owner_kind} ${message.owner_id}: channel warning: ${err.message}\n`); }
   }
+}
+
+async function runWithSession({ usable, prompt, runDir, workDir, mode, allowedTools, disallowedTools, config,
+  notify, timeoutSeconds, session, launch, stdout, stderr, clock, ownerLabel, setSession }) {
+  const attempt = (candidates, sess) => launchRound({ candidates, prompt, runDir, workDir, options: {
+    mode, allowedTools, disallowedTools, storeDir: path.dirname(storePath(config.root)),
+    env: { CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: notify },
+    timeoutSeconds, session: sess, checkStartup: true, launcher: launch, stdout, stderr,
+  } });
+  const failed = (r) => !r.chosen || r.error || r.proc?.returncode;
+  let activeSession = session;
+  let result;
+  if (activeSession?.resume) {
+    // Resuming only makes sense on claude: no fallback to other tools on this attempt.
+    result = await attempt([usable[0]], activeSession);
+    if (failed(result)) {
+      const note = `Resuming session ${activeSession.id} failed; retrying once with a new session`;
+      fs.appendFileSync(path.join(runDir, 'agent.log'), `\n${note}\n`);
+      stderr.write(`${ownerLabel}: ${note}\n`);
+      activeSession = { id: randomUUID(), resume: false, startedAt: nowDate(clock).toISOString() };
+      result = await attempt(usable, activeSession);
+    }
+  } else {
+    result = await attempt(usable, activeSession);
+  }
+  if (result.chosen) {
+    if (result.chosen.tool === 'claude' && activeSession) setSession(activeSession.id, activeSession.startedAt);
+    else setSession(null, null);
+  }
+  return result;
 }
 
 /** Execute one duty. A held lock creates no run, so tick remains cheap and safe. */
 export async function runDuty(config, duty, {
   store = undefined, tracker = undefined, launch = runners.launch, quota = undefined, clock = Date.now,
-  lock = {}, stdout = process.stdout, stderr = process.stderr, dryRun = false, channelSpawn = undefined, brief: forceBrief = false,
+  lock = {}, stdout = process.stdout, stderr = process.stderr, dryRun = false, channelSpawn = undefined,
 } = {}) {
   const db = store ?? openStore(config.root);
   const base = path.join(config.logsDir, 'duties');
   const release = dryRun ? null : acquireLock(path.join(base, `${duty.id}.lock`), lock);
   try {
     if (!dryRun && !release) return 0;
-    // A detached home turn may have been queued just before its dot was paused.
-    if (!dryRun && duty.dot_id && db.getDot(duty.dot_id)?.paused_at) return 0;
+    if (!dryRun && duty.team_id && db.getTeam(duty.team_id)?.paused_at) return 0;
     const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: db });
     const round = dryRun ? null : beginRound(db, { kind: 'duty', name: duty.title, dutyId: duty.id,
       base: path.join(base, duty.id), when: nowDate(clock), startedAt: nowDate(clock).toISOString() });
@@ -591,25 +662,23 @@ export async function runDuty(config, duty, {
       fs.writeFileSync(path.join(runDir, 'answer.md'), '');
     }
     const runId = round?.id ?? null;
-    // Wake reasons go into this round's prompt and are cleared as the round starts (a dry run only reads them).
     const current = db.getDuty(duty.id) ?? duty;
-    const wakeReasons = dryRun ? (current.wake_reasons ?? []) : db.takeWakeReasons(duty.id);
-    const rawDot = duty.dot_id ? db.getDot(duty.dot_id) : null;
-    const dot = rawDot ? { ...rawDot, watches: db.listWatches({ dotId: rawDot.id }) } : null;
-    const isHome = duty.role === 'home';
+    const allUnread = db.unreadMessages('duty', duty.id);
+    const unread = allUnread.filter((m) => m.kind !== 'wake');
+    const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
+    const planWakes = [...wakeReasons, ...unread.map((m) => m.text.trim()).filter(Boolean)];
+    const team = duty.team_id ? db.getTeam(duty.team_id) : null;
     let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
     let chosen = null; let agentExit = null;
-    let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = []; let updateIds = []; let brief = false;
+    let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = [];
     try {
-      const effectiveMode = isHome ? (dot?.mode ?? duty.mode) : duty.mode;
-      const effectivePersonaName = isHome ? (dot?.persona ?? duty.persona) : (duty.persona ?? dot?.persona ?? null);
-      const persona = effectivePersonaName ? loadConfiguredPersona(config, effectivePersonaName, { runMode: effectiveMode }) : null;
-      const effectiveSize = isHome ? (dot?.size ?? duty.size) : duty.size;
-      const size = effectiveSize ?? persona?.size ?? 'medium';
+      const effectivePersonaName = duty.persona ?? team?.persona ?? null;
+      const persona = effectivePersonaName ? loadConfiguredPersona(config, effectivePersonaName, { runMode: duty.mode }) : null;
+      const size = duty.size ?? persona?.size ?? 'medium';
       const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
       // Normal rounds never use paid models. Only a deep round of a duty with deep_allow_paid may.
       let { usable, skipped } = await selectRoundCandidates(config, { tier: size, allowPaid: false, quota: check });
-      const plan = planRound(db, current, { wakeReasons, runId, now: nowDate(clock) });
+      const plan = planRound(db, current, { wakeReasons: planWakes, runId, now: nowDate(clock) });
       let deepCandidates = [];
       let deepNote = null;
       if (plan.deep) {
@@ -626,37 +695,18 @@ export async function runDuty(config, duty, {
         deepNote = `Deep round skipped: ${current.deep_max_per_hour} deep rounds already in the last hour; running as ${size}`;
       }
       const roundKind = !current.deep_size ? null : deepCandidates.length ? 'deep' : 'sweep';
-      const scopes = isHome
-        ? ['global', ...(dot ? [`dot:${dot.id}`] : []), ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : [])]
-        : ['global', `duty:${duty.id}`, ...(dot ? [`dot:${dot.id}`] : []), ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : []), ...(duty.project ? [`project:${duty.project}`] : [])];
+      const scopes = ['global', `duty:${duty.id}`, ...(team ? [`team:${team.id}`] : []), ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : []), ...(duty.project ? [`project:${duty.project}`] : [])];
       const openTasks = duty.project ? await activeTracker.openTasks(duty.project) : [];
-      const unread = db.unreadDutyMessages(duty.id);
-      const updates = isHome && dot ? db.unreadDotUpdates(dot.id) : [];
       const now = nowDate(clock);
-      brief = Boolean(isHome && dot && (forceBrief || (unread.length === 0 && isBriefDue(dot, now))));
-      let responsibilities = [];
-      if (isHome && dot) {
-        const owned = db.listDuties({ status: 'all', dotId: dot.id, role: 'responsibility' });
-        const ownedIds = owned.map((d) => d.id);
-        const latestRuns = db.listLatestRunsByDuty(ownedIds);
-        const briefRuns = brief ? db.listRunsByDutyBatch(ownedIds, { since: dot.last_brief_on ? `${dot.last_brief_on}T00:00:00` : null, limitPerDuty: 5 }) : new Map();
-        const waitingQuestions = db.listWaitingDutyQuestions(ownedIds);
-        responsibilities = owned.map((d) => ({
-          ...d,
-          last_run: latestRuns.get(d.id) ?? null,
-          recent_runs: brief ? (briefRuns.get(d.id) ?? []) : [],
-          waiting_question: d.awaiting_reply ? (waitingQuestions.get(d.id) ?? null) : null,
-        }));
-      }
-      const prompt = buildDutyPrompt(config, { ...current, mode: effectiveMode }, {
-        persona, dot, otherDots: isHome && dot ? db.listDots() : [], responsibilities, brief, memory: memorySection(db, scopes, config.memoryMaxBytes),
-        runs: db.listRuns({ kind: 'duty', dutyId: duty.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5), openTasks,
-        messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, updates, wakeReasons, roundKind, now,
+      const prompt = buildDutyPrompt(config, current, {
+        persona, team, memory: memorySection(db, scopes, config.memoryMaxBytes),
+        runs: db.listRuns({ kind: 'duty', dutyId: duty.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
+        openTasks, messages: db.listMessages('duty', duty.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
+        unread, wakeReasons, roundKind, now,
       });
-      unreadIds = unread.map((m) => m.id);
-      updateIds = updates.map((m) => m.id);
+      unreadIds = allUnread.map((m) => m.id);
       const lastRun = db.listRuns({ kind: 'duty', dutyId: duty.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
-      let session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
+      const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
       if (dryRun) {
         stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, deep: deepCandidates.length > 0, deep_note: deepNote, skipped, session: session && { id: session.id, resume: session.resume }, prompt }, null, 2)}\n`);
         return 0;
@@ -684,43 +734,23 @@ export async function runDuty(config, duty, {
           assertRoundCommunication(usable, disallowedTools, `persona '${persona.name}' disallowed_tools`);
           writeRoundPrompt(runDir, prompt);
         }
-        const attempt = (candidates, sess) => launchRound({ candidates, prompt, runDir, workDir, options: {
-          mode: effectiveMode, allowedTools, disallowedTools, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `duty:${duty.id}` },
-          timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
-          session: sess, checkStartup: true, launcher: launch, stdout, stderr,
-        } });
-        const failed = (r) => !r.chosen || r.error || r.proc?.returncode;
-        let result;
-        if (session?.resume) {
-          // Resuming only makes sense on claude: no fallback to other tools on this attempt.
-          result = await attempt([usable[0]], session);
-          if (failed(result)) {
-            const note = `Resuming session ${session.id} failed; retrying once with a new session`;
-            fs.appendFileSync(path.join(runDir, 'agent.log'), `\n${note}\n`);
-            stderr.write(`duty ${duty.id}: ${note}\n`);
-            session = { id: randomUUID(), resume: false, startedAt: nowDate(clock).toISOString() };
-            result = await attempt(usable, session);
-          }
-        } else {
-          result = await attempt(usable, session);
-        }
+        const result = await runWithSession({
+          usable, prompt, runDir, workDir, mode: duty.mode, allowedTools, disallowedTools, config,
+          notify: `duty:${duty.id}`, timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
+          session, launch, stdout, stderr, clock, ownerLabel: `duty ${duty.id}`,
+          setSession: (sid, startedAt) => db.setDutySession(duty.id, sid, startedAt),
+        });
         chosen = result.chosen;
         agentExit = result.proc?.returncode ?? null;
-        // Remember the conversation only if claude ran it; any other tool leaves nothing to resume.
-        if (result.chosen) {
-          if (result.chosen.tool === 'claude' && session) db.setDutySession(duty.id, session.id, session.startedAt);
-          else db.setDutySession(duty.id, null, null);
-        }
         if (result.chosen) recordPlan(result.chosen);
         if (!result.chosen) throw new Error('all candidates failed at startup');
         if (result.error) throw result.error;
         if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}`);
         const answer = result.answer;
-        const parsed = parseReport(answer, { kind: 'duty', now: nowDate(clock), home: isHome });
-        status = parsed.status === 'done' ? 'ok' : parsed.findings.length ? 'issues' : 'ok';
+        const parsed = parseReport(answer, { kind: 'duty', now: nowDate(clock) });
+        status = parsed.status === 'done' ? 'done' : parsed.findings.length ? 'issues' : 'ok';
         summary = parsed.summary; actions = parsed.actions; nextCheckAt = parsed.nextCheckAt; warning = parsed.warning;
         report = parsed; body = agentMarkdown(answer);
-        if (parsed.status === 'done' && !isHome) status = 'done';
       }
     } catch (err) {
       if (dryRun) throw err;
@@ -738,40 +768,179 @@ export async function runDuty(config, duty, {
           body: body || summary, findings: output.findings });
       } catch (err) { stderr.write(`duty ${duty.id}: reporting error: ${err.message}\n`); }
     }
-    const memoryScope = isHome && dot ? `dot:${dot.id}` : `duty:${duty.id}`;
+    const memoryScope = `duty:${duty.id}`;
     for (const note of report.memory ?? []) db.addMemory({ scope: memoryScope, text: note, author: memoryScope });
     const previous = db.listRuns({ kind: 'duty', dutyId: duty.id, limit: 2 }).find((r) => r.id !== runId);
+    const endedIso = nowDate(clock).toISOString();
     finishRound(db, runId, { status: runStatus, summary, actions, digest: report.digest, nextCheckAt,
       tool: chosen?.tool ?? null, model: chosen ? formatCandidateLabel(chosen) : undefined, exitCode: agentExit,
-      readMessageIds: unreadIds, readUpdateIds: updateIds, endedAt: nowDate(clock).toISOString() });
-    if (brief && dot && (runStatus === 'ok' || runStatus === 'issues')) {
-      db.setDotLastBrief(dot.id, localDateString(nowDate(clock)), nowDate(clock).toISOString());
-    }
-    const pendingReply = db.unreadDutyMessages(duty.id).length > 0;
+      readMessageIds: unreadIds, endedAt: endedIso });
+    const pendingReply = db.unreadMessages('duty', duty.id).length > 0;
     const outgoing = [];
-    for (const message of report.messages ?? []) outgoing.push(db.addDutyMessage(duty.id, 'out', dot && !isHome ? 'update' : 'message', message, nowDate(clock).toISOString()));
+    for (const message of report.messages ?? []) {
+      outgoing.push(db.deliver('duty', duty.id, { direction: 'out', kind: team ? 'update' : 'message', text: message, at: endedIso }));
+    }
     if (report.question) {
-      outgoing.push(db.addDutyMessage(duty.id, 'out', 'question', report.question, nowDate(clock).toISOString()));
-      if (!pendingReply) db.setDutyAwaitingReply(duty.id, true, nowDate(clock).toISOString());
+      outgoing.push(db.deliver('duty', duty.id, { direction: 'out', kind: 'question', text: report.question, at: endedIso }));
+      if (!pendingReply) db.setDutyAwaitingReply(duty.id, true, endedIso);
     }
     if (status === 'error' && previous?.status !== 'error') {
-      const latestIncoming = db.listDutyMessages(duty.id).reverse().find((message) => message.direction === 'in');
+      const latestIncoming = db.listMessages('duty', duty.id, { conversationOnly: true }).reverse().find((m) => m.direction === 'in');
       const retryNotice = detectLanguage(latestIncoming?.text ?? duty.goal) === 'es'
         ? 'No he podido terminarlo; lo reintento en un rato.'
         : "I couldn't finish that; I'll retry shortly.";
-      outgoing.push(db.addDutyMessage(duty.id, 'out', 'error', retryNotice, nowDate(clock).toISOString()));
+      outgoing.push(db.deliver('duty', duty.id, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso }));
     }
     for (const message of outgoing) {
       if (message.text.length > 300) fs.appendFileSync(path.join(runDir, 'agent.log'), `long message: ${message.text.length} chars\n`);
     }
-    if (dot && !isHome && outgoing.some((message) => message.kind === 'update')) {
-      const home = db.getDuty(dot.home_duty_id);
-      if (home?.status === 'active') db.wakeDuty(home.id, `update from ${duty.title}`, nowDate(clock).toISOString());
+    if (team && outgoing.some((message) => message.kind === 'update')) {
+      db.deliver('team', team.id, { direction: 'in', kind: 'wake', text: `update from ${duty.title}`, at: endedIso });
     }
-    if (status === 'done' && !isHome && !pendingReply) db.setDutyStatus(duty.id, 'done', nowDate(clock).toISOString());
-    await deliverDutyMessages(config, db, { clock, stderr, channelSpawn });
+    if (status === 'done' && !pendingReply) db.setDutyStatus(duty.id, 'done', endedIso);
+    await deliverMessages(config, db, { clock, stderr, channelSpawn });
     writeJson(path.join(runDir, 'status.json'), { status: runStatus, summary, actions,
       next_check_at: db.getDuty(duty.id).next_check_at, warning });
+    return status === 'error' ? 1 : 0;
+  } finally {
+    release?.();
+    if (!store) db.close();
+  }
+}
+
+/** Execute one team round. A held lock creates no run, so tick remains cheap and safe. */
+export async function runTeam(config, team, {
+  store = undefined, launch = runners.launch, quota = undefined, clock = Date.now,
+  lock = {}, stdout = process.stdout, stderr = process.stderr, dryRun = false, channelSpawn = undefined, brief: forceBrief = false,
+} = {}) {
+  const db = store ?? openStore(config.root);
+  const base = path.join(config.logsDir, 'teams');
+  const release = dryRun ? null : acquireLock(path.join(base, `${team.id}.lock`), lock);
+  try {
+    if (!dryRun && !release) return 0;
+    const current = db.getTeam(team.id) ?? team;
+    if (!dryRun && current.paused_at) return 0;
+    const round = dryRun ? null : beginRound(db, { kind: 'team', name: current.name, teamId: current.id,
+      base: path.join(base, current.id), when: nowDate(clock), startedAt: nowDate(clock).toISOString() });
+    const runDir = round?.runDir ?? null;
+    if (runDir) {
+      fs.writeFileSync(path.join(runDir, 'prompt.txt'), '');
+      fs.writeFileSync(path.join(runDir, 'agent.log'), '');
+      fs.writeFileSync(path.join(runDir, 'answer.md'), '');
+    }
+    const runId = round?.id ?? null;
+    const fullTeam = { ...current, watches: db.listWatches({ teamId: current.id }) };
+    const allUnread = db.unreadMessages('team', current.id);
+    const unread = allUnread.filter((m) => m.kind !== 'wake');
+    const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
+    let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
+    let chosen = null; let agentExit = null;
+    let report = { findings: [] }; let warning = null; let unreadIds = []; let updateIds = []; let brief = false;
+    try {
+      const persona = current.persona ? loadConfiguredPersona(config, current.persona, { runMode: current.mode }) : null;
+      const size = current.size ?? persona?.size ?? 'medium';
+      const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
+      const { usable, skipped } = await selectRoundCandidates(config, { tier: size, allowPaid: false, quota: check });
+      const scopes = ['global', `team:${current.id}`, ...(current.persona ? [`persona:${current.persona}`] : [])];
+      const updates = db.unreadTeamUpdates(current.id);
+      const now = nowDate(clock);
+      brief = Boolean(forceBrief || (unread.length === 0 && isBriefDue(current, now)));
+      const owned = db.listDuties({ status: 'all', teamId: current.id });
+      const ownedIds = owned.map((d) => d.id);
+      const latestRuns = db.listLatestRunsByDuty(ownedIds);
+      const briefRuns = brief ? db.listRunsByDutyBatch(ownedIds, { since: current.last_brief_on ? `${current.last_brief_on}T00:00:00` : null, limitPerDuty: 5 }) : new Map();
+      const waitingQuestions = db.listWaitingDutyQuestions(ownedIds);
+      const responsibilities = owned.map((d) => ({
+        ...d,
+        last_run: latestRuns.get(d.id) ?? null,
+        recent_runs: brief ? (briefRuns.get(d.id) ?? []) : [],
+        waiting_question: d.awaiting_reply ? (waitingQuestions.get(d.id) ?? null) : null,
+      }));
+      const prompt = buildTeamPrompt(config, fullTeam, {
+        persona, otherTeams: db.listTeams(), responsibilities, brief,
+        memory: memorySection(db, scopes, config.memoryMaxBytes),
+        messages: db.listMessages('team', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
+        unread, updates, wakeReasons, now,
+      });
+      unreadIds = allUnread.map((m) => m.id);
+      updateIds = updates.map((m) => m.id);
+      const lastRun = db.listRuns({ kind: 'team', teamId: current.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
+      const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
+      if (dryRun) {
+        stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, skipped, session: session && { id: session.id, resume: session.resume }, prompt }, null, 2)}\n`);
+        return 0;
+      }
+      writeRoundPrompt(runDir, prompt);
+      const recordPlan = (candidate) => {
+        db.setRunPlan(runId, { deep: false, tier: size, model: candidate ? formatCandidateLabel(candidate) : null });
+      };
+      recordPlan(usable[0] ?? null);
+      if (!usable.length) {
+        status = 'skipped'; summary = `No usable candidate: ${skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ')}`;
+      } else {
+        const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
+        if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
+        const allowedTools = persona?.allowedTools ?? [];
+        const disallowedTools = persona?.disallowedTools ?? [];
+        if (persona) {
+          assertRoundCommunication(usable, disallowedTools, `persona '${persona.name}' disallowed_tools`);
+          writeRoundPrompt(runDir, prompt);
+        }
+        const result = await runWithSession({
+          usable, prompt, runDir, workDir, mode: current.mode, allowedTools, disallowedTools, config,
+          notify: `team:${current.id}`, timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
+          session, launch, stdout, stderr, clock, ownerLabel: `team ${current.id}`,
+          setSession: (sid, startedAt) => db.setTeamSession(current.id, sid, startedAt),
+        });
+        chosen = result.chosen;
+        agentExit = result.proc?.returncode ?? null;
+        if (result.chosen) recordPlan(result.chosen);
+        if (!result.chosen) throw new Error('all candidates failed at startup');
+        if (result.error) throw result.error;
+        if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}`);
+        const parsed = parseReport(result.answer, { kind: 'team', now: nowDate(clock) });
+        status = parsed.findings.length ? 'issues' : 'ok';
+        summary = parsed.summary; actions = parsed.actions; nextCheckAt = parsed.nextCheckAt; warning = parsed.warning;
+        report = parsed;
+      }
+    } catch (err) {
+      if (dryRun) throw err;
+      summary = err.message;
+    }
+    if (warning) fs.appendFileSync(path.join(runDir, 'agent.log'), `\nWarning: ${warning}\n`);
+    if (status === 'error') fs.appendFileSync(path.join(runDir, 'agent.log'), `\nError: ${summary}\n`);
+    const memoryScope = `team:${current.id}`;
+    for (const note of report.memory ?? []) db.addMemory({ scope: memoryScope, text: note, author: memoryScope });
+    const previous = db.listRuns({ kind: 'team', teamId: current.id, limit: 2 }).find((r) => r.id !== runId);
+    const endedIso = nowDate(clock).toISOString();
+    finishRound(db, runId, { status, summary, actions, digest: report.digest, nextCheckAt,
+      tool: chosen?.tool ?? null, model: chosen ? formatCandidateLabel(chosen) : undefined, exitCode: agentExit,
+      readMessageIds: unreadIds, readUpdateIds: updateIds, endedAt: endedIso });
+    if (brief && (status === 'ok' || status === 'issues')) {
+      db.setTeamLastBrief(current.id, localDateString(nowDate(clock)), endedIso);
+    }
+    const pendingReply = db.unreadMessages('team', current.id).length > 0;
+    const outgoing = [];
+    for (const message of report.messages ?? []) {
+      outgoing.push(db.deliver('team', current.id, { direction: 'out', kind: 'message', text: message, at: endedIso }));
+    }
+    if (report.question) {
+      outgoing.push(db.deliver('team', current.id, { direction: 'out', kind: 'question', text: report.question, at: endedIso }));
+      if (!pendingReply) db.clearTeamNextCheck(current.id, endedIso);
+    }
+    if (status === 'error' && previous?.status !== 'error') {
+      const latestIncoming = db.listMessages('team', current.id, { conversationOnly: true }).reverse().find((m) => m.direction === 'in');
+      const retryNotice = detectLanguage(latestIncoming?.text ?? current.goal ?? current.name) === 'es'
+        ? 'No he podido terminarlo; lo reintento en un rato.'
+        : "I couldn't finish that; I'll retry shortly.";
+      outgoing.push(db.deliver('team', current.id, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso }));
+    }
+    for (const message of outgoing) {
+      if (message.text.length > 300) fs.appendFileSync(path.join(runDir, 'agent.log'), `long message: ${message.text.length} chars\n`);
+    }
+    await deliverMessages(config, db, { clock, stderr, channelSpawn });
+    writeJson(path.join(runDir, 'status.json'), { status, summary, actions,
+      next_check_at: db.getTeam(current.id).next_check_at, warning });
     return status === 'error' ? 1 : 0;
   } finally {
     release?.();
@@ -784,42 +953,37 @@ export async function tick(config, options = {}) {
   const release = acquireLock(path.join(config.logsDir, 'duties', 'tick.lock'), options.lock ?? {});
   try {
     if (!release) return 0;
-    db.reapOrphanDutyRounds(config.logsDir, options.lock ?? {});
-    await deliverDutyMessages(config, db, options);
+    db.reapOrphanRounds(config.logsDir, options.lock ?? {});
+    await deliverMessages(config, db, options);
     const now = nowDate(options.clock ?? Date.now);
     const nowIso = now.toISOString();
     for (const watch of db.listWatches({ due: nowIso })) {
-      if (db.getDot(watch.dot_id)?.paused_at) continue;
+      if (db.getTeam(watch.team_id)?.paused_at) continue;
       await runWatch(config, db, watch, { now, stderr: options.stderr ?? process.stderr,
         ...(options.watchSpawn ? { spawnProcess: options.watchSpawn } : {}),
         ...(options.watchKill ? { kill: options.watchKill } : {}), env: options.env ?? process.env });
     }
-    const dueHomes = new Map();
-    for (const home of db.listDuties({ status: 'active', due: nowIso, role: 'home' })) {
-      if (home.dot_id && db.getDot(home.dot_id)?.paused_at) continue;
-      dueHomes.set(home.id, home);
-    }
-    for (const dot of db.listDots()) {
-      if (!isBriefDue(dot, now) || !dot.home_duty_id || dueHomes.has(dot.home_duty_id)) continue;
-      const home = db.getDuty(dot.home_duty_id);
-      if (!home || home.status !== 'active') continue;
-      const lastRun = db.listRuns({ kind: 'duty', dutyId: home.id, limit: 1 })[0];
+    const dueTeams = new Map();
+    for (const team of db.listDueTeams(nowIso)) dueTeams.set(team.id, team);
+    for (const team of db.listTeams()) {
+      if (!isBriefDue(team, now) || dueTeams.has(team.id)) continue;
+      const lastRun = db.listRuns({ kind: 'team', teamId: team.id, limit: 1 })[0];
       if (lastRun && (lastRun.status === 'error' || lastRun.status === 'skipped')
         && now.getTime() - Date.parse(lastRun.started_at) < 60 * MINUTES) continue;
-      dueHomes.set(home.id, home);
+      dueTeams.set(team.id, team);
     }
-    for (const home of dueHomes.values()) {
-      if (isLockHeld(path.join(config.logsDir, 'duties', `${home.id}.lock`), options.lock ?? {})) continue;
+    for (const team of dueTeams.values()) {
+      if (isLockHeld(path.join(config.logsDir, 'teams', `${team.id}.lock`), options.lock ?? {})) continue;
       try {
-        spawnDutyRun(config, home.id, { spawn: options.spawn, env: options.env });
+        spawnTeamRun(config, team.id, { spawn: options.spawn, env: options.env });
       } catch (err) {
-        (options.stderr ?? process.stderr).write(`duty ${home.id}: spawn warning: ${err.message}\n`);
+        (options.stderr ?? process.stderr).write(`team ${team.id}: spawn warning: ${err.message}\n`);
       }
     }
-    const due = db.listDuties({ status: 'active', due: nowIso, role: 'responsibility' });
+    const due = db.listDuties({ status: 'active', due: nowIso });
     let code = 0;
     for (const duty of due) {
-      if (duty.dot_id && db.getDot(duty.dot_id)?.paused_at) continue;
+      if (duty.team_id && db.getTeam(duty.team_id)?.paused_at) continue;
       const result = await runDuty(config, duty, { ...options, store: db });
       if (result) code = result;
     }

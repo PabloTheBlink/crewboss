@@ -15,6 +15,7 @@ import {
 } from './helpers.js';
 
 const objects = (db, type) => db.prepare('SELECT name FROM sqlite_master WHERE type = ?').all(type).map((r) => r.name);
+const memoryTriggers = (db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'memory'").all().map((r) => r.name);
 
 function withStore(root, options, fn) {
   const store = openStore(root, options);
@@ -31,7 +32,7 @@ test('migration 3 adds the memory table and an FTS5 index when SQLite has FTS5',
     assert.equal(s.fts, true);
     assert.ok(objects(s.db, 'table').includes('memory'));
     assert.ok(objects(s.db, 'table').includes('memory_fts'));
-    assert.deepEqual(objects(s.db, 'trigger').sort(), ['memory_ad', 'memory_ai', 'memory_au']);
+    assert.deepEqual(memoryTriggers(s.db).sort(), ['memory_ad', 'memory_ai', 'memory_au']);
   });
 });
 
@@ -82,7 +83,7 @@ test('reopening with FTS5 after a session without it rebuilds the index', () => 
   const root = tmpDir();
   withStore(root, {}, (s) => s.addMemory({ scope: 'global', text: 'written with fts' }));
   withStore(root, { fts5: false }, (s) => {
-    assert.deepEqual(objects(s.db, 'trigger'), [], 'triggers are dropped so writes keep working');
+    assert.deepEqual(memoryTriggers(s.db), [], 'triggers are dropped so writes keep working');
     s.addMemory({ scope: 'global', text: 'written without fts' });
   });
   withStore(root, {}, (s) => {

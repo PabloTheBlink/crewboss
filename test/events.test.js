@@ -40,7 +40,7 @@ function setup(config = {}) {
   return { ...ws, config: cfg, store, runId, cli, agentEnv };
 }
 
-const events = (store, filter) => store.listEvents(filter);
+const events = (store, filter) => store.listRunEvents(filter);
 
 /** An agent workspace plus its loaded config. */
 function agentWorkspace(config = {}) {
@@ -50,7 +50,7 @@ function agentWorkspace(config = {}) {
 
 // ---- Migration ------------------------------------------------------------------------
 
-test('migration 5 adds run_events and upgrades a version 4 database without touching its runs', () => {
+test('migration 5 adds run_events and latest schema upgrades a version 4 database into messages without touching its runs', () => {
   const root = tmpDir();
   const v4 = new Store(storePath(root), { migrations: MIGRATIONS.slice(0, 4) });
   v4.startRun({ kind: 'agent', name: 'dev' });
@@ -60,14 +60,14 @@ test('migration 5 adds run_events and upgrades a version 4 database without touc
   assert.equal(store.version, MIGRATIONS.at(-1).version);
   assert.ok(MIGRATIONS.some((m) => m.version === 5));
   assert.equal(store.listRuns().length, 1);
-  const columns = store.db.prepare('PRAGMA table_info(run_events)').all().map((c) => c.name);
-  assert.deepEqual(columns, ['id', 'run_id', 'at', 'direction', 'kind', 'message', 'read_at']);
+  const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
+  assert.deepEqual(columns, ['id', 'owner_kind', 'owner_id', 'direction', 'kind', 'text', 'author', 'ref', 'at', 'read_at', 'delivered_at']);
   const [run] = store.listRuns();
-  const event = store.addEvent(run.id, { direction: 'in', kind: 'reply', message: 'hi' });
+  const event = store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: 'hi' });
   assert.equal(event.read_at, null);
-  assert.throws(() => store.addEvent(run.id, { direction: 'sideways', kind: 'note', message: 'x' }), /invalid event direction/);
-  assert.throws(() => store.addEvent(run.id, { direction: 'out', kind: 'shout', message: 'x' }), /invalid event kind/);
-  assert.throws(() => store.addEvent(9999, { direction: 'out', kind: 'note', message: 'x' }), /cannot add event/);
+  assert.throws(() => store.deliver('run', run.id, { direction: 'sideways', kind: 'note', text: 'x' }), /invalid message direction/);
+  assert.throws(() => store.deliver('run', run.id, { direction: 'out', kind: 'shout', text: 'x' }), /invalid message kind/);
+  assert.throws(() => store.deliver('run', 9999, { direction: 'out', kind: 'note', text: 'x' }), /cannot add message/);
   store.close();
 });
 
@@ -100,7 +100,7 @@ test('notify and inbox leave a running launcher run untouched when its pid is in
   }
   const observer = openStore(ws.root, { reap: false });
   assert.equal(observer.getRun(runId).status, 'running');
-  assert.equal(observer.listEvents({ runId }).at(-1).message, 'still working');
+  assert.equal(observer.listRunEvents({ runId }).at(-1).message, 'still working');
   observer.close();
 });
 
@@ -109,9 +109,9 @@ test('run preflight planned becomes true for any note event starting with PLAN, 
   const store = openStore(root);
   const id = store.startRun({ kind: 'agent', name: 'dev', preflightRequired: true });
   assert.deepEqual(store.getRun(id).preflight, { required: true, planned: false });
-  store.addEvent(id, { direction: 'out', kind: 'note', message: 'planning files' });
+  store.deliver('run', id, { direction: 'out', kind: 'note', text: 'planning files' });
   assert.equal(store.getRun(id).preflight.planned, false);
-  store.addEvent(id, { direction: 'out', kind: 'note', message: 'pLaN: extend handler' });
+  store.deliver('run', id, { direction: 'out', kind: 'note', text: 'pLaN: extend handler' });
   assert.equal(store.getRun(id).preflight.planned, true);
   assert.equal(store.listRuns()[0].preflight.planned, true);
   store.close();
@@ -155,10 +155,10 @@ test('inbox prints unread in messages once, marks them read, and prints nothing 
   const empty = await cli(['inbox'], { env: agentEnv });
   assert.deepEqual([empty.code, empty.out, empty.err], [0, '', '']);
 
-  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'use the staging DB' });
-  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'and skip the e2e' });
-  store.addEvent(other, { direction: 'in', kind: 'reply', message: 'for the other run' });
-  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'my own note' });
+  store.deliver('run', runId, { direction: 'in', kind: 'reply', text: 'use the staging DB' });
+  store.deliver('run', runId, { direction: 'in', kind: 'reply', text: 'and skip the e2e' });
+  store.deliver('run', other, { direction: 'in', kind: 'reply', text: 'for the other run' });
+  store.deliver('run', runId, { direction: 'out', kind: 'note', text: 'my own note' });
 
   const first = await cli(['inbox'], { env: agentEnv });
   assert.equal(first.code, 0);
@@ -167,7 +167,7 @@ test('inbox prints unread in messages once, marks them read, and prints nothing 
   const second = await cli(['inbox'], { env: agentEnv });
   assert.equal(second.out, '', 'read messages are not repeated');
 
-  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'one more' });
+  store.deliver('run', runId, { direction: 'in', kind: 'reply', text: 'one more' });
   const json = await cli(['inbox', '--json'], { env: agentEnv });
   const parsed = JSON.parse(json.out);
   assert.equal(parsed.length, 1);
@@ -197,8 +197,8 @@ test('say sends a reply to a running run, which the agent then reads with inbox'
 
 test('say stores Q/A in persona scope for agent runs', async () => {
   const { cli, agentEnv, store, runId } = setup();
-  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'progress' });
-  store.addEvent(runId, { direction: 'out', kind: 'question', message: 'Which branch?' });
+  store.deliver('run', runId, { direction: 'out', kind: 'note', text: 'progress' });
+  store.deliver('run', runId, { direction: 'out', kind: 'question', text: 'Which branch?' });
   const result = await cli(['say', String(runId), 'main', '--json'], { env: { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG } });
   const payload = JSON.parse(result.out);
   assert.equal(payload.remembered, true);
@@ -212,7 +212,7 @@ test('say stores Q/A in routine scope for routine runs', async () => {
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
   const runId = store.startRun({ kind: 'routine', name: 'audit' });
-  store.addEvent(runId, { direction: 'out', kind: 'blocked', message: 'Need credentials' });
+  store.deliver('run', runId, { direction: 'out', kind: 'blocked', text: 'Need credentials' });
   const out = sink();
   await runEventsCommand(config, 'say', { run: String(runId), message: 'Use the test account' }, { store, stdout: out, stderr: sink() });
   assert.deepEqual(store.listMemory({ scopes: ['routine:audit'] }).map((note) => note.text), ['Q: Need credentials A: Use the test account']);
@@ -259,7 +259,7 @@ test('say memory storage failure does not fail the reply', async () => {
 
 test('memory appears in the next prompt of that persona', async () => {
   const { cli, agentEnv, store, runId, config } = setup();
-  store.addEvent(runId, { direction: 'out', kind: 'question', message: 'Which branch?' });
+  store.deliver('run', runId, { direction: 'out', kind: 'question', text: 'Which branch?' });
   await cli(['say', String(runId), 'main'], { env: { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG } });
   const launch = fakeLaunch();
   await runAgent(config, 'dev', 'Next task', { launch, store, stdout: sink(), stderr: sink() });
@@ -287,9 +287,9 @@ test('say fails for a run that does not exist or has finished', async () => {
 test('events lists out events as one short line each, with --since, --run, --all and --json', async () => {
   const { cli, agentEnv, store, runId } = setup();
   const second = store.startRun({ kind: 'agent', name: 'reviewer', workDir: '/work/api' });
-  const a = store.addEvent(runId, { direction: 'out', kind: 'blocked', message: 'cannot write\nto /etc' });
-  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'use /tmp' });
-  const b = store.addEvent(second, { direction: 'out', kind: 'question', message: 'which branch?' });
+  const a = store.deliver('run', runId, { direction: 'out', kind: 'blocked', text: 'cannot write\nto /etc' });
+  store.deliver('run', runId, { direction: 'in', kind: 'reply', text: 'use /tmp' });
+  const b = store.deliver('run', second, { direction: 'out', kind: 'question', text: 'which branch?' });
   const env = { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG };
 
   const all = await cli(['events'], { env });
@@ -306,7 +306,10 @@ test('events lists out events as one short line each, with --since, --run, --all
 
   const json = (await cli(['events', '--json', '--all'], { env })).out.trimEnd().split('\n').map((l) => JSON.parse(l));
   assert.equal(json.length, 3);
-  assert.deepEqual(json[0], { ...a, run_name: 'dev', repo: 'shop', notify: null, dot: null });
+  assert.deepEqual(json[0], {
+    id: a.id, run_id: runId, at: a.at, direction: a.direction, kind: a.kind, message: a.text, read_at: a.read_at,
+    run_name: 'dev', repo: 'shop', notify: null, team: null,
+  });
   assert.equal(json[2].repo, 'api');
   assert.equal((await cli(['events', '--limit', '1'], { env })).out.trimEnd().split('\n').length, 1);
   assert.equal((await cli(['events', '--since', 'x'], { env })).code, 2);
@@ -317,8 +320,8 @@ test('events filters by the calling session by default, with --session, --all-se
   const { cli, agentEnv, store } = setup();
   const mine = store.startRun({ kind: 'agent', name: 'dev', workDir: '/work/a', notify: 'uds:/tmp/mine.sock' });
   const theirs = store.startRun({ kind: 'agent', name: 'dev', workDir: '/work/b', notify: 'uds:/tmp/theirs.sock' });
-  store.addEvent(mine, { direction: 'out', kind: 'note', message: 'from mine' });
-  store.addEvent(theirs, { direction: 'out', kind: 'note', message: 'from theirs' });
+  store.deliver('run', mine, { direction: 'out', kind: 'note', text: 'from mine' });
+  store.deliver('run', theirs, { direction: 'out', kind: 'note', text: 'from theirs' });
   const base = { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG };
   const inSession = { ...base, CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/mine.sock' };
   const messages = async (argv, env) => (await cli(argv, { env })).out.trimEnd().split('\n').filter(Boolean).map((l) => l.split(': ').pop());
@@ -341,13 +344,13 @@ test('events filters by the calling session by default, with --session, --all-se
 
 test('events --follow starts from now, prints new events as they arrive and stops on its signal', async () => {
   const { config, store, runId } = setup();
-  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'old news' });
+  store.deliver('run', runId, { direction: 'out', kind: 'note', text: 'old news' });
   const stdout = sink();
   let stop;
   const stopped = new Promise((resolve) => { stop = resolve; });
   const running = runEventsCommand(config, 'events', { follow: true }, { stdout, stopped, pollMs: 5, env: {} });
-  store.addEvent(runId, { direction: 'out', kind: 'question', message: 'new news' });
-  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'not for the watcher' });
+  store.deliver('run', runId, { direction: 'out', kind: 'question', text: 'new news' });
+  store.deliver('run', runId, { direction: 'in', kind: 'reply', text: 'not for the watcher' });
   await new Promise((resolve) => {
     const timer = setInterval(() => {
       if (stdout.text()) { clearInterval(timer); resolve(); }
@@ -360,36 +363,36 @@ test('events --follow starts from now, prints new events as they arrive and stop
   store.close();
 });
 
-test('CLI JSON events and follow identify a dot duty launcher and leave session events unassigned', async () => {
+test('CLI JSON events and follow identify a team launcher and leave session events unassigned', async () => {
   const { config, store, cli, agentEnv } = setup();
-  const dot = store.createDot({ name: 'Alpha' });
-  const notify = `duty:${dot.home_duty_id}`;
+  const team = store.createTeam({ name: 'Alpha' });
+  const notify = `team:${team.id}`;
   const launcher = fakeLaunch({ answer: 'Done.' });
   assert.equal(await runAgent(config, 'dev', 'Check the task', { notify, launch: launcher, stdout: sink(), stderr: sink() }), 0);
   const run = store.listRuns({ kind: 'agent' }).find((item) => item.notify === notify);
   assert.ok(run);
   const env = { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG };
   const listed = (await cli(['events', '--json', '--run', String(run.id)], { env })).out.trim().split('\n').map(JSON.parse);
-  assert.deepEqual(listed.map((event) => [event.notify, event.dot]), [
-    [notify, { id: dot.id, name: dot.name }], [notify, { id: dot.id, name: dot.name }],
+  assert.deepEqual(listed.map((event) => [event.notify, event.team]), [
+    [notify, { id: team.id, name: team.name }], [notify, { id: team.id, name: team.name }],
   ]);
   const session = store.startRun({ kind: 'agent', name: 'dev', notify: 'uds:/tmp/test-session.sock' });
-  store.addEvent(session, { direction: 'out', kind: 'note', message: 'Session update' });
+  store.deliver('run', session, { direction: 'out', kind: 'note', text: 'Session update' });
   const sessionEvent = JSON.parse((await cli(['events', '--json', '--run', String(session)], { env })).out);
   assert.equal(sessionEvent.notify, 'uds:/tmp/test-session.sock');
-  assert.equal(sessionEvent.dot, null);
+  assert.equal(sessionEvent.team, null);
   const stdout = sink();
   let stop;
   const stopped = new Promise((resolve) => { stop = resolve; });
-  const following = runEventsCommand(config, 'events', { follow: true, json: true, since: store.lastEventId() },
+  const following = runEventsCommand(config, 'events', { follow: true, json: true, since: store.lastRunEventId() },
     { stdout, stopped, pollMs: 5, env });
-  store.addEvent(run.id, { direction: 'out', kind: 'note', message: 'Follow update' });
+  store.deliver('run', run.id, { direction: 'out', kind: 'note', text: 'Follow update' });
   await new Promise((resolve) => {
     const timer = setInterval(() => { if (stdout.text()) { clearInterval(timer); resolve(); } }, 5);
   });
   stop();
   assert.equal(await following, 0);
-  assert.deepEqual(JSON.parse(stdout.text()).dot, { id: dot.id, name: dot.name });
+  assert.deepEqual(JSON.parse(stdout.text()).team, { id: team.id, name: team.name });
   assert.equal(JSON.parse(stdout.text()).notify, notify);
   store.close();
 });
@@ -410,11 +413,11 @@ test('events --follow in a real process prints a new event and exits 0 on SIGTER
   for (const signal of ['SIGTERM', 'SIGINT']) {
     const { configPath, store, runId } = setup();
     // Without the session credentials: a Claude Code session's socket would filter these events out.
-    const child = spawn(process.execPath, [BIN_PATH, '--config', configPath, 'events', '--follow', '--since', String(store.lastEventId())], {
+    const child = spawn(process.execPath, [BIN_PATH, '--config', configPath, 'events', '--follow', '--since', String(store.lastRunEventId())], {
       stdio: ['ignore', 'pipe', 'pipe'], env: withoutSessionCredentials(process.env),
     });
     const done = exited(child);
-    store.addEvent(runId, { direction: 'out', kind: 'blocked', message: `stuck ${signal}` });
+    store.deliver('run', runId, { direction: 'out', kind: 'blocked', text: `stuck ${signal}` });
     const line = await firstLine(child);
     assert.match(line, new RegExp(`dev@shop blocked: stuck ${signal}\\n$`));
     child.kill(signal);
@@ -432,7 +435,7 @@ test('events --follow exits quietly with 0 when its stdout is closed (EPIPE)', a
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   const done = exited(child);
   child.stdout.destroy();
-  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'into the void' });
+  store.deliver('run', runId, { direction: 'out', kind: 'note', text: 'into the void' });
   const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
   const result = await done;
   clearTimeout(timer);
@@ -709,9 +712,9 @@ async function serve(t, options = {}) {
 test('GET /api/events lists events with run name and repo, filtered by since, run and direction', async (t) => {
   const { srv, store, runId } = await serve(t);
   const other = store.startRun({ kind: 'agent', name: 'reviewer' });
-  const first = store.addEvent(runId, { direction: 'out', kind: 'question', message: 'which DB?' });
-  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'staging' });
-  store.addEvent(other, { direction: 'out', kind: 'note', message: '<img src=x onerror=alert(1)>' });
+  const first = store.deliver('run', runId, { direction: 'out', kind: 'question', text: 'which DB?' });
+  store.deliver('run', runId, { direction: 'in', kind: 'reply', text: 'staging' });
+  store.deliver('run', other, { direction: 'out', kind: 'note', text: '<img src=x onerror=alert(1)>' });
 
   const all = (await request(srv, 'GET', '/api/events')).json;
   assert.equal(all.length, 3);
@@ -729,29 +732,29 @@ test('GET /api/events lists events with run name and repo, filtered by since, ru
   assert.equal((await request(srv, 'GET', '/api/events', { auth: false, headers: { Origin: 'http://evil.example' } })).status, 403, 'foreign Origin is still rejected');
 });
 
-test('API events identify a dot duty launcher and leave session events unassigned', () => {
+test('API events identify a team launcher and leave session events unassigned', () => {
   const ws = makeWorkspace();
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
-  const dot = store.createDot({ name: 'Alpha' });
-  const notify = `duty:${dot.home_duty_id}`;
-  const dutyRun = store.startRun({ kind: 'agent', name: 'dev', notify });
+  const team = store.createTeam({ name: 'Alpha' });
+  const notify = `team:${team.id}`;
+  const teamRun = store.startRun({ kind: 'agent', name: 'dev', notify });
   const sessionRun = store.startRun({ kind: 'agent', name: 'dev', notify: 'uds:/tmp/test-session.sock' });
-  store.addEvent(dutyRun, { direction: 'out', kind: 'note', message: 'Dot update' });
-  store.addEvent(sessionRun, { direction: 'out', kind: 'note', message: 'Session update' });
+  store.deliver('run', teamRun, { direction: 'out', kind: 'note', text: 'Team update' });
+  store.deliver('run', sessionRun, { direction: 'out', kind: 'note', text: 'Session update' });
   const routes = makeRoutes({ config, store });
   const route = routes.find(([method, pattern]) => method === 'GET' && pattern.test('/api/events'));
   const rows = route[2]([], new URLSearchParams(), {}, {});
-  assert.deepEqual(rows.map(({ notify: address, dot: owner }) => [address, owner]), [
-    [notify, { id: dot.id, name: dot.name }], ['uds:/tmp/test-session.sock', null],
+  assert.deepEqual(rows.map(({ notify: address, team: owner }) => [address, owner]), [
+    [notify, { id: team.id, name: team.name }], ['uds:/tmp/test-session.sock', null],
   ]);
   store.close();
 });
 
 test('GET /api/runs/<id> includes the events of the run, both directions', async (t) => {
   const { srv, store, runId } = await serve(t);
-  store.addEvent(runId, { direction: 'out', kind: 'started', message: 'dev@shop: task' });
-  store.addEvent(runId, { direction: 'in', kind: 'reply', message: 'hello' });
+  store.deliver('run', runId, { direction: 'out', kind: 'started', text: 'dev@shop: task' });
+  store.deliver('run', runId, { direction: 'in', kind: 'reply', text: 'hello' });
   const detail = (await request(srv, 'GET', `/api/runs/${runId}`)).json;
   assert.deepEqual(detail.events.map((e) => [e.direction, e.kind, e.message]), [['out', 'started', 'dev@shop: task'], ['in', 'reply', 'hello']]);
 });
@@ -764,7 +767,7 @@ test('POST /api/runs/<id>/messages sends a reply that the agent reads with inbox
   const out = sink();
   assert.equal(await main(['inbox'], { env: { CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: configPath }, stdout: out, stderr: sink() }), 0);
   assert.match(out.text(), /use staging/);
-  assert.notEqual(store.listEvents({ direction: 'in' })[0].read_at, null);
+  assert.notEqual(store.listRunEvents({ direction: 'in' })[0].read_at, null);
 });
 
 test('POST /api/runs/<id>/messages validates the run and the message', async (t) => {
@@ -779,7 +782,7 @@ test('POST /api/runs/<id>/messages validates the run and the message', async (t)
   const done = await post(runId, { message: 'too late' });
   assert.equal(done.status, 409);
   assert.match(done.json.error, /already finished/);
-  assert.equal(store.listEvents({ direction: 'in' }).length, 0);
+  assert.equal(store.listRunEvents({ direction: 'in' }).length, 0);
 });
 
 test('the new write endpoint has the same access control as the rest of the API', async (t) => {
@@ -795,7 +798,7 @@ test('the new write endpoint has the same access control as the rest of the API'
   assert.equal((await request(srv, 'POST', url, { body: 'message=hi', headers: exposed, contentType: 'text/plain' })).status, 415, 'text/plain');
   assert.equal((await request(srv, 'POST', url, { body: '[1]', headers: exposed })).status, 400, 'not an object');
   assert.equal((await request(srv, 'PUT', url, { body, headers: exposed })).status, 405);
-  assert.equal(store.listEvents({ direction: 'in' }).length, 0, 'nothing got through');
+  assert.equal(store.listRunEvents({ direction: 'in' }).length, 0, 'nothing got through');
   // A same-origin request still works.
   assert.equal((await request(srv, 'POST', url, { body, headers: { ...exposed, Origin: 'http://api.example.test:4317' } })).status, 201);
   assert.equal((await request(srv, 'GET', '/api/events', { headers: { ...exposed, Origin: 'http://evil.example' } })).status, 403);

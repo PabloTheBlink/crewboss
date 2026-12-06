@@ -102,22 +102,22 @@ test('MCP duty tools cover add list show pause resume remove and detached run', 
   assert.equal(results[6].result.structuredContent.removed, true);
 });
 
-test('MCP duty_runs filters dot rounds and includes a previously started run when it finishes', async () => {
+test('MCP duty_runs filters team rounds and includes a previously started run when it finishes', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const dot = db.createDot({ name: 'Test dot' });
-  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', dot_id: dot.id });
+  const team = db.createTeam({ name: 'Test team' });
+  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', team_id: team.id });
   const old = db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
   db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
   db.db.prepare('UPDATE runs SET status = ?, ended_at = ? WHERE id = ?')
     .run('ok', '2026-12-03T10:05:00.000Z', old);
   db.close();
   const [res, invalid] = await f.ask([
-    f.call('duty_runs', { dot: dot.id, changed_since: '2026-12-03T10:00:00Z' }, 1),
+    f.call('duty_runs', { team: team.id, changed_since: '2026-12-03T10:00:00Z' }, 1),
     f.call('duty_runs', { limit: 501 }, 2),
   ]);
   assert.deepEqual(res.result.structuredContent.items.map((run) => run.id), [old]);
-  assert.deepEqual(res.result.structuredContent.items[0].dot, { id: dot.id, name: dot.name });
+  assert.deepEqual(res.result.structuredContent.items[0].team, { id: team.id, name: team.name });
   assert.ok(invalid.error || invalid.result.isError);
 });
 
@@ -207,8 +207,8 @@ test('MCP tools/list exposes complete strict input schemas', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(res.result.tools.length, OPERATIONS.length);
-  assert.ok(res.result.tools.some((tool) => tool.name === 'dot_pause'));
-  assert.ok(res.result.tools.some((tool) => tool.name === 'dot_resume'));
+  assert.ok(res.result.tools.some((tool) => tool.name === 'team_pause'));
+  assert.ok(res.result.tools.some((tool) => tool.name === 'team_resume'));
   for (const tool of res.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.ok(Array.isArray(tool.inputSchema.required), tool.name);
@@ -259,8 +259,8 @@ test('MCP run_show and runs_list expose preflight status with events and say', a
   const f = fixture();
   const db = openStore(f.root);
   const id = db.startRun({ kind: 'agent', name: 'dev', reserved: true, preflightRequired: true });
-  db.addEvent(id, { direction: 'out', kind: 'question', message: 'Which branch?' });
-  db.addEvent(id, { direction: 'out', kind: 'note', message: 'plan: extend runView()' });
+  db.deliver('run', id, { direction: 'out', kind: 'question', text: 'Which branch?' });
+  db.deliver('run', id, { direction: 'out', kind: 'note', text: 'plan: extend runView()' });
   db.close();
   const rows = await f.ask([
     f.call('run_show', { run_id: id }, 1), f.call('runs_list', { kind: 'agent', status: 'running' }, 2),
@@ -279,19 +279,19 @@ test('MCP run_show and runs_list expose preflight status with events and say', a
   notes.close();
 });
 
-test('MCP events include launcher notify and owning dot', async () => {
+test('MCP events include launcher notify and owning team', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const dot = db.createDot({ name: 'Alpha' });
-  const notify = `duty:${dot.home_duty_id}`;
-  const dutyRun = db.startRun({ kind: 'agent', name: 'dev', notify });
+  const team = db.createTeam({ name: 'Alpha' });
+  const notify = `team:${team.id}`;
+  const teamRun = db.startRun({ kind: 'agent', name: 'dev', notify });
   const sessionRun = db.startRun({ kind: 'agent', name: 'dev', notify: 'uds:/tmp/test-session.sock' });
-  db.addEvent(dutyRun, { direction: 'out', kind: 'note', message: 'Dot update' });
-  db.addEvent(sessionRun, { direction: 'out', kind: 'note', message: 'Session update' });
+  db.deliver('run', teamRun, { direction: 'out', kind: 'note', text: 'Team update' });
+  db.deliver('run', sessionRun, { direction: 'out', kind: 'note', text: 'Session update' });
   db.close();
   const [response] = await f.ask([f.call('events')]);
-  assert.deepEqual(response.result.structuredContent.items.map(({ notify: address, dot: owner }) => [address, owner]), [
-    [notify, { id: dot.id, name: dot.name }], ['uds:/tmp/test-session.sock', null],
+  assert.deepEqual(response.result.structuredContent.items.map(({ notify: address, team: owner }) => [address, owner]), [
+    [notify, { id: team.id, name: team.name }], ['uds:/tmp/test-session.sock', null],
   ]);
 });
 

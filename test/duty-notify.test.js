@@ -4,9 +4,9 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { loadConfig } from '../src/config.js';
-import { runDuty, sayToDuty, tick } from '../src/duties.js';
+import { runDuty, sayToDuty, sayToTeam, tick } from '../src/duties.js';
 import { claudeAllowedTools, communicationSection, recordFinished } from '../src/events.js';
-import { dutyFromAddress } from '../src/session.js';
+import { ownerFromAddress } from '../src/session.js';
 import { main } from '../src/cli.js';
 import { openStore } from '../src/store.js';
 import { answerWith, fakeTracker, makeWorkspace, sink } from './helpers.js';
@@ -31,11 +31,13 @@ function agentRun(db, notify, { status = 'ok', exitCode = 0, logDir = null } = {
   return id;
 }
 
-test('dutyFromAddress understands duty:<id> and nothing else', () => {
-  assert.equal(dutyFromAddress('duty:ab12cd34'), 'ab12cd34');
-  assert.equal(dutyFromAddress('uds:/tmp/cc-socks/1.sock'), null);
-  assert.equal(dutyFromAddress('duty:'), null);
-  assert.equal(dutyFromAddress(null), null);
+test('ownerFromAddress understands duty:<id> and team:<id> and nothing else', () => {
+  assert.deepEqual(ownerFromAddress('duty:ab12cd34'), { kind: 'duty', id: 'ab12cd34' });
+  assert.deepEqual(ownerFromAddress('team:ab12cd34'), { kind: 'team', id: 'ab12cd34' });
+  assert.equal(ownerFromAddress('uds:/tmp/cc-socks/1.sock'), null);
+  assert.equal(ownerFromAddress('duty:'), null);
+  assert.equal(ownerFromAddress('team:'), null);
+  assert.equal(ownerFromAddress(null), null);
 });
 
 test('a duty round puts its own address in the environment of the agents it launches', async () => {
@@ -54,10 +56,12 @@ test('a duty round puts its own address in the environment of the agents it laun
   assert.equal(envs[0].CREWBOSS_CONFIG, f.config.path);
 });
 
-test('a duty address does not promise SendMessage to the agent', () => {
+test('a duty or team address does not promise SendMessage to the agent', () => {
   assert.ok(!claudeAllowedTools([], { notify: 'duty:ab12cd34' }).includes('SendMessage'));
+  assert.ok(!claudeAllowedTools([], { notify: 'team:ab12cd34' }).includes('SendMessage'));
   assert.ok(claudeAllowedTools([], { notify: 'uds:/tmp/x.sock' }).includes('SendMessage'));
   assert.doesNotMatch(communicationSection('', { notify: 'duty:ab12cd34', claude: true }), /SendMessage/);
+  assert.doesNotMatch(communicationSection('', { notify: 'team:ab12cd34', claude: true }), /SendMessage/);
 });
 
 test('finishing a run launched by a duty wakes it with a reason; success and failure read differently', () => {
@@ -131,26 +135,27 @@ test('ten agents finishing together make ten reasons but a single round', async 
   assert.deepEqual(f.db.getDuty(f.duty.id).wake_reasons, []);
 });
 
-test('a message to a responsibility wakes it without starting a round; a home duty still starts one', () => {
+test('a message to a responsibility wakes it via mailbox without starting a round; a team message starts one', () => {
   const f = fixture();
   const started = [];
-  const spawnDuty = (config, id) => started.push(id);
-  const message = sayToDuty(f.config, f.db, f.duty.id, '  mira la cola  ', { now: iso(T0), spawnDuty });
+  const spawnTeam = (config, id) => started.push(id);
+  const message = sayToDuty(f.config, f.db, f.duty.id, '  mira la cola  ', { now: iso(T0) });
   assert.equal(message.text, 'mira la cola');
   assert.deepEqual(started, []);
   const duty = f.db.getDuty(f.duty.id);
-  assert.deepEqual(duty.wake_reasons, ['mira la cola']);
   assert.equal(duty.next_check_at, iso(T0));
+  assert.deepEqual(f.db.unreadMessages('duty', f.duty.id).map((m) => [m.kind, m.text]), [['message', 'mira la cola']]);
 
-  const dot = f.db.createDot({ name: 'ana' }, iso(T0));
-  sayToDuty(f.config, f.db, dot.home_duty_id, 'hola', { now: iso(T0), spawnDuty });
-  assert.deepEqual(started, [dot.home_duty_id]);
-  assert.deepEqual(f.db.getDuty(dot.home_duty_id).wake_reasons, []);
+  const team = f.db.createTeam({ name: 'ana' }, iso(T0));
+  sayToTeam(f.config, f.db, team.id, 'hola', { now: iso(T0), spawnTeam });
+  assert.deepEqual(started, [team.id]);
+  assert.deepEqual(f.db.pendingWakeReasons('team', team.id), []);
 });
 
 test('a message to a paused responsibility is stored without waking it', () => {
   const f = fixture();
   f.db.setDutyStatus(f.duty.id, 'paused', iso(T0));
-  sayToDuty(f.config, f.db, f.duty.id, 'hola', { now: iso(T0), spawnDuty: () => assert.fail('no round') });
-  assert.deepEqual(f.db.getDuty(f.duty.id).wake_reasons, []);
+  sayToDuty(f.config, f.db, f.duty.id, 'hola', { now: iso(T0) });
+  assert.equal(f.db.getDuty(f.duty.id).status, 'paused');
+  assert.deepEqual(f.db.pendingWakeReasons('duty', f.duty.id), []);
 });

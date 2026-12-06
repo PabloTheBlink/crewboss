@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { formatCandidateLabel } from './candidates.js';
 import { collectData } from './collect.js';
-import { resolveDot, sayToDuty } from './duties.js';
+import { resolveTeam, sayToTeam } from './duties.js';
 import {
   communicationSection, runEnv,
 } from './events.js';
@@ -221,7 +221,7 @@ async function runWithHistory(config, routine, history, {
   lock = {},
   stdout = process.stdout,
   stderr = process.stderr,
-  spawnDuty = undefined,
+  spawnTeam = undefined,
 } = {}) {
   const { name } = routine;
   const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: history });
@@ -356,14 +356,14 @@ async function runWithHistory(config, routine, history, {
       body = reportBody(markdown, collected, report.notify);
     }
     const published = await publish(report, body, status, runId);
-    if (!dryRun && routine.dot && status !== 'error' && status !== 'skipped') {
+    if (!dryRun && routine.team && status !== 'error' && status !== 'skipped') {
       const alert = routineAlert(report, publishedReference);
       if (alert !== null) {
         try {
-          const dot = resolveDot(history, routine.dot);
-          sayToDuty(config, history, dot.home_duty_id, alert, { author: `routine ${name}`.slice(0, 80), spawnDuty });
+          const team = resolveTeam(history, routine.team);
+          sayToTeam(config, history, team.id, alert, { author: `routine ${name}`.slice(0, 80), spawnTeam });
         } catch (err) {
-          const warning = `${name}: dot alert warning: ${err.message}\n`;
+          const warning = `${name}: team alert warning: ${err.message}\n`;
           stderr.write(warning);
           fs.appendFileSync(agentLog, warning, 'utf8');
         }
@@ -398,9 +398,9 @@ export function listRoutines(config, { stdout = process.stdout, json = false } =
     }
     const choice = 'size' in routine ? `size=${routine.size}` : `tool=${routine.tool} model=${routine.model}`;
     rows.push({ name: routine.name, enabled: routine.enabled, choice, mod: routine.mod ?? null,
-      dot: routine.dot ?? null, schedule: routine.schedule, last: last.time ?? null, status: last.status ?? null });
+      team: routine.team ?? null, schedule: routine.schedule, last: last.time ?? null, status: last.status ?? null });
     if (!json) stdout.write(`${routine.name.padEnd(16)} ${(routine.enabled ? 'on' : 'off').padEnd(3)} ${choice}  ${routine.mod ? `mod=${routine.mod}  ` : ''}`
-      + `${routine.dot ? `dot=${routine.dot}  ` : ''}${routine.schedule}  ${last.time ?? '-'}  ${last.status ?? '-'}\n`);
+      + `${routine.team ? `team=${routine.team}  ` : ''}${routine.schedule}  ${last.time ?? '-'}  ${last.status ?? '-'}\n`);
   }
   if (json) stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
 }

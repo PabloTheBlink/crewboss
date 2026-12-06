@@ -1,5 +1,5 @@
-/** Read-only shell watch operations for dots. */
-import { resolveDot } from '../duties.js';
+/** Read-only shell watch operations for teams. */
+import { resolveTeam } from '../duties.js';
 import { runWatch, validateWatch } from '../watches.js';
 import { notFound, num, schema, str, text } from './schema.js';
 
@@ -10,8 +10,8 @@ function formatWatch(w) {
   return `${w.id} ${w.status ?? ''} ${w.name ?? ''}`.trim() + '\n';
 }
 
-function needDot(db, ref) {
-  try { return resolveDot(db, ref); }
+function needTeam(db, ref) {
+  try { return resolveTeam(db, ref); }
   catch (err) { throw notFound(err.message); }
 }
 
@@ -25,13 +25,13 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.add',
     mcp: 'watch_add',
-    description: 'Add a read-only shell signal for a dot.',
+    description: 'Add a read-only shell signal for a team.',
     inputSchema: schema({
-      dot: str('Dot ID or name.'),
+      team: str('Team ID or name.'),
       name: text,
       command: text,
       every_minutes: everyMinutes,
-    }, ['dot', 'name', 'command']),
+    }, ['team', 'name', 'command']),
     validate: (a) => { validateWatch(a); },
     http: { method: 'POST', path: '/api/watches', status: 201 },
     cli: {
@@ -41,21 +41,21 @@ export const WATCH_OPERATIONS = [
       format: formatWatch,
     },
     handler: (ctx, a) => ctx.store.createWatch(
-      { dot_id: needDot(ctx.store, a.dot).id, ...validateWatch(a) }, ctx.nowIso,
+      { team_id: needTeam(ctx.store, a.team).id, ...validateWatch(a) }, ctx.nowIso,
     ),
   },
   {
     name: 'watch.list',
     mcp: 'watch_list',
     description: 'List watches.',
-    inputSchema: schema({ dot: str('Dot ID or name.') }),
+    inputSchema: schema({ team: str('Team ID or name.') }),
     http: { method: 'GET', path: '/api/watches' },
     cli: {
       words: 'watch list',
       positionals: [],
       format: (rows) => `${rows.map((w) => `${w.id} ${w.status} ${w.name} (${w.every_minutes} min)`).join('\n')}\n`,
     },
-    handler: (ctx, a) => ctx.store.listWatches({ dotId: a.dot ? needDot(ctx.store, a.dot).id : null }),
+    handler: (ctx, a) => ctx.store.listWatches({ teamId: a.team ? needTeam(ctx.store, a.team).id : null }),
   },
   {
     name: 'watch.show',
@@ -133,7 +133,7 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.run',
     mcp: 'watch_run',
-    description: 'Run a watch now without waking its dot.',
+    description: 'Run a watch now without waking its team.',
     inputSchema: schema({ id: watchId }, ['id']),
     http: { method: 'POST', path: '/api/watches/:id/run', input: ([id]) => ({ id }) },
     cli: {

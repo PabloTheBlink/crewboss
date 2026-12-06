@@ -43,7 +43,7 @@ test('drops invalid routine findings with a warning and keeps valid findings', (
   assert.throws(bad({ notify: { send: 'yes', message: 'x' } }), /notify/);
 });
 
-test('parses critical findings for dot alerts', () => {
+test('parses critical findings for team alerts', () => {
   const report = parseReport(answerWith({ status: 'issues', summary: 'Urgent', findings: [finding('Outage', 'critical')] }));
   assert.equal(report.findings[0].severity, 'critical');
 });

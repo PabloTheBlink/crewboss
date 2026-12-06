@@ -6,7 +6,7 @@ import { TIER_SIZES } from '../config.js';
 import { eventView, sayToRun } from '../events.js';
 import { loadConfiguredPersona, PERSONA_MODES } from '../personas.js';
 import { MAX_ANSWER_BYTES, MAX_LOG_TAIL_BYTES, readCapped, runFile, runView } from '../rundir.js';
-import { EVENT_DIRECTIONS } from '../store.js';
+import { MESSAGE_DIRECTIONS } from '../store.js';
 import {
   badRequest, bool, conflict, detached, id, limit, notFound, num, parseIntParam, schema, str, text,
 } from './schema.js';
@@ -130,7 +130,7 @@ export const RUN_OPERATIONS = [
         answer_truncated: answer?.truncated ?? false,
         prompt: prompt?.text ?? null,
         log_tail: log?.text ?? null,
-        events: eventViews(store, store.listEvents({ runId: run.id, limit: RUN_EVENTS_SHOWN })),
+        events: eventViews(store, store.listRunEvents({ runId: run.id, limit: RUN_EVENTS_SHOWN })),
       };
     },
   },
@@ -139,7 +139,7 @@ export const RUN_OPERATIONS = [
     mcp: 'runs_list',
     description: 'List recent runs.',
     inputSchema: schema({
-      kind: str('Run kind.', { enum: ['agent', 'routine'] }),
+      kind: str('Run kind.', { enum: ['agent', 'routine', 'duty', 'team'] }),
       name: str('Persona or routine name.'),
       status: str('Run status.', { enum: ['running', 'ok', 'issues', 'error', 'skipped'] }),
       limit,
@@ -165,7 +165,7 @@ export const RUN_OPERATIONS = [
     inputSchema: schema({
       run_id: id,
       since: num('Return events after this event ID.', { minimum: 0 }),
-      direction: str('Event direction.', { enum: EVENT_DIRECTIONS }),
+      direction: str('Event direction.', { enum: MESSAGE_DIRECTIONS }),
       limit,
     }),
     http: {
@@ -184,7 +184,7 @@ export const RUN_OPERATIONS = [
     cli: { words: 'events', surfaceOnly: true },
     handler(ctx, a) {
       const { store } = ctx;
-      return eventViews(store, store.listEvents({
+      return eventViews(store, store.listRunEvents({
         runId: a.run_id ?? null, since: a.since ?? 0, direction: a.direction ?? null, limit: a.limit ?? 100,
       }));
     },

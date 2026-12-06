@@ -91,12 +91,12 @@ test('API duty endpoints cover create list show pause resume delete and detached
   assert.throws(() => call('GET', `/api/duties/${id}`), /duty not found/);
 });
 
-test('API duty-runs returns joined rounds and rejects invalid cursors, limits, dates and dots', async (t) => {
+test('API duty-runs returns joined rounds and rejects invalid cursors, limits, dates and teams', async (t) => {
   const ws = makeRoutineWorkspace();
   const db = openStore(ws.root);
   t.after(() => db.close());
-  const dot = db.createDot({ name: 'Test dot' });
-  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', dot_id: dot.id });
+  const team = db.createTeam({ name: 'Test team' });
+  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', team_id: team.id });
   const old = db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
   db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
   db.db.prepare('UPDATE runs SET status = ?, ended_at = ? WHERE id = ?')
@@ -104,13 +104,13 @@ test('API duty-runs returns joined rounds and rejects invalid cursors, limits, d
   const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
   const route = routes.find(([method, pattern]) => method === 'GET' && pattern.test('/api/duty-runs'));
   const call = (query) => route[2]([], new URLSearchParams(query), {}, {});
-  const [run] = call(new URLSearchParams({ dot: dot.name, changed_since: '2026-12-03T10:00:00Z' }));
+  const [run] = call(new URLSearchParams({ team: team.name, changed_since: '2026-12-03T10:00:00Z' }));
   assert.equal(run.id, old);
   assert.deepEqual(call(new URLSearchParams({ changed_since: '2026-12-03T11:00:00+01:00' })).map((row) => row.id), [old]);
-  assert.deepEqual(run.dot, { id: dot.id, name: dot.name });
-  assert.deepEqual(run.duty, { id: duty.id, title: 'Queue', role: 'responsibility', persona: null });
+  assert.deepEqual(run.team, { id: team.id, name: team.name });
+  assert.deepEqual(run.duty, { id: duty.id, title: 'Queue', persona: null });
   for (const query of ['after=-1', 'after=1.5', 'limit=0', 'limit=501', 'changed_since=tomorrow',
-    'changed_since=2026-02-30T10:00:00Z', 'dot=']) {
+    'changed_since=2026-02-30T10:00:00Z', 'team=']) {
     assert.throws(() => call(query), (err) => err.status === 400, query);
   }
 });
@@ -210,7 +210,7 @@ test('API lists projects and adds project_name to tasks and routines', async (t)
     async getTask() { return null; }, async updateTask() {}, async commentTask() {},
   };
   const projectId = '01m7x20s0mgk68grscr1vtf6ar';
-  const { srv } = await serve(t, { tracker, config: { routines: [{ ...ROUTINE, project: projectId, dot: 'Nova' }] } });
+  const { srv } = await serve(t, { tracker, config: { routines: [{ ...ROUTINE, project: projectId, team: 'Nova' }] } });
   const projects = await request(srv, 'GET', '/api/projects');
   assert.deepEqual(projects.json, [{ id: projectId, name: 'Planning' }]);
   const tasks = await request(srv, 'GET', '/api/tasks');
@@ -218,7 +218,7 @@ test('API lists projects and adds project_name to tasks and routines', async (t)
   assert.equal(projectLookups, 2);
   const routines = await request(srv, 'GET', '/api/routines');
   assert.equal(routines.json[0].project_name, 'Planning');
-  assert.equal(routines.json[0].dot, 'Nova');
+  assert.equal(routines.json[0].team, 'Nova');
   assert.equal(projectLookups, 3);
 });
 
@@ -559,7 +559,7 @@ test('agent runs expose preflight status with repository, task, answer, prompt a
   fs.writeFileSync(path.join(logDir, 'answer.md'), 'Done: fixed it.\n');
   fs.writeFileSync(path.join(logDir, 'agent.log'), `${'x'.repeat(30000)}END`);
   const runId = store.startRun({ kind: 'agent', name: 'dev', logDir, workDir: path.join(root, 'repos', 'shop'), preflightRequired: true });
-  store.addEvent(runId, { direction: 'out', kind: 'note', message: 'PLAN: extend login() in auth.js' });
+  store.deliver('run', runId, { direction: 'out', kind: 'note', text: 'PLAN: extend login() in auth.js' });
   const outside = store.startRun({ kind: 'agent', name: 'dev', logDir: root });
   store.close();
   const [other, run] = (await request(srv, 'GET', '/api/runs?kind=agent')).json;
@@ -586,7 +586,7 @@ test('API say returns remembered metadata and remember:false opts out', async (t
   const { srv, root } = await serve(t);
   const store = openStore(root);
   const id = store.startRun({ kind: 'agent', name: 'dev' });
-  store.addEvent(id, { direction: 'out', kind: 'question', message: 'Which branch?' });
+  store.deliver('run', id, { direction: 'out', kind: 'question', text: 'Which branch?' });
   store.close();
   const said = await request(srv, 'POST', `/api/runs/${id}/messages`, { body: { message: 'main' } });
   assert.equal(said.status, 201);

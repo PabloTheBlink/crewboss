@@ -6,13 +6,13 @@ import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
-import { dutyView, runDuty, tick } from './duties.js';
+import { dutyView, runDuty, runTeam, teamView, tick } from './duties.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { resolveRunId, runEventsCommand } from './events.js';
 import { initWorkspace } from './init.js';
 import { startMcpServer } from './mcp.js';
 import { runModCommand } from './mods.js';
-import { executeOperation, operationUsage, ParamsError, parseCliOperation } from './operations.js';
+import { executeOperation, OPERATION_BY_MCP, operationUsage, ParamsError, parseCliOperation } from './operations.js';
 import { PERSONA_MODES } from './personas.js';
 import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from './presence.js';
 import { runRoutine } from './routines.js';
@@ -40,6 +40,7 @@ commands:
   routines run <name> [--dry-run]
   routines install | uninstall
   duty run <id> [--dry-run] [--json]
+  team run <id> [--dry-run] [--json]
   tick
   mod add <source> [--ref REF] [--yes] [--json]
   mod search [query] [--json] [--limit N]
@@ -54,7 +55,7 @@ commands:
 operations (shared with MCP and HTTP; generated from src/operations.js):
 ${operationUsage()}
 
-Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>, duty:<id>, dot:<id>.
+Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>, duty:<id>, team:<id>.
 presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
 uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
 the main session label is --label, else <cwd folder>·<short id>; with $CREWBOSS_RUN_ID it does nothing.
@@ -85,6 +86,7 @@ const EVENTS_SPECS = {
 const EXTRA_GROUP_ACTIONS = {
   routines: ['run', 'install', 'uninstall'],
   duty: ['run'],
+  team: ['run'],
   presence: PRESENCE_ACTIONS,
 };
 
@@ -150,6 +152,18 @@ function parseDutyRun(rest) {
   if (values.help) return { help: true };
   if (positionals.length !== 1) throw new UsageError('duty run needs <id>');
   return { dutyId: positionals[0], dryRun: Boolean(values['dry-run']), json: Boolean(values.json) };
+}
+
+function parseTeamRun(rest) {
+  const [, ...args] = rest;
+  const { values, positionals } = parseArgs({
+    args,
+    options: { 'dry-run': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+    allowPositionals: true, strict: true,
+  });
+  if (values.help) return { help: true };
+  if (positionals.length !== 1) throw new UsageError('team run needs <id>');
+  return { teamId: positionals[0], dryRun: Boolean(values['dry-run']), json: Boolean(values.json) };
 }
 
 function parseMod(rest) {
@@ -265,6 +279,7 @@ function parseCommand(argv) {
   if (global.command === 'agent') return { ...global, ...parseAgent(global.rest) };
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
   if (global.command === 'duty') return { ...global, ...parseDutyRun(global.rest) };
+  if (global.command === 'team') return { ...global, ...parseTeamRun(global.rest) };
   if (global.command === 'tick') {
     if (global.rest.length) throw new UsageError('tick takes no arguments');
     return global;
@@ -310,11 +325,15 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
       return value instanceof Date ? value : new Date(value);
     };
     const now = currentDate();
+    let activeOperation = operation;
     let input = operationInput;
     if (operationRef !== null) {
-      const dutyId = db.dutyIdForRef(operationRef);
-      if (!dutyId) throw new Error(`duty message ref not found: ${operationRef}`);
-      input = { ...input, id: dutyId };
+      const target = db.ownerForRef(operationRef);
+      if (!target || (target.owner_kind !== 'duty' && target.owner_kind !== 'team')) {
+        throw new Error(`message ref not found: ${operationRef}`);
+      }
+      activeOperation = OPERATION_BY_MCP.get(target.owner_kind === 'team' ? 'team_say' : 'duty_say');
+      input = { ...input, id: target.owner_id };
     }
     const opCtx = {
       config,
@@ -322,6 +341,8 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
       taskTracker,
       listProjects,
       spawn: deps.spawn ?? nodeSpawn,
+      spawnTeam: deps.spawnTeam,
+      spawnDuty: deps.spawnDuty,
       lock: deps.lock,
       env,
       stderr,
@@ -330,8 +351,8 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
       clock: currentDate,
       trimTaskFields: false,
     };
-    const result = await executeOperation(operation.mcp, input, opCtx);
-    stdout.write(operationJson ? `${JSON.stringify(result, null, 2)}\n` : operation.cli.format(result, input, opCtx));
+    const result = await executeOperation(activeOperation.mcp, input, opCtx);
+    stdout.write(operationJson ? `${JSON.stringify(result, null, 2)}\n` : activeOperation.cli.format(result, input, opCtx));
     return 0;
   } finally {
     if (openLocalStore && db) db.close();
@@ -435,6 +456,17 @@ export async function main(argv, {
         if (parsed.dryRun) return await runDuty(config, duty, { ...deps, store: db, dryRun: true, stdout, stderr });
         const code = await runDuty(config, duty, { ...deps, store: db, stdout: parsed.json ? { write() {} } : stdout, stderr });
         if (parsed.json) stdout.write(`${JSON.stringify(dutyView(db, duty.id), null, 2)}\n`);
+        return code;
+      } finally { if (!deps.store) db.close(); }
+    }
+    if (parsed.command === 'team') {
+      const db = deps.store ?? openStore(config.root);
+      try {
+        const team = db.getTeam(parsed.teamId);
+        if (!team) throw new Error(`team not found: ${parsed.teamId}`);
+        if (parsed.dryRun) return await runTeam(config, team, { ...deps, store: db, dryRun: true, stdout, stderr });
+        const code = await runTeam(config, team, { ...deps, store: db, stdout: parsed.json ? { write() {} } : stdout, stderr });
+        if (parsed.json) stdout.write(`${JSON.stringify(teamView(db, team.id), null, 2)}\n`);
         return code;
       } finally { if (!deps.store) db.close(); }
     }

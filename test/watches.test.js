@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 import { loadConfig } from '../src/config.js';
-import { buildDutyPrompt, tick } from '../src/duties.js';
+import { buildTeamPrompt, tick } from '../src/duties.js';
 import { startMcpServer } from '../src/mcp.js';
 import { makeRoutes } from '../src/server.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
@@ -21,11 +21,11 @@ function fixture() {
   const ws = makeWorkspace();
   const config = loadConfig(ws.configPath);
   const db = openStore(ws.root);
-  const dot = db.createDot({ name: 'Nova' }, at);
+  const team = db.createTeam({ name: 'Nova' }, at);
   const file = path.join(ws.root, 'signal.txt');
   fs.writeFileSync(file, 'sales: 1\n');
-  const watch = db.createWatch({ dot_id: dot.id, name: 'Sales', command: 'cat signal.txt', every_minutes: 5 }, at);
-  return { ...ws, config, db, dot, file, watch };
+  const watch = db.createWatch({ team_id: team.id, name: 'Sales', command: 'cat signal.txt', every_minutes: 5 }, at);
+  return { ...ws, config, db, team, file, watch };
 }
 
 test('migration 17 upgrades an existing store and cascades dot watches', () => {
@@ -49,15 +49,15 @@ test('tick baselines, detects changes with a diff, ignores unchanged and paused 
   await run(later(0));
   assert.equal(f.db.getWatch(f.watch.id).last_output, 'sales: 1\n');
   assert.equal(f.db.getWatch(f.watch.id).next_run_at, later(5).toISOString());
-  assert.deepEqual(f.db.getDuty(f.dot.home_duty_id).wake_reasons, []);
+  assert.deepEqual(f.db.pendingWakeReasons('team', f.team.id), []);
   fs.writeFileSync(f.file, 'sales: 2\n');
   await run(later(4));
   assert.equal(f.db.getWatch(f.watch.id).last_output, 'sales: 1\n');
   await run(later(5));
-  assert.match(f.db.getDuty(f.dot.home_duty_id).wake_reasons[0], /watch Sales changed:\n- sales: 1\n\+ sales: 2/);
+  assert.match(f.db.pendingWakeReasons('team', f.team.id)[0], /watch Sales changed:\n- sales: 1\n\+ sales: 2/);
   assert.equal(spawned.length, 1);
   await run(later(10));
-  assert.equal(f.db.getDuty(f.dot.home_duty_id).wake_reasons.length, 1);
+  assert.equal(f.db.pendingWakeReasons('team', f.team.id).length, 1);
   f.db.updateWatch(f.watch.id, { status: 'paused' }, later(11).toISOString());
   fs.writeFileSync(f.file, 'sales: 3\n');
   await run(later(20));
@@ -70,14 +70,14 @@ test('three consecutive errors wake once, a success resets the streak, and run-n
   f.db.updateWatch(f.watch.id, { command: 'exit 7' }, at);
   for (let i = 0; i < 4; i++) await runWatch(f.config, f.db, f.db.getWatch(f.watch.id), { now: later(i * 5), stderr: sink() });
   assert.equal(f.db.getWatch(f.watch.id).error_count, 4);
-  assert.equal(f.db.getDuty(f.dot.home_duty_id).wake_reasons.length, 1);
-  assert.match(f.db.getDuty(f.dot.home_duty_id).wake_reasons[0], /watch Sales failing: exit 7/);
+  assert.equal(f.db.pendingWakeReasons('team', f.team.id).length, 1);
+  assert.match(f.db.pendingWakeReasons('team', f.team.id)[0], /watch Sales failing: exit 7/);
   f.db.updateWatch(f.watch.id, { command: 'cat signal.txt' }, later(20).toISOString());
   await runWatch(f.config, f.db, f.db.getWatch(f.watch.id), { now: later(20), wake: false, stderr: sink() });
   assert.equal(f.db.getWatch(f.watch.id).error_count, 0);
   fs.writeFileSync(f.file, 'sales: 8\n');
   await runWatch(f.config, f.db, f.db.getWatch(f.watch.id), { now: later(25), wake: false, stderr: sink() });
-  assert.equal(f.db.getDuty(f.dot.home_duty_id).wake_reasons.length, 1);
+  assert.equal(f.db.pendingWakeReasons('team', f.team.id).length, 1);
   f.db.close();
 });
 
@@ -85,9 +85,9 @@ test('a manual third failure does not consume the scheduled failure alert', asyn
   const f = fixture();
   f.db.updateWatch(f.watch.id, { command: 'exit 9' }, at);
   for (let i = 0; i < 3; i++) await runWatch(f.config, f.db, f.db.getWatch(f.watch.id), { now: later(i * 5), wake: false, stderr: sink() });
-  assert.deepEqual(f.db.getDuty(f.dot.home_duty_id).wake_reasons, []);
+  assert.deepEqual(f.db.pendingWakeReasons('team', f.team.id), []);
   await runWatch(f.config, f.db, f.db.getWatch(f.watch.id), { now: later(15), stderr: sink() });
-  assert.equal(f.db.getDuty(f.dot.home_duty_id).wake_reasons.length, 1);
+  assert.equal(f.db.pendingWakeReasons('team', f.team.id).length, 1);
   f.db.close();
 });
 
@@ -109,17 +109,17 @@ test('watch collector closes stdin, caps output, and kills the process group on 
   f.db.close();
 });
 
-test('watch CLI add/list/rm uses a real store and dot prompt includes watches and anticipation', async () => {
+test('watch CLI add/list/rm uses a real store and team prompt includes watches and anticipation', async () => {
   const ws = makeWorkspace();
   const db = openStore(ws.root);
-  const dot = db.createDot({ name: 'Nova' }, at);
+  const team = db.createTeam({ name: 'Nova' }, at);
   db.close();
   const call = async (args) => { const stdout = sink(); const stderr = sink(); const code = await runCli(args, { cwd: ws.root, stdout, stderr }); assert.equal(code, 0, stderr.text()); return stdout.text(); };
-  const added = JSON.parse(await call(['watch', 'add', '--dot', 'Nova', '--name', 'Sales', '--every', '5', 'cat signal.txt', '--json']));
+  const added = JSON.parse(await call(['watch', 'add', '--team', 'Nova', '--name', 'Sales', '--every', '5', 'cat signal.txt', '--json']));
   assert.equal(added.every_minutes, 5);
-  assert.equal(JSON.parse(await call(['watch', 'list', '--dot', dot.id, '--json']))[0].id, added.id);
+  assert.equal(JSON.parse(await call(['watch', 'list', '--team', team.id, '--json']))[0].id, added.id);
   const reopened = openStore(ws.root);
-  const prompt = buildDutyPrompt(loadConfig(ws.configPath), reopened.getDuty(dot.home_duty_id), { dot: { ...reopened.getDot(dot.id), watches: reopened.listWatches({ dotId: dot.id }) } });
+  const prompt = buildTeamPrompt(loadConfig(ws.configPath), { ...reopened.getTeam(team.id), watches: reopened.listWatches({ teamId: team.id }) });
   assert.match(prompt, /# Watches[\s\S]*Sales/);
   assert.match(prompt, /within about 48 hours/);
   reopened.close();
@@ -133,8 +133,8 @@ test('MCP watch tools and API watch routes manage watches', async () => {
   const done = startMcpServer(f.config, { stdin, stdout, stderr: sink(), store: f.db });
   const call = (name, args, id) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
   for (const msg of [
-    call('watch_add', { dot: f.dot.id, name: 'Errors', command: 'true' }, 1),
-    call('watch_list', { dot: f.dot.id }, 2),
+    call('watch_add', { team: f.team.id, name: 'Errors', command: 'true' }, 1),
+    call('watch_list', { team: f.team.id }, 2),
     call('watch_pause', { id: f.watch.id }, 3),
     call('watch_remove', { id: f.watch.id }, 4),
   ]) stdin.write(`${JSON.stringify(msg)}\n`);
@@ -150,11 +150,11 @@ test('MCP watch tools and API watch routes manage watches', async () => {
     assert.ok(route);
     return route[2](route[1].exec(url).slice(1), query, body, {});
   };
-  const [status, added] = api('POST', '/api/watches', { dot: f.dot.id, name: 'Traffic', command: 'true' });
+  const [status, added] = api('POST', '/api/watches', { team: f.team.id, name: 'Traffic', command: 'true' });
   assert.equal(status, 201);
   assert.equal(api('GET', `/api/watches/${added.id}`).name, 'Traffic');
   assert.equal(api('PATCH', `/api/watches/${added.id}`, { status: 'paused' }).status, 'paused');
-  assert.equal(api('GET', '/api/watches', {}, new URLSearchParams(`dot=${f.dot.id}`)).length, 2);
+  assert.equal(api('GET', '/api/watches', {}, new URLSearchParams(`team=${f.team.id}`)).length, 2);
   assert.equal(api('DELETE', `/api/watches/${added.id}`).removed, true);
   f.db.close();
 });

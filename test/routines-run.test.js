@@ -36,93 +36,93 @@ function run(ctx, opts = {}) {
 
 const runDirOf = (ctx) => onlyRunDir(path.join(ctx.config.logsDir, 'routines', ctx.routine.name));
 
-function dotMessages(ctx, dot) {
+function teamMessages(ctx, team) {
   const db = openStore(ctx.root);
-  try { return db.listDutyMessages(dot.home_duty_id); }
+  try { return db.listMessages('team', team.id, { conversationOnly: true }); }
   finally { db.close(); }
 }
 
-function createDot(ctx, name = 'Nova') {
+function createTeam(ctx, name = 'Nova') {
   const db = openStore(ctx.root);
-  try { return db.createDot({ name }); }
+  try { return db.createTeam({ name }); }
   finally { db.close(); }
 }
 
-test('notify.send alerts the configured dot once with the routine author and tracker reference', async () => {
-  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
-  const dot = createDot(ctx);
+test('notify.send alerts the configured team once with the routine author and tracker reference', async () => {
+  const ctx = setup({ ...ROUTINE, team: 'Nova' });
+  const team = createTeam(ctx);
   const rounds = [];
   ctx.tracker.publishReport = async () => ({ url: 'https://tracker.example/report/42' });
   const answer = answerWith({ status: 'issues', summary: 'All good',
     findings: [{ title: 'Broken build', severity: 'high', evidence: 'e', proposal: 'p' }],
     notify: { send: true, message: 'Please review this' } });
-  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }), spawnDuty: (_, id) => rounds.push(id) }), 0);
-  const messages = dotMessages(ctx, dot);
+  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }), spawnTeam: (_, id) => rounds.push(id) }), 0);
+  const messages = teamMessages(ctx, team);
   assert.equal(messages.length, 1);
   assert.equal(messages[0].text, 'Please review this\nReport: https://tracker.example/report/42');
   assert.equal(messages[0].author, 'routine audit');
-  assert.deepEqual(rounds, [dot.home_duty_id]);
+  assert.deepEqual(rounds, [team.id]);
 });
 
-test('a high finding alerts the dot with a clipped summary when notify.send is false', async () => {
-  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
-  const dot = createDot(ctx);
+test('a high finding alerts the team with a clipped summary when notify.send is false', async () => {
+  const ctx = setup({ ...ROUTINE, team: 'Nova' });
+  const team = createTeam(ctx);
   const answer = answerWith({ status: 'issues', summary: 'Attention',
     findings: [{ title: 'Broken build', severity: 'high', evidence: 'e', proposal: 'p' }],
     notify: { send: false, message: 'Ignore me' } });
-  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }), spawnDuty: () => {} }), 0);
-  assert.equal(dotMessages(ctx, dot)[0].text, 'Attention — 1 high findings: Broken build…');
+  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }), spawnTeam: () => {} }), 0);
+  assert.equal(teamMessages(ctx, team)[0].text, 'Attention — 1 high findings: Broken build…');
 });
 
-test('critical findings alert the dot and create high-priority tasks', async () => {
-  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
-  const dot = createDot(ctx);
+test('critical findings alert the team and create high-priority tasks', async () => {
+  const ctx = setup({ ...ROUTINE, team: 'Nova' });
+  const team = createTeam(ctx);
   const answer = answerWith({ status: 'issues', summary: 'Urgent',
     findings: [{ title: 'Outage', severity: 'critical', evidence: 'e', proposal: 'p' }] });
-  await run(ctx, { launch: fakeLaunch({ answer }), spawnDuty: () => {} });
-  assert.equal(dotMessages(ctx, dot)[0].text, 'Urgent — 1 high findings: Outage…');
+  await run(ctx, { launch: fakeLaunch({ answer }), spawnTeam: () => {} });
+  assert.equal(teamMessages(ctx, team)[0].text, 'Urgent — 1 high findings: Outage…');
   assert.equal(ctx.tracker.calls.find(([op]) => op === 'createTask')[1].priority, 'high');
 });
 
-test('low findings or a routine without dot send no messages', async () => {
-  const low = setup({ ...ROUTINE, dot: 'Nova' });
-  const dot = createDot(low);
+test('low findings or a routine without team send no messages', async () => {
+  const low = setup({ ...ROUTINE, team: 'Nova' });
+  const team = createTeam(low);
   const answer = answerWith({ status: 'issues', summary: 'Minor',
     findings: [{ title: 'Cosmetic', severity: 'low', evidence: 'e', proposal: 'p' }] });
-  await run(low, { launch: fakeLaunch({ answer }), spawnDuty: () => assert.fail('unexpected round') });
-  assert.deepEqual(dotMessages(low, dot), []);
-  const noDot = setup();
-  const idleDot = createDot(noDot);
-  await run(noDot, { launch: fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Alert', findings: [], notify: { send: true, message: 'Hi' } }) }),
-    spawnDuty: () => assert.fail('unexpected round') });
-  assert.deepEqual(dotMessages(noDot, idleDot), []);
+  await run(low, { launch: fakeLaunch({ answer }), spawnTeam: () => assert.fail('unexpected round') });
+  assert.deepEqual(teamMessages(low, team), []);
+  const noTeam = setup();
+  const idleTeam = createTeam(noTeam);
+  await run(noTeam, { launch: fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Alert', findings: [], notify: { send: true, message: 'Hi' } }) }),
+    spawnTeam: () => assert.fail('unexpected round') });
+  assert.deepEqual(teamMessages(noTeam, idleTeam), []);
 });
 
-test('a missing dot warns in stderr and the run log without failing the run', async () => {
-  const ctx = setup({ ...ROUTINE, dot: 'Missing' });
+test('a missing team warns in stderr and the run log without failing the run', async () => {
+  const ctx = setup({ ...ROUTINE, team: 'Missing' });
   const answer = answerWith({ status: 'ok', summary: 'All good', findings: [], notify: { send: true, message: 'Hi' } });
   assert.equal(await run(ctx, { launch: fakeLaunch({ answer }) }), 0);
-  assert.match(ctx.stderr.text(), /dot alert warning: dot not found: Missing/);
-  assert.match(fs.readFileSync(path.join(runDirOf(ctx), 'agent.log'), 'utf8'), /dot alert warning: dot not found: Missing/);
+  assert.match(ctx.stderr.text(), /team alert warning: team not found: Missing/);
+  assert.match(fs.readFileSync(path.join(runDirOf(ctx), 'agent.log'), 'utf8'), /team alert warning: team not found: Missing/);
   assert.equal(ctx.tracker.reports().length, 1);
 });
 
-test('a failed dot round warns without failing the routine report', async () => {
-  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
-  createDot(ctx);
+test('a failed team round warns without failing the routine report', async () => {
+  const ctx = setup({ ...ROUTINE, team: 'Nova' });
+  createTeam(ctx);
   const answer = answerWith({ status: 'ok', summary: 'All good', findings: [], notify: { send: true, message: 'Hi' } });
-  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }), spawnDuty: () => { throw new Error('launcher unavailable'); } }), 0);
-  assert.match(ctx.stderr.text(), /dot alert warning: launcher unavailable/);
-  assert.match(fs.readFileSync(path.join(runDirOf(ctx), 'agent.log'), 'utf8'), /dot alert warning: launcher unavailable/);
+  assert.equal(await run(ctx, { launch: fakeLaunch({ answer }), spawnTeam: () => { throw new Error('launcher unavailable'); } }), 0);
+  assert.match(ctx.stderr.text(), /team alert warning: launcher unavailable/);
+  assert.match(fs.readFileSync(path.join(runDirOf(ctx), 'agent.log'), 'utf8'), /team alert warning: launcher unavailable/);
   assert.equal(ctx.tracker.reports().length, 1);
 });
 
-test('a dry run never sends a dot alert', async () => {
-  const ctx = setup({ ...ROUTINE, dot: 'Nova' });
-  const dot = createDot(ctx);
+test('a dry run never sends a team alert', async () => {
+  const ctx = setup({ ...ROUTINE, team: 'Nova' });
+  const team = createTeam(ctx);
   const answer = answerWith({ status: 'ok', summary: 'All good', findings: [], notify: { send: true, message: 'Hi' } });
-  await run(ctx, { dryRun: true, launch: fakeLaunch({ answer }), spawnDuty: () => assert.fail('unexpected round') });
-  assert.deepEqual(dotMessages(ctx, dot), []);
+  await run(ctx, { dryRun: true, launch: fakeLaunch({ answer }), spawnTeam: () => assert.fail('unexpected round') });
+  assert.deepEqual(teamMessages(ctx, team), []);
 });
 
 test('a routine with size runs the agent read-only and publishes one ok report', async () => {

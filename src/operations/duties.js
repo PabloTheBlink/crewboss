@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { TIER_SIZES } from '../config.js';
 import {
-  DEFAULT_ROUND_TIMEOUT_MINUTES, DUTY_STATUSES, dutyView, MAX_ROUND_TIMEOUT_MINUTES, resolveDot, sayToDuty,
+  DEFAULT_ROUND_TIMEOUT_MINUTES, DUTY_STATUSES, dutyView, MAX_ROUND_TIMEOUT_MINUTES, resolveTeam, sayToDuty,
   validateDuty, validateDutyMessage, validateDutyMessageAfter, validateDutyMessageAuthor, validateDutyPersona,
   validateDutyRunsOptions, validateDutyUpdate, validateWakeReason,
 } from '../duties.js';
@@ -22,7 +22,7 @@ function formatDuty(duty) {
     `Size: ${duty.size ?? 'automatic'}`,
     `Persona: ${duty.persona ?? 'none'}`,
     `Project: ${duty.project ?? 'none'}`,
-    ...(duty.dot_id ? [`Dot: ${duty.dot_id}`] : []),
+    ...(duty.team_id ? [`Team: ${duty.team_id}`] : []),
     `Round timeout: ${duty.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES} min${duty.timeout_minutes ? '' : ' (default)'}`,
     `Deep rounds: ${duty.deep_size ? `${duty.deep_size}${duty.deep_allow_paid ? ', paid models allowed' : ', no paid models'}, at most ${duty.deep_max_per_hour ?? 4} per hour` : 'off'}`,
     ...(duty.wake_reasons?.length ? ['Pending wake reasons:', ...duty.wake_reasons.map((r) => `  - ${r}`)] : []),
@@ -54,8 +54,8 @@ function checkDutyPersona(config, duty) {
   catch (err) { throw badRequest(err.message); }
 }
 
-function needDot(db, ref) {
-  try { return resolveDot(db, ref); }
+function needTeam(db, ref) {
+  try { return resolveTeam(db, ref); }
   catch (err) { throw notFound(err.message); }
 }
 
@@ -78,7 +78,7 @@ export const DUTY_OPERATIONS = [
       mode: str('Mode.', { enum: PERSONA_MODES }),
       project: text,
       assignee: text,
-      dot: str('Dot ID or name.'),
+      team: str('Team ID or name.'),
       timeout_minutes: prop(['integer', 'null'], 'Round time limit in minutes.', { minimum: 1, maximum: MAX_ROUND_TIMEOUT_MINUTES }),
       deep_size: str('Tier for deep rounds; omit to never escalate.', { enum: TIER_SIZES }),
       deep_allow_paid: bool('Let deep rounds use paid candidates (default false).'),
@@ -95,14 +95,14 @@ export const DUTY_OPERATIONS = [
     handler(ctx, a) {
       const duty = validateDuty(a);
       checkDutyPersona(ctx.config, duty);
-      const dot_id = duty.dot !== undefined ? needDot(ctx.store, duty.dot).id : null;
-      return ctx.store.createDuty({ ...duty, dot_id }, ctx.nowIso);
+      const team_id = duty.team !== undefined ? needTeam(ctx.store, duty.team).id : null;
+      return ctx.store.createDuty({ ...duty, team_id }, ctx.nowIso);
     },
   },
   {
     name: 'duty.update',
     mcp: 'duty_update',
-    description: 'Update ongoing duty fields; pass null to clear persona, size, project, assignee, or dot.',
+    description: 'Update ongoing duty fields; pass null to clear persona, size, project, assignee, or team.',
     inputSchema: schema({
       id: taskId,
       title: text,
@@ -112,7 +112,7 @@ export const DUTY_OPERATIONS = [
       mode: str('Mode.', { enum: PERSONA_MODES }),
       project: nullableStr('Project ID, or null to clear.'),
       assignee: nullableStr('Assignee, or null to clear.'),
-      dot: nullableStr('Dot ID or name, or null to clear.'),
+      team: nullableStr('Team ID or name, or null to clear.'),
       timeout_minutes: prop(['integer', 'null'], 'Round time limit in minutes, or null to clear.', { minimum: 1, maximum: MAX_ROUND_TIMEOUT_MINUTES }),
       deep_size: nullableStr('Tier for deep rounds, or null to never escalate.', { enum: [...TIER_SIZES, null] }),
       deep_allow_paid: bool('Let deep rounds use paid candidates.'),
@@ -131,7 +131,7 @@ export const DUTY_OPERATIONS = [
         'no-size': 'size',
         'no-project': 'project',
         'no-assignee': 'assignee',
-        'no-dot': 'dot',
+        'no-team': 'team',
         'no-timeout-minutes': 'timeout_minutes',
         'no-deep-size': 'deep_size',
       },
@@ -142,9 +142,9 @@ export const DUTY_OPERATIONS = [
       const existing = needDuty(ctx.store, a.id);
       const { id: _id, ...rawChanges } = a;
       const changes = validateDutyUpdate(rawChanges);
-      if (changes.dot !== undefined) {
-        changes.dot_id = changes.dot === null ? null : needDot(ctx.store, changes.dot).id;
-        delete changes.dot;
+      if (changes.team !== undefined) {
+        changes.team_id = changes.team === null ? null : needTeam(ctx.store, changes.team).id;
+        delete changes.team;
       }
       if (changes.persona !== undefined || changes.mode !== undefined) {
         checkDutyPersona(ctx.config, { ...existing, ...changes });
@@ -158,7 +158,7 @@ export const DUTY_OPERATIONS = [
     description: 'List duties.',
     inputSchema: schema({
       status: str('Duty status.', { enum: [...DUTY_STATUSES, 'all'] }),
-      dot: str('Filter by dot ID or name.'),
+      team: str('Filter by team ID or name.'),
     }),
     http: { method: 'GET', path: '/api/duties' },
     cli: {
@@ -167,17 +167,17 @@ export const DUTY_OPERATIONS = [
       format: (rows) => `${rows.map((d) => `${d.id} ${d.awaiting_reply ? 'waiting for reply' : d.status} ${d.title}`).join('\n')}\n`,
     },
     handler(ctx, a) {
-      const dotId = a.dot !== undefined ? needDot(ctx.store, a.dot).id : null;
-      return ctx.store.listDuties({ status: a.status ?? 'all', dotId });
+      const teamId = a.team !== undefined ? needTeam(ctx.store, a.team).id : null;
+      return ctx.store.listDuties({ status: a.status ?? 'all', teamId });
     },
   },
   {
     name: 'duty.runs',
     mcp: 'duty_runs',
-    description: 'List duty rounds, oldest first; changed_since includes newly started or finished rounds.',
+    description: 'List duty and team rounds, oldest first; changed_since includes newly started or finished rounds.',
     inputSchema: schema({
       after: num('Return rounds after this ID.', { minimum: 0 }),
-      dot: str('Filter by dot ID or name.'),
+      team: str('Filter by team ID or name.'),
       limit,
       changed_since: str('ISO datetime with timezone; include rounds started or finished since then.'),
     }),
@@ -188,13 +188,13 @@ export const DUTY_OPERATIONS = [
     cli: {
       words: 'duty runs',
       positionals: [],
-      format: (runs) => `${runs.map((run) => `#${run.id} ${run.dot?.name ?? '—'} · ${run.duty.title} [${run.status}] ${run.started_at}→${run.ended_at ?? '—'} ${(run.summary ?? '').replace(/\s+/g, ' ').slice(0, 100)}`).join('\n')}\n`,
+      format: (runs) => `${runs.map((run) => `#${run.id} ${run.team?.name ?? '—'} · ${run.duty?.title ?? run.name} [${run.status}] ${run.started_at}→${run.ended_at ?? '—'} ${(run.summary ?? '').replace(/\s+/g, ' ').slice(0, 100)}`).join('\n')}\n`,
     },
     handler(ctx, a) {
-      const dotId = a.dot !== undefined ? needDot(ctx.store, a.dot).id : null;
+      const teamId = a.team !== undefined ? needTeam(ctx.store, a.team).id : null;
       return ctx.store.listRunsFeed({
         ...validateDutyRunsOptions({ after: a.after ?? null, limit: a.limit ?? null, changedSince: a.changed_since ?? null }),
-        dotId,
+        teamId,
       });
     },
   },
@@ -231,7 +231,11 @@ export const DUTY_OPERATIONS = [
     },
     handler(ctx, a) {
       needDuty(ctx.store, a.id);
-      return ctx.store.listDutyMessages(a.id, a.limit ?? 50, validateDutyMessageAfter(a.after));
+      return ctx.store.listMessages('duty', a.id, {
+        limit: a.limit ?? 50,
+        after: validateDutyMessageAfter(a.after),
+        conversationOnly: true,
+      });
     },
   },
   {
@@ -261,9 +265,7 @@ export const DUTY_OPERATIONS = [
     },
     handler(ctx, a) {
       needDuty(ctx.store, a.id);
-      return sayToDuty(ctx.config, ctx.store, a.id, a.text, {
-        now: ctx.nowIso, author: a.author, spawnDuty: ctx.spawnDuty, spawn: ctx.spawn, env: ctx.env, lock: ctx.lock,
-      });
+      return sayToDuty(ctx.config, ctx.store, a.id, a.text, { now: ctx.nowIso, author: a.author });
     },
   },
   {

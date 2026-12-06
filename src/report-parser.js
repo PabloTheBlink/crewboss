@@ -19,33 +19,34 @@ function validList(value, validate, label, warnings) {
   return kept;
 }
 
-export function parseReport(answer, { kind = 'routine', memoryScopes = [], now = new Date(), home = false } = {}) {
+export function parseReport(answer, { kind = 'routine', memoryScopes = [], now = new Date() } = {}) {
   const blocks = [...answer.matchAll(JSON_BLOCK_RE)];
   if (!blocks.length) throw new Error('missing fenced JSON report');
   let raw;
   try { raw = JSON.parse(blocks.at(-1)[1]); } catch (err) { throw new Error(`malformed JSON report: ${err.message}`); }
-  const duty = kind === 'duty';
-  const status = raw?.status ?? (duty && home ? 'active' : undefined);
-  if (!isObject(raw) || !(duty ? ['active', 'done'] : ['ok', 'issues']).includes(status)) {
-    throw new Error(duty ? 'duty report needs status active|done' : 'report needs status ok|issues');
+  const isTeam = kind === 'team';
+  const round = kind === 'duty' || isTeam;
+  const status = raw?.status ?? (isTeam ? 'active' : undefined);
+  if (!isObject(raw) || !(round ? ['active', 'done'] : ['ok', 'issues']).includes(status)) {
+    throw new Error(round ? `${kind} report needs status active|done` : 'report needs status ok|issues');
   }
   if (!text(raw.summary)) throw new Error('report needs a nonempty summary');
-  if (!duty && !Array.isArray(raw.findings)) throw new Error('report needs findings array');
+  if (!round && !Array.isArray(raw.findings)) throw new Error('report needs findings array');
   const warnings = [];
   const findings = validList(raw.findings === undefined ? [] : raw.findings,
-    (entry) => validateFinding(entry, { duty }), 'findings', warnings);
-  if (duty) {
-    if (raw.messages !== undefined && (!Array.isArray(raw.messages) || !raw.messages.every(text))) throw new Error('duty report needs messages array');
-    if (raw.question !== undefined && !text(raw.question)) throw new Error('duty report question must not be empty');
-    if (raw.question && status === 'done') throw new Error('duty cannot be done while asking a question');
+    (entry) => validateFinding(entry, { duty: round }), 'findings', warnings);
+  if (round) {
+    if (raw.messages !== undefined && (!Array.isArray(raw.messages) || !raw.messages.every(text))) throw new Error(`${kind} report needs messages array`);
+    if (raw.question !== undefined && !text(raw.question)) throw new Error(`${kind} report question must not be empty`);
+    if (raw.question && status === 'done') throw new Error(`${kind} cannot be done while asking a question`);
     const actions = validList(raw.actions, (entry) => text(entry) ? entry : null, 'actions', warnings);
     const memory = validList(raw.memory, (entry) => text(entry) ? entry : null, 'memory entries', warnings);
     const value = raw.next_check_in_minutes;
     let nextCheckAt;
-    if (home && (value === undefined || value === null)) nextCheckAt = new Date(now.getTime() + 180 * 60_000).toISOString();
+    if (isTeam && (value === undefined || value === null)) nextCheckAt = new Date(now.getTime() + 180 * 60_000).toISOString();
     else if (!Number.isFinite(value) || value <= 0) {
-      warnings.push(home ? 'Invalid next_check_in_minutes; leaving unscheduled.' : 'Invalid or missing next_check_in_minutes; using 24 hours.');
-      nextCheckAt = home ? null : new Date(now.getTime() + 24 * 60 * 60_000).toISOString();
+      warnings.push(isTeam ? 'Invalid next_check_in_minutes; leaving unscheduled.' : 'Invalid or missing next_check_in_minutes; using 24 hours.');
+      nextCheckAt = isTeam ? null : new Date(now.getTime() + 24 * 60 * 60_000).toISOString();
     } else nextCheckAt = new Date(now.getTime() + Math.max(15, Math.min(7 * 24 * 60, value)) * 60_000).toISOString();
     const digest = text(raw.digest) ? Array.from(raw.digest.trim()).slice(0, 1200).join('') : undefined;
     return { ...raw, status, findings, actions, memory, digest, nextCheckAt, warning: warnings.join(' ') || null };
