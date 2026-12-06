@@ -131,6 +131,17 @@ export function loadPersona(name, personasDir, root, { mod = null, skillsRoot = 
   return { name: mod ? `${mod}/${name}` : personaName, mod, skillsRoot, size: metadata.size, mode, skills, preflight, dir, allowedTools, disallowedTools, body };
 }
 
+/** Replace a persona file's body, keeping its front matter block exactly as it was. */
+export function writePersonaBody(file, newBody) {
+  const original = fs.readFileSync(file, 'utf8');
+  const lines = original.split(/\r?\n/);
+  if (!lines.length || lines[0].trim() !== '---') throw new Error('missing front matter');
+  const end = lines.findIndex((line, i) => i > 0 && line.trim() === '---');
+  if (end === -1) throw new Error('unclosed front matter');
+  const frontMatter = lines.slice(0, end + 1).join('\n');
+  fs.writeFileSync(file, `${frontMatter}\n\n${newBody.trim()}\n`, 'utf8');
+}
+
 /** Workspace personas win unqualified lookups; mod personas can always be qualified. */
 export function loadConfiguredPersona(config, name, { runMode = null } = {}) {
   const parts = name.split('/');

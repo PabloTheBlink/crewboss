@@ -22,7 +22,7 @@ function fixture() {
   const ws = makeWorkspace();
   const config = loadConfig(ws.configPath);
   const db = openStore(ws.root);
-  const team = db.createTeam({ name: 'Nova' }, at);
+  const team = db.createTeam({ name: 'Nova', brief_at: null }, at);
   const file = path.join(ws.root, 'signal.txt');
   fs.writeFileSync(file, 'sales: 1\n');
   const watch = db.createWatch({ team_id: team.id, name: 'Sales', command: 'cat signal.txt', every_minutes: 5 }, at);

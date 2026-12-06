@@ -1,6 +1,7 @@
 /** Team operations (shared across CLI, MCP, and HTTP). */
 import path from 'node:path';
 
+import { exportTeam, importTeam } from '../export.js';
 import {
   resolveTeam, sayToTeam, teamView, validateMemberRole, validateMessage, validateMessageAfter,
   validateMessageAuthor, validateTeam, validateTeamUpdate,
@@ -41,7 +42,12 @@ function formatTeam(view) {
   lines.push('Watches:');
   if (!view.watches.length) lines.push('  none');
   for (const w of view.watches) {
-    lines.push(`  ${w.id} [${w.status}] ${w.name} (every ${w.every_minutes} min, last change: ${local(w.last_change_at)}, last error: ${w.last_error ?? 'none'})`);
+    lines.push(`  ${w.id} [${w.status}]${w.metric ? ' [metric]' : ''} ${w.name} (every ${w.every_minutes} min, last change: ${local(w.last_change_at)}, last error: ${w.last_error ?? 'none'})`);
+    if (w.metric) lines.push(`    latest: ${w.last_output ?? 'none yet'}; previous: ${w.previous_output ?? 'none'}`);
+  }
+  if (view.proposals?.length) {
+    lines.push('Pending role proposals:');
+    for (const p of view.proposals) lines.push(`  #${p.id} ${p.member_name ?? p.member_id}: ${p.text.slice(0, 100)}`);
   }
   lines.push('Recent messages:');
   if (!view.messages.length) lines.push('  none');
@@ -285,6 +291,46 @@ export const TEAM_OPERATIONS = [
         ? ctx.spawnTeam(ctx.config, team.id, a.dry_run === true)
         : detached(ctx.spawn, ['team', 'run', team.id, ...(a.dry_run ? ['--dry-run'] : [])], ctx.config, ctx.env);
       return { started: true, team: team.id, pid };
+    },
+  },
+  {
+    name: 'team.export',
+    mcp: 'team_export',
+    description: 'Export a team (members, roles, recurring tasks, watches, optional memory) to a mod-format folder.',
+    inputSchema: schema({
+      id: teamId,
+      dir: str('Target folder, relative to the workspace root (default exports/<team-slug>).'),
+      with_memory: bool('Also export team and member memory notes.'),
+    }, ['id']),
+    http: { method: 'POST', path: '/api/teams/:id/export', input: ([id], _, body) => ({ ...body, id }) },
+    cli: {
+      words: 'team export',
+      positionals: ['id'],
+      format: (result) => `Exported team ${result.team} to ${result.dir} (${result.members} members, ${result.tasks} tasks, ${result.watches} watches${result.memoryNotes ? `, ${result.memoryNotes} memory notes` : ''}).\n`,
+    },
+    handler(ctx, a) {
+      const team = needTeam(ctx.store, a.id);
+      try { return exportTeam(ctx.config, ctx.store, team, { dir: a.dir ?? null, withMemory: a.with_memory === true }); }
+      catch (err) { throw conflict(err.message); }
+    },
+  },
+  {
+    name: 'team.import',
+    mcp: 'team_import',
+    description: 'Import a team (members, roles, recurring tasks, watches, optional memory) from an exported folder.',
+    inputSchema: schema({
+      dir: text,
+      rename: bool('Import under a new name if a team with the same name already exists.'),
+    }, ['dir']),
+    http: { method: 'POST', path: '/api/teams/import' },
+    cli: {
+      words: 'team import',
+      positionals: ['dir'],
+      format: (result) => `Imported team ${result.team.name} (${result.members} members, ${result.tasks} tasks, ${result.watches} watches${result.memoryNotes ? `, ${result.memoryNotes} memory notes` : ''}).\n`,
+    },
+    handler(ctx, a) {
+      try { return importTeam(ctx.config, ctx.store, a.dir, { rename: a.rename === true, now: ctx.nowIso }); }
+      catch (err) { throw /already exists/.test(err.message) ? conflict(err.message) : badRequest(err.message); }
     },
   },
 ];

@@ -29,6 +29,15 @@ import { flushOutbox, syncExtensionNames } from './sync/index.js';
 const MINUTES = 60_000;
 const ERROR_TAIL_CHARS = 4000;
 
+/** Session continuity windows from policy, in ms, falling back to recurring.js's own defaults. */
+function sessionWindows(config) {
+  const policy = config.policy ?? {};
+  return {
+    ...(policy.sessionResumeWindowMinutes !== undefined ? { resumeWindowMs: policy.sessionResumeWindowMinutes * MINUTES } : {}),
+    ...(policy.sessionMaxAgeMinutes !== undefined ? { maxAgeMs: policy.sessionMaxAgeMinutes * MINUTES } : {}),
+  };
+}
+
 export async function selectRoundCandidates(config, { tier = null, forced = null, fixed = null,
   allowPaid = false, quota = null, which = findBinary, warn = () => {} } = {}) {
   if (fixed) {
@@ -142,7 +151,7 @@ async function launchWithSession({
  * - standalone member (no team) -> owner's own mailbox (`task` or `member`)
  */
 function routeOutgoingMessages(db, target, {
-  messages = [], question = null, status, previousStatus, endedIso, runDir,
+  messages = [], question = null, status, previousStatus, endedIso, runDir, messageMaxChars = 200,
 }) {
   const { kind, ownerId, title, member, team, lead, languageHint } = target;
   const isNonLead = Boolean(team && member && !member.lead && lead);
@@ -241,7 +250,7 @@ function routeOutgoingMessages(db, target, {
   }
 
   for (const message of outgoing) {
-    if (message.text.length > 300) {
+    if (message.text.length > messageMaxChars) {
       fs.appendFileSync(path.join(runDir, 'agent.log'), `long message: ${message.text.length} chars\n`);
     }
   }
@@ -553,6 +562,11 @@ export async function executeRound(config, spec, options = {}) {
       }
     }
 
+    // 4b. A role improvement proposal: stored pending, never applied automatically.
+    if (report.role_proposal && spec.ownerIds?.memberId) {
+      db.createRoleProposal({ member_id: spec.ownerIds.memberId, text: report.role_proposal.text }, endedIso);
+    }
+
     // 5. Post-step nextCheckAt override (e.g. schedule / every_minutes recurring tasks).
     const finalNextCheckAt = spec.computeNextCheckAt
       ? spec.computeNextCheckAt({ status, parsed: report, currentNextCheckAt: nextCheckAt, endedDate })
@@ -591,6 +605,7 @@ export async function executeRound(config, spec, options = {}) {
         previousStatus: previousRun?.status ?? null,
         endedIso,
         runDir,
+        messageMaxChars: config.policy?.messageMaxChars ?? 200,
       });
     }
 
@@ -669,7 +684,7 @@ export async function runRecurringTask(config, task, options = {}) {
       recordEvents: true,
       env: (runId) => ({ CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `task:${current.id}` }),
       timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
-      parse: { kind: 'task', adaptive, memoryScopes: reportScopes },
+      parse: { kind: 'task', adaptive, memoryScopes: reportScopes, defaultNextCheckMinutes: config.policy?.defaultNextCheckMinutes },
       memory: { defaultScope: `task:${current.id}`, author: `task:${current.id}` },
       project: current.project ? {
         source: current.name ?? `task:${current.id}`,
@@ -727,7 +742,7 @@ export async function runRecurringTask(config, task, options = {}) {
           unread, wakeReasons, roundKind, collected, collectPath, now,
         });
         const lastRun = storeRef.listRuns({ kind: 'task', taskId: current.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
-        const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
+        const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now, randomUUID, sessionWindows(config)) : null;
         return { prompt, attachment, session, unreadIds: allUnread.map((m) => m.id), collected, collectPath };
       },
       afterRun: ({ db: storeRef, runDir, status, runStatus, summary, actions, report, warning, endedIso }) => {
@@ -808,7 +823,7 @@ export async function runMember(config, member, options = {}) {
           runs: storeRef.listRuns({ memberId: current.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
           openTasks,
           messages: storeRef.listMessages('member', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
-          unread, wakeReasons, now,
+          unread, wakeReasons, teammates: team ? storeRef.listMembers({ teamId: team.id }) : [], now,
         });
         return { prompt, unreadIds: allUnread.map((m) => m.id) };
       },
@@ -855,8 +870,10 @@ export async function runTeam(config, team, options = {}) {
       notify: `team:${current.id}`,
       env: () => ({ CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `team:${current.id}` }),
       timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
-      parse: { kind: 'team', memoryScopes: [`team:${current.id}`] },
-      memory: { defaultScope: `team:${current.id}`, author: `team:${current.id}` },
+      parse: { kind: 'team', memoryScopes: [...(lead ? [`member:${lead.id}`] : []), `team:${current.id}`],
+        heartbeatMinutes: config.policy?.heartbeatMinutes },
+      memory: { defaultScope: lead ? `member:${lead.id}` : `team:${current.id}`,
+        author: lead ? `member:${lead.id}` : `team:${current.id}` },
       session: {
         set: (sid, startedAt) => db.setTeamSession(current.id, sid, startedAt),
       },
@@ -883,6 +900,10 @@ export async function runTeam(config, team, options = {}) {
         isBrief = Boolean(options.brief || (unread.length === 0 && isBriefDue(current, now)));
         const teamMembers = storeRef.listMembers({ teamId: current.id });
         const memberLatestRuns = storeRef.listLatestRunsByMember(teamMembers.map((m) => m.id));
+        const memberReviewRuns = isBrief
+          ? storeRef.listRunsByMemberBatch(teamMembers.map((m) => m.id), {
+            since: current.last_brief_at ?? (current.last_brief_on ? `${current.last_brief_on}T00:00:00` : null),
+          }) : new Map();
         const allOpenTasks = teamMembers.length ? storeRef.listTasks({ recurring: false }) : [];
         const tasksByMember = new Map();
         for (const t of allOpenTasks) {
@@ -895,7 +916,9 @@ export async function runTeam(config, team, options = {}) {
           ...m,
           open_tasks: tasksByMember.get(m.id) ?? [],
           last_run: memberLatestRuns.get(m.id) ?? null,
+          review_runs: memberReviewRuns.get(m.id) ?? [],
         }));
+        const proposals = storeRef.listRoleProposals({ teamId: current.id, status: 'pending' });
         const owned = storeRef.listTasks({ recurring: true, status: 'all', teamId: current.id, includeRetired: false });
         const ownedIds = owned.map((t) => t.id);
         const latestRuns = storeRef.listLatestRunsByTask(ownedIds);
@@ -910,13 +933,13 @@ export async function runTeam(config, team, options = {}) {
           waiting_question: t.awaiting_reply ? (waitingQuestions.get(t.id) ?? null) : null,
         }));
         const prompt = buildTeamPrompt(config, fullTeam, {
-          lead, persona, mode, members, otherTeams: storeRef.listTeams(), tasks, brief: isBrief,
+          lead, persona, mode, members, otherTeams: storeRef.listTeams(), tasks, brief: isBrief, proposals,
           memory: memorySection(storeRef, scopes, config.memoryMaxBytes),
           messages: storeRef.listMessages('team', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
           unread, updates, memberUpdates, wakeReasons, now,
         });
         const lastRun = storeRef.listRuns({ kind: 'team', teamId: current.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
-        const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
+        const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now, randomUUID, sessionWindows(config)) : null;
         return {
           prompt,
           session,

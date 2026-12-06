@@ -1300,6 +1300,37 @@ export const MIGRATIONS = [
       `);
     },
   },
+  {
+    // One optional team metric watch (its value before the latest change kept alongside the latest),
+    // and pending role-improvement proposals a member may return for the lead or the user to decide on.
+    version: 26,
+    sql: `
+      ALTER TABLE watches ADD COLUMN metric INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE watches ADD COLUMN previous_output TEXT;
+      CREATE UNIQUE INDEX watches_team_metric ON watches (team_id) WHERE metric = 1;
+
+      CREATE TABLE role_proposals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        member_id TEXT NOT NULL REFERENCES members (id) ON DELETE CASCADE,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        decided_by TEXT
+      );
+      CREATE INDEX role_proposals_member ON role_proposals (member_id, status);
+    `,
+  },
+  {
+    // Existing teams gain the built-in daily lead review; an explicit later update may disable it.
+    version: 27,
+    sql: "UPDATE teams SET brief_at = '09:00' WHERE brief_at IS NULL;",
+  },
+  {
+    // Keep the exact review boundary for activity summaries in the next daily review.
+    version: 28,
+    sql: 'ALTER TABLE teams ADD COLUMN last_brief_at TEXT;',
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -2175,7 +2206,7 @@ export class Store {
 
   // Teams (departments owning a conversation thread, a lead member, members, responsibilities, and watches).
 
-  createTeam({ name, goal = '', rules = '', brief_at = null, timeout_minutes = null,
+  createTeam({ name, goal = '', rules = '', brief_at = '09:00', timeout_minutes = null,
     lead = undefined, lead_role = null, lead_size = null, lead_mode = null }, now = new Date().toISOString()) {
     const insertTeam = this.db.prepare(`INSERT INTO teams
       (id, name, goal, rules, brief_at, timeout_minutes, created_at, updated_at)
@@ -2262,7 +2293,8 @@ export class Store {
   }
 
   setTeamLastBrief(teamId, dateStr, now = new Date().toISOString()) {
-    this.db.prepare('UPDATE teams SET last_brief_on = ?, updated_at = ? WHERE id = ?').run(dateStr, now, teamId);
+    this.db.prepare('UPDATE teams SET last_brief_on = ?, last_brief_at = ?, updated_at = ? WHERE id = ?')
+      .run(dateStr, now, now, teamId);
     return this.getTeam(teamId);
   }
 
@@ -2385,21 +2417,40 @@ export class Store {
     return new Map(rows.map((row) => [row.member_id, this.runView(row)]));
   }
 
-  // Watches (cheap read-only shell signals owned by teams).
-
-  createWatch({ team_id, name, command, every_minutes = 15 }, now = new Date().toISOString()) {
-    const insert = this.db.prepare(`INSERT INTO watches
-      (id, team_id, name, command, every_minutes, next_run_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-    for (;;) {
-      const id = randomUUID().replaceAll('-', '').slice(0, 8);
-      try {
-        insert.run(id, team_id, name, command, every_minutes, now, now, now);
-        return this.getWatch(id);
-      } catch (err) {
-        if (!/UNIQUE constraint failed: watches\.id/.test(err.message)) throw err;
+  listRunsByMemberBatch(memberIds, { since = null, limitPerMember = 5 } = {}) {
+    if (!memberIds.length) return new Map();
+    const placeholders = memberIds.map(() => '?').join(', ');
+    const rows = this.db.prepare(`SELECT * FROM runs WHERE member_id IN (${placeholders}) AND ended_at IS NOT NULL
+      ${since ? 'AND ended_at >= ?' : ''} ORDER BY id DESC`).all(...memberIds, ...(since ? [since] : []));
+    const byMember = new Map();
+    for (const row of rows) {
+      const list = byMember.get(row.member_id) ?? [];
+      if (list.length < limitPerMember) {
+        list.push(this.runView(row));
+        byMember.set(row.member_id, list);
       }
     }
+    return byMember;
+  }
+
+  // Watches (cheap read-only shell signals owned by teams).
+
+  createWatch({ team_id, name, command, every_minutes = 15, metric = false }, now = new Date().toISOString()) {
+    const insert = this.db.prepare(`INSERT INTO watches
+      (id, team_id, name, command, every_minutes, metric, next_run_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    return inTransaction(this.db, () => {
+      if (metric) this.db.prepare('UPDATE watches SET metric = 0 WHERE team_id = ? AND metric = 1').run(team_id);
+      for (;;) {
+        const id = randomUUID().replaceAll('-', '').slice(0, 8);
+        try {
+          insert.run(id, team_id, name, command, every_minutes, metric ? 1 : 0, now, now, now);
+          return this.getWatch(id);
+        } catch (err) {
+          if (!/UNIQUE constraint failed: watches\.id/.test(err.message)) throw err;
+        }
+      }
+    });
   }
 
   getWatch(id) { return this.db.prepare('SELECT * FROM watches WHERE id = ?').get(id) ?? null; }
@@ -2411,22 +2462,27 @@ export class Store {
   }
 
   updateWatch(id, changes, now = new Date().toISOString()) {
-    if (!this.getWatch(id)) return null;
-    const fields = ['name', 'command', 'every_minutes', 'status'].filter((f) => changes[f] !== undefined);
-    if (!fields.length) return this.getWatch(id);
+    const existing = this.getWatch(id);
+    if (!existing) return null;
+    const fields = ['name', 'command', 'every_minutes', 'status', 'metric'].filter((f) => changes[f] !== undefined);
+    if (!fields.length) return existing;
     const resume = changes.status === 'active' ? ', next_run_at = ?' : '';
-    this.db.prepare(`UPDATE watches SET ${fields.map((f) => `${f} = ?`).join(', ')}${resume}, updated_at = ? WHERE id = ?`)
-      .run(...fields.map((f) => changes[f]), ...(resume ? [now] : []), now, id);
-    return this.getWatch(id);
+    return inTransaction(this.db, () => {
+      if (changes.metric === true) this.db.prepare('UPDATE watches SET metric = 0 WHERE team_id = ? AND metric = 1 AND id <> ?').run(existing.team_id, id);
+      this.db.prepare(`UPDATE watches SET ${fields.map((f) => `${f} = ?`).join(', ')}${resume}, updated_at = ? WHERE id = ?`)
+        .run(...fields.map((f) => (f === 'metric' ? (changes[f] ? 1 : 0) : changes[f])), ...(resume ? [now] : []), now, id);
+      return this.getWatch(id);
+    });
   }
 
   recordWatchRun(id, { output, hash, error = null, changed = false }, now = new Date().toISOString()) {
     const watch = this.getWatch(id);
     if (!watch) return null;
     const count = error ? watch.error_count + 1 : 0;
-    this.db.prepare(`UPDATE watches SET last_output = ?, last_hash = ?, last_run_at = ?, next_run_at = ?,
+    this.db.prepare(`UPDATE watches SET last_output = ?, last_hash = ?, previous_output = ?, last_run_at = ?, next_run_at = ?,
       last_error = ?, error_count = ?, failure_notified = ?, last_change_at = ?, updated_at = ? WHERE id = ?`)
-      .run(error ? watch.last_output : output, error ? watch.last_hash : hash, now,
+      .run(error ? watch.last_output : output, error ? watch.last_hash : hash,
+        changed ? watch.last_output : watch.previous_output, now,
         new Date(Date.parse(now) + watch.every_minutes * 60_000).toISOString(), error, count,
         error ? watch.failure_notified : 0, changed ? now : watch.last_change_at, now, id);
     return this.getWatch(id);
@@ -2437,6 +2493,34 @@ export class Store {
   }
 
   removeWatch(id) { return this.db.prepare('DELETE FROM watches WHERE id = ?').run(id).changes > 0; }
+
+  // Role improvement proposals (a member proposes new text for its own role file; never applied automatically).
+
+  createRoleProposal({ member_id, text }, now = isoNow()) {
+    const { lastInsertRowid } = this.db.prepare(
+      "INSERT INTO role_proposals (member_id, text, status, created_at) VALUES (?, ?, 'pending', ?)",
+    ).run(member_id, text, now);
+    return this.getRoleProposal(Number(lastInsertRowid));
+  }
+
+  getRoleProposal(id) {
+    return this.db.prepare(`SELECT rp.*, m.name AS member_name FROM role_proposals rp
+      LEFT JOIN members m ON m.id = rp.member_id WHERE rp.id = ?`).get(id) ?? null;
+  }
+
+  listRoleProposals({ memberId = null, teamId = null, status = null } = {}) {
+    return this.db.prepare(`SELECT rp.*, m.name AS member_name FROM role_proposals rp
+      LEFT JOIN members m ON m.id = rp.member_id
+      WHERE (? IS NULL OR rp.member_id = ?) AND (? IS NULL OR m.team_id = ?)
+      AND (? IS NULL OR rp.status = ?) ORDER BY rp.id`).all(memberId, memberId, teamId, teamId, status, status);
+  }
+
+  decideRoleProposal(id, status, { decidedBy = null, now = isoNow() } = {}) {
+    if (!this.getRoleProposal(id)) return null;
+    this.db.prepare('UPDATE role_proposals SET status = ?, decided_at = ?, decided_by = ? WHERE id = ?')
+      .run(status, now, decidedBy, id);
+    return this.getRoleProposal(id);
+  }
 
   listLatestRunsByTask(taskIds) {
     if (!taskIds.length) return new Map();
@@ -2582,6 +2666,14 @@ export class Store {
     const [where, params] = scopeFilter(scopes);
     return this.db.prepare(`SELECT ${NOTE_COLUMNS} FROM memory ${where ? `WHERE ${where}` : ''} ORDER BY memory.id DESC LIMIT ?`)
       .all(...params, limit).map((row) => ({ ...row }));
+  }
+
+  /** All standing rules for the prompt scopes, newest first, regardless of ordinary-note limits. */
+  listDurableMemory({ scopes = null } = {}) {
+    const [where, params] = scopeFilter(scopes);
+    const prefix = "(substr(text, 1, 5) = 'RULE:' OR substr(text, 1, 11) = 'PREFERENCE:' OR substr(text, 1, 9) = 'APPROVED:' OR substr(text, 1, 7) = 'DENIED:')";
+    return this.db.prepare(`SELECT ${NOTE_COLUMNS} FROM memory WHERE ${where ? `${where} AND ` : ''}${prefix} ORDER BY memory.id DESC`)
+      .all(...params).map((row) => ({ ...row }));
   }
 
   /**

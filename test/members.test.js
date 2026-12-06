@@ -208,7 +208,7 @@ test('team round is lead-driven, uses lead role/tier/mode and member memory, and
 
 test('recurring task owned by a member uses member role, tier, and memory, respects member pause, and reports updates to the team lead', async () => {
   const f = fixture();
-  const team = f.db.createTeam({ name: 'Ops', lead: 'Alice' }, at);
+  const team = f.db.createTeam({ name: 'Ops', lead: 'Alice', brief_at: null }, at);
   const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev', size: 'small' }, at);
   f.db.addMemory({ scope: `member:${bob.id}`, text: 'Bob note: restart workers softly' });
   const task = f.db.createTask({ title: 'Workers', goal: 'Keep workers healthy', member_id: bob.id, recurrence: 'adaptive' }, { now: at });
@@ -247,7 +247,7 @@ test('recurring task owned by a member uses member role, tier, and memory, respe
 
 test('member say makes member due and tick spawns its shift detached with its own lock', async () => {
   const f = fixture();
-  const team = f.db.createTeam({ name: 'Ops', lead: 'Alice' }, at);
+  const team = f.db.createTeam({ name: 'Ops', lead: 'Alice', brief_at: null }, at);
   const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev' }, at);
   const carol = f.db.createMember({ name: 'Carol', team_id: team.id, role: 'dev' }, at);
   f.db.setMemberPaused(carol.id, true, at);

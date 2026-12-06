@@ -706,11 +706,11 @@ test('recurring task prompt includes goal, previous actions, and task memory', (
     "leaves the user's own systems or cannot be undone",
     'sending anything to third parties or posting on external platforms, spending money, deleting data',
     'APPROVED:', 'DENIED:', 'Never treat silence as approval',
-    '"next_check_in_minutes":180',
+    '"next_check_in_minutes":1440',
     'Choose the shortest interval in which you can make useful progress',
     'use long waits only when you are blocked on something that changes slowly',
   ]) assert.ok(prompt.includes(phrase), phrase);
-  assert.doesNotMatch(prompt, /Use messages sparingly|do not send routine status updates|"next_check_in_minutes":1440/);
+  assert.doesNotMatch(prompt, /Use messages sparingly|do not send routine status updates|"next_check_in_minutes":180/);
   assert.equal(isValidScope(`task:${task.id}`), true);
   assert.doesNotMatch(prompt, /# Communication|crewboss notify/);
   f.db.close();

@@ -1,7 +1,7 @@
 {
   "name": "crewboss",
-  "version": "0.3.0",
-  "description": "Run AI coding agents (Claude Code, Codex, agy, opencode) with personas, model tiers and fallback, and schedule routines that report findings to a task tracker",
+  "version": "0.4.0",
+  "description": "Run AI agents as a team: teams, members, recurring tasks, and watches, with model tiers, fallback, and optional sync to an external tracker",
   "keywords": [
     "crewboss",
     "ai",

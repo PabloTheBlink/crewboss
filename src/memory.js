@@ -5,9 +5,13 @@
 import { NAME_RE } from './config.js';
 
 export const DEFAULT_MEMORY_MAX_BYTES = 8192;
-const OVER_LIMIT_HINT = 'Memory is over its limit: merge duplicate or outdated notes with `crewboss memory rm <id>` and `crewboss memory add` (keep APPROVED/DENIED/PREFERENCE notes).';
+const OVER_LIMIT_HINT = 'Memory is over its limit: merge duplicate or outdated notes with `crewboss memory rm <id>` and `crewboss memory add` (keep RULE/PREFERENCE/APPROVED/DENIED notes).';
 /** How many recent notes are considered for a prompt before the byte cap applies. */
 const PROMPT_CANDIDATES = 500;
+
+/** The unified durable-note convention: a note (or incoming message) starting with one of these is a standing rule. */
+export const DURABLE_PREFIXES = ['RULE:', 'PREFERENCE:', 'APPROVED:', 'DENIED:'];
+export const isDurableNote = (text) => DURABLE_PREFIXES.some((prefix) => text.startsWith(prefix));
 
 export function isValidScope(scope) {
   if (typeof scope !== 'string') return false;
@@ -41,17 +45,20 @@ export const taskReportScopes = (task) => [
 
 /**
  * The "# Memory" section with the newest notes of `scopes` whose lines fit in
- * maxBytes, or '' when there are none (or maxBytes is 0).
+ * maxBytes, or '' when there are none. maxBytes = 0 excludes ordinary notes.
+ * Durable notes (RULE:, PREFERENCE:, APPROVED:, DENIED:) are always included
+ * first, ahead of other notes, so they survive both the byte and recent-note caps.
  */
 export function memorySection(store, scopes, maxBytes = DEFAULT_MEMORY_MAX_BYTES) {
-  if (!maxBytes) return '';
   const lines = [];
   let used = 0;
   let dropped = false;
-  for (const note of store.listMemory({ scopes, limit: PROMPT_CANDIDATES })) {
+  const durable = store.listDurableMemory({ scopes });
+  const normal = maxBytes ? store.listMemory({ scopes, limit: PROMPT_CANDIDATES }).filter((note) => !isDurableNote(note.text)) : [];
+  for (const note of [...durable, ...normal]) {
     const line = `- [${note.scope}] ${note.text.replace(/\s*\n\s*/g, ' ')}`;
     const size = Buffer.byteLength(`${line}\n`, 'utf8');
-    if (used + size > maxBytes) { dropped = true; break; }
+    if (!isDurableNote(note.text) && used + size > maxBytes) { dropped = true; break; }
     lines.push(line);
     used += size;
   }

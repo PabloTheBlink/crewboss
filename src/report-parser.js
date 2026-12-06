@@ -27,7 +27,10 @@ function validList(value, validate, label, warnings) {
  * `memory` accepts plain strings (stored in `memoryScopes[0]` if provided) and `{scope, text}`
  * objects whose `scope` is in `memoryScopes`.
  */
-export function parseReport(answer, { kind = 'task', adaptive = false, memoryScopes = [], now = new Date() } = {}) {
+export function parseReport(answer, {
+  kind = 'task', adaptive = false, memoryScopes = [], now = new Date(),
+  heartbeatMinutes = 180, defaultNextCheckMinutes = 1440,
+} = {}) {
   const blocks = [...answer.matchAll(JSON_BLOCK_RE)];
   if (!blocks.length) throw new Error('missing fenced JSON report');
   let raw;
@@ -53,6 +56,9 @@ export function parseReport(answer, { kind = 'task', adaptive = false, memorySco
   if ('notify' in raw && (!isObject(raw.notify) || typeof raw.notify.send !== 'boolean' || typeof raw.notify.message !== 'string')) {
     throw new Error('notify must contain boolean send and string message');
   }
+  if (raw.role_proposal !== undefined && (!isObject(raw.role_proposal) || !text(raw.role_proposal.text))) {
+    throw new Error(`${kind} report role_proposal needs nonempty text`);
+  }
 
   const warnings = [];
   const findings = validList(raw.findings === undefined ? [] : raw.findings,
@@ -70,7 +76,7 @@ export function parseReport(answer, { kind = 'task', adaptive = false, memorySco
   if (isMember) {
     nextCheckAt = null;
   } else if (isTeam) {
-    if (value === undefined || value === null) nextCheckAt = new Date(now.getTime() + 180 * 60_000).toISOString();
+    if (value === undefined || value === null) nextCheckAt = new Date(now.getTime() + heartbeatMinutes * 60_000).toISOString();
     else if (!Number.isFinite(value) || value <= 0) {
       warnings.push('Invalid next_check_in_minutes; leaving unscheduled.');
       nextCheckAt = null;
@@ -79,8 +85,8 @@ export function parseReport(answer, { kind = 'task', adaptive = false, memorySco
     }
   } else if (adaptive) {
     if (!Number.isFinite(value) || value <= 0) {
-      warnings.push('Invalid or missing next_check_in_minutes; using 24 hours.');
-      nextCheckAt = new Date(now.getTime() + 24 * 60 * 60_000).toISOString();
+      warnings.push(`Invalid or missing next_check_in_minutes; using ${Math.round(defaultNextCheckMinutes / 60)} hours.`);
+      nextCheckAt = new Date(now.getTime() + defaultNextCheckMinutes * 60_000).toISOString();
     } else {
       nextCheckAt = new Date(now.getTime() + Math.max(15, Math.min(7 * 24 * 60, value)) * 60_000).toISOString();
     }

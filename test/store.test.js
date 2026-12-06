@@ -352,8 +352,8 @@ test('migration 25 merges recurring_tasks into tasks, remaps rt-* IDs and refere
   db.prepare("INSERT INTO reports (run_id, project, source, title, status, summary, body, created_at) VALUES (51, 'web', 'task:rt-deadbeef', 'R1', 'ok', 's', 'b', ?)").run(t);
   db.close();
 
-  // Open with latest Store (applies migration 25).
-  const s = openStore(root);
+  // Pin this fixture to migration 25; later migrations are tested separately.
+  const s = new Store(dbPath, { migrations: MIGRATIONS.slice(0, 25) });
   assert.equal(s.version, 25);
   assert.ok(!tables(s.db).includes('recurring_tasks'));
   assert.deepEqual(s.db.prepare('PRAGMA foreign_key_check').all(), []);

@@ -587,9 +587,9 @@ test('team frame includes goal, recurring tasks, rules, unread messages, CLI ins
   // Team rules appear above generic approval guidance.
   assert.ok(prompt.indexOf('block: delete data') < prompt.indexOf("Before an action that leaves the user's own systems"));
 
-  // Memory saved to team:<id> scope, and next_check_in_minutes scheduled the team.
-  const teamNotes = f.db.listMemory({ scopes: [`team:${team.id}`] });
-  assert.ok(teamNotes.some((n) => n.text === 'PREFERENCE: send release updates as bullets'));
+  // The lead's returned memory belongs to its member, and next_check_in_minutes schedules the team.
+  const leadNotes = f.db.listMemory({ scopes: [`member:${team.lead.id}`] });
+  assert.ok(leadNotes.some((n) => n.text === 'PREFERENCE: send release updates as bullets'));
   assert.equal(f.db.getTeam(team.id).next_check_at, new Date(clock() + 120 * 60_000).toISOString());
 
   // An omitted or null team interval gets a three-hour heartbeat without a warning.
@@ -620,7 +620,7 @@ test('team keeps its rolling digest across rounds', async () => {
 
 test('team rounds schedule an omitted interval and show heartbeat guidance only without messages, wakes or brief', async () => {
   const f = fixture();
-  const team = f.db.createTeam({ name: 'Nova' }, at);
+  const team = f.db.createTeam({ name: 'Nova', brief_at: null }, at);
   const launch = fakeLaunch({ answer: teamResponse({ messages: ['I am reviewing your goals.'] }) });
   assert.equal(await runTeam(f.config, team, { store: f.db, clock, launch, stdout: sink() }), 0);
   assert.equal(f.db.getTeam(team.id).next_check_at, new Date(clock() + 180 * 60_000).toISOString());

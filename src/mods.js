@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { NAME_RE, validateModManifest } from './config.js';
+import { importTeam } from './export.js';
 import { acquireLock } from './lock.js';
 import { isDir, isFile } from './fsutil.js';
+import { openStore } from './store.js';
 
 const SHA = /^[0-9a-f]{40}$/i;
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -118,6 +120,12 @@ function writeMods(file, mods) {
 }
 
 function manifestAt(dir) { return readData(path.join(dir, 'crewboss-mod.json')); }
+function importExportedTeam(config, dir, { dryRun = false } = {}) {
+  if (!isFile(path.join(dir, 'team.json'))) return null;
+  const store = openStore(config.root);
+  try { return importTeam(config, store, dir, { dryRun }); }
+  finally { store.close(); }
+}
 function sourceManifestAt(dir, source, sha) {
   try { return manifestAt(dir); }
   catch (err) {
@@ -267,10 +275,13 @@ export async function runModCommand(config, action, args, {
         const review = summary(temp, manifest, sha, args.source);
         if (args.json) emit({ review }); else displaySummary(review, stdout);
         if (!await confirm({ ...args, stdin, stdout, stderr })) { emit(args.json ? { status: 'cancelled' } : 'Cancelled.'); return 0; }
+        importExportedTeam(config, temp, { dryRun: true });
         fs.renameSync(temp, target);
         try { writeMods(configFile, { ...mods, [name]: { source: args.source, commit: sha } }); }
         catch (err) { fs.renameSync(target, temp); throw err; }
-        emit(args.json ? { status: 'installed', ...review } : `Installed ${name} at ${sha}. Tasks and services are disabled. To enable them, add names to mods.${name}.tasks or mods.${name}.services in crewboss.json, then run crewboss install.`);
+        const team = importExportedTeam(config, target);
+        emit(args.json ? { status: 'installed', ...review, ...(team ? { team: team.team.name } : {}) }
+          : `Installed ${name} at ${sha}.${team ? ` Imported team ${team.team.name}.` : ''} Tasks and services are disabled. To enable them, add names to mods.${name}.tasks or mods.${name}.services in crewboss.json, then run crewboss install.`);
         return 0;
       } finally { fs.rmSync(temp, { recursive: true, force: true }); }
     }
@@ -287,7 +298,9 @@ export async function runModCommand(config, action, args, {
               await clone(git, entry.source, temp, base, cwd);
               await checkoutPinned(git, temp, entry.commit);
               validateSourceManifest(temp, modName, entry.source, entry.commit);
+              importExportedTeam(config, temp, { dryRun: true });
               fs.renameSync(temp, dir);
+              importExportedTeam(config, dir);
               results.push({ name: modName, status: 'cloned', commit: entry.commit });
             } finally { fs.rmSync(temp, { recursive: true, force: true }); }
           } else {

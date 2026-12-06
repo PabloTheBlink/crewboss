@@ -7,6 +7,7 @@ import { MEMBER_NAME_RE } from './config.js';
 import { isFile } from './fsutil.js';
 import { nextRunAt, onCalendarToLaunchd } from './launchd.js';
 import { isLockHeld } from './lock.js';
+import { isDurableNote } from './memory.js';
 import { loadConfiguredPersona } from './personas.js';
 import { runPlugin } from './plugin.js';
 import { isRecurringTask, TASK_STATUSES } from './store.js';
@@ -177,14 +178,16 @@ export function syncConfigTasks(store, config, now = new Date()) {
  * Decide whether this round continues the previous Claude conversation.
  * Resume only when the owner has a session opened < 24 h ago and the last round ended healthy < 3 h ago.
  */
-export function planSession(owner, lastRun, now = new Date(), newId = randomUUID) {
+export function planSession(owner, lastRun, now = new Date(), newId = randomUUID, {
+  resumeWindowMs = SESSION_RESUME_WINDOW_MS, maxAgeMs = SESSION_MAX_AGE_MS,
+} = {}) {
   const t = now.getTime();
   const opened = owner.session_started_at ? Date.parse(owner.session_started_at) : NaN;
   const finished = lastRun?.ended_at ? Date.parse(lastRun.ended_at) : NaN;
   const resume = Boolean(owner.session_id)
-    && Number.isFinite(opened) && t - opened < SESSION_MAX_AGE_MS
+    && Number.isFinite(opened) && t - opened < maxAgeMs
     && SESSION_OK_STATUSES.includes(lastRun?.status)
-    && Number.isFinite(finished) && t - finished < SESSION_RESUME_WINDOW_MS;
+    && Number.isFinite(finished) && t - finished < resumeWindowMs;
   return resume
     ? { id: owner.session_id, resume: true, startedAt: owner.session_started_at }
     : { id: newId(), resume: false, startedAt: now.toISOString() };
@@ -571,7 +574,8 @@ export function memberView(db, idOrName) {
   const tasks = db.listTasks({ recurring: true, status: 'all', memberId: member.id, includeRetired: false });
   const runs = db.listRuns({ memberId: member.id, limit: 5 });
   const messages = db.listMessages('member', member.id, { limit: 10, conversationOnly: true });
-  return { ...member, tasks, runs, messages };
+  const proposals = db.listRoleProposals({ memberId: member.id, status: 'pending' });
+  return { ...member, tasks, runs, messages, proposals };
 }
 
 export function taskView(db, idOrName, { logsDir = null } = {}) {
@@ -598,6 +602,7 @@ export function teamView(db, idOrName) {
   if (!team) return null;
   const rawMembers = db.listMembers({ teamId: team.id });
   const latestMemberRuns = db.listLatestRunsByMember(rawMembers.map((m) => m.id));
+  const proposals = db.listRoleProposals({ teamId: team.id, status: 'pending' });
   const members = rawMembers.map((m) => ({ ...m, last_run: latestMemberRuns.get(m.id) ?? null }));
   const rawTasks = db.listTasks({ recurring: true, status: 'all', teamId: team.id, includeRetired: false });
   const ids = rawTasks.map((t) => t.id);
@@ -609,7 +614,7 @@ export function teamView(db, idOrName) {
     waiting_question: t.awaiting_reply ? (waitingQuestions.get(t.id) ?? null) : null,
   }));
   const messages = db.listMessages('team', team.id, { limit: 10, conversationOnly: true });
-  return { ...team, members, tasks, messages, watches: db.listWatches({ teamId: team.id }) };
+  return { ...team, members, tasks, messages, watches: db.listWatches({ teamId: team.id }), proposals };
 }
 
 // ---- Detached spawners ------------------------------------------------------------------
@@ -640,20 +645,29 @@ export function spawnMemberRun(config, memberRef, { dryRun = false, spawn = node
 
 // ---- Messaging & channel delivery -------------------------------------------------------
 
+/** A user message starting with RULE:/PREFERENCE:/APPROVED:/DENIED: is also stored right away as a durable note, so it is always injected even before the agent's next round. */
+function captureRuleFromMessage(db, scope, text, now) {
+  if (isDurableNote(text)) db.addMemory({ scope, text, author: 'user' });
+}
+
 export function sayToTask(config, db, taskId, text, { now = new Date().toISOString(), author = undefined } = {}) {
   const task = db.getTask(taskId);
   if (!task) throw new Error(`task not found: ${taskId}`);
   if (!isRecurringTask(task)) throw new Error(`task ${task.id} is not a recurring task`);
+  const validated = validateMessage(text);
+  captureRuleFromMessage(db, task.member_id ? `member:${task.member_id}` : `task:${task.id}`, validated, now);
   return db.deliver('task', task.id, {
-    direction: 'in', kind: 'message', text: validateMessage(text), author: validateMessageAuthor(author), at: now,
+    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author), at: now,
   });
 }
 
 export function sayToMember(config, db, memberIdOrName, text, { now = new Date().toISOString(), author = undefined } = {}) {
   const member = db.getMember(memberIdOrName);
   if (!member) throw new Error(`member not found: ${memberIdOrName}`);
+  const validated = validateMessage(text);
+  captureRuleFromMessage(db, `member:${member.id}`, validated, now);
   return db.deliver('member', member.id, {
-    direction: 'in', kind: 'message', text: validateMessage(text), author: validateMessageAuthor(author), at: now,
+    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author), at: now,
   });
 }
 
@@ -662,8 +676,10 @@ export function sayToTeam(config, db, teamId, text, {
 } = {}) {
   const team = db.getTeam(teamId);
   if (!team) throw new Error(`team not found: ${teamId}`);
+  const validated = validateMessage(text);
+  captureRuleFromMessage(db, `team:${team.id}`, validated, now);
   const message = db.deliver('team', team.id, {
-    direction: 'in', kind: 'message', text: validateMessage(text), author: validateMessageAuthor(author), at: now,
+    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author), at: now,
   });
   if (!team.paused_at && !isLockHeld(path.join(config.logsDir, 'teams', `${team.id}.lock`), lock)) {
     if (spawnTeam) spawnTeam(config, team.id, false);

@@ -1,13 +1,14 @@
 /** Read-only shell watch operations for teams. */
 import { resolveTeam } from '../recurring.js';
 import { runWatch, validateWatch } from '../watches.js';
-import { notFound, num, schema, str, text } from './schema.js';
+import { bool, notFound, num, schema, str, text } from './schema.js';
 
 const watchId = str('Watch ID.');
 const everyMinutes = num('Minutes between checks, 5 to 1440.', { minimum: 5, maximum: 1440 });
+const metricFlag = bool('Mark this watch as the team\'s headline metric (at most one per team).');
 
 function formatWatch(w) {
-  return `${w.id} ${w.status ?? ''} ${w.name ?? ''}`.trim() + '\n';
+  return `${w.id} ${w.status ?? ''} ${w.name ?? ''}${w.metric ? ' [metric]' : ''}`.trim() + '\n';
 }
 
 function needTeam(db, ref) {
@@ -31,6 +32,7 @@ export const WATCH_OPERATIONS = [
       name: text,
       command: text,
       every_minutes: everyMinutes,
+      metric: metricFlag,
     }, ['team', 'name', 'command']),
     validate: (a) => { validateWatch(a); },
     http: { method: 'POST', path: '/api/watches', status: 201 },
@@ -76,6 +78,7 @@ export const WATCH_OPERATIONS = [
       command: text,
       every_minutes: everyMinutes,
       status: str('Watch status.', { enum: ['active', 'paused'] }),
+      metric: metricFlag,
     }, ['id']),
     validate(a) {
       const { id: _id, ...changes } = a;

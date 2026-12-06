@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { TEAM_OPERATIONS } from './operations/teams.js';
 import { MEMBER_OPERATIONS } from './operations/members.js';
 import { MEMORY_OPERATIONS } from './operations/memory.js';
+import { PROPOSAL_OPERATIONS } from './operations/proposals.js';
 import { RUN_OPERATIONS } from './operations/runs.js';
 import {
   OperationError, ParamsError, parseIntParam, typedOperationError, validateInput,
@@ -22,6 +23,7 @@ export const OPERATIONS = [
   ...TEAM_OPERATIONS,
   ...MEMBER_OPERATIONS,
   ...WATCH_OPERATIONS,
+  ...PROPOSAL_OPERATIONS,
 ];
 
 export const TOOLS = OPERATIONS.map(({ mcp: name, description, inputSchema }) => ({ name, description, inputSchema }));

@@ -49,6 +49,10 @@ function formatMember(view) {
   for (const m of view.messages) {
     lines.push(`  ${local(m.at)} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`);
   }
+  if (view.proposals?.length) {
+    lines.push('Pending role proposals:');
+    for (const p of view.proposals) lines.push(`  #${p.id} ${p.text}`);
+  }
   return `${lines.join('\n')}\n`;
 }
 

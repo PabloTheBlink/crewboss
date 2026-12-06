@@ -16,7 +16,7 @@ export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'sync', 'quota', 'channel', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods',
+  'tiers', 'sync', 'quota', 'channel', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods', 'policy',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
@@ -159,6 +159,62 @@ export function loadChannel(data) {
   if (!isObject(options)) throw new ConfigError('channel: options must be an object');
   return { command: validateCommand(data.command, 'channel'), options,
     timeout_seconds: validateTimeout(data.timeout_seconds, 30, 'channel') };
+}
+
+// ---- Policy (today's hardcoded prompt/round numbers, configurable with the same defaults) ----
+
+const POLICY_NUMERIC_KEYS = {
+  message_max_chars: { prop: 'messageMaxChars', min: 20, max: 2000, default: 200 },
+  max_messages_per_turn: { prop: 'maxMessagesPerTurn', min: 1, max: 10, default: 1 },
+  heartbeat_minutes: { prop: 'heartbeatMinutes', min: 15, max: 7 * 24 * 60, default: 180 },
+  default_next_check_minutes: { prop: 'defaultNextCheckMinutes', min: 15, max: 7 * 24 * 60, default: 1440 },
+  session_resume_window_minutes: { prop: 'sessionResumeWindowMinutes', min: 1, max: 24 * 60, default: 180 },
+  session_max_age_minutes: { prop: 'sessionMaxAgeMinutes', min: 1, max: 30 * 24 * 60, default: 1440 },
+};
+const POLICY_KEYS = new Set([...Object.keys(POLICY_NUMERIC_KEYS), 'brief_text', 'deep_round_text']);
+
+function validateDeepRoundText(value) {
+  if (!isObject(value)) throw new ConfigError('policy deep_round_text must be an object');
+  const unknown = unknownKeys(value, new Set(['en', 'es']));
+  if (unknown.length) throw new ConfigError(`policy deep_round_text: unknown keys: ${unknown.join(', ')}`);
+  for (const lang of ['en', 'es']) {
+    if (!(lang in value)) continue;
+    if (!isObject(value[lang])) throw new ConfigError(`policy deep_round_text.${lang} must be an object`);
+    const unknownLang = unknownKeys(value[lang], new Set(['deep', 'sweep']));
+    if (unknownLang.length) throw new ConfigError(`policy deep_round_text.${lang}: unknown keys: ${unknownLang.join(', ')}`);
+    for (const kind of ['deep', 'sweep']) {
+      if (kind in value[lang] && (typeof value[lang][kind] !== 'string' || !value[lang][kind].trim())) {
+        throw new ConfigError(`policy deep_round_text.${lang}.${kind} must be a nonempty string`);
+      }
+    }
+  }
+  return value;
+}
+
+/**
+ * Validate the optional `policy` section: numeric knobs (message length, heartbeat cadence,
+ * session windows, default next check) with today's hardcoded values as defaults, plus optional
+ * text overrides for the daily brief and deep/sweep round guidance. A team overrides any of this
+ * informally, through its own `rules` text, which prompts always place above the general guidance.
+ */
+export function loadPolicy(data = {}) {
+  if (!isObject(data)) throw new ConfigError('policy must be an object');
+  const unknown = unknownKeys(data, POLICY_KEYS);
+  if (unknown.length) throw new ConfigError(`policy: unknown keys: ${unknown.join(', ')}`);
+  const result = {};
+  for (const [jsonKey, spec] of Object.entries(POLICY_NUMERIC_KEYS)) {
+    const value = data[jsonKey] ?? spec.default;
+    if (!Number.isInteger(value) || value < spec.min || value > spec.max) {
+      throw new ConfigError(`policy ${jsonKey} must be an integer from ${spec.min} to ${spec.max}`);
+    }
+    result[spec.prop] = value;
+  }
+  if ('brief_text' in data && (typeof data.brief_text !== 'string' || !data.brief_text.trim())) {
+    throw new ConfigError('policy brief_text must be a nonempty string');
+  }
+  result.briefText = data.brief_text ?? null;
+  result.deepRoundText = 'deep_round_text' in data ? validateDeepRoundText(data.deep_round_text) : null;
+  return result;
 }
 
 const CONFIG_TASK_KEYS = new Set([
@@ -495,5 +551,6 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     mods,
     memoryMaxBytes,
     rememberAnswers: data.memory?.remember_answers ?? true,
+    policy: loadPolicy(data.policy),
   };
 }

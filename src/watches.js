@@ -24,6 +24,10 @@ export function validateWatch(input, { partial = false } = {}) {
     if (!partial || !['active', 'paused'].includes(input.status)) throw new Error('status must be active or paused');
     result.status = input.status;
   }
+  if (input.metric !== undefined) {
+    if (typeof input.metric !== 'boolean') throw new Error('metric must be a boolean');
+    result.metric = input.metric;
+  }
   if (partial && !Object.keys(result).length) throw new Error('watch update needs a field');
   return result;
 }
