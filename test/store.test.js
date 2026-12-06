@@ -178,6 +178,36 @@ test('a version 1 database is upgraded to the latest schema and keeps its data',
   v2.close();
 });
 
+test('migration 21 moves duty rounds into runs and preserves run references', () => {
+  const file = path.join(tmpDir(), 'rounds.db');
+  const db = new DatabaseSync(file);
+  db.exec('PRAGMA foreign_keys = ON');
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 20)), 20);
+  db.prepare("INSERT INTO duties (id, title, goal, created_at, updated_at) VALUES ('duty-a', 'Queue', 'Keep it moving', ?, ?)").run('2026-12-03T09:00:00.000Z', '2026-12-03T09:00:00.000Z');
+  db.prepare("INSERT INTO runs (id, kind, name, started_at) VALUES (10, 'agent', 'dev', ?)").run('2026-12-03T09:00:00.000Z');
+  db.prepare("INSERT INTO run_events (run_id, at, direction, kind, message) VALUES (10, ?, 'out', 'note', 'PLAN: work')").run('2026-12-03T09:01:00.000Z');
+  db.prepare("INSERT INTO reports (run_id, project, source, title, status, summary, body, created_at) VALUES (10, 'p', 'dev', 'Result', 'ok', 'done', '', ?)").run('2026-12-03T09:02:00.000Z');
+  db.prepare("INSERT INTO duty_runs (id, duty_id, started_at, finished_at, status, summary, actions, next_check_at, log_dir, deep, tier, model) VALUES (4, 'duty-a', ?, ?, 'ok', 'Checked', '[\"Reviewed\"]', ?, '/logs/4', 1, 'large', 'claude:opus')")
+    .run('2026-12-03T09:00:00.000Z', '2026-12-03T09:05:00.000Z', '2026-12-03T10:00:00.000Z');
+  assert.equal(migrate(db), 21);
+  const round = db.prepare("SELECT * FROM runs WHERE kind = 'duty'").get();
+  assert.equal(round.id, 11);
+  assert.equal(round.name, 'Queue');
+  assert.equal(round.duty_id, 'duty-a');
+  assert.equal(round.ended_at, '2026-12-03T09:05:00.000Z');
+  assert.equal(round.duration_ms, 300000);
+  assert.deepEqual(JSON.parse(round.actions), ['Reviewed']);
+  assert.equal(round.next_check_at, '2026-12-03T10:00:00.000Z');
+  assert.equal(round.deep, 1);
+  assert.equal(round.tier, 'large');
+  assert.equal(round.model, 'claude:opus');
+  assert.equal(db.prepare('SELECT run_id FROM run_events').get().run_id, 10);
+  assert.equal(db.prepare('SELECT run_id FROM reports').get().run_id, 10);
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name = 'duty_runs'").get(), undefined);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  db.close();
+});
+
 test('runs record the pid of the process that started them', () => {
   const root = tmpDir();
   const s = openStore(root, { pid: 4321 });

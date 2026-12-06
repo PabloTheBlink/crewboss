@@ -37,7 +37,7 @@ async function round(f, launch, at, extra = {}) {
   const duty = f.db.getDuty(f.duty.id);
   const code = await runDuty(f.config, duty, { store: f.db, clock: () => at, launch, tracker: fakeTracker(), stdout: sink(), stderr: sink(), ...extra });
   assert.equal(code, 0);
-  return f.db.listDutyRuns(f.duty.id, 1)[0];
+  return f.db.listRuns({ kind: 'duty', dutyId: f.duty.id, limit: 1 })[0];
 }
 
 const wake = (f, at, reason = 'something happened') => f.db.wakeDuty(f.duty.id, reason, new Date(at).toISOString());
@@ -173,7 +173,7 @@ test('planRound is deep for wake reasons or the first round of the hour and resp
   const f = fixture(DEEP);
   const at = new Date(H0);
   assert.deepEqual(planRound(f.db, f.db.getDuty(f.duty.id), { now: at }), { deep: true, capped: false });
-  const run = f.db.startDutyRun(f.duty.id, '/x', at.toISOString());
+  const run = f.db.startRun({ kind: 'duty', dutyId: f.duty.id, name: f.duty.title, logDir: '/x', startedAt: at.toISOString() });
   const later = new Date(H0 + 10 * MIN);
   const duty = f.db.getDuty(f.duty.id);
   assert.equal(planRound(f.db, duty, { now: later }).deep, false);
@@ -190,7 +190,7 @@ test('dry run reports whether the round would be deep', async () => {
   const out = JSON.parse(stdout.text());
   assert.equal(out.deep, true);
   assert.equal(out.candidate.model, 'opus');
-  assert.equal(f.db.listDutyRuns(f.duty.id).length, 0);
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: f.duty.id }).length, 0);
 });
 
 test('validation of the deep fields, shared by CLI, MCP and API', () => {

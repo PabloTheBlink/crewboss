@@ -2,16 +2,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { formatCandidateLabel, parseModelArg, selectCandidates } from './candidates.js';
+import { formatCandidateLabel, parseModelArg } from './candidates.js';
 import { TIER_SIZES } from './config.js';
 import {
-  assertCommunicationAllowed, communicationSection, NOTIFY_ENV, recordFinished, recordStarted, runEnv,
+  communicationSection, NOTIFY_ENV, runEnv,
 } from './events.js';
 import { isDir, isFile, writeJson } from './fsutil.js';
 import { agentScopes, memorySection } from './memory.js';
 import { buildPrompt, loadConfiguredPersona, PERSONA_MODES } from './personas.js';
 import { makeQuotaChecker } from './quota.js';
-import { newRunDir } from './rundir.js';
+import { beginRound, finishRound, launchRound, selectRoundCandidates, skippedReasons, startRound, writeRoundPrompt } from './round.js';
 import * as runners from './runners/index.js';
 import { openStore, storePath } from './store.js';
 
@@ -23,7 +23,6 @@ function printSkipped(stderr, header, skipped) {
 /** Quote an argument for display only (the command is never run through a shell). */
 const shellQuote = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`);
 
-const reasonsOf = (skipped) => skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ');
 const skippedLine = (item) => {
   const reason = item.reason === 'paid model not allowed without --allow-paid' ? 'paid; use --allow-paid' : item.reason;
   return `Skipped: ${formatCandidateLabel(item.candidate)} (${reason})\n`;
@@ -68,49 +67,37 @@ export async function runAgent(config, personaName, task, {
   const history = store ?? openStore(config.root);
   try {
     const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
-    const { usable, skipped } = await selectCandidates(tier, config.tiers, {
+    const { usable, skipped } = await selectRoundCandidates(config, { tier,
       allowPaid, forced, quota: check, warn: (message) => stderr.write(`${message}\n`),
     });
     if (!usable.length) {
-      const id = runId === null
-        ? history.startRun({ kind: 'agent', name: persona.name, dryRun, workDir, notify, preflightRequired })
-        : history.claimAgentRun(runId, persona.name, { dryRun, workDir, notify, preflightRequired });
-      history.finishRun(id, { status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${reasonsOf(skipped)}` });
-      recordFinished(history, id);
+      const { id } = beginRound(history, { kind: 'agent', name: persona.name, runId, dryRun, workDir, notify, preflightRequired });
+      finishRound(history, id, { status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${skippedReasons(skipped)}` }, { event: true });
       printSkipped(stderr, `No usable agent candidate in tier '${tier}':`, skipped);
       return 1;
     }
 
-    const runDir = newRunDir(path.join(config.logsDir, 'agents', persona.name));
-    const id = runId === null
-      ? history.startRun({ kind: 'agent', name: persona.name, dryRun, logDir: runDir, workDir, notify, preflightRequired })
-      : history.claimAgentRun(runId, persona.name, { dryRun, logDir: runDir, workDir, notify, preflightRequired });
+    const { id, runDir } = beginRound(history, { kind: 'agent', name: persona.name,
+      base: path.join(config.logsDir, 'agents', persona.name), runId, dryRun, workDir, notify, preflightRequired });
     const memory = memorySection(history, agentScopes(persona.name), config.memoryMaxBytes);
     const communication = communicationSection(config.preamble, { notify, claude: usable[0].tool === 'claude' });
     let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication, runMode);
     if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
     const promptPath = path.join(runDir, 'prompt.txt');
-    fs.writeFileSync(promptPath, prompt, 'utf8');
     const choiceFile = path.join(runDir, 'choice.json');
     const base = { tier, mode: runMode, forced: forced !== null };
     const toolLists = { allowedTools: persona.allowedTools, disallowedTools: persona.disallowedTools, notify };
-    if (usable.some((c) => c.tool === 'claude')) {
-      try {
-        assertCommunicationAllowed(persona.disallowedTools, `persona '${persona.name}' disallowed_tools`);
-      } catch (err) {
-        history.finishRun(id, { status: 'error', exitCode: 1, summary: err.message });
-        throw err;
-      }
-    }
+    try { writeRoundPrompt(runDir, prompt, { candidates: usable, disallowedTools: persona.disallowedTools,
+      where: `persona '${persona.name}' disallowed_tools` }); }
+    catch (err) { finishRound(history, id, { status: 'error', exitCode: 1, summary: err.message }); throw err; }
     /** Close the run in the history and tell the channel (not for dry runs, which launch nothing). */
     const finish = (fields, answerPath = null) => {
-      history.finishRun(id, fields);
-      recordFinished(history, id, { answerPath });
+      finishRound(history, id, fields, { answerPath, event: true });
     };
 
     if (dryRun) {
       writeJson(choiceFile, { ...base, chosen: usable[0], skipped, dry_run: true });
-      history.finishRun(id, { status: 'ok', tool: usable[0].tool, model: usable[0].model, exitCode: 0, summary: 'dry run' });
+      finishRound(history, id, { status: 'ok', tool: usable[0].tool, model: usable[0].model, exitCode: 0, summary: 'dry run' });
       const storeDir = path.dirname(storePath(config.root));
       const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, storeDir, mode: runMode, attachment, ...toolLists });
       for (const item of skipped) stdout.write(skippedLine(item));
@@ -122,11 +109,11 @@ export async function runAgent(config, personaName, task, {
       return 0;
     }
 
-    recordStarted(history, id, task);
+    startRound(history, id, task);
     for (const item of skipped) stderr.write(skippedLine(item));
     let result;
     try {
-      result = await runners.launchWithFallback(usable, prompt, runDir, workDir, {
+      result = await launchRound({ candidates: usable, prompt, runDir, workDir, options: {
         mode: runMode,
         storeDir: path.dirname(storePath(config.root)),
         attachment,
@@ -137,7 +124,7 @@ export async function runAgent(config, personaName, task, {
         clock,
         stdout,
         stderr,
-      });
+      } });
     } catch (err) {
       finish({ status: 'error', exitCode: 1, summary: err.message });
       throw err;
@@ -146,7 +133,7 @@ export async function runAgent(config, personaName, task, {
 
     if (!result.chosen) {
       writeJson(choiceFile, { ...base, chosen: null, skipped: allSkipped, exit_code: 1 });
-      finish({ status: 'error', exitCode: 1, summary: `No usable agent candidate left: ${reasonsOf(allSkipped)}` });
+      finish({ status: 'error', exitCode: 1, summary: `No usable agent candidate left: ${skippedReasons(allSkipped)}` });
       printSkipped(stderr, `No usable agent candidate left in tier '${tier}':`, allSkipped);
       return 1;
     }
@@ -160,7 +147,7 @@ export async function runAgent(config, personaName, task, {
       exitCode = result.proc.returncode;
       // A forced model has no fallback, but an empty answer must still fail the run.
       if (forced && exitCode === 0) {
-        const answer = fs.readFileSync(path.join(runDir, 'answer.md'), 'utf8');
+        const answer = result.answer;
         const log = fs.existsSync(path.join(runDir, 'agent.log'))
           ? fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8') : '';
         if (!answer.trim() || /no output produced/i.test(log)) {

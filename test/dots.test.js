@@ -7,7 +7,8 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 import { loadConfig } from '../src/config.js';
-import { buildDutyPrompt, parseDutyReport, runDuty, sayToDuty, tick } from '../src/duties.js';
+import { buildDutyPrompt, runDuty, sayToDuty, tick } from '../src/duties.js';
+import { parseReport } from '../src/report-parser.js';
 import { deliverToDuty } from '../src/events.js';
 import { startMcpServer } from '../src/mcp.js';
 import { isValidScope } from '../src/memory.js';
@@ -15,6 +16,7 @@ import { makeRoutes, startServer } from '../src/server.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
 import { answerWith, fakeLaunch, json, makeWorkspace, pluginSpawn, runCli, sink, tmpDir } from './helpers.js';
 
+const parseDuty = (answer, now, options = {}) => parseReport(answer, { kind: 'duty', now, ...options });
 const at = '2026-12-03T10:00:00.000Z';
 const clock = () => Date.parse(at);
 
@@ -305,8 +307,8 @@ test('tick runs due home duties in their own process before responsibilities and
 
   assert.equal(await tick(f.config, { store: f.db, clock, spawn, launch, stdout: sink() }), 0);
   assert.deepEqual(order, [`spawn:${dot.home_duty_id}`, 'launch:responsibility']);
-  assert.equal(f.db.listDutyRuns(resp.id).length, 1);
-  assert.equal(f.db.listDutyRuns(dot.home_duty_id).length, 1);
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: resp.id }).length, 1);
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: dot.home_duty_id }).length, 1);
   f.db.close();
 });
 
@@ -318,8 +320,8 @@ test('dot frame includes responsibilities, rules, unread messages, CLI instructi
     rules: 'allow: publish to our own websites\nask: post on external platforms\nblock: delete data',
   }, at);
   const resp = f.db.createDuty({ goal: 'Track releases', title: 'Releases', dot_id: dot.id }, at);
-  const rId = f.db.startDutyRun(resp.id, '/tmp/r1', at);
-  f.db.finishDutyRun(rId, { status: 'ok', summary: 'All 3 packages green', actions: ['Checked npm'], nextCheckAt: at }, at);
+  const rId = f.db.startRun({ kind: 'duty', dutyId: resp.id, name: 'Queue', logDir: '/tmp/r1', startedAt: at });
+  f.db.finishRun(rId, { status: 'ok', summary: 'All 3 packages green', actions: ['Checked npm'], nextCheckAt: at , endedAt: at });
   f.db.addDutyMessage(resp.id, 'out', 'question', 'May I tag v1.4?', at);
   f.db.setDutyAwaitingReply(resp.id, true, at);
   f.db.addMemory({ scope: `dot:${dot.id}`, text: 'PREFERENCE: concise bullet points' });
@@ -377,11 +379,11 @@ test('dot frame includes responsibilities, rules, unread messages, CLI instructi
   // An omitted or null home interval gets a three-hour heartbeat without a warning.
   const heartbeatAt = new Date(clock() + 180 * 60_000).toISOString();
   for (const answer of [dotResponse(), dotResponse({ next_check_in_minutes: null })]) {
-    const parsed = parseDutyReport(answer, new Date(at), { home: true });
+    const parsed = parseDuty(answer, new Date(at), { home: true });
     assert.equal(parsed.nextCheckAt, heartbeatAt);
     assert.equal(parsed.warning, null);
   }
-  const clamped = parseDutyReport(dotResponse({ next_check_in_minutes: 2 }), new Date(at), { home: true });
+  const clamped = parseDuty(dotResponse({ next_check_in_minutes: 2 }), new Date(at), { home: true });
   assert.equal(clamped.nextCheckAt, new Date(clock() + 15 * 60_000).toISOString());
   f.db.close();
 });
@@ -602,8 +604,8 @@ test('daily brief runs once per local day at or after brief_at and not before', 
   const f = fixture();
   const dot = f.db.createDot({ name: 'Nova', brief_at: '09:00' }, at);
   const resp = f.db.createDuty({ goal: 'Check metrics', title: 'Metrics', dot_id: dot.id }, at);
-  const rId = f.db.startDutyRun(resp.id, '/tmp/m1', at);
-  f.db.finishDutyRun(rId, { status: 'ok', summary: 'Traffic up 12%', actions: ['Checked analytics'], nextCheckAt: '2026-12-05T00:00:00.000Z' }, at);
+  const rId = f.db.startRun({ kind: 'duty', dutyId: resp.id, name: 'Queue', logDir: '/tmp/m1', startedAt: at });
+  f.db.finishRun(rId, { status: 'ok', summary: 'Traffic up 12%', actions: ['Checked analytics'], nextCheckAt: '2026-12-05T00:00:00.000Z' , endedAt: at });
 
   const beforeBrief = () => new Date(2026, 11, 3, 8, 59).getTime();
   const atBrief = () => new Date(2026, 11, 3, 9, 0).getTime();
@@ -756,12 +758,12 @@ test('dot CLI list and show expose the latest finished home status, pause time a
   };
   const empty = (await call(['list']))[0];
   assert.deepEqual([empty.status, empty.status_at, empty.paused_at, empty.last_message_id], [null, null, null, null]);
-  const first = f.db.startDutyRun(dot.home_duty_id, '/tmp/home-first', at);
-  f.db.finishDutyRun(first, { status: 'ok', summary: 'Earlier result', nextCheckAt: at }, at);
+  const first = f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: '/tmp/home-first', startedAt: at });
+  f.db.finishRun(first, { status: 'ok', summary: 'Earlier result', nextCheckAt: at , endedAt: at });
   const finishedAt = '2026-12-03T11:00:00.000Z';
-  const latest = f.db.startDutyRun(dot.home_duty_id, '/tmp/home-latest', finishedAt);
-  f.db.finishDutyRun(latest, { status: 'ok', summary: `  ${'Summary '.repeat(30)}\ncomplete  `, nextCheckAt: at }, finishedAt);
-  f.db.startDutyRun(dot.home_duty_id, '/tmp/home-running', '2026-12-03T12:00:00.000Z');
+  const latest = f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: '/tmp/home-latest', startedAt: finishedAt });
+  f.db.finishRun(latest, { status: 'ok', summary: `  ${'Summary '.repeat(30)}\ncomplete  `, nextCheckAt: at , endedAt: finishedAt });
+  f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: '/tmp/home-running', startedAt: '2026-12-03T12:00:00.000Z' });
   const message = f.db.addDutyMessage(dot.home_duty_id, 'out', 'message', 'Ready', finishedAt);
   const expected = { status: `${'Summary '.repeat(30)} complete`.slice(0, 200), status_at: finishedAt, paused_at: null, last_message_id: message.id };
   for (const view of [(await call(['list']))[0], await call(['show', 'Alpha'])]) {
@@ -779,8 +781,8 @@ test('home prompts list other dots with status and lookup rules only when anothe
   const alone = buildDutyPrompt(f.config, home, { dot: alpha, otherDots: f.db.listDots() });
   assert.ok(!alone.includes('# Other dots'));
   const beta = f.db.createDot({ name: 'Beta' }, at);
-  const betaRun = f.db.startDutyRun(beta.home_duty_id, '/tmp/beta-home', at);
-  f.db.finishDutyRun(betaRun, { status: 'ok', summary: 'Checked the queue', nextCheckAt: at }, at);
+  const betaRun = f.db.startRun({ kind: 'duty', dutyId: beta.home_duty_id, name: 'Queue', logDir: '/tmp/beta-home', startedAt: at });
+  f.db.finishRun(betaRun, { status: 'ok', summary: 'Checked the queue', nextCheckAt: at , endedAt: at });
   f.db.createDot({ name: 'Gamma' }, at);
   const peers = f.db.listDots();
   const prompt = buildDutyPrompt(f.config, home, { dot: alpha, otherDots: peers });
@@ -821,8 +823,8 @@ test('dot API list and show expose home status, pause time and message cursor', 
   };
   assert.deepEqual([get('/api/dots')[0].status, get(`/api/dots/${dot.id}`).paused_at,
     get(`/api/dots/${dot.id}`).last_message_id], [null, null, null]);
-  const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home', at);
-  f.db.finishDutyRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at }, at);
+  const run = f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: '/tmp/home', startedAt: at });
+  f.db.finishRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at , endedAt: at });
   const message = f.db.addDutyMessage(dot.home_duty_id, 'out', 'message', 'Ready', at);
   for (const view of [get('/api/dots')[0], get(`/api/dots/${dot.id}`)]) {
     assert.deepEqual([view.status, view.status_at, view.paused_at, view.last_message_id], ['Queue checked', at, null, message.id]);
@@ -833,8 +835,8 @@ test('dot API list and show expose home status, pause time and message cursor', 
 test('MCP dot list and show expose home status, pause time and message cursor', async () => {
   const f = fixture();
   const dot = f.db.createDot({ name: 'Alpha' }, at);
-  const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home', at);
-  f.db.finishDutyRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at }, at);
+  const run = f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: '/tmp/home', startedAt: at });
+  f.db.finishRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at , endedAt: at });
   const message = f.db.addDutyMessage(dot.home_duty_id, 'out', 'message', 'Ready', at);
   f.db.close();
   const stdin = new PassThrough(); const stdout = sink();
@@ -966,7 +968,7 @@ test('migration 20 adds nullable paused_at to existing and new dots', () => {
   db.exec('PRAGMA foreign_keys = ON');
   assert.equal(migrate(db, MIGRATIONS.slice(0, 19)), 19);
   db.prepare("INSERT INTO dots (id, name, created_at, updated_at) VALUES ('old-dot', 'Helper', ?, ?)").run(at, at);
-  assert.equal(migrate(db), 20);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 20)), 20);
   const dotColumns = db.prepare('PRAGMA table_info(dots)').all();
   assert.deepEqual(dotColumns.filter((column) => column.name === 'paused_at').map((column) => column.notnull), [0]);
   assert.equal(dotColumns.some((column) => column.name === 'status'), false);
@@ -975,7 +977,7 @@ test('migration 20 adds nullable paused_at to existing and new dots', () => {
   assert.equal(db.prepare("SELECT paused_at FROM dots WHERE id = 'new-dot'").get().paused_at, null);
   db.prepare("UPDATE dots SET paused_at = ? WHERE id = 'old-dot'").run(at);
   assert.equal(db.prepare("SELECT paused_at FROM dots WHERE id = 'old-dot'").get().paused_at, at);
-  assert.equal(migrate(db), 20);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 20)), 20);
   db.close();
 });
 
@@ -983,8 +985,8 @@ test('dot CLI pause and resume show pause time by name or ID without changing du
   const f = fixture();
   const dot = f.db.createDot({ name: 'Helper' }, at);
   const duty = f.db.createDuty({ title: 'Review', goal: 'Review notes', dot_id: dot.id }, at);
-  const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home-cli-pause', at);
-  f.db.finishDutyRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at }, at);
+  const run = f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: '/tmp/home-cli-pause', startedAt: at });
+  f.db.finishRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at , endedAt: at });
   f.db.setDutyStatus(duty.id, 'paused', at);
   const call = async (args) => {
     const stdout = sink(); const stderr = sink();
@@ -1045,7 +1047,7 @@ test('paused dot retains messages and wakes while tick skips rounds, briefs and 
   assert.match(launch.calls[0].prompt, /agent failed/);
   assert.match(launch.calls[0].prompt, /Duty request/);
   assert.ok(f.db.getWatch(watch.id).last_run_at);
-  assert.equal(f.db.listDutyRuns(paused.id).length, 0);
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: paused.id }).length, 0);
   assert.equal(f.db.getDuty(paused.id).status, 'paused');
 
   const homeLaunch = fakeLaunch({ answer: dotResponse({ next_check_in_minutes: 180 }) });
@@ -1087,7 +1089,7 @@ test('a queued dot round skips after pause while an already running round can fi
     return { returncode: 0, duration: 1 };
   };
   assert.equal(await runDuty(f.config, f.db.getDuty(duty.id), { store: f.db, clock, launch: runningLaunch, stdout: sink() }), 0);
-  assert.equal(f.db.listDutyRuns(duty.id)[0].summary, 'Finished current work');
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].summary, 'Finished current work');
   assert.equal(f.db.getDot(dot.id).paused_at, at);
   f.db.close();
 });
@@ -1095,8 +1097,8 @@ test('a queued dot round skips after pause while an already running round can fi
 test('dot HTTP pause and resume routes keep messages and return 404 for missing dots', () => {
   const f = fixture();
   const dot = f.db.createDot({ name: 'Helper' }, at);
-  const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home-http', at);
-  f.db.finishDutyRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at }, at);
+  const run = f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: '/tmp/home-http', startedAt: at });
+  f.db.finishRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at , endedAt: at });
   const spawned = [];
   const routes = makeRoutes({ config: f.config, store: f.db, spawnDuty: (_, id) => { spawned.push(id); return 1; } });
   const call = (method, url, body = {}) => {
@@ -1121,8 +1123,8 @@ test('dot HTTP pause and resume routes keep messages and return 404 for missing 
 test('MCP dot pause and resume tools preserve home status and update pause time', async () => {
   const f = fixture();
   const dot = f.db.createDot({ name: 'Helper' }, at);
-  const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home-mcp', at);
-  f.db.finishDutyRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at }, at);
+  const run = f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: '/tmp/home-mcp', startedAt: at });
+  f.db.finishRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at , endedAt: at });
   const stdin = new PassThrough(); const stdout = sink();
   const done = startMcpServer(f.config, { stdin, stdout, stderr: sink(), store: f.db });
   for (const [id, name, args] of [[1, 'dot_pause', { id: 'Helper' }], [2, 'dot_show', { id: dot.id }],

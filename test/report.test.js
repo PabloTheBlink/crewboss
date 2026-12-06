@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { parseReport } from '../src/report-parser.js';
 import {
-  agentMarkdown, formatOpenTasks, parseReport, planTasks, publishRoutineReport, reportBody,
+  agentMarkdown, formatOpenTasks, planTasks, publishRoutineReport, reportBody,
 } from '../src/routines.js';
 import { ROUTINE, answerWith, fakeTracker } from './helpers.js';
 
@@ -32,12 +33,13 @@ test('rejects error or skipped statuses from the agent', () => {
   }
 });
 
-test('rejects invalid findings, summaries and notify', () => {
+test('drops invalid routine findings with a warning and keeps valid findings', () => {
   const bad = (report) => () => parseReport(answerWith({ status: 'ok', summary: 's', findings: [], ...report }));
   assert.throws(bad({ summary: ' ' }), /summary/);
   assert.throws(bad({ findings: {} }), /findings array/);
-  assert.throws(bad({ findings: [{ ...finding('x'), severity: 'urgent' }] }), /invalid finding/);
-  assert.throws(bad({ findings: [{ ...finding('x'), evidence: '' }] }), /invalid finding/);
+  const parsed = bad({ findings: [finding('valid'), { ...finding('x'), severity: 'urgent' }, { ...finding('x'), evidence: '' }] })();
+  assert.deepEqual(parsed.findings, [finding('valid')]);
+  assert.match(parsed.warning, /dropped 2 invalid findings/);
   assert.throws(bad({ notify: { send: 'yes', message: 'x' } }), /notify/);
 });
 

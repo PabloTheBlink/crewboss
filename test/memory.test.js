@@ -7,7 +7,8 @@ import { runAgent } from '../src/agent.js';
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import { isValidScope, memorySection } from '../src/memory.js';
-import { parseReport, runRoutine } from '../src/routines.js';
+import { parseReport } from '../src/report-parser.js';
+import { runRoutine } from '../src/routines.js';
 import { openStore } from '../src/store.js';
 import {
   answerWith, fakeLaunch, fakeTracker, makeRoutineWorkspace, makeWorkspace, sink, tmpDir,
@@ -192,16 +193,16 @@ test('a routine prompt gets global, routine and project notes', async () => {
   assert.ok(!prompt.includes('Persona habit'));
 });
 
-test('parseReport accepts memory only for the routine and its project', () => {
+test('parseReport drops invalid scoped memory and keeps allowed entries', () => {
   const scopes = ['routine:audit', 'project:project-20'];
   const answer = (memory) => answerWith({ status: 'ok', summary: 's', findings: [], memory });
   assert.deepEqual(parseReport(answer([{ scope: 'routine:audit', text: 'Learned' }]), { memoryScopes: scopes }).memory,
     [{ scope: 'routine:audit', text: 'Learned' }]);
-  assert.throws(() => parseReport(answer([{ scope: 'global', text: 'x' }]), { memoryScopes: scopes }),
-    /memory scope 'global' not allowed; use one of: routine:audit, project:project-20/);
-  assert.throws(() => parseReport(answer([{ scope: 'routine:other', text: 'x' }]), { memoryScopes: scopes }), /not allowed/);
-  assert.throws(() => parseReport(answer([{ scope: 'routine:audit', text: ' ' }]), { memoryScopes: scopes }), /memory must be a list/);
-  assert.throws(() => parseReport(answer('notes'), { memoryScopes: scopes }), /memory must be a list/);
+  const parsed = parseReport(answer([{ scope: 'global', text: 'x' }, { scope: 'routine:audit', text: 'Keep' },
+    { scope: 'routine:other', text: 'x' }, { scope: 'routine:audit', text: ' ' }]), { memoryScopes: scopes });
+  assert.deepEqual(parsed.memory, [{ scope: 'routine:audit', text: 'Keep' }]);
+  assert.match(parsed.warning, /dropped 3 invalid memory entries/);
+  assert.match(parseReport(answer('notes'), { memoryScopes: scopes }).warning, /dropped 1 invalid memory entries/);
 });
 
 test('memory from a routine report is saved, and only printed on a dry run', async () => {
@@ -223,14 +224,17 @@ test('memory from a routine report is saved, and only printed on a dry run', asy
   });
 });
 
-test('a report with a disallowed memory scope is an error and saves nothing', async () => {
+test('a report with a disallowed memory scope logs a warning and saves no memory', async () => {
   const { root, configPath } = makeRoutineWorkspace();
   const config = loadConfig(configPath);
   const tracker = fakeTracker();
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'fine', findings: [], memory: [{ scope: 'global', text: 'x' }] }) });
-  assert.equal(await runRoutine(config, config.routines[0], { tracker, which: () => '/bin/claude', launch, stdout: sink(), stderr: sink() }), 1);
-  assert.equal(tracker.reports()[0].status, 'error');
-  withStore(root, {}, (s) => assert.deepEqual(s.listMemory(), []));
+  assert.equal(await runRoutine(config, config.routines[0], { tracker, which: () => '/bin/claude', launch, stdout: sink(), stderr: sink() }), 0);
+  assert.equal(tracker.reports()[0].status, 'ok');
+  withStore(root, {}, (s) => {
+    assert.deepEqual(s.listMemory(), []);
+    assert.match(fs.readFileSync(path.join(s.listRuns({ kind: 'routine' })[0].log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid memory entries/);
+  });
 });
 
 async function cli(root, ...argv) {

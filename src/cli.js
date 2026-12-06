@@ -865,8 +865,8 @@ export async function main(argv, {
         }
         if (action === 'runs') {
           const dotId = args.dot !== undefined ? resolveDot(db, args.dot).id : null;
-          const runs = db.listDutyRunsFeed({ ...args.runsOptions, dotId });
-          stdout.write(`${args.json ? JSON.stringify(runs, null, 2) : runs.map((run) => `#${run.id} ${run.dot?.name ?? '—'} · ${run.duty.title} [${run.status}] ${run.started_at}→${run.finished_at ?? '—'} ${(run.summary ?? '').replace(/\s+/g, ' ').slice(0, 100)}`).join('\n')}\n`);
+          const runs = db.listRunsFeed({ ...args.runsOptions, dotId });
+          stdout.write(`${args.json ? JSON.stringify(runs, null, 2) : runs.map((run) => `#${run.id} ${run.dot?.name ?? '—'} · ${run.duty.title} [${run.status}] ${run.started_at}→${run.ended_at ?? '—'} ${(run.summary ?? '').replace(/\s+/g, ' ').slice(0, 100)}`).join('\n')}\n`);
           return 0;
         }
         const dutyId = action === 'say' && args.ref ? db.dutyIdForRef(args.ref) : args.id;

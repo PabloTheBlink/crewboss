@@ -2,75 +2,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { formatCandidateLabel, selectCandidates } from './candidates.js';
+import { formatCandidateLabel } from './candidates.js';
 import { collectData } from './collect.js';
 import { resolveDot, sayToDuty } from './duties.js';
 import {
-  assertCommunicationAllowed, communicationSection, recordFinished, recordStarted, runEnv,
+  communicationSection, runEnv,
 } from './events.js';
 import { findBinary, writeJson } from './fsutil.js';
 import { acquireLock } from './lock.js';
 import { memorySection, routineReportScopes, routineScopes } from './memory.js';
-import { makeQuotaChecker, quotaReason } from './quota.js';
-import { humanStamp, isoNow, newRunDir } from './rundir.js';
+import { makeQuotaChecker } from './quota.js';
+import { JSON_BLOCK_RE, parseReport } from './report-parser.js';
+import { assertRoundCommunication, beginRound, finishRound, launchRound, selectRoundCandidates, skippedReasons, writeRoundPrompt } from './round.js';
+import { humanStamp, isoNow } from './rundir.js';
 import * as runners from './runners/index.js';
 import { openStore, storePath } from './store.js';
 import { makeTracker } from './trackers/index.js';
 
-export const JSON_BLOCK_RE = /```json\s*([\s\S]*?)\s*```/gi;
-const AGENT_STATUSES = ['ok', 'issues'];
-const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 const TASK_SEVERITIES = new Set(['critical', 'high', 'medium']);
 const OK_STATUSES = new Set(['ok', 'issues', 'skipped']);
 const INLINE_COLLECT_BYTES = 60_000;
 const DETAILS_BYTES = 50_000;
 const ERROR_TAIL_CHARS = 4000;
 const LOCK_HELD = 'Skipped because the routine lock is held.';
-
-const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const nonEmptyString = (v) => typeof v === 'string' && v.trim() !== '';
-
-/**
- * Parse and validate the fenced JSON report at the end of an agent answer. An optional
- * `memory: [{scope, text}]` may only use `memoryScopes` (the routine and its project).
- */
-export function parseReport(answer, { memoryScopes = [] } = {}) {
-  const blocks = [...answer.matchAll(JSON_BLOCK_RE)].map((match) => match[1]);
-  if (!blocks.length) throw new Error('missing fenced JSON report');
-  let report;
-  try {
-    report = JSON.parse(blocks.at(-1));
-  } catch (err) {
-    throw new Error(`malformed JSON report: ${err.message}`);
-  }
-  if (!isObject(report) || !AGENT_STATUSES.includes(report.status)) throw new Error('report needs status ok|issues');
-  if (!nonEmptyString(report.summary)) throw new Error('report needs a nonempty summary');
-  if (!Array.isArray(report.findings)) throw new Error('report needs findings array');
-  for (const finding of report.findings) {
-    if (!isObject(finding) || !['title', 'evidence', 'proposal'].every((k) => nonEmptyString(finding[k]))
-        || !SEVERITIES.includes(finding.severity)) {
-      throw new Error('invalid finding');
-    }
-  }
-  if ('notify' in report) {
-    const { notify } = report;
-    if (!isObject(notify) || typeof notify.send !== 'boolean' || typeof notify.message !== 'string') {
-      throw new Error('notify must contain boolean send and string message');
-    }
-  }
-  if ('memory' in report) {
-    if (!Array.isArray(report.memory)) throw new Error('memory must be a list of {scope, text}');
-    for (const note of report.memory) {
-      if (!isObject(note) || !nonEmptyString(note.text) || typeof note.scope !== 'string') {
-        throw new Error('memory must be a list of {scope, text}');
-      }
-      if (!memoryScopes.includes(note.scope)) {
-        throw new Error(`memory scope '${note.scope}' not allowed; use one of: ${memoryScopes.join(', ')}`);
-      }
-    }
-  }
-  return report;
-}
 
 /** The agent answer without its JSON block. */
 export function agentMarkdown(answer) {
@@ -232,21 +186,6 @@ function writeStatus(runDir, status, summary) {
  * Candidates for a routine: its tier (never paid, filtered by quota) or its fixed
  * tool + model (binary must exist; skipped if the quota plugin says so).
  */
-async function routineCandidates(config, routine, which, quota) {
-  if ('size' in routine) {
-    const { usable, skipped } = await selectCandidates(routine.size, config.tiers, { allowPaid: false, quota });
-    const reasons = skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ');
-    return { candidates: usable, skipReason: usable.length ? null : `Skipped because no candidate is usable${reasons ? `: ${reasons}` : ''}` };
-  }
-  if (!which(routine.tool)) {
-    throw new Error(`Required binary '${routine.tool}' not found in PATH: ${process.env.PATH ?? ''}`);
-  }
-  const candidate = { tool: routine.tool, model: routine.model, paid: false };
-  if (routine.effort) candidate.effort = routine.effort;
-  const reason = await quotaReason(quota, candidate);
-  return { candidates: reason ? [] : [candidate], skipReason: reason ? `Skipped because of ${reason}` : null };
-}
-
 function startupFailureMessage(routine, candidates, skipped) {
   const reasons = skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ');
   const head = 'size' in routine
@@ -317,18 +256,16 @@ async function runWithHistory(config, routine, history, {
   const release = acquireLock(path.join(base, `${name}.lock`), lock);
   if (!release) {
     print(`${name}: skipped: already running`);
-    const runId = history.startRun({ kind: 'routine', name, dryRun });
+    const { id: runId } = beginRound(history, { kind: 'routine', name, dryRun });
     const report = { status: 'skipped', summary: LOCK_HELD, findings: [] };
     const published = await publish(report, LOCK_HELD, 'skipped', runId);
-    history.finishRun(runId, { status: 'skipped', summary: LOCK_HELD });
-    recordFinished(history, runId);
+    finishRound(history, runId, { status: 'skipped', summary: LOCK_HELD }, { event: true });
     return published ? 0 : 1;
   }
 
   try {
-    const runDir = newRunDir(path.join(base, name));
-    const runId = history.startRun({ kind: 'routine', name, dryRun, logDir: runDir });
-    recordStarted(history, runId, `${mode} mode${dryRun ? ' (dry run)' : ''}, project ${routine.project}`);
+    const { id: runId, runDir } = beginRound(history, { kind: 'routine', name, dryRun,
+      base: path.join(base, name), startedMessage: `${mode} mode${dryRun ? ' (dry run)' : ''}, project ${routine.project}` });
     let chosen = null;
     let agentExit = null;
     const agentLog = path.join(runDir, 'agent.log');
@@ -342,7 +279,14 @@ async function runWithHistory(config, routine, history, {
     let collected = '';
 
     try {
-      const { candidates, skipReason } = await routineCandidates(config, routine, which, check);
+      const { usable: candidates, skipped } = await selectRoundCandidates(config, {
+        tier: routine.size, fixed: 'size' in routine ? null : { tool: routine.tool, model: routine.model,
+          ...(routine.effort ? { effort: routine.effort } : {}) }, quota: check, which, allowPaid: false,
+      });
+      const reasons = skippedReasons(skipped);
+      const skipReason = candidates.length ? null : 'size' in routine
+        ? `Skipped because no candidate is usable${reasons ? `: ${reasons}` : ''}`
+        : `Skipped because of ${skipped[0].reason}`;
       if (skipReason) {
         status = 'skipped';
         summary = skipReason;
@@ -355,18 +299,17 @@ async function runWithHistory(config, routine, history, {
           });
           fs.writeFileSync(collectPath, collected, 'utf8');
         }
-        if (candidates.some((c) => c.tool === 'claude')) {
-          assertCommunicationAllowed(routine.disallowed_tools ?? [], `routine '${name}' disallowed_tools`);
-        }
+        assertRoundCommunication(candidates, routine.disallowed_tools ?? [], `routine '${name}' disallowed_tools`);
         const openTasks = await activeTracker.openTasks(routine.project);
         const memory = memorySection(history, routineScopes(routine), config.memoryMaxBytes);
         const communication = communicationSection(config.preamble, { claude: candidates[0]?.tool === 'claude' });
         const { prompt, attachment } = buildRoutinePrompt(config, { ...routine, mode }, {
           openTasks, collected, collectPath, memory, communication,
         });
-        fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt, 'utf8');
+        writeRoundPrompt(runDir, prompt);
 
-        const result = await runners.launchWithFallback(candidates, prompt, runDir, config.root, {
+        const result = await launchRound({ candidates, prompt, runDir, workDir: config.root,
+          startupFailure: (failed) => startupFailureMessage(routine, candidates, failed), options: {
           mode,
           storeDir: path.dirname(storePath(config.root)),
           attachment,
@@ -379,15 +322,15 @@ async function runWithHistory(config, routine, history, {
           clock,
           stdout,
           stderr,
-        });
-        if (!result.chosen) throw new Error(startupFailureMessage(routine, candidates, result.skipped));
+        } });
         chosen = result.chosen;
         if (result.error) throw result.error;
         agentExit = result.proc.returncode;
         if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}; log: ${tail(agentLog, 1200)}`);
-        const answer = fs.readFileSync(answerPath, 'utf8');
+        const answer = result.answer;
         try {
           report = parseReport(answer, { memoryScopes: routineReportScopes(routine) });
+          if (report.warning) fs.appendFileSync(agentLog, `\nWarning: ${report.warning}\n`);
         } catch (err) {
           throw new Error(`${err.message}; raw tail: ${answer.slice(-1500)}`);
         }
@@ -430,8 +373,8 @@ async function runWithHistory(config, routine, history, {
       if (dryRun) print(`DRY RUN memory [${note.scope}] ${note.text}`);
       else history.addMemory({ scope: note.scope, text: note.text, author: `routine:${name}` });
     }
-    history.finishRun(runId, { status, summary, tool: chosen?.tool ?? null, model: chosen?.model ?? null, exitCode: agentExit });
-    recordFinished(history, runId, { answerPath: fs.existsSync(answerPath) ? answerPath : null });
+    finishRound(history, runId, { status, summary, tool: chosen?.tool ?? null, model: chosen?.model ?? null, exitCode: agentExit },
+      { event: true, answerPath: fs.existsSync(answerPath) ? answerPath : null });
     if (!published) return 1;
     print(`${name}: ${status}: ${summary} (${runDir})`);
     return OK_STATUSES.has(status) ? 0 : 1;

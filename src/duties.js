@@ -4,16 +4,17 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { formatCandidateLabel, selectCandidates } from './candidates.js';
-import { assertCommunicationAllowed, detectLanguage } from './events.js';
+import { formatCandidateLabel } from './candidates.js';
+import { detectLanguage } from './events.js';
 import { isDir } from './fsutil.js';
 import { acquireLock, isLockHeld } from './lock.js';
 import { memorySection } from './memory.js';
 import { describeConfiguredPersonas, loadConfiguredPersona } from './personas.js';
 import { makeQuotaChecker } from './quota.js';
+import { parseReport } from './report-parser.js';
 import { runPlugin } from './plugin.js';
-import { newRunDir } from './rundir.js';
-import { agentMarkdown, formatOpenTasks, JSON_BLOCK_RE, parseReport, publishRoutineReport } from './routines.js';
+import { beginRound, finishRound, launchRound, selectRoundCandidates, writeRoundPrompt } from './round.js';
+import { agentMarkdown, formatOpenTasks, publishRoutineReport } from './routines.js';
 import * as runners from './runners/index.js';
 import { openStore, storePath } from './store.js';
 import { makeTracker } from './trackers/index.js';
@@ -195,7 +196,7 @@ function conversationLines(messages, unread, speaker = 'Duty', digest = '') {
 export function planSession(duty, lastRun, now = new Date(), newId = randomUUID) {
   const t = now.getTime();
   const opened = duty.session_started_at ? Date.parse(duty.session_started_at) : NaN;
-  const finished = lastRun?.finished_at ? Date.parse(lastRun.finished_at) : NaN;
+  const finished = lastRun?.ended_at ? Date.parse(lastRun.ended_at) : NaN;
   const resume = Boolean(duty.session_id)
     && Number.isFinite(opened) && t - opened < SESSION_MAX_AGE_MS
     && SESSION_OK_STATUSES.includes(lastRun?.status)
@@ -367,7 +368,7 @@ export function resolveDot(db, ref) {
 
 export function dutyView(db, id) {
   const duty = db.getDuty(id);
-  return duty ? { ...duty, runs: db.listDutyRuns(id, 5), messages: db.listDutyMessages(id, 5) } : null;
+  return duty ? { ...duty, runs: db.listRuns({ kind: 'duty', dutyId: id, limit: 5 }), messages: db.listDutyMessages(id, 5) } : null;
 }
 
 export function dotView(db, idOrName) {
@@ -375,7 +376,7 @@ export function dotView(db, idOrName) {
   if (!dot) return null;
   const duties = db.listDuties({ status: 'all', dotId: dot.id, role: 'responsibility' });
   const ids = duties.map((d) => d.id);
-  const latestRuns = db.listLatestDutyRuns(ids);
+  const latestRuns = db.listLatestRunsByDuty(ids);
   const waitingQuestions = db.listWaitingDutyQuestions(ids);
   const responsibilities = duties.map((d) => ({
     ...d,
@@ -471,57 +472,6 @@ export function planRound(db, duty, { wakeReasons = [], runId = null, now = new 
   const max = duty.deep_max_per_hour ?? DEFAULT_DEEP_MAX_PER_HOUR;
   const used = db.countDeepRuns(duty.id, new Date(now.getTime() - 60 * MINUTES).toISOString());
   return used >= max ? { deep: false, capped: true } : { deep: true, capped: false };
-}
-
-export function parseDutyReport(answer, now = new Date(), { home = false } = {}) {
-  const blocks = [...answer.matchAll(JSON_BLOCK_RE)];
-  if (!blocks.length) throw new Error('missing fenced JSON report');
-  let raw;
-  try { raw = JSON.parse(blocks.at(-1)[1]); } catch (err) { throw new Error(`malformed JSON report: ${err.message}`); }
-  const status = raw?.status ?? (home ? 'active' : undefined);
-  if (!raw || typeof raw !== 'object' || !['active', 'done'].includes(status)) throw new Error('duty report needs status active|done');
-  if (raw.actions !== undefined && !Array.isArray(raw.actions)) throw new Error('duty report needs actions array');
-  if (raw.memory !== undefined && !Array.isArray(raw.memory)) throw new Error('duty report needs memory array');
-  if (raw.messages !== undefined && (!Array.isArray(raw.messages) || !raw.messages.every(validText))) throw new Error('duty report needs messages array');
-  if (raw.question !== undefined && !validText(raw.question)) throw new Error('duty report question must not be empty');
-  if (raw.question && status === 'done') throw new Error('duty cannot be done while asking a question');
-  const rawFindings = raw.findings === undefined ? [] : raw.findings;
-  if (!Array.isArray(rawFindings)) throw new Error('report needs findings array');
-  parseReport(`\`\`\`json\n${JSON.stringify({ status: 'ok', summary: raw.summary, findings: [] })}\n\`\`\``);
-  let droppedFindings = 0;
-  const findings = [];
-  for (const item of rawFindings) {
-    if (typeof item === 'string') {
-      findings.push({ severity: 'low', title: item, evidence: '', proposal: '' });
-      continue;
-    }
-    const candidate = item;
-    try {
-      parseReport(`\`\`\`json\n${JSON.stringify({ status: 'issues', summary: raw.summary, findings: [candidate] })}\n\`\`\``);
-      findings.push(candidate);
-    } catch { droppedFindings++; }
-  }
-  const actions = (raw.actions ?? []).filter(validText);
-  const memory = (raw.memory ?? []).filter(validText);
-  const droppedActions = (raw.actions?.length ?? 0) - actions.length;
-  const droppedMemory = (raw.memory?.length ?? 0) - memory.length;
-  const value = raw.next_check_in_minutes;
-  let nextCheckAt;
-  const warnings = [];
-  if (droppedFindings) warnings.push(`dropped ${droppedFindings} invalid findings`);
-  if (droppedActions) warnings.push(`dropped ${droppedActions} invalid actions`);
-  if (droppedMemory) warnings.push(`dropped ${droppedMemory} invalid memory entries`);
-  if (home && (value === undefined || value === null)) {
-    nextCheckAt = new Date(now.getTime() + 180 * MINUTES).toISOString();
-  } else if (!Number.isFinite(value) || value <= 0) {
-    warnings.push(home ? 'Invalid next_check_in_minutes; leaving unscheduled.' : 'Invalid or missing next_check_in_minutes; using 24 hours.');
-    nextCheckAt = home ? null : new Date(now.getTime() + DAY * MINUTES).toISOString();
-  } else {
-    const minutes = Math.max(15, Math.min(7 * DAY, value));
-    nextCheckAt = new Date(now.getTime() + minutes * MINUTES).toISOString();
-  }
-  const digest = validText(raw.digest) ? Array.from(raw.digest.trim()).slice(0, 1200).join('') : undefined;
-  return { ...raw, actions, memory, findings, digest, status, nextCheckAt, warning: warnings.length ? warnings.join(' ') : null };
 }
 
 export function validateDutyMessage(text) {
@@ -632,13 +582,15 @@ export async function runDuty(config, duty, {
     // A detached home turn may have been queued just before its dot was paused.
     if (!dryRun && duty.dot_id && db.getDot(duty.dot_id)?.paused_at) return 0;
     const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: db });
-    const runDir = dryRun ? null : newRunDir(path.join(base, duty.id), nowDate(clock));
+    const round = dryRun ? null : beginRound(db, { kind: 'duty', name: duty.title, dutyId: duty.id,
+      base: path.join(base, duty.id), when: nowDate(clock), startedAt: nowDate(clock).toISOString() });
+    const runDir = round?.runDir ?? null;
     if (runDir) {
       fs.writeFileSync(path.join(runDir, 'prompt.txt'), '');
       fs.writeFileSync(path.join(runDir, 'agent.log'), '');
       fs.writeFileSync(path.join(runDir, 'answer.md'), '');
     }
-    const runId = dryRun ? null : db.startDutyRun(duty.id, runDir, nowDate(clock).toISOString());
+    const runId = round?.id ?? null;
     // Wake reasons go into this round's prompt and are cleared as the round starts (a dry run only reads them).
     const current = db.getDuty(duty.id) ?? duty;
     const wakeReasons = dryRun ? (current.wake_reasons ?? []) : db.takeWakeReasons(duty.id);
@@ -646,6 +598,7 @@ export async function runDuty(config, duty, {
     const dot = rawDot ? { ...rawDot, watches: db.listWatches({ dotId: rawDot.id }) } : null;
     const isHome = duty.role === 'home';
     let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
+    let chosen = null; let agentExit = null;
     let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = []; let updateIds = []; let brief = false;
     try {
       const effectiveMode = isHome ? (dot?.mode ?? duty.mode) : duty.mode;
@@ -655,13 +608,13 @@ export async function runDuty(config, duty, {
       const size = effectiveSize ?? persona?.size ?? 'medium';
       const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
       // Normal rounds never use paid models. Only a deep round of a duty with deep_allow_paid may.
-      let { usable, skipped } = await selectCandidates(size, config.tiers, { allowPaid: false, quota: check });
+      let { usable, skipped } = await selectRoundCandidates(config, { tier: size, allowPaid: false, quota: check });
       const plan = planRound(db, current, { wakeReasons, runId, now: nowDate(clock) });
       let deepCandidates = [];
       let deepNote = null;
       if (plan.deep) {
-        const deepSel = await selectCandidates(current.deep_size, config.tiers,
-          { allowPaid: current.deep_allow_paid === true, quota: check });
+        const deepSel = await selectRoundCandidates(config, { tier: current.deep_size,
+          allowPaid: current.deep_allow_paid === true, quota: check });
         if (deepSel.usable.length) {
           deepCandidates = deepSel.usable;
           // The normal candidates stay behind the deep ones as startup fallback.
@@ -685,8 +638,8 @@ export async function runDuty(config, duty, {
       if (isHome && dot) {
         const owned = db.listDuties({ status: 'all', dotId: dot.id, role: 'responsibility' });
         const ownedIds = owned.map((d) => d.id);
-        const latestRuns = db.listLatestDutyRuns(ownedIds);
-        const briefRuns = brief ? db.listDutyRunsBatch(ownedIds, { since: dot.last_brief_on ? `${dot.last_brief_on}T00:00:00` : null, limitPerDuty: 5 }) : new Map();
+        const latestRuns = db.listLatestRunsByDuty(ownedIds);
+        const briefRuns = brief ? db.listRunsByDutyBatch(ownedIds, { since: dot.last_brief_on ? `${dot.last_brief_on}T00:00:00` : null, limitPerDuty: 5 }) : new Map();
         const waitingQuestions = db.listWaitingDutyQuestions(ownedIds);
         responsibilities = owned.map((d) => ({
           ...d,
@@ -697,23 +650,23 @@ export async function runDuty(config, duty, {
       }
       const prompt = buildDutyPrompt(config, { ...current, mode: effectiveMode }, {
         persona, dot, otherDots: isHome && dot ? db.listDots() : [], responsibilities, brief, memory: memorySection(db, scopes, config.memoryMaxBytes),
-        runs: db.listDutyRuns(duty.id, 6).filter((r) => r.id !== runId && r.finished_at).slice(0, 5), openTasks,
+        runs: db.listRuns({ kind: 'duty', dutyId: duty.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5), openTasks,
         messages: db.listDutyMessages(duty.id, RECENT_MESSAGE_LIMIT), unread, updates, wakeReasons, roundKind, now,
       });
       unreadIds = unread.map((m) => m.id);
       updateIds = updates.map((m) => m.id);
-      const lastRun = db.listDutyRuns(duty.id, 3).find((r) => r.id !== runId && r.finished_at);
+      const lastRun = db.listRuns({ kind: 'duty', dutyId: duty.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
       let session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
       if (dryRun) {
         stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, deep: deepCandidates.length > 0, deep_note: deepNote, skipped, session: session && { id: session.id, resume: session.resume }, prompt }, null, 2)}\n`);
         return 0;
       }
-      fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt);
+      writeRoundPrompt(runDir, prompt);
       if (deepNote) fs.appendFileSync(path.join(runDir, 'agent.log'), `${deepNote}\n`);
       // Leave the plan on the run before launching, so a round that dies still counts against the hourly cap.
       const recordPlan = (candidate) => {
         const deepChosen = candidate ? deepCandidates.includes(candidate) : deepCandidates.length > 0;
-        db.setDutyRunPlan(runId, {
+        db.setRunPlan(runId, {
           deep: deepChosen,
           tier: deepChosen ? current.deep_size : size,
           model: candidate ? formatCandidateLabel(candidate) : null,
@@ -727,14 +680,13 @@ export async function runDuty(config, duty, {
         if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
         const allowedTools = persona?.allowedTools ?? [];
         const disallowedTools = persona?.disallowedTools ?? [];
-        if (persona && usable.some((c) => c.tool === 'claude')) {
-          assertCommunicationAllowed(disallowedTools, `persona '${persona.name}' disallowed_tools`);
-        }
-        const attempt = (candidates, sess) => runners.launchWithFallback(candidates, prompt, runDir, workDir, {
+        if (persona) writeRoundPrompt(runDir, prompt, { candidates: usable, disallowedTools,
+          where: `persona '${persona.name}' disallowed_tools` });
+        const attempt = (candidates, sess) => launchRound({ candidates, prompt, runDir, workDir, options: {
           mode: effectiveMode, allowedTools, disallowedTools, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `duty:${duty.id}` },
           timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
           session: sess, checkStartup: true, launcher: launch, stdout, stderr,
-        });
+        } });
         const failed = (r) => !r.chosen || r.error || r.proc?.returncode;
         let result;
         if (session?.resume) {
@@ -750,6 +702,8 @@ export async function runDuty(config, duty, {
         } else {
           result = await attempt(usable, session);
         }
+        chosen = result.chosen;
+        agentExit = result.proc?.returncode ?? null;
         // Remember the conversation only if claude ran it; any other tool leaves nothing to resume.
         if (result.chosen) {
           if (result.chosen.tool === 'claude' && session) db.setDutySession(duty.id, session.id, session.startedAt);
@@ -759,8 +713,8 @@ export async function runDuty(config, duty, {
         if (!result.chosen) throw new Error('all candidates failed at startup');
         if (result.error) throw result.error;
         if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}`);
-        const answer = fs.readFileSync(path.join(runDir, 'answer.md'), 'utf8');
-        const parsed = parseDutyReport(answer, nowDate(clock), { home: isHome });
+        const answer = result.answer;
+        const parsed = parseReport(answer, { kind: 'duty', now: nowDate(clock), home: isHome });
         status = parsed.status === 'done' ? 'ok' : parsed.findings.length ? 'issues' : 'ok';
         summary = parsed.summary; actions = parsed.actions; nextCheckAt = parsed.nextCheckAt; warning = parsed.warning;
         report = parsed; body = agentMarkdown(answer);
@@ -778,15 +732,16 @@ export async function runDuty(config, duty, {
         const source = `duty:${duty.id}`;
         const output = await publishRoutineReport(activeTracker, { name: source, project: duty.project, assignee: duty.assignee ?? '' },
           { findings: report.findings, summary }, { title: `${duty.title} ${nowDate(clock).toLocaleString()}`, body: body || summary, status: runStatus });
-        db.recordReport({ project: duty.project, source, title: duty.title, status: runStatus, summary,
+        db.recordReport({ runId, project: duty.project, source, title: duty.title, status: runStatus, summary,
           body: body || summary, findings: output.findings });
       } catch (err) { stderr.write(`duty ${duty.id}: reporting error: ${err.message}\n`); }
     }
     const memoryScope = isHome && dot ? `dot:${dot.id}` : `duty:${duty.id}`;
     for (const note of report.memory ?? []) db.addMemory({ scope: memoryScope, text: note, author: memoryScope });
-    const previous = db.listDutyRuns(duty.id, 2).find((r) => r.id !== runId);
-    db.finishDutyRun(runId, { status: runStatus, summary, actions, digest: report.digest, nextCheckAt,
-      readMessageIds: unreadIds, readUpdateIds: updateIds }, nowDate(clock).toISOString());
+    const previous = db.listRuns({ kind: 'duty', dutyId: duty.id, limit: 2 }).find((r) => r.id !== runId);
+    finishRound(db, runId, { status: runStatus, summary, actions, digest: report.digest, nextCheckAt,
+      tool: chosen?.tool ?? null, model: chosen ? formatCandidateLabel(chosen) : undefined, exitCode: agentExit,
+      readMessageIds: unreadIds, readUpdateIds: updateIds, endedAt: nowDate(clock).toISOString() });
     if (brief && dot && (runStatus === 'ok' || runStatus === 'issues')) {
       db.setDotLastBrief(dot.id, localDateString(nowDate(clock)), nowDate(clock).toISOString());
     }
@@ -827,7 +782,7 @@ export async function tick(config, options = {}) {
   const release = acquireLock(path.join(config.logsDir, 'duties', 'tick.lock'), options.lock ?? {});
   try {
     if (!release) return 0;
-    db.reapOrphanDutyRuns(config.logsDir, options.lock ?? {});
+    db.reapOrphanDutyRounds(config.logsDir, options.lock ?? {});
     await deliverDutyMessages(config, db, options);
     const now = nowDate(options.clock ?? Date.now);
     const nowIso = now.toISOString();
@@ -846,7 +801,7 @@ export async function tick(config, options = {}) {
       if (!isBriefDue(dot, now) || !dot.home_duty_id || dueHomes.has(dot.home_duty_id)) continue;
       const home = db.getDuty(dot.home_duty_id);
       if (!home || home.status !== 'active') continue;
-      const lastRun = db.listDutyRuns(home.id, 1)[0];
+      const lastRun = db.listRuns({ kind: 'duty', dutyId: home.id, limit: 1 })[0];
       if (lastRun && (lastRun.status === 'error' || lastRun.status === 'skipped')
         && now.getTime() - Date.parse(lastRun.started_at) < 60 * MINUTES) continue;
       dueHomes.set(home.id, home);

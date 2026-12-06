@@ -355,6 +355,53 @@ export const MIGRATIONS = [
     version: 20,
     sql: 'ALTER TABLE dots ADD COLUMN paused_at TEXT;',
   },
+  {
+    version: 21,
+    // Foreign keys are disabled around this transaction by migrate; child tables keep
+    // pointing to runs while the parent is rebuilt with the wider kind constraint.
+    rebuildRuns: true,
+    sql: `
+      CREATE TABLE runs_v21 (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('agent', 'routine', 'duty')),
+        name TEXT NOT NULL,
+        tool TEXT,
+        model TEXT,
+        status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'ok', 'issues', 'error', 'skipped')),
+        exit_code INTEGER,
+        dry_run INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        duration_ms INTEGER,
+        log_dir TEXT,
+        summary TEXT NOT NULL DEFAULT '',
+        pid INTEGER,
+        work_dir TEXT,
+        notify TEXT,
+        preflight_required INTEGER NOT NULL DEFAULT 0,
+        duty_id TEXT REFERENCES duties (id) ON DELETE CASCADE,
+        actions TEXT NOT NULL DEFAULT '[]',
+        next_check_at TEXT,
+        deep INTEGER NOT NULL DEFAULT 0,
+        tier TEXT
+      );
+      INSERT INTO runs_v21 (id, kind, name, tool, model, status, exit_code, dry_run,
+        started_at, ended_at, duration_ms, log_dir, summary, pid, work_dir, notify, preflight_required)
+        SELECT id, kind, name, tool, model, status, exit_code, dry_run,
+          started_at, ended_at, duration_ms, log_dir, summary, pid, work_dir, notify, preflight_required FROM runs;
+      INSERT INTO runs_v21 (kind, name, model, status, started_at, ended_at, duration_ms,
+        log_dir, summary, duty_id, actions, next_check_at, deep, tier)
+        SELECT 'duty', d.title, r.model, r.status, r.started_at, r.finished_at,
+          CASE WHEN r.finished_at IS NOT NULL THEN ROUND((julianday(r.finished_at) - julianday(r.started_at)) * 86400000) END,
+          r.log_dir, r.summary, r.duty_id, r.actions, r.next_check_at, r.deep, r.tier
+          FROM duty_runs r JOIN duties d ON d.id = r.duty_id ORDER BY r.id;
+      DROP TABLE runs;
+      ALTER TABLE runs_v21 RENAME TO runs;
+      CREATE INDEX runs_kind_name_started ON runs (kind, name, started_at);
+      CREATE INDEX runs_duty_id ON runs (duty_id, id);
+      DROP TABLE duty_runs;
+    `,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -427,15 +474,15 @@ function dutyRow(row) {
   };
 }
 
-/** Duty runs carry actions as JSON text and deep as 0/1; callers get an array and a boolean. */
-function dutyRunRow(row) {
-  return { ...row, actions: JSON.parse(row.actions), ...('deep' in row ? { deep: Boolean(row.deep) } : {}) };
+/** Duty rounds carry actions as JSON text and deep as 0/1; callers get an array and a boolean. */
+function roundRow(row) {
+  return { ...row, actions: JSON.parse(row.actions), deep: Boolean(row.deep) };
 }
-const DOT_SELECT = `SELECT d.*, h.id AS home_duty_id, latest.summary AS status, latest.finished_at AS status_at,
+const DOT_SELECT = `SELECT d.*, h.id AS home_duty_id, latest.summary AS status, latest.ended_at AS status_at,
   (SELECT MAX(id) FROM duty_messages WHERE duty_id = h.id) AS last_message_id
   FROM dots d LEFT JOIN duties h ON h.dot_id = d.id AND h.role = 'home'
-  LEFT JOIN duty_runs latest ON latest.id = (
-    SELECT id FROM duty_runs WHERE duty_id = h.id AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1)`;
+  LEFT JOIN runs latest ON latest.id = (
+    SELECT id FROM runs WHERE duty_id = h.id AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1)`;
 function dotRow(row) {
   return row ? { ...row, status: row.status === null ? null : row.status.replace(/\s+/g, ' ').trim().slice(0, 200) } : null;
 }
@@ -475,14 +522,18 @@ export function migrate(db, migrations = MIGRATIONS) {
   for (const migration of migrations) {
     if (migration.version <= current) continue;
     try {
+      if (migration.rebuildRuns) db.exec('PRAGMA foreign_keys = OFF');
       inTransaction(db, () => {
         if (readVersion(db) >= migration.version) return;
         db.exec(migration.sql);
+        if (migration.rebuildRuns && db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('foreign key check failed');
         db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
           .run(String(migration.version));
       });
     } catch (err) {
       throw new StoreError(`schema migration ${migration.version} failed: ${err.message}`);
+    } finally {
+      if (migration.rebuildRuns) db.exec('PRAGMA foreign_keys = ON');
     }
   }
   return readVersion(db);
@@ -519,7 +570,7 @@ export class Store {
     try {
       this.version = migrate(this.db, migrations);
       if (this.version >= 2) this.reapOrphanRuns(isAlive);
-      if (this.version >= 11) this.reapOrphanDutyRuns();
+      if (this.version >= 21) this.reapOrphanDutyRounds();
       this.fts = this.version >= 3 ? ensureMemoryIndex(this.db, fts5 ?? hasFts5(this.db)) : false;
     } catch (err) {
       this.close();
@@ -538,9 +589,9 @@ export class Store {
   }
 
   /** Mark interrupted duty rounds whose per-duty lock is no longer held. */
-  reapOrphanDutyRuns(logsDir = null, lock = {}) {
-    const running = this.db.prepare("SELECT id, duty_id, log_dir FROM duty_runs WHERE status = 'running'").all();
-    const mark = this.db.prepare("UPDATE duty_runs SET status = 'error', summary = ?, finished_at = ? WHERE id = ? AND status = 'running'");
+  reapOrphanDutyRounds(logsDir = null, lock = {}) {
+    const running = this.db.prepare("SELECT id, duty_id, log_dir FROM runs WHERE kind = 'duty' AND status = 'running'").all();
+    const mark = this.db.prepare("UPDATE runs SET status = 'error', summary = ?, ended_at = ? WHERE id = ? AND status = 'running'");
     let reaped = 0;
     for (const row of running) {
       // Existing rounds store their log directory; tick also knows the current logs directory.
@@ -800,26 +851,26 @@ export class Store {
     });
   }
 
-  listLatestDutyRuns(dutyIds) {
+  listLatestRunsByDuty(dutyIds) {
     if (!dutyIds.length) return new Map();
     const placeholders = dutyIds.map(() => '?').join(', ');
-    const rows = this.db.prepare(`SELECT r.* FROM duty_runs r
-      INNER JOIN (SELECT duty_id, MAX(id) AS max_id FROM duty_runs WHERE duty_id IN (${placeholders}) GROUP BY duty_id) latest
+    const rows = this.db.prepare(`SELECT r.* FROM runs r
+      INNER JOIN (SELECT duty_id, MAX(id) AS max_id FROM runs WHERE kind = 'duty' AND duty_id IN (${placeholders}) GROUP BY duty_id) latest
       ON r.id = latest.max_id`).all(...dutyIds);
-    return new Map(rows.map((row) => [row.duty_id, dutyRunRow(row)]));
+    return new Map(rows.map((row) => [row.duty_id, roundRow(row)]));
   }
 
-  listDutyRunsBatch(dutyIds, { since = null, limitPerDuty = 5 } = {}) {
+  listRunsByDutyBatch(dutyIds, { since = null, limitPerDuty = 5 } = {}) {
     if (!dutyIds.length) return new Map();
     const placeholders = dutyIds.map(() => '?').join(', ');
     const whereSince = since ? 'AND started_at >= ?' : '';
     const params = since ? [...dutyIds, since] : [...dutyIds];
-    const rows = this.db.prepare(`SELECT * FROM duty_runs WHERE duty_id IN (${placeholders}) ${whereSince} ORDER BY id DESC`).all(...params);
+    const rows = this.db.prepare(`SELECT * FROM runs WHERE kind = 'duty' AND duty_id IN (${placeholders}) ${whereSince} ORDER BY id DESC`).all(...params);
     const byDuty = new Map();
     for (const row of rows) {
       const list = byDuty.get(row.duty_id) ?? [];
       if (list.length < limitPerDuty) {
-        list.push(dutyRunRow(row));
+        list.push(roundRow(row));
         byDuty.set(row.duty_id, list);
       }
     }
@@ -836,76 +887,60 @@ export class Store {
     return new Map(rows.map((row) => [row.duty_id, { ...row }]));
   }
 
-  startDutyRun(id, logDir, now = new Date().toISOString()) {
-    const result = this.db.prepare(`INSERT INTO duty_runs (duty_id, started_at, status, log_dir)
-      VALUES (?, ?, 'running', ?)`).run(id, now, logDir);
-    return Number(result.lastInsertRowid);
+  #updateDutyAfterRun(dutyId, { status, digest, nextCheckAt, readMessageIds = [], readUpdateIds = [] }, now) {
+    if (digest !== undefined) this.db.prepare('UPDATE duties SET digest = ? WHERE id = ?').run(digest, dutyId);
+    const markRead = this.db.prepare("UPDATE duty_messages SET read_at = ? WHERE id = ? AND duty_id = ? AND direction = 'in' AND read_at IS NULL");
+    for (const id of readMessageIds) markRead.run(now, id, dutyId);
+    const markUpdateRead = this.db.prepare(`UPDATE duty_messages SET read_at = ? WHERE id = ? AND direction = 'out'
+      AND kind = 'update' AND read_at IS NULL AND duty_id IN
+      (SELECT id FROM duties WHERE dot_id = (SELECT dot_id FROM duties WHERE id = ?) AND role = 'responsibility')`);
+    for (const id of readUpdateIds) markUpdateRead.run(now, id, dutyId);
+    this.db.prepare(`UPDATE duties SET last_run_at = ?,
+      next_check_at = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
+        OR wake_reasons <> '[]' THEN ? ELSE ? END,
+      awaiting_reply = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
+        THEN 0 ELSE awaiting_reply END,
+      status = CASE WHEN ? = 'done' THEN 'done' ELSE status END,
+      updated_at = ? WHERE id = ?`).run(now, dutyId, now, nextCheckAt, dutyId, status, now, dutyId);
   }
 
-  finishDutyRun(runId, { status, summary, actions = [], digest, nextCheckAt, readMessageIds = [], readUpdateIds = [] }, now = new Date().toISOString()) {
-    return inTransaction(this.db, () => {
-      const row = this.db.prepare('SELECT duty_id FROM duty_runs WHERE id = ?').get(runId);
-      this.db.prepare(`UPDATE duty_runs SET finished_at = ?, status = ?, summary = ?, actions = ?, next_check_at = ? WHERE id = ?`)
-        .run(now, status, summary, JSON.stringify(actions), nextCheckAt, runId);
-      if (digest !== undefined) this.db.prepare('UPDATE duties SET digest = ? WHERE id = ?').run(digest, row.duty_id);
-      const markRead = this.db.prepare("UPDATE duty_messages SET read_at = ? WHERE id = ? AND duty_id = ? AND direction = 'in' AND read_at IS NULL");
-      for (const id of readMessageIds) markRead.run(now, id, row.duty_id);
-      const markUpdateRead = this.db.prepare(`UPDATE duty_messages SET read_at = ? WHERE id = ? AND direction = 'out'
-        AND kind = 'update' AND read_at IS NULL AND duty_id IN
-        (SELECT id FROM duties WHERE dot_id = (SELECT dot_id FROM duties WHERE id = ?) AND role = 'responsibility')`);
-      for (const id of readUpdateIds) markUpdateRead.run(now, id, row.duty_id);
-      this.db.prepare(`UPDATE duties SET last_run_at = ?,
-        next_check_at = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
-          OR wake_reasons <> '[]' THEN ? ELSE ? END,
-        awaiting_reply = CASE WHEN EXISTS (SELECT 1 FROM duty_messages WHERE duty_id = ? AND direction = 'in' AND read_at IS NULL)
-          THEN 0 ELSE awaiting_reply END,
-        status = CASE WHEN ? = 'done' THEN 'done' ELSE status END,
-        updated_at = ? WHERE id = ?`).run(now, row.duty_id, now, nextCheckAt, row.duty_id, status, now, row.duty_id);
-    });
-  }
-
-  listDutyRuns(id, limit = 5) {
-    return this.db.prepare('SELECT * FROM duty_runs WHERE duty_id = ? ORDER BY id DESC LIMIT ?').all(id, limit)
-      .map(dutyRunRow);
-  }
-
-  listDutyRunsFeed({ after = null, dotId = null, limit = 100, changedSince = null } = {}) {
+  listRunsFeed({ after = null, dotId = null, limit = 100, changedSince = null } = {}) {
     const where = [];
     const params = [];
     if (after !== null) { where.push('r.id > ?'); params.push(after); }
     if (dotId !== null) { where.push('d.dot_id = ?'); params.push(dotId); }
     if (changedSince !== null) {
-      where.push('(r.started_at >= ? OR r.finished_at >= ?)');
+      where.push('(r.started_at >= ? OR r.ended_at >= ?)');
       params.push(changedSince, changedSince);
     }
     const rows = this.db.prepare(`SELECT r.*, d.title AS duty_title, d.role AS duty_role,
       d.persona AS duty_persona, dot.id AS dot_meta_id, dot.name AS dot_name
-      FROM duty_runs r JOIN duties d ON d.id = r.duty_id
+      FROM runs r JOIN duties d ON d.id = r.duty_id
       LEFT JOIN dots dot ON dot.id = d.dot_id
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY r.id ${after === null ? 'DESC' : 'ASC'} LIMIT ?`).all(...params, limit);
     if (after === null) rows.reverse();
     return rows.map(({ duty_title, duty_role, duty_persona, dot_meta_id, dot_name, ...row }) => ({
-      ...dutyRunRow(row),
+      ...roundRow(row),
       duty: { id: row.duty_id, title: duty_title, role: duty_role, persona: duty_persona },
       dot: dot_meta_id === null ? null : { id: dot_meta_id, name: dot_name },
     }));
   }
 
   /** Record how a round runs: whether it is deep, and the tier and model chosen for it. */
-  setDutyRunPlan(runId, { deep, tier, model }) {
-    this.db.prepare('UPDATE duty_runs SET deep = ?, tier = ?, model = ? WHERE id = ?').run(deep ? 1 : 0, tier, model, runId);
+  setRunPlan(runId, { deep, tier, model }) {
+    this.db.prepare('UPDATE runs SET deep = ?, tier = ?, model = ? WHERE id = ? AND kind = ?').run(deep ? 1 : 0, tier, model, runId, 'duty');
   }
 
   /** Deep rounds of a duty started at or after `since`. */
   countDeepRuns(id, since) {
-    return Number(this.db.prepare('SELECT COUNT(*) AS n FROM duty_runs WHERE duty_id = ? AND deep = 1 AND julianday(started_at) >= julianday(?)')
+    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE kind = 'duty' AND duty_id = ? AND deep = 1 AND julianday(started_at) >= julianday(?)")
       .get(id, since).n);
   }
 
   /** True if the duty has a round other than `exceptRunId` started at or after `since`. */
   hasRunSince(id, since, exceptRunId = null) {
-    return Boolean(this.db.prepare('SELECT 1 FROM duty_runs WHERE duty_id = ? AND id IS NOT ? AND julianday(started_at) >= julianday(?) LIMIT 1')
+    return Boolean(this.db.prepare("SELECT 1 FROM runs WHERE kind = 'duty' AND duty_id = ? AND id IS NOT ? AND julianday(started_at) >= julianday(?) LIMIT 1")
       .get(id, exceptRunId, since));
   }
 
@@ -1109,13 +1144,16 @@ export class Store {
 
   // History of runs and reports.
 
-  startRun({ kind, name, dryRun = false, logDir = null, workDir = null, notify = null, preflightRequired = false, reserved = false }) {
+  startRun({ kind, name, dryRun = false, logDir = null, workDir = null, notify = null, preflightRequired = false,
+    reserved = false, dutyId = null, startedAt = isoNow() }) {
     // `notify` needs migration 6; a database opened with older migrations (tests) simply lacks it.
     const withNotify = this.version >= 6;
     const withPreflight = this.version >= 10;
-    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''}${withPreflight ? ', preflight_required' : ''})
-      VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''}${withPreflight ? ', ?' : ''})`)
-      .run(kind, name, dryRun ? 1 : 0, isoNow(), logDir, reserved ? null : this.pid, workDir, ...(withNotify ? [notify] : []), ...(withPreflight ? [preflightRequired ? 1 : 0] : []));
+    const withDuty = this.version >= 21;
+    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''}${withPreflight ? ', preflight_required' : ''}${withDuty ? ', duty_id' : ''})
+      VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''}${withPreflight ? ', ?' : ''}${withDuty ? ', ?' : ''})`)
+      .run(kind, name, dryRun ? 1 : 0, startedAt, logDir, kind === 'duty' ? null : reserved ? null : this.pid, workDir,
+        ...(withNotify ? [notify] : []), ...(withPreflight ? [preflightRequired ? 1 : 0] : []), ...(withDuty ? [dutyId] : []));
     const id = Number(lastInsertRowid);
     this.runStarts.set(id, Date.now());
     return id;
@@ -1137,18 +1175,28 @@ export class Store {
     return id;
   }
 
-  finishRun(id, { status, tool = null, model = null, exitCode = null, summary = '', logDir = undefined }) {
+  finishRun(id, { status, tool = null, model = undefined, exitCode = null, summary = '', logDir = undefined,
+    actions = undefined, nextCheckAt = undefined, endedAt = isoNow(), digest = undefined,
+    readMessageIds = [], readUpdateIds = [] }) {
     const started = this.runStarts.get(id);
     this.runStarts.delete(id);
     const duration = started === undefined ? null : Date.now() - started;
-    this.db.prepare(`UPDATE runs SET status = ?, tool = ?, model = ?, exit_code = ?, summary = ?, ended_at = ?, duration_ms = ?,
-      log_dir = COALESCE(?, log_dir) WHERE id = ?`)
-      .run(status, tool, model, exitCode, summary, isoNow(), duration, logDir ?? null, id);
+    const dutyId = this.version >= 21 ? this.db.prepare('SELECT duty_id FROM runs WHERE id = ?').get(id)?.duty_id : null;
+    const finish = () => {
+      this.db.prepare(`UPDATE runs SET status = ?, tool = ?, model = COALESCE(?, model), exit_code = ?, summary = ?, ended_at = ?, duration_ms = ?,
+        log_dir = COALESCE(?, log_dir)${this.version >= 21 ? ', actions = COALESCE(?, actions), next_check_at = ?' : ''} WHERE id = ?`)
+        .run(status, tool, model ?? null, exitCode, summary, endedAt, duration, logDir ?? null,
+          ...(this.version >= 21 ? [actions === undefined ? null : JSON.stringify(actions), nextCheckAt ?? null] : []), id);
+      if (dutyId) this.#updateDutyAfterRun(dutyId, { status, digest, nextCheckAt, readMessageIds, readUpdateIds }, endedAt);
+    };
+    if (dutyId) inTransaction(this.db, finish);
+    else finish();
   }
 
-  listRuns({ kind = null, name = null, limit = 50 } = {}) {
+  listRuns({ kind = null, name = null, dutyId = null, limit = 50 } = {}) {
     return this.db.prepare(`SELECT * FROM runs WHERE (? IS NULL OR kind = ?) AND (? IS NULL OR name = ?)
-      ORDER BY id DESC LIMIT ?`).all(kind, kind, name, name, limit).map((row) => this.runView(row));
+      ${this.version >= 21 ? 'AND (? IS NULL OR duty_id = ?)' : ''} ORDER BY id DESC LIMIT ?`)
+      .all(kind, kind, name, name, ...(this.version >= 21 ? [dutyId, dutyId] : []), limit).map((row) => this.runView(row));
   }
 
   getRun(id) {
@@ -1162,7 +1210,9 @@ export class Store {
       SELECT 1 FROM run_events WHERE run_id = ? AND direction = 'out' AND kind = 'note' AND lower(message) LIKE 'plan:%'
     ) AS planned`).get(row.id).planned);
     const { preflight_required: _stored, ...run } = row;
-    return { ...run, preflight: { required, planned } };
+    return { ...run, ...('duty_id' in row && row.kind === 'duty' ? {
+      actions: JSON.parse(row.actions), deep: Boolean(row.deep),
+    } : {}), preflight: { required, planned } };
   }
 
   // Events between a run's agent and whoever launched it.

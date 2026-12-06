@@ -504,7 +504,7 @@ export function makeRoutes(ctx) {
       if (dotRef !== null && !dotRef.trim()) throw new HttpError(400, 'dot must not be empty');
       const dot = dotRef === null ? null : store.getDot(dotRef);
       if (dotRef !== null && !dot) throw new HttpError(404, `dot not found: ${dotRef}`);
-      return store.listDutyRunsFeed({ ...options, dotId: dot?.id ?? null });
+      return store.listRunsFeed({ ...options, dotId: dot?.id ?? null });
     }],
     ['POST', /^\/api\/duties$/, (_, __, body) => {
       try {

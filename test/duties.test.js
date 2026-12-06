@@ -6,7 +6,8 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 import { loadChannel, loadConfig } from '../src/config.js';
-import { buildDutyPrompt, parseDutyReport, runDuty, tick } from '../src/duties.js';
+import { buildDutyPrompt, runDuty, tick } from '../src/duties.js';
+import { parseReport } from '../src/report-parser.js';
 import { startMcpServer } from '../src/mcp.js';
 import { makeRoutes } from '../src/server.js';
 import { renderPlist } from '../src/launchd.js';
@@ -15,6 +16,7 @@ import { MIGRATIONS, ORPHAN_SUMMARY, migrate, openStore } from '../src/store.js'
 import { renderUnits } from '../src/units.js';
 import { answerWith, fakeLaunch, fakeTracker, json, makeWorkspace, pluginSpawn, runCli, sink, tmpDir } from './helpers.js';
 
+const parseDuty = (answer, now, options = {}) => parseReport(answer, { kind: 'duty', now, ...options });
 const at = '2026-12-03T10:00:00.000Z';
 const clock = () => Date.parse(at);
 const response = (extra = {}) => answerWith({ summary: 'Checked progress', actions: ['Reviewed queue'],
@@ -94,11 +96,11 @@ test('duty runs CLI orders after and recent limits oldest first with joined duty
   const dot = f.db.createDot({ name: 'Test dot', persona: 'helper' }, at);
   const responsibility = add(f.db, { title: 'Review queue', dot_id: dot.id });
   const standalone = add(f.db, { title: 'Check logs' });
-  const first = f.db.startDutyRun(dot.home_duty_id, null, at);
-  const second = f.db.startDutyRun(responsibility.id, null, '2026-12-03T10:01:00.000Z');
-  const third = f.db.startDutyRun(standalone.id, null, '2026-12-03T10:02:00.000Z');
-  f.db.setDutyRunPlan(second, { deep: true, tier: 'large', model: 'example:model' });
-  f.db.db.prepare('UPDATE duty_runs SET status = ?, summary = ?, actions = ?, finished_at = ? WHERE id = ?')
+  const first = f.db.startRun({ kind: 'duty', dutyId: dot.home_duty_id, name: 'Queue', logDir: null, startedAt: at });
+  const second = f.db.startRun({ kind: 'duty', dutyId: responsibility.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T10:01:00.000Z' });
+  const third = f.db.startRun({ kind: 'duty', dutyId: standalone.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T10:02:00.000Z' });
+  f.db.setRunPlan(second, { deep: true, tier: 'large', model: 'example:model' });
+  f.db.db.prepare('UPDATE runs SET status = ?, summary = ?, actions = ?, ended_at = ? WHERE id = ?')
     .run('ok', 'Reviewed the queue', '["Checked items"]', '2026-12-03T10:03:00.000Z', second);
   const call = async (...argv) => {
     const stdout = sink(); const stderr = sink();
@@ -126,9 +128,9 @@ test('duty runs CLI orders after and recent limits oldest first with joined duty
 test('duty runs changed-since returns an older run finished after the poll time', async () => {
   const f = fixture();
   const duty = add(f.db);
-  const old = f.db.startDutyRun(duty.id, null, '2026-12-03T09:00:00.000Z');
-  f.db.startDutyRun(duty.id, null, '2026-12-03T09:10:00.000Z');
-  f.db.db.prepare('UPDATE duty_runs SET status = ?, finished_at = ? WHERE id = ?')
+  const old = f.db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
+  f.db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:10:00.000Z' });
+  f.db.db.prepare('UPDATE runs SET status = ?, ended_at = ? WHERE id = ?')
     .run('ok', '2026-12-03T10:05:00.000Z', old);
   const stdout = sink(); const stderr = sink();
   assert.equal(await runCli(['duty', 'runs', '--changed-since', '2026-12-03T10:00:00Z', '--json'],
@@ -145,8 +147,8 @@ test('tick runs only due active duties and respects both locks', async () => {
   const launch = fakeLaunch({ answer: response() });
   assert.equal(await tick(f.config, { store: f.db, clock, launch, tracker: fakeTracker(), stdout: sink() }), 0);
   assert.equal(launch.calls.length, 1);
-  assert.equal(f.db.listDutyRuns(due.id).length, 1);
-  for (const duty of [paused, done, later]) assert.equal(f.db.listDutyRuns(duty.id).length, 0);
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: due.id }).length, 1);
+  for (const duty of [paused, done, later]) assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id }).length, 0);
   fs.mkdirSync(path.join(f.config.logsDir, 'duties'), { recursive: true });
   fs.writeFileSync(path.join(f.config.logsDir, 'duties', 'tick.lock'), `${process.pid}\n`);
   assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);
@@ -161,14 +163,14 @@ test('tick runs only due active duties and respects both locks', async () => {
 test('tick marks an orphaned running duty round as error and can run the duty again', async () => {
   const f = fixture();
   const duty = add(f.db);
-  const interrupted = f.db.startDutyRun(duty.id, path.join(f.config.logsDir, 'duties', duty.id, 'interrupted'), at);
+  const interrupted = f.db.startRun({ kind: 'duty', dutyId: duty.id, name: duty.title, logDir: path.join(f.config.logsDir, 'duties', duty.id, 'interrupted'), startedAt: at });
   const launch = fakeLaunch({ answer: response() });
   assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);
-  const runs = f.db.listDutyRuns(duty.id);
+  const runs = f.db.listRuns({ kind: 'duty', dutyId: duty.id });
   const orphan = runs.find((run) => run.id === interrupted);
   assert.equal(orphan.status, 'error');
   assert.equal(orphan.summary, ORPHAN_SUMMARY);
-  assert.match(orphan.finished_at, /T/);
+  assert.match(orphan.ended_at, /T/);
   assert.equal(launch.calls.length, 1);
   assert.equal(f.db.getDuty(duty.id).status, 'active');
   f.db.close();
@@ -177,31 +179,31 @@ test('tick marks an orphaned running duty round as error and can run the duty ag
 test('tick leaves a running duty round alone while its lock is held', async () => {
   const f = fixture();
   const duty = add(f.db);
-  const running = f.db.startDutyRun(duty.id, path.join(f.config.logsDir, 'duties', duty.id, 'running'), at);
+  const running = f.db.startRun({ kind: 'duty', dutyId: duty.id, name: duty.title, logDir: path.join(f.config.logsDir, 'duties', duty.id, 'running'), startedAt: at });
   const lockFile = path.join(f.config.logsDir, 'duties', `${duty.id}.lock`);
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
   fs.writeFileSync(lockFile, `${process.pid}\n`);
   const launch = fakeLaunch({ answer: response() });
   assert.equal(await tick(f.config, { store: f.db, clock, launch, stdout: sink() }), 0);
   assert.equal(launch.calls.length, 0);
-  const [run] = f.db.listDutyRuns(duty.id);
+  const [run] = f.db.listRuns({ kind: 'duty', dutyId: duty.id });
   assert.equal(run.id, running);
   assert.equal(run.status, 'running');
-  assert.equal(run.finished_at, null);
+  assert.equal(run.ended_at, null);
   f.db.close();
 });
 
 test('opening the store reconciles an orphaned duty round from its log directory', () => {
   const f = fixture();
   const duty = add(f.db);
-  const running = f.db.startDutyRun(duty.id, path.join(f.config.logsDir, 'duties', duty.id, 'interrupted'), at);
+  const running = f.db.startRun({ kind: 'duty', dutyId: duty.id, name: duty.title, logDir: path.join(f.config.logsDir, 'duties', duty.id, 'interrupted'), startedAt: at });
   f.db.close();
   const reopened = openStore(f.root);
-  const [run] = reopened.listDutyRuns(duty.id);
+  const [run] = reopened.listRuns({ kind: 'duty', dutyId: duty.id });
   assert.equal(run.id, running);
   assert.equal(run.status, 'error');
   assert.equal(run.summary, ORPHAN_SUMMARY);
-  assert.match(run.finished_at, /T/);
+  assert.match(run.ended_at, /T/);
   reopened.close();
 });
 
@@ -478,7 +480,7 @@ test('duty persona forbidding crewboss communication fails visibly with claude',
   const launch = fakeLaunch({ answer: response() });
   await runDuty(f.config, duty, { store: f.db, clock, launch, stdout: sink() });
   assert.equal(launch.calls.length, 0);
-  assert.match(f.db.listDutyRuns(duty.id, 1)[0].summary, /forbids/);
+  assert.match(f.db.listRuns({ kind: 'duty', dutyId: duty.id, limit: 1 })[0].summary, /forbids/);
   f.db.close();
 });
 
@@ -492,13 +494,13 @@ test('duty quota skips candidates and paid-only tiers do not launch', async () =
   assert.equal(launch.calls[0].candidate.model, 'opus');
   await runDuty(f.config, paid, { store: f.db, clock, launch, stdout: sink() });
   assert.equal(launch.calls.length, 1);
-  assert.equal(f.db.listDutyRuns(paid.id)[0].status, 'skipped');
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: paid.id })[0].status, 'skipped');
   f.db.close();
 });
 
 test('duty report clamps short and long checks and defaults missing checks', () => {
   const now = new Date(at);
-  const read = (minutes) => parseDutyReport(response({ next_check_in_minutes: minutes }), now);
+  const read = (minutes) => parseDuty(response({ next_check_in_minutes: minutes }), now);
   assert.equal(read(1).nextCheckAt, new Date(now.getTime() + 15 * 60_000).toISOString());
   assert.equal(read(20_000).nextCheckAt, new Date(now.getTime() + 7 * 24 * 60 * 60_000).toISOString());
   assert.equal(read(undefined).nextCheckAt, new Date(now.getTime() + 24 * 60 * 60_000).toISOString());
@@ -506,26 +508,26 @@ test('duty report clamps short and long checks and defaults missing checks', () 
 });
 
 test('duty report defaults omitted findings memory and actions to empty arrays', () => {
-  const parsed = parseDutyReport(answerWith({ summary: 'Nothing new', status: 'active', next_check_in_minutes: 60 }), new Date(at));
+  const parsed = parseDuty(answerWith({ summary: 'Nothing new', status: 'active', next_check_in_minutes: 60 }), new Date(at));
   assert.deepEqual(parsed.findings, []);
   assert.deepEqual(parsed.memory, []);
   assert.deepEqual(parsed.actions, []);
 });
 
 test('duty report clips valid digest and ignores empty or invalid digest', () => {
-  const parsed = parseDutyReport(response({ digest: 'D'.repeat(1300) }), new Date(at));
+  const parsed = parseDuty(response({ digest: 'D'.repeat(1300) }), new Date(at));
   assert.equal(parsed.digest, 'D'.repeat(1200));
   for (const digest of ['', '   ', null, 42, { note: 'wrong type' }]) {
-    assert.equal(parseDutyReport(response({ digest }), new Date(at)).digest, undefined);
+    assert.equal(parseDuty(response({ digest }), new Date(at)).digest, undefined);
   }
-  assert.equal(parseDutyReport(response({ summary: 'S'.repeat(2000) }), new Date(at)).summary.length, 2000);
+  assert.equal(parseDuty(response({ summary: 'S'.repeat(2000) }), new Date(at)).summary.length, 2000);
 });
 
 test('duty digest is stored with the full summary and appears in the next round', async () => {
   const f = fixture(); const duty = add(f.db);
   const first = fakeLaunch({ answer: response({ summary: 'S'.repeat(2000), digest: 'Decision: review approved' }) });
   assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: first, stdout: sink() }), 0);
-  assert.equal(f.db.listDutyRuns(duty.id)[0].summary.length, 2000);
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].summary.length, 2000);
   assert.equal(f.db.getDuty(duty.id).digest, 'Decision: review approved');
   const second = fakeLaunch({ answer: response({ digest: '' }) });
   assert.equal(await runDuty(f.config, f.db.getDuty(duty.id), { store: f.db, clock, launch: second, stdout: sink() }), 0);
@@ -538,21 +540,16 @@ test('duty run accepts a report without findings memory or actions', async () =>
   const f = fixture(); const duty = add(f.db);
   const answer = answerWith({ summary: 'Nothing new', status: 'active', next_check_in_minutes: 60 });
   assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer }), stdout: sink() }), 0);
-  assert.equal(f.db.listDutyRuns(duty.id)[0].status, 'ok');
-  assert.deepEqual(f.db.listDutyRuns(duty.id)[0].actions, []);
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].status, 'ok');
+  assert.deepEqual(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].actions, []);
   f.db.close();
 });
 
-test('duty report drops invalid entries while keeping report arrays validated', () => {
+test('duty report drops invalid entries and keeps valid actions memory and findings', () => {
   const base = { summary: 'Checked progress', status: 'active', next_check_in_minutes: 60 };
-  for (const [key, value, message] of [
-    ['findings', null, /report needs findings array/],
-    ['memory', 'remember', /duty report needs memory array/],
-    ['actions', null, /duty report needs actions array/],
-  ]) {
-    assert.throws(() => parseDutyReport(answerWith({ ...base, [key]: value }), new Date(at)), message);
-  }
-  const parsed = parseDutyReport(answerWith({ ...base, findings: ['Minor observation', {}], memory: [null, 'Useful'], actions: [4, 'Checked'] }), new Date(at));
+  for (const [key, value] of [['findings', null], ['memory', 'remember'], ['actions', null]])
+    assert.match(parseDuty(answerWith({ ...base, [key]: value }), new Date(at)).warning, /dropped 1 invalid/);
+  const parsed = parseDuty(answerWith({ ...base, findings: ['Minor observation', {}], memory: [null, 'Useful'], actions: [4, 'Checked'] }), new Date(at));
   assert.deepEqual(parsed.findings, [{ severity: 'low', title: 'Minor observation', evidence: '', proposal: '' }]);
   assert.deepEqual(parsed.memory, ['Useful']);
   assert.deepEqual(parsed.actions, ['Checked']);
@@ -565,9 +562,9 @@ test('duty run delivers after string finding and logs dropped finding', async ()
   const f = fixture(); const dot = f.db.createDot({ name: 'Nova' }, at); const duty = f.db.getDuty(dot.home_duty_id);
   const answer = response({ messages: ['Your visits are up today.'], findings: ['Últimas 24h: 8 visitas…', {}] });
   assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer }), stdout: sink() }), 0);
-  assert.equal(f.db.listDutyRuns(duty.id)[0].status, 'issues');
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].status, 'issues');
   assert.equal(f.db.listDutyMessages(duty.id).find((m) => m.direction === 'out').text, 'Your visits are up today.');
-  assert.match(fs.readFileSync(path.join(f.db.listDutyRuns(duty.id)[0].log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid findings/);
+  assert.match(fs.readFileSync(path.join(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid findings/);
   f.db.close();
 });
 
@@ -580,7 +577,7 @@ test('failed duty notice follows the latest incoming language and keeps the raw 
     f.db.addDutyMessage(duty.id, 'in', 'message', incoming, at);
     await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ error: new Error('invalid finding') }), stdout: sink() });
     assert.equal(f.db.listDutyMessages(duty.id).find((m) => m.kind === 'error').text, expected);
-    assert.match(f.db.listDutyRuns(duty.id)[0].summary, /all candidates failed at startup/);
+    assert.match(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].summary, /all candidates failed at startup/);
     f.db.close();
   }
 });
@@ -589,7 +586,7 @@ test('duty invalid next check leaves a warning in the run log', async () => {
   const f = fixture(); const duty = add(f.db);
   const launch = fakeLaunch({ answer: response({ next_check_in_minutes: undefined }) });
   await runDuty(f.config, duty, { store: f.db, clock, launch, stdout: sink() });
-  const run = f.db.listDutyRuns(duty.id)[0];
+  const run = f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0];
   assert.equal(run.next_check_at, new Date(clock() + 24 * 60 * 60_000).toISOString());
   assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /using 24 hours/);
   f.db.close();
@@ -600,7 +597,7 @@ test('duty run stores done status and scoped memory', async () => {
   const launch = fakeLaunch({ answer: response({ status: 'done', memory: ['Keep examples short'] }) });
   assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch, stdout: sink() }), 0);
   assert.equal(f.db.getDuty(duty.id).status, 'done');
-  assert.equal(f.db.listDutyRuns(duty.id)[0].status, 'ok');
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].status, 'ok');
   assert.equal(f.db.listMemory({ scopes: [`duty:${duty.id}`] })[0].text, 'Keep examples short');
   f.db.close();
 });
@@ -634,7 +631,7 @@ test('duty dry run prints candidate and prompt without launching or writing hist
   const f = fixture(); const duty = add(f.db); const output = sink(); const launch = fakeLaunch();
   await runDuty(f.config, duty, { store: f.db, clock, launch, dryRun: true, stdout: output });
   assert.equal(launch.calls.length, 0);
-  assert.deepEqual(f.db.listDutyRuns(duty.id), []);
+  assert.deepEqual(f.db.listRuns({ kind: 'duty', dutyId: duty.id }), []);
   assert.match(output.text(), /Keep queue short/);
   assert.match(output.text(), /sonnet/);
   f.db.close();
@@ -660,7 +657,7 @@ test('duty CLI dry run keeps its real store open through prompt preparation', as
   assert.match(stdout.text(), /Keep queue short/);
   assert.doesNotMatch(stderr.text(), /database is not open/);
   const db = openStore(f.root);
-  assert.deepEqual(db.listDutyRuns(duty.id), []);
+  assert.deepEqual(db.listRuns({ kind: 'duty', dutyId: duty.id }), []);
   db.close();
 });
 
@@ -671,7 +668,7 @@ test('duty CLI run with a real store records an injected launcher result', async
   assert.equal(code, 0, stderr.text());
   assert.equal(launch.calls.length, 1);
   const db = openStore(f.root);
-  assert.equal(db.listDutyRuns(duty.id)[0].summary, 'Checked progress');
+  assert.equal(db.listRuns({ kind: 'duty', dutyId: duty.id })[0].summary, 'Checked progress');
   db.close();
 });
 
@@ -697,8 +694,8 @@ test('duty CLI rejects a missing persona at creation', async () => {
 
 test('duty show prints details and recent runs in human output', async () => {
   const f = fixture(); const duty = add(f.db, { persona: 'dev', project: 'demo', size: 'small' });
-  const runId = f.db.startDutyRun(duty.id, '/tmp/duty-test', at);
-  f.db.finishDutyRun(runId, { status: 'ok', summary: 'Checked progress', actions: ['Reviewed queue'], nextCheckAt: at }, at);
+  const runId = f.db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: '/tmp/duty-test', startedAt: at });
+  f.db.finishRun(runId, { status: 'ok', summary: 'Checked progress', actions: ['Reviewed queue'], nextCheckAt: at, endedAt: at });
   f.db.close();
   const stdout = sink(); const stderr = sink();
   assert.equal(await runCli(['duty', 'show', duty.id], { cwd: f.root, stdout, stderr }), 0, stderr.text());
@@ -716,8 +713,8 @@ test('tick records preparation errors and continues to the next duty', async () 
   const launch = fakeLaunch({ answer: response() });
   const tracker = { async openTasks() { throw new Error('tracker unavailable'); } };
   assert.equal(await tick(f.config, { store: f.db, clock, launch, tracker, stdout: sink(), stderr: sink() }), 1);
-  assert.equal(f.db.listDutyRuns(failing.id)[0].status, 'error');
-  assert.equal(f.db.listDutyRuns(next.id)[0].status, 'ok');
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: failing.id })[0].status, 'error');
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: next.id })[0].status, 'ok');
   assert.equal(launch.calls.length, 1);
   f.db.close();
 });
@@ -803,7 +800,7 @@ test('duty reports create outbound messages and questions suspend tick until say
   assert.equal(launch.calls.length, 1);
   f.db.sayToDuty(duty.id, 'Yes', at);
   assert.equal(await tick(f.config, { store: f.db, clock, launch: fakeLaunch({ answer: response() }), stdout: sink() }), 0);
-  assert.equal(f.db.listDutyRuns(duty.id).length, 2);
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id }).length, 2);
   f.db.close();
 });
 
@@ -904,7 +901,7 @@ test('long outgoing messages are logged and delivered intact', async () => {
   });
   await runDuty(f.config, duty, { store: f.db, clock, launch: fakeLaunch({ answer: response({ messages: [longText] }) }),
     channelSpawn: spawn, stdout: sink() });
-  const run = f.db.listDutyRuns(duty.id)[0];
+  const run = f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0];
   assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /long message: 301 chars/);
   assert.equal(f.db.listDutyMessages(duty.id)[0].text, longText);
   f.db.close();

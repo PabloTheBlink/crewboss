@@ -46,7 +46,7 @@ async function round(f, launch, at, extra = {}) {
 test('planSession resumes only a recent healthy round of a young session', () => {
   const now = new Date(T0 + HOUR);
   const duty = { session_id: 'sess-1', session_started_at: new Date(T0).toISOString() };
-  const finishedAgo = (ms, status = 'ok') => ({ status, finished_at: new Date(now.getTime() - ms).toISOString() });
+  const finishedAgo = (ms, status = 'ok') => ({ status, ended_at: new Date(now.getTime() - ms).toISOString() });
   const ids = () => 'fresh-id';
   assert.deepEqual(planSession(duty, finishedAgo(HOUR), now, ids), { id: 'sess-1', resume: true, startedAt: duty.session_started_at });
   assert.equal(planSession(duty, finishedAgo(SESSION_RESUME_WINDOW_MS - 1000), now, ids).resume, true);
@@ -102,7 +102,7 @@ test('a new session starts after a failed round', async () => {
   assert.equal(await round(f, launch, T0 + HOUR), 1);
   failing = false;
   const before = launch.calls.length;
-  assert.equal(f.db.listDutyRuns(f.duty.id, 1)[0].status, 'error');
+  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: f.duty.id, limit: 1 })[0].status, 'error');
   await round(f, launch, T0 + 2 * HOUR);
   const third = launch.calls[before].opts.session;
   assert.equal(third.resume, false);
@@ -137,7 +137,7 @@ test('if resuming fails the round retries once with a new session and says so in
   assert.equal(launch.calls[1].opts.session.resume, true);
   assert.equal(launch.calls[2].opts.session.resume, false);
   assert.notEqual(launch.calls[2].opts.session.id, firstId);
-  const run = f.db.listDutyRuns(f.duty.id, 1)[0];
+  const run = f.db.listRuns({ kind: 'duty', dutyId: f.duty.id, limit: 1 })[0];
   assert.equal(run.status, 'ok');
   assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /Resuming session .* failed; retrying once with a new session/);
   assert.equal(f.db.getDuty(f.duty.id).session_id, launch.calls[2].opts.session.id);

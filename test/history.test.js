@@ -81,6 +81,22 @@ test('a routine run and its report with findings are kept in the history', async
   });
 });
 
+test('routine run logs dropped invalid findings and publishes valid findings', async () => {
+  const { root, configPath } = makeRoutineWorkspace();
+  const config = loadConfig(configPath);
+  const answer = answerWith({ status: 'issues', summary: 'One issue', findings: [FINDING,
+    { title: 'Bad', severity: 'urgent', evidence: 'e', proposal: 'p' }] });
+  const code = await runRoutine(config, config.routines[0], {
+    tracker: fakeTracker(), which: () => '/bin/claude', launch: fakeLaunch({ answer }), stdout: sink(), stderr: sink(),
+  });
+  assert.equal(code, 0);
+  withStore(root, (store) => {
+    const [run] = store.listRuns({ kind: 'routine' });
+    assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid findings/);
+    assert.deepEqual(store.getReport(store.listReports()[0].id).findings.map((item) => item.title), ['Broken']);
+  });
+});
+
 test('the report stays in the local history when the tracker fails', async () => {
   const { root, configPath } = makeRoutineWorkspace();
   const config = loadConfig(configPath);

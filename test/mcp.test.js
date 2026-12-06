@@ -75,9 +75,9 @@ test('MCP duty_runs filters dot rounds and includes a previously started run whe
   const db = openStore(f.root);
   const dot = db.createDot({ name: 'Test dot' });
   const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', dot_id: dot.id });
-  const old = db.startDutyRun(duty.id, null, '2026-12-03T09:00:00.000Z');
-  db.startDutyRun(duty.id, null, '2026-12-03T09:05:00.000Z');
-  db.db.prepare('UPDATE duty_runs SET status = ?, finished_at = ? WHERE id = ?')
+  const old = db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
+  db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
+  db.db.prepare('UPDATE runs SET status = ?, ended_at = ? WHERE id = ?')
     .run('ok', '2026-12-03T10:05:00.000Z', old);
   db.close();
   const [res, invalid] = await f.ask([

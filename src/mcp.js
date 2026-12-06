@@ -417,7 +417,7 @@ export async function startMcpServer(config, {
       }
       case 'duty_runs': {
         const dotId = a.dot !== undefined ? resolveDot(db, a.dot).id : null;
-        return db.listDutyRunsFeed({ ...validateDutyRunsOptions({ after: a.after ?? null, limit: a.limit ?? null,
+        return db.listRunsFeed({ ...validateDutyRunsOptions({ after: a.after ?? null, limit: a.limit ?? null,
           changedSince: a.changed_since ?? null }), dotId });
       }
       case 'duty_show': {
