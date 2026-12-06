@@ -43,7 +43,8 @@ export function parseReport(answer, { kind = 'task', adaptive = false, memorySco
     throw new Error(`${kind} report needs status ${allowedStatuses.join('|')}`);
   }
   if (!text(raw.summary)) throw new Error('report needs a nonempty summary');
-  if (raw.findings !== undefined && !Array.isArray(raw.findings)) throw new Error('report needs findings array');
+  const tolerantFindings = !isTask || adaptive || status === 'active' || status === 'done';
+  if (!tolerantFindings && raw.findings !== undefined && !Array.isArray(raw.findings)) throw new Error('report needs findings array');
   if (raw.messages !== undefined && (!Array.isArray(raw.messages) || !raw.messages.every(text))) {
     throw new Error(`${kind} report needs messages array`);
   }
@@ -55,7 +56,7 @@ export function parseReport(answer, { kind = 'task', adaptive = false, memorySco
 
   const warnings = [];
   const findings = validList(raw.findings === undefined ? [] : raw.findings,
-    (entry) => validateFinding(entry, { allowString: !isTask || adaptive || status === 'active' || status === 'done' }),
+    (entry) => validateFinding(entry, { allowString: tolerantFindings }),
     'findings', warnings);
   const actions = validList(raw.actions, (entry) => (text(entry) ? entry : null), 'actions', warnings);
   const memory = validList(raw.memory, (entry) => {

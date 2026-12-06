@@ -270,6 +270,7 @@ export async function executeRound(config, spec, options = {}) {
     which = findBinary,
     quota = undefined,
     clock = undefined,
+    runnerClock = undefined,
     lock = {},
     dryRun = false,
     stdout = process.stdout,
@@ -278,7 +279,6 @@ export async function executeRound(config, spec, options = {}) {
   } = options;
 
   const nowMs = typeof clock === 'function' ? clock : Date.now;
-  const runnerClock = typeof clock === 'function' ? undefined : clock;
   const db = store ?? openStore(config.root);
   const release = !dryRun && spec.lockPath ? acquireLock(spec.lockPath, lock) : null;
 
