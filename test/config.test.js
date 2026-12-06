@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { findConfig, loadConfig, loadQuota, loadTiers, loadTracker } from '../src/config.js';
+import { findConfig, loadConfig, loadQuota, loadSync, loadTiers } from '../src/config.js';
 import { ConfigError } from '../src/errors.js';
 import { TIERS, makeWorkspace, tmpDir } from './helpers.js';
 
@@ -34,7 +34,7 @@ test('loadConfig resolves relative paths against the config folder and applies d
   assert.equal(config.logsDir, path.join(root, 'var/logs'));
   assert.equal(config.preamble, '');
   assert.equal(config.unitPrefix, 'crewboss-');
-  assert.deepEqual(config.tracker, { type: 'local' });
+  assert.deepEqual(config.sync, []);
   assert.equal(config.quota, null);
   assert.deepEqual(config.tasks, []);
 });
@@ -117,19 +117,32 @@ test('loadTiers rejects invalid candidate fields', () => {
   assert.throws(bad({ tool: 'claude', model: 'm', extra: 1 }), /unknown keys/);
 });
 
-test('loadTracker accepts the local tracker without options', () => {
-  assert.deepEqual(loadTracker({ type: 'local' }), { type: 'local' });
-  assert.throws(() => loadTracker({ type: 'local', dir: 'x' }), /tracker local: unknown keys: dir/);
+test('loadSync defaults to empty list and validates file and command extensions', () => {
+  assert.deepEqual(loadSync(undefined), []);
+  assert.deepEqual(loadSync([]), []);
+  assert.deepEqual(loadSync([{ type: 'file' }]), [{ name: 'file', type: 'file', dir: 'reports' }]);
+  assert.deepEqual(loadSync([
+    { name: 'mirror', type: 'file', dir: 'out' },
+    { name: 'remote', type: 'command', command: ['python3', 'tools/sync.py'] },
+  ]), [
+    { name: 'mirror', type: 'file', dir: 'out' },
+    { name: 'remote', type: 'command', command: ['python3', 'tools/sync.py'], options: {}, timeout_seconds: 60 },
+  ]);
+  assert.throws(() => loadSync({ type: 'file' }), /sync must be a list/);
+  assert.throws(() => loadSync(['bad']), /each sync entry must be an object/);
+  assert.throws(() => loadSync([{ type: 'local' }]), /sync type must be 'file' or 'command'/);
+  assert.throws(() => loadSync([{ type: 'file' }, { type: 'file' }]), /duplicate sync extension name: file/);
+  assert.throws(() => loadSync([{ name: 'Bad Name', type: 'file' }]), /invalid name/);
+  assert.throws(() => loadSync([{ type: 'command', command: [] }]), /nonempty list/);
+  assert.throws(() => loadSync([{ type: 'command', command: ['x'], timeout_seconds: 0 }]), /positive integer/);
+  assert.throws(() => loadSync([{ type: 'command', command: ['x'], options: [] }]), /options must be an object/);
+  assert.throws(() => loadSync([{ type: 'file', url: 'x' }]), /unknown keys/);
+  assert.throws(() => loadSync([{ type: 'file', dir: '  ' }]), /dir must be a nonempty string/);
 });
 
-test('loadTracker validates file and command trackers', () => {
-  assert.deepEqual(loadTracker({ type: 'file' }), { type: 'file', dir: 'reports' });
-  assert.deepEqual(loadTracker({ type: 'command', command: ['python3', 'tools/t.py'] }),
-    { type: 'command', command: ['python3', 'tools/t.py'], options: {}, timeout_seconds: 60 });
-  assert.throws(() => loadTracker({ type: 'python' }), /'file' or 'command'/);
-  assert.throws(() => loadTracker({ type: 'command', command: [] }), /nonempty list/);
-  assert.throws(() => loadTracker({ type: 'command', command: ['x'], timeout_seconds: 0 }), /positive integer/);
-  assert.throws(() => loadTracker({ type: 'file', url: 'x' }), /unknown keys/);
+test('loadConfig rejects legacy tracker key', () => {
+  const { configPath } = makeWorkspace({ tracker: { type: 'local' } });
+  assert.throws(() => loadConfig(configPath), /unknown config keys: tracker/);
 });
 
 test('loadQuota accepts null or a command plugin', () => {

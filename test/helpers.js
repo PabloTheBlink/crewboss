@@ -137,7 +137,6 @@ export const RECURRING_TASK = {
   prompt: 'agents/tasks/a.md',
   timeout_minutes: 15,
   project: 'project-20',
-  assignee: '12',
 };
 
 /** Workspace with agents/tasks/a.md and the given recurring tasks in crewboss.json. */
@@ -153,26 +152,46 @@ export function answerWith(report, markdown = 'Report') {
   return `${markdown}\n\`\`\`json\n${JSON.stringify(report)}\n\`\`\``;
 }
 
-/** In-memory tracker that records every call. */
-export function fakeTracker(rows = []) {
+/** In-memory sync extension that records every push/pull call. */
+export function fakeSyncExtension({
+  projects = [], changesResult = null, reportRef = null, fail = null,
+} = {}) {
   const calls = [];
-  const tasks = [...rows];
+  let seq = 0;
+  const maybeFail = (op) => {
+    if (typeof fail === 'function') fail(op);
+    else if (fail) throw new Error(typeof fail === 'string' ? fail : `sync ${op} failed`);
+  };
   return {
     calls,
-    tasks,
-    reports: () => calls.filter(([op]) => op === 'publishReport').map(([, args]) => args),
-    async openTasks(project) {
-      calls.push(['openTasks', { project }]);
-      return tasks.filter((t) => t.project === project).map(({ id, title, assignee }) => ({ id, title, assignee }));
+    reports: () => calls.filter(([op]) => op === 'publish_report').map(([, args]) => args),
+    upserts: () => calls.filter(([op]) => op === 'upsert_task').map(([, args]) => args),
+    comments: () => calls.filter(([op]) => op === 'comment_task').map(([, args]) => args),
+    async upsertTask(args) {
+      calls.push(['upsert_task', args]);
+      maybeFail('upsert_task');
+      return { ref: args.ref ?? `ext-${++seq}` };
     },
-    async createTask(project, title, notes, priority, assignee) {
-      calls.push(['createTask', { project, title, notes, priority, assignee }]);
-      const id = `task-${tasks.length + 1}`;
-      tasks.push({ id, project, title, assignee });
-      return id;
+    async commentTask(args) {
+      calls.push(['comment_task', args]);
+      maybeFail('comment_task');
+      return null;
     },
-    async publishReport(project, source, title, status, summary, body, findings) {
-      calls.push(['publishReport', { project, source, title, status, summary, body, findings }]);
+    async publishReport(args) {
+      calls.push(['publish_report', args]);
+      maybeFail('publish_report');
+      return typeof reportRef === 'function' ? reportRef(args) : reportRef;
+    },
+    async changes(args) {
+      calls.push(['changes', args]);
+      maybeFail('changes');
+      if (changesResult === null) return { tasks: [], cursor: args.since ?? null };
+      return typeof changesResult === 'function' ? changesResult(args) : changesResult;
+    },
+    async listProjects() {
+      calls.push(['list_projects', {}]);
+      maybeFail('list_projects');
+      return projects;
     },
   };
 }

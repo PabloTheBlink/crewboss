@@ -20,7 +20,7 @@ import { makeRoutes, startServer } from '../src/server.js';
 import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
 import { BIN_PATH } from '../src/units.js';
 import {
-  RECURRING_TASK, answerWith, fakeLaunch, fakeSpawn, fakeTracker, makeTaskWorkspace, makeWorkspace, sink, tmpDir,
+  RECURRING_TASK, answerWith, fakeLaunch, fakeSpawn, makeTaskWorkspace, makeWorkspace, sink, tmpDir,
 } from './helpers.js';
 
 const COMM = ['Bash(crewboss notify:*)', 'Bash(crewboss inbox:*)'];
@@ -213,7 +213,7 @@ test('say stores Q/A in task scope for recurring task runs', async () => {
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
   const member = store.createMember({ name: 'Auditor', role: 'dev' });
-  const task = store.createRecurringTask({ title: 'Audit', goal: 'Audit repo', member_id: member.id, every_minutes: 60 });
+  const task = store.createTask({ title: 'Audit', goal: 'Audit repo', member_id: member.id, every_minutes: 60 });
   const runId = store.startRun({ kind: 'task', name: 'Audit', taskId: task.id, memberId: member.id });
   store.deliver('run', runId, { direction: 'out', kind: 'blocked', text: 'Need credentials' });
   const out = sink();
@@ -507,10 +507,10 @@ test('a recurring task records started and finished and runs its agent with the 
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
   syncConfigTasks(store, config);
-  const [task] = store.listRecurringTasks();
+  const [task] = store.listTasks({ recurring: true, status: 'all' });
   const launcher = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'fine', findings: [] }) });
   const code = await runRecurringTask(config, task, {
-    store, tracker: fakeTracker(), launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
+    store, launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
   });
   assert.equal(code, 0);
   const [run] = store.listRuns({ kind: 'task', taskId: task.id });
@@ -632,15 +632,14 @@ test('a recurring task that forbids the commands reports an error instead of lau
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
   syncConfigTasks(store, config);
-  const [task] = store.listRecurringTasks();
+  const [task] = store.listTasks({ recurring: true, status: 'all' });
   const launcher = fakeLaunch();
-  const tracker = fakeTracker();
   const code = await runRecurringTask(config, task, {
-    store, tracker, launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
+    store, launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
   });
   assert.equal(code, 1);
   assert.equal(launcher.calls.length, 0);
-  assert.match(tracker.reports()[0].summary, /forbids Bash\(crewboss notify:\*\)/);
+  assert.match(store.listReports()[0].summary, /forbids Bash\(crewboss notify:\*\)/);
   store.close();
 });
 

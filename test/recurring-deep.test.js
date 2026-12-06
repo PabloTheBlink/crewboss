@@ -8,7 +8,7 @@ import { buildTaskPrompt, roundKindSection } from '../src/prompts.js';
 import { planRound, validateRecurringTask, validateRecurringTaskUpdate } from '../src/recurring.js';
 import { runRecurringTask } from '../src/round.js';
 import { openStore } from '../src/store.js';
-import { answerWith, fakeTracker, makeWorkspace, runCli, sink } from './helpers.js';
+import { answerWith, makeWorkspace, runCli, sink } from './helpers.js';
 
 // A few minutes past the hour, so the "first round of the hour" rule is easy to place.
 const H0 = Date.parse('2026-12-03T10:05:00.000Z');
@@ -22,9 +22,9 @@ function fixture(taskFields = {}, config = {}) {
   const ws = makeWorkspace(config);
   const db = openStore(ws.root);
   const member = db.createMember({ name: 'Worker' }, new Date(H0).toISOString());
-  const task = db.createRecurringTask({
-    goal: 'Watch the queue', title: 'Queue', member_id: member.id, size: 'small', ...taskFields,
-  }, new Date(H0).toISOString());
+  const task = db.createTask({
+    goal: 'Watch the queue', title: 'Queue', recurrence: 'adaptive', member_id: member.id, size: 'small', ...taskFields,
+  }, { now: new Date(H0).toISOString() });
   return { ...ws, config: loadConfig(ws.configPath), db, member, task };
 }
 
@@ -41,15 +41,15 @@ function scriptedLaunch() {
 }
 
 async function round(f, launch, at, extra = {}) {
-  const task = f.db.getRecurringTask(f.task.id);
+  const task = f.db.getTask(f.task.id);
   const code = await runRecurringTask(f.config, task, {
-    store: f.db, clock: () => at, launch, tracker: fakeTracker(), stdout: sink(), stderr: sink(), ...extra,
+    store: f.db, clock: () => at, launch, stdout: sink(), stderr: sink(), ...extra,
   });
   assert.equal(code, 0);
   return f.db.listRuns({ kind: 'task', taskId: f.task.id, limit: 1 })[0];
 }
 
-const wake = (f, at, reason = 'something happened') => f.db.wakeRecurringTask(f.task.id, reason, new Date(at).toISOString());
+const wake = (f, at, reason = 'something happened') => f.db.wakeTask(f.task.id, reason, new Date(at).toISOString());
 const DEEP = { deep_size: 'large', deep_allow_paid: true };
 
 // 1. a duty without deep_size never escalates and its prompt has no round line
@@ -201,10 +201,10 @@ test('the round line follows the round type and the language of the preamble', (
 test('planRound is deep for wake reasons or the first round of the hour and respects the cap', () => {
   const f = fixture(DEEP);
   const at = new Date(H0);
-  assert.deepEqual(planRound(f.db, f.db.getRecurringTask(f.task.id), { now: at }), { deep: true, capped: false });
+  assert.deepEqual(planRound(f.db, f.db.getTask(f.task.id), { now: at }), { deep: true, capped: false });
   const run = f.db.startRun({ kind: 'task', taskId: f.task.id, memberId: f.member.id, name: f.task.title, logDir: '/x', startedAt: at.toISOString() });
   const later = new Date(H0 + 10 * MIN);
-  const task = f.db.getRecurringTask(f.task.id);
+  const task = f.db.getTask(f.task.id);
   assert.equal(planRound(f.db, task, { now: later }).deep, false);
   assert.equal(planRound(f.db, task, { now: later, wakeReasons: ['x'] }).deep, true);
   // Excluding the only round of the hour (the one being started) leaves it as the first.

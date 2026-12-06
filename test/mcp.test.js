@@ -35,9 +35,9 @@ function fixture() {
 test('MCP task_list done_since includes open and recently done tasks', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const open = db.createTask({ project: 'p', title: 'Open' });
-  const recent = db.createTask({ project: 'p', title: 'Recent' });
-  const old = db.createTask({ project: 'p', title: 'Old' });
+  const open = db.createTask({ project: 'p', title: 'Open' }).id;
+  const recent = db.createTask({ project: 'p', title: 'Recent' }).id;
+  const old = db.createTask({ project: 'p', title: 'Old' }).id;
   db.updateTask(recent, { status: 'done' });
   db.updateTask(old, { status: 'done' });
   db.db.prepare('UPDATE tasks SET done_at = ? WHERE id = ?').run('2026-01-03T00:00:00+00:00', recent);
@@ -50,7 +50,7 @@ test('MCP task_list done_since includes open and recently done tasks', async () 
 test('MCP task_tidy returns stale tasks to open and records a comment', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const id = db.createTask({ project: 'p', title: 'Old task' });
+  const id = db.createTask({ project: 'p', title: 'Old task' }).id;
   db.updateTask(id, { status: 'in_progress' });
   db.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run('2020-01-01T00:00:00Z', id);
   db.close();
@@ -72,7 +72,7 @@ test('MCP exposes HTTP report, status, and presence reads', async () => {
     f.call('status', {}, 1), f.call('presence_list', {}, 2),
     f.call('reports_list', {}, 3), f.call('report_show', { id: reportId }, 4),
   ]);
-  assert.equal(results[0].result.structuredContent.tracker, f.config.tracker.type);
+  assert.deepEqual(results[0].result.structuredContent.sync, []);
   assert.equal(results[1].result.structuredContent.items[0].session, 'desk');
   assert.equal(results[2].result.structuredContent.items[0].id, reportId);
   assert.equal(results[3].result.structuredContent.id, reportId);
@@ -82,7 +82,7 @@ test('MCP recurring task tools cover add list show pause resume remove and detac
   const f = fixture();
   const db = openStore(f.root);
   const member = db.createMember({ name: 'Worker' });
-  const task = db.createRecurringTask({ title: 'Queue', goal: 'Watch queue', member_id: member.id });
+  const task = db.createTask({ title: 'Queue', goal: 'Watch queue', member_id: member.id, recurrence: 'adaptive' });
   db.close();
   const results = await f.ask([
     f.call('task_add', { title: 'Backlog', goal: 'Watch backlog', member: 'Worker', adaptive: true }, 1),
@@ -93,11 +93,11 @@ test('MCP recurring task tools cover add list show pause resume remove and detac
     f.call('task_run', { id: task.id }, 6),
     f.call('task_remove', { id: task.id }, 7),
   ]);
-  assert.equal(results[0].result.structuredContent.status, 'active');
+  assert.equal(results[0].result.structuredContent.status, 'open');
   assert.equal(results[1].result.structuredContent.items.length, 2);
   assert.deepEqual(results[2].result.structuredContent.runs, []);
   assert.equal(results[3].result.structuredContent.status, 'paused');
-  assert.equal(results[4].result.structuredContent.status, 'active');
+  assert.equal(results[4].result.structuredContent.status, 'open');
   assert.equal(results[5].result.structuredContent.pid, 4343);
   assert.deepEqual(f.calls[0].args.slice(-3), ['task', 'run', task.id]);
   assert.equal(results[6].result.structuredContent.removed, true);
@@ -107,7 +107,7 @@ test('MCP task_runs filters team rounds and includes a previously started run wh
   const f = fixture();
   const db = openStore(f.root);
   const team = db.createTeam({ name: 'Test team' });
-  const task = db.createRecurringTask({ goal: 'Review queue', title: 'Queue', member_id: team.lead.id });
+  const task = db.createTask({ goal: 'Review queue', title: 'Queue', member_id: team.lead.id, recurrence: 'adaptive' });
   const old = db.startRun({ kind: 'task', taskId: task.id, memberId: team.lead.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
   db.startRun({ kind: 'task', taskId: task.id, memberId: team.lead.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
   db.db.prepare('UPDATE runs SET status = ?, ended_at = ? WHERE id = ?')
@@ -122,19 +122,19 @@ test('MCP task_runs filters team rounds and includes a previously started run wh
   assert.ok(invalid.error || invalid.result.isError);
 });
 
-test('MCP task_wake wakes an active recurring task, accumulates reasons and rejects missing or paused tasks', async () => {
+test('MCP task_wake wakes an open recurring task, accumulates reasons and rejects missing or paused tasks', async () => {
   const f = fixture();
   const db = openStore(f.root);
   const member = db.createMember({ name: 'Worker' });
-  const task = db.createRecurringTask({ goal: 'Watch queue', title: 'Queue', member_id: member.id });
-  const paused = db.createRecurringTask({ goal: 'Paused one', title: 'Paused', member_id: member.id });
-  db.setRecurringTaskStatus(paused.id, 'paused');
+  const task = db.createTask({ goal: 'Watch queue', title: 'Queue', member_id: member.id, recurrence: 'adaptive' });
+  const paused = db.createTask({ goal: 'Paused one', title: 'Paused', member_id: member.id, recurrence: 'adaptive' });
+  db.setTaskStatus(paused.id, 'paused');
   db.close();
   const results = await f.ask([
     f.call('task_wake', { id: task.id }, 1),
     f.call('task_wake', { id: task.id, reason: 'queue grew' }, 2),
     f.call('task_wake', { id: task.id, reason: 'deploy done' }, 3),
-    f.call('task_wake', { id: 'rt-nope0000' }, 4),
+    f.call('task_wake', { id: 'nope0000' }, 4),
     f.call('task_wake', { id: paused.id, reason: 'x' }, 5),
     f.call('task_wake', { id: task.id, reason: 5 }, 6),
   ]);
@@ -142,9 +142,9 @@ test('MCP task_wake wakes an active recurring task, accumulates reasons and reje
   assert.deepEqual(results[1].result.structuredContent.wake_reasons, ['queue grew']);
   assert.deepEqual(results[2].result.structuredContent.wake_reasons, ['queue grew', 'deploy done']);
   assert.equal(results[3].result.isError, true);
-  assert.match(results[3].result.structuredContent.error, /task not found: rt-nope0000/);
+  assert.match(results[3].result.structuredContent.error, /task not found: nope0000/);
   assert.equal(results[4].result.isError, true);
-  assert.match(results[4].result.structuredContent.error, /only active tasks can be woken/);
+  assert.match(results[4].result.structuredContent.error, /only open tasks can be woken/);
   assert.ok(results[5].error || results[5].result.isError);
 });
 
@@ -157,7 +157,7 @@ test('MCP task_add rejects a missing persona before creation', async () => {
   assert.equal(res.result.isError, true);
   assert.match(res.result.structuredContent.error, /task persona 'nobody': persona file not found/);
   const db2 = openStore(f.root);
-  assert.deepEqual(db2.listRecurringTasks({ source: 'store' }), []);
+  assert.deepEqual(db2.listTasks({ recurring: true, source: 'store', status: 'all' }), []);
   db2.close();
 });
 
@@ -165,18 +165,19 @@ test('MCP task_update edits recurring task fields, clears with null, and validat
   const f = fixture();
   const db = openStore(f.root);
   const member = db.createMember({ name: 'Worker' });
-  const task = db.createRecurringTask({
-    goal: 'Watch queue', title: 'Queue', member_id: member.id, persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice',
+  const task = db.createTask({
+    goal: 'Watch queue', title: 'Queue', member_id: member.id, recurrence: 'adaptive',
+    persona: 'dev', size: 'small', mode: 'read', project: 'p1',
   });
   db.close();
   const results = await f.ask([
     f.call('task_update', { id: task.id, title: 'New queue', goal: 'Clear queue', mode: 'write', size: 'large' }, 1),
-    f.call('task_update', { id: task.id, persona: null, size: null, project: null, assignee: null }, 2),
+    f.call('task_update', { id: task.id, persona: null, size: null, project: null }, 2),
     f.call('task_update', { id: task.id }, 3),
     f.call('task_update', { id: task.id, persona: 'nobody' }, 4),
-    f.call('task_update', { id: 'rt-missing0', title: 'X' }, 5),
+    f.call('task_update', { id: 'missing0', title: 'X' }, 5),
     f.call('task_update', { id: task.id, title: null }, 6),
-    f.call('task_update', { id: task.id, assignee: '  ' }, 7),
+    f.call('task_update', { id: task.id, member: '  ' }, 7),
   ]);
   assert.equal(results[0].result.structuredContent.title, 'New queue');
   assert.equal(results[0].result.structuredContent.goal, 'Clear queue');
@@ -185,12 +186,11 @@ test('MCP task_update edits recurring task fields, clears with null, and validat
   assert.equal(results[1].result.structuredContent.persona, null);
   assert.equal(results[1].result.structuredContent.size, null);
   assert.equal(results[1].result.structuredContent.project, null);
-  assert.equal(results[1].result.structuredContent.assignee, null);
   assert.equal(results[2].error.code, -32602);
   assert.equal(results[3].result.isError, true);
   assert.match(results[3].result.structuredContent.error, /task persona 'nobody': persona file not found/);
   assert.equal(results[4].result.isError, true);
-  assert.match(results[4].result.structuredContent.error, /task not found: rt-missing0/);
+  assert.match(results[4].result.structuredContent.error, /task not found: missing0/);
   assert.equal(results[5].error.code, -32602);
   assert.equal(results[6].error.code, -32602);
 });
@@ -329,7 +329,7 @@ test('MCP run_show caps answers at the API byte limit', async () => {
 test('MCP task tools cover list, show, add, update, done, and comment', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const id = db.createTask({ project: 'P', title: 'One', notes: '', priority: 'medium', assignee: '' });
+  const id = db.createTask({ project: 'P', title: 'One', notes: '', priority: 'medium' }).id;
   db.close();
   const rows = await f.ask([
     f.call('task_list', { project: 'P' }, 1), f.call('task_show', { id }, 2),

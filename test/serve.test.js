@@ -70,7 +70,7 @@ test('API recurring task endpoints cover create list show pause resume delete an
   t.after(() => db.close());
   db.createMember({ name: 'Worker' });
   const started = [];
-  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}),
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db,
     spawnTask: (_, id, dryRun) => { started.push({ id, dryRun }); return 5252; } });
   const call = (method, url, body = {}, query = new URLSearchParams()) => {
     const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
@@ -80,10 +80,10 @@ test('API recurring task endpoints cover create list show pause resume delete an
   const [code, task] = await call('POST', '/api/tasks', { title: 'Queue', goal: 'Watch queue', member: 'Worker', adaptive: true });
   assert.equal(code, 201);
   const id = task.id;
-  assert.equal((await call('GET', '/api/tasks', {}, new URLSearchParams('recurring=1&status=active')))[0].id, id);
+  assert.equal((await call('GET', '/api/tasks', {}, new URLSearchParams('recurring=1&status=open')))[0].id, id);
   assert.deepEqual((await call('GET', `/api/tasks/${id}`)).runs, []);
   assert.equal((await call('POST', `/api/tasks/${id}/pause`)).status, 'paused');
-  assert.equal((await call('POST', `/api/tasks/${id}/resume`)).status, 'active');
+  assert.equal((await call('POST', `/api/tasks/${id}/resume`)).status, 'open');
   const run = await call('POST', `/api/tasks/${id}/run`, { dry_run: true });
   assert.equal(run[0], 202);
   assert.deepEqual(started, [{ id, dryRun: true }]);
@@ -96,12 +96,12 @@ test('API /api/tasks/runs returns joined rounds and rejects invalid cursors, lim
   const db = openStore(ws.root);
   t.after(() => db.close());
   const team = db.createTeam({ name: 'Test team' });
-  const task = db.createRecurringTask({ goal: 'Review queue', title: 'Queue', member_id: team.lead.id });
+  const task = db.createTask({ goal: 'Review queue', title: 'Queue', member_id: team.lead.id, recurrence: 'adaptive' });
   const old = db.startRun({ kind: 'task', taskId: task.id, memberId: team.lead.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
   db.startRun({ kind: 'task', taskId: task.id, memberId: team.lead.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
   db.db.prepare('UPDATE runs SET status = ?, ended_at = ? WHERE id = ?')
     .run('ok', '2026-12-03T10:05:00.000Z', old);
-  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db });
   const route = routes.find(([method, pattern]) => method === 'GET' && pattern.test('/api/tasks/runs'));
   const call = (query) => route[2]([], new URLSearchParams(query), {}, {});
   const [run] = call(new URLSearchParams({ team: team.name, changed_since: '2026-12-03T10:00:00Z' }));
@@ -120,20 +120,20 @@ test('API POST /api/tasks/:id/wake accumulates reasons and answers 404, 409 and 
   const db = openStore(ws.root);
   t.after(() => db.close());
   const member = db.createMember({ name: 'Worker' });
-  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db });
   const call = (url, body = {}) => {
     const route = routes.find(([m, pattern]) => m === 'POST' && pattern.test(url));
     assert.ok(route, url);
     return route[2](route[1].exec(url).slice(1), new URLSearchParams(), body, {});
   };
-  const task = db.createRecurringTask({ goal: 'Watch queue', title: 'Queue', member_id: member.id });
-  const paused = db.createRecurringTask({ goal: 'Paused one', title: 'Paused', member_id: member.id });
-  db.setRecurringTaskStatus(paused.id, 'paused');
+  const task = db.createTask({ goal: 'Watch queue', title: 'Queue', member_id: member.id, recurrence: 'adaptive' });
+  const paused = db.createTask({ goal: 'Paused one', title: 'Paused', member_id: member.id, recurrence: 'adaptive' });
+  db.setTaskStatus(paused.id, 'paused');
   assert.deepEqual(call(`/api/tasks/${task.id}/wake`).wake_reasons, []);
   assert.deepEqual(call(`/api/tasks/${task.id}/wake`, { reason: 'queue grew' }).wake_reasons, ['queue grew']);
   assert.deepEqual(call(`/api/tasks/${task.id}/wake`, { reason: 'deploy done' }).wake_reasons, ['queue grew', 'deploy done']);
-  assert.throws(() => call('/api/tasks/rt-nope0000/wake'), (err) => err.status === 404 && /task not found/.test(err.message));
-  assert.throws(() => call(`/api/tasks/${paused.id}/wake`), (err) => err.status === 409 && /only active tasks/.test(err.message));
+  assert.throws(() => call('/api/tasks/nope0000/wake'), (err) => err.status === 404 && /task not found/.test(err.message));
+  assert.throws(() => call(`/api/tasks/${paused.id}/wake`), (err) => err.status === 409 && /only open tasks/.test(err.message));
   assert.throws(() => call(`/api/tasks/${task.id}/wake`, { reason: 5 }), (err) => err.status === 400);
 });
 
@@ -142,11 +142,11 @@ test('API recurring task creation rejects a missing persona with a client error'
   const db = openStore(ws.root);
   t.after(() => db.close());
   db.createMember({ name: 'Worker' });
-  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db });
   const route = routes.find(([method, pattern]) => method === 'POST' && pattern.test('/api/tasks'));
   await assert.rejects(async () => route[2]([], new URLSearchParams(), { title: 'Queue', goal: 'Watch queue', member: 'Worker', adaptive: true, persona: 'nobody' }),
     (err) => err.status === 400 && /task persona 'nobody': persona file not found/.test(err.message));
-  assert.deepEqual(db.listRecurringTasks(), []);
+  assert.deepEqual(db.listTasks({ recurring: true, status: 'all' }), []);
 });
 
 test('API PATCH /api/tasks/:id updates recurring task fields, clears with null, and enforces 404, 400, auth, origin, and content-type', async (t) => {
@@ -157,7 +157,7 @@ test('API PATCH /api/tasks/:id updates recurring task fields, clears with null, 
   const host = { Host: 'api.example.test:4317' };
   const created = await request(srv, 'POST', '/api/tasks', {
     headers: host,
-    body: { goal: 'Watch queue', title: 'Queue', member: 'Worker', adaptive: true, persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice' },
+    body: { goal: 'Watch queue', title: 'Queue', member: 'Worker', adaptive: true, persona: 'dev', size: 'small', mode: 'read', project: 'p1' },
   });
   assert.equal(created.status, 201);
   const { id } = created.json;
@@ -172,14 +172,13 @@ test('API PATCH /api/tasks/:id updates recurring task fields, clears with null, 
   assert.equal(updated.json.size, 'large');
   const cleared = await request(srv, 'PATCH', `/api/tasks/${id}`, {
     headers: host,
-    body: { persona: null, size: null, project: null, assignee: null },
+    body: { persona: null, size: null, project: null },
   });
   assert.equal(cleared.status, 200);
   assert.equal(cleared.json.persona, null);
   assert.equal(cleared.json.size, null);
   assert.equal(cleared.json.project, null);
-  assert.equal(cleared.json.assignee, null);
-  assert.equal((await request(srv, 'PATCH', '/api/tasks/rt-missing0', { headers: host, body: { title: 'X' } })).status, 404);
+  assert.equal((await request(srv, 'PATCH', '/api/tasks/missing0', { headers: host, body: { title: 'X' } })).status, 404);
   for (const body of [{}, { persona: 'nobody' }, { title: ' ' }, { goal: null }, { mode: 'bad' }, { size: 'xl' }, { extra: 1 }]) {
     assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { headers: host, body })).status, 400, JSON.stringify(body));
   }
@@ -191,9 +190,9 @@ test('API PATCH /api/tasks/:id updates recurring task fields, clears with null, 
 test('API done_since includes open and recent done tasks with status filters', async (t) => {
   const { root, srv } = await serve(t);
   const db = openStore(root);
-  const open = db.createTask({ project: 'p', title: 'Open' });
-  const old = db.createTask({ project: 'p', title: 'Old' });
-  const recent = db.createTask({ project: 'p', title: 'Recent' });
+  const open = db.createTask({ project: 'p', title: 'Open' }).id;
+  const old = db.createTask({ project: 'p', title: 'Old' }).id;
+  const recent = db.createTask({ project: 'p', title: 'Recent' }).id;
   db.updateTask(old, { status: 'done' });
   db.updateTask(recent, { status: 'done' });
   db.db.prepare('UPDATE tasks SET done_at = ? WHERE id = ?').run('2026-01-01T00:00:00+00:00', old);
@@ -209,13 +208,18 @@ test('API done_since includes open and recent done tasks with status filters', a
 
 test('API lists projects and adds project_name to one-off and recurring tasks', async (t) => {
   let projectLookups = 0;
-  const tracker = {
-    async listProjects() { projectLookups += 1; return [{ id: '01m7x20s0mgk68grscr1vtf6ar', name: 'Planning' }]; },
-    async listTasks() { return [{ id: 'T-1', project: '01m7x20s0mgk68grscr1vtf6ar', title: 'One' }]; },
-    async getTask() { return null; }, async updateTask() {}, async commentTask() {},
-  };
   const projectId = '01m7x20s0mgk68grscr1vtf6ar';
-  const { srv } = await serve(t, { tracker, config: { tasks: [{ ...RECURRING_TASK, project: projectId, team: 'Nova' }] } });
+  const ext = {
+    async listProjects() { projectLookups += 1; return [{ id: projectId, name: 'Planning' }]; },
+    async upsertTask({ task }) { return { ref: task.id }; },
+  };
+  const { srv, root } = await serve(t, {
+    syncExtensions: { remote: ext },
+    config: { tasks: [{ ...RECURRING_TASK, project: projectId, team: 'Nova' }] },
+  });
+  const db = openStore(root);
+  db.createTask({ project: projectId, title: 'One' });
+  db.close();
   const projects = await request(srv, 'GET', '/api/projects');
   assert.deepEqual(projects.json, [{ id: projectId, name: 'Planning' }]);
   const tasks = await request(srv, 'GET', '/api/tasks');
@@ -228,12 +232,13 @@ test('API lists projects and adds project_name to one-off and recurring tasks', 
 });
 
 test('API task listing falls back to project IDs when project names fail', async (t) => {
-  const tracker = {
+  const ext = {
     async listProjects() { throw new Error('offline'); },
-    async listTasks() { return [{ id: 'T-1', project: 'external-id', title: 'One' }]; },
-    async getTask() { return null; }, async updateTask() {}, async commentTask() {},
   };
-  const { srv } = await serve(t, { tracker });
+  const { srv, root } = await serve(t, { syncExtensions: { remote: ext } });
+  const db = openStore(root);
+  db.createTask({ project: 'external-id', title: 'One' });
+  db.close();
   const tasks = await request(srv, 'GET', '/api/tasks');
   assert.equal(tasks.status, 200);
   assert.equal(tasks.json[0].project_name, 'external-id');
@@ -338,7 +343,7 @@ test('the API refuses a missing or wrong token and accepts it by cookie or Beare
   assert.deepEqual(missing.json, { error: 'missing or invalid token' });
   const byCookie = await request(srv, 'GET', '/api/status', { auth: 'cookie', headers: host });
   assert.equal(byCookie.status, 200);
-  assert.deepEqual(byCookie.json, { tracker: 'local', recurringTasks: 1, fullTextSearch: true });
+  assert.deepEqual(byCookie.json, { sync: [], tasks: 0, recurringTasks: 1, fullTextSearch: true });
   assert.equal((await request(srv, 'GET', '/api/status', { headers: host })).status, 200);
 });
 
@@ -412,16 +417,19 @@ test('writes need Content-Type application/json and a JSON object body', async (
 });
 
 test('tasks can be created, listed, read, edited and commented through the API', async (t) => {
-  const { srv } = await serve(t);
+  const { srv, root } = await serve(t);
+  const db = openStore(root);
+  db.createMember({ name: 'ana' });
+  db.close();
   const created = await request(srv, 'POST', '/api/tasks', { body: { project: 'web', title: 'Fix footer', priority: 'high', notes: 'n' } });
   assert.equal(created.status, 201);
   const { id } = created.json;
   const list = await request(srv, 'GET', '/api/tasks?status=all&project=web');
   assert.deepEqual(list.json.map((task) => [task.id, task.title, task.priority, task.status]), [[id, 'Fix footer', 'high', 'open']]);
-  const edited = await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { status: 'in_progress', assignee: 'ana' } });
+  const edited = await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { status: 'in_progress', member: 'ana' } });
   assert.equal(edited.status, 200);
   assert.equal(edited.json.status, 'in_progress');
-  assert.equal(edited.json.assignee, 'ana');
+  assert.equal(edited.json.member_name, 'ana');
   const comment = await request(srv, 'POST', `/api/tasks/${id}/comments`, { body: { body: 'On it' } });
   assert.equal(comment.status, 201);
   assert.equal(comment.json.author, 'web');
@@ -462,13 +470,15 @@ test('task API accepts, returns and clears due dates', async (t) => {
   assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { due: 12 } })).status, 400);
 });
 
-test('with the file tracker task endpoints support listing and creation', async (t) => {
-  const { srv } = await serve(t, { config: { tracker: { type: 'file', dir: 'reports' } } });
+test('with file sync configured, task endpoints store in SQLite and mirror to tasks.json', async (t) => {
+  const { srv, root } = await serve(t, { config: { sync: [{ type: 'file', dir: 'reports' }] } });
   const added = await request(srv, 'POST', '/api/tasks', { body: { project: 'p', title: 'File task' } });
   assert.equal(added.status, 201);
   const res = await request(srv, 'GET', '/api/tasks');
   assert.equal(res.status, 200);
   assert.equal(res.json[0].id, added.json.id);
+  const mirrored = JSON.parse(fs.readFileSync(path.join(root, 'reports', 'tasks.json'), 'utf8'));
+  assert.equal(mirrored[0].id, added.json.id);
 });
 
 test('recurring tasks show their runs and run now starts a separate process unless the lock is held', async (t) => {
@@ -692,8 +702,8 @@ test('reports show the current status of the tasks of their findings', async (t)
   assert.equal(summary.findings, undefined, 'the list stays light');
 });
 
-test('with a tracker that cannot list tasks, reports show no task status', async (t) => {
-  const { srv, root } = await serve(t, { config: { tracker: { type: 'file', dir: 'reports' } } });
+test('reports with unknown task IDs show null task_status even with file sync configured', async (t) => {
+  const { srv, root } = await serve(t, { config: { sync: [{ type: 'file', dir: 'reports' }] } });
   const store = openStore(root);
   const reportId = store.recordReport({
     project: 'p', source: 'audit', title: 't', status: 'issues', summary: 's', body: '',
@@ -707,7 +717,7 @@ test('with a tracker that cannot list tasks, reports show no task status', async
 
 test('memory can be listed, searched, added and deleted through the API', async (t) => {
   const { srv } = await serve(t);
-  const added = await request(srv, 'POST', '/api/memory', { body: { scope: 'task:rt-audit001', text: 'The API is rate limited' } });
+  const added = await request(srv, 'POST', '/api/memory', { body: { scope: 'task:a1b2c3d4', text: 'The API is rate limited' } });
   assert.equal(added.status, 201);
   assert.equal(added.json.author, 'web');
   await request(srv, 'POST', '/api/memory', { body: { text: 'Deploy on Tuesdays' } });

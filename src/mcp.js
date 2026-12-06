@@ -7,7 +7,6 @@ import { loadConfig } from './config.js';
 import { OPERATION_BY_MCP, ParamsError, TOOLS, validateInput } from './operations.js';
 import { syncConfigTasks } from './recurring.js';
 import { openStore } from './store.js';
-import { makeTracker } from './trackers/index.js';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -27,12 +26,11 @@ function toolError(error) {
 /** Serve until stdin ends. All collaborators are injectable for stream and process tests. */
 export async function startMcpServer(config, {
   stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, env = process.env,
-  spawn = nodeSpawn, store = undefined, tracker = undefined,
+  spawn = nodeSpawn, store = undefined, syncExtensions = undefined, syncSpawn = undefined, syncKill = undefined,
 } = {}) {
   const db = store ?? openStore(config.root);
   let current = config;
   let configStamp = stamp(config.path);
-  let activeTracker = tracker ?? null;
   syncConfigTasks(db, current);
   const refresh = () => {
     const nextStamp = stamp(config.path);
@@ -43,23 +41,7 @@ export async function startMcpServer(config, {
       if (next.root !== current.root) throw new Error(`root changed from ${current.root} to ${next.root}; restart crewboss mcp to use it`);
       current = next;
       syncConfigTasks(db, current);
-      if (!tracker) activeTracker = null;
     } catch (err) { stderr.write(`crewboss mcp: keeping the previous configuration: ${err.message}\n`); }
-  };
-  const resolveTracker = () => {
-    activeTracker ??= makeTracker(current.tracker, current.root, { store: db });
-    return activeTracker;
-  };
-  const taskTracker = () => {
-    const active = resolveTracker();
-    for (const method of ['listTasks', 'getTask', 'updateTask', 'commentTask']) {
-      if (typeof active[method] !== 'function') throw new Error(`the ${current.tracker.type} tracker does not support task commands`);
-    }
-    return active;
-  };
-  const listProjects = async () => {
-    const active = resolveTracker();
-    return typeof active.listProjects === 'function' ? active.listProjects() : [];
   };
   const send = (message) => stdout.write(`${JSON.stringify(message)}\n`);
   const error = (idValue, code, message) => send({ jsonrpc: '2.0', id: idValue, error: { code, message } });
@@ -95,7 +77,7 @@ export async function startMcpServer(config, {
           refresh();
           try {
             result = toolResult(await operation.handler(
-              { config: current, store: db, taskTracker, listProjects, spawn, env, stderr }, args,
+              { config: current, store: db, syncExtensions, syncSpawn, syncKill, spawn, env, stderr }, args,
             ));
           } catch (err) { result = toolError(err); }
         } else { error(request.id, -32601, 'Method not found'); continue; }

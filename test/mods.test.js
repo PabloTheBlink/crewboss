@@ -13,7 +13,7 @@ import { syncConfigTasks } from '../src/recurring.js';
 import { runRecurringTask } from '../src/round.js';
 import { openStore } from '../src/store.js';
 import { manageUnits } from '../src/units.js';
-import { RECURRING_TASK, answerWith, fakeLaunch, fakeTracker, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { RECURRING_TASK, answerWith, fakeLaunch, makeWorkspace, sink, tmpDir } from './helpers.js';
 
 function fixture(configMods = { alpha: { tasks: ['audit'] } }) {
   const ws = makeWorkspace({ mods: configMods });
@@ -174,7 +174,7 @@ test('mod tasks activate by selection, use qualified names, sync with source mod
   assert.equal(config.tasks[0].mod, 'alpha');
   const store = openStore(f.root);
   syncConfigTasks(store, config);
-  const synced = store.getRecurringTask('alpha-audit');
+  const synced = store.getTask('alpha-audit');
   assert.equal(synced.source, 'mod:alpha');
   assert.match(buildTaskPrompt(config, synced).prompt, /Mod prompt/);
   store.close();
@@ -205,11 +205,11 @@ test('mod task collector receives workspace cwd and CREWBOSS_MOD_DIR', async () 
   const config = loadConfig(f.configPath);
   const store = openStore(f.root);
   syncConfigTasks(store, config);
-  const task = store.getRecurringTask('alpha-audit');
+  const task = store.getTask('alpha-audit');
   const calls = [];
   const collect = async (command, timeout, options) => { calls.push({ command, timeout, options }); return 'data'; };
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Done', findings: [] }) });
-  await runRecurringTask(config, task, { store, collect, launch, tracker: fakeTracker(), which: () => '/bin/claude', stdout: sink(), stderr: sink() });
+  await runRecurringTask(config, task, { store, collect, launch, which: () => '/bin/claude', stdout: sink(), stderr: sink() });
   store.close();
   assert.equal(calls[0].options.cwd, f.root);
   assert.equal(calls[0].options.env.CREWBOSS_MOD_DIR, f.modDir);

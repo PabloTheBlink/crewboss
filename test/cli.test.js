@@ -67,7 +67,7 @@ test('task list --recurring prints synced config tasks', async () => {
   const { root } = makeTaskWorkspace();
   const { code, out } = await run(['task', 'list', '--recurring'], { cwd: root });
   assert.equal(code, 0);
-  assert.match(out, /rt-[a-f0-9]{8}\s+active\s+hourly\s+Ops\s+\[config\] audit/);
+  assert.match(out, /[a-f0-9]{8}\s+open\s+hourly\s+Ops\s+\[config\] audit/);
 });
 
 test('task list --recurring shows team in JSON when config task specifies team', async () => {
@@ -79,8 +79,8 @@ test('task list --recurring shows team in JSON when config task specifies team',
   assert.equal(task.member_name, 'Ops');
 });
 
-test('task run --dry-run prints candidate and prompt without launching or writing to the file tracker', async () => {
-  const { root } = makeTaskWorkspace();
+test('task run --dry-run prints candidate and prompt without launching or writing to file sync', async () => {
+  const { root } = makeTaskWorkspace([RECURRING_TASK], { sync: [{ type: 'file', dir: 'reports' }] });
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Fine', findings: [] }) });
   const { code, out } = await run(['task', 'run', 'audit', '--dry-run'], { cwd: root, launch, which: () => '/bin/claude' });
   assert.equal(code, 0);
@@ -91,8 +91,8 @@ test('task run --dry-run prints candidate and prompt without launching or writin
   assert.ok(!fs.existsSync(path.join(root, 'reports')));
 });
 
-test('task run publishes to the configured file tracker', async () => {
-  const { root } = makeTaskWorkspace([RECURRING_TASK], { tracker: { type: 'file', dir: 'out' } });
+test('task run publishes to the configured file sync extension', async () => {
+  const { root } = makeTaskWorkspace([RECURRING_TASK], { sync: [{ type: 'file', dir: 'out' }] });
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Fine', findings: [] }) });
   const { code } = await run(['task', 'run', 'audit'], { cwd: root, launch, which: () => '/bin/claude' });
   assert.equal(code, 0);

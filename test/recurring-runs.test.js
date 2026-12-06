@@ -7,9 +7,9 @@ import { loadConfig } from '../src/config.js';
 import { syncConfigTasks } from '../src/recurring.js';
 import { runRecurringTask } from '../src/round.js';
 import { openStore } from '../src/store.js';
-import { FileTracker } from '../src/trackers/file.js';
+import { FileSync } from '../src/sync/file.js';
 import {
-  RECURRING_TASK, answerWith, fakeLaunch, fakeTracker, makeTaskWorkspace, onlyRunDir, sink,
+  RECURRING_TASK, answerWith, fakeLaunch, fakeSyncExtension, makeTaskWorkspace, onlyRunDir, sink,
 } from './helpers.js';
 
 const OK = answerWith({ status: 'ok', summary: 'All good', findings: [] });
@@ -25,14 +25,14 @@ function setup(taskCfg = RECURRING_TASK, config = {}) {
   const cfg = loadConfig(ws.configPath);
   const store = openStore(ws.root);
   syncConfigTasks(store, cfg);
-  const task = store.getRecurringTask(taskCfg.name);
-  return { ...ws, config: cfg, store, task, tracker: fakeTracker(), stdout: sink(), stderr: sink() };
+  const task = store.getTask(taskCfg.name);
+  return { ...ws, config: cfg, store, task, sync: fakeSyncExtension(), stdout: sink(), stderr: sink() };
 }
 
 function run(ctx, opts = {}) {
   return runRecurringTask(ctx.config, ctx.task, {
     store: ctx.store,
-    tracker: ctx.tracker,
+    syncExtensions: { fake: ctx.sync },
     which: () => '/bin/claude',
     collect: async () => '',
     stdout: ctx.stdout,
@@ -52,7 +52,7 @@ test('notify.send alerts the team thread with author and tracker reference when 
   // Lead-owned config task -> posts alert directly to team conversation with author & Report URL.
   const leadCtx = setup({ ...RECURRING_TASK, member: 'Nova', team: 'Nova' });
   const team = leadCtx.store.getTeam('Nova');
-  leadCtx.tracker.publishReport = async () => ({ url: 'https://tracker.example/report/42' });
+  leadCtx.sync.publishReport = async () => ({ url: 'https://tracker.example/report/42' });
   const answer = answerWith({
     status: 'issues', summary: 'All good',
     findings: [{ title: 'Broken build', severity: 'high', evidence: 'e', proposal: 'p' }],
@@ -68,7 +68,7 @@ test('notify.send alerts the team thread with author and tracker reference when 
   // Non-lead team member config task -> routes alert to lead inbox and wakes the team.
   const memberCtx = setup({ ...RECURRING_TASK, member: 'Ops', team: 'Nova' });
   const team2 = memberCtx.store.getTeam('Nova');
-  memberCtx.tracker.publishReport = async () => ({ url: 'https://tracker.example/report/42' });
+  memberCtx.sync.publishReport = async () => ({ url: 'https://tracker.example/report/42' });
   assert.equal(await run(memberCtx, { launch: fakeLaunch({ answer }) }), 0);
   const leadInbox = memberCtx.store.unreadMessages('member', team2.lead.id, { kind: 'update' });
   assert.equal(leadInbox.length, 1);
@@ -101,7 +101,8 @@ test('critical findings alert the team and create high-priority tasks', async ()
   });
   await run(ctx, { launch: fakeLaunch({ answer }) });
   assert.equal(teamMessages(ctx, team)[0].text, 'Urgent — 1 high findings: Outage…');
-  assert.equal(ctx.tracker.calls.find(([op]) => op === 'createTask')[1].priority, 'high');
+  assert.equal(ctx.sync.upserts()[0].task.priority, 'high');
+  assert.equal(ctx.store.listTasks({ recurring: false })[0].priority, 'high');
   ctx.store.close();
 });
 
@@ -147,7 +148,7 @@ test('a recurring task with size runs the agent read-only and publishes one ok r
   assert.equal(call.candidate.model, 'sonnet');
   assert.equal(call.workDir, ctx.root);
   assert.equal(call.opts.timeoutSeconds, 15 * 60);
-  const reports = ctx.tracker.reports();
+  const reports = ctx.sync.reports();
   assert.equal(reports.length, 1);
   assert.equal(reports[0].status, 'ok');
   assert.equal(reports[0].summary, 'All good');
@@ -161,7 +162,7 @@ test('a recurring task with size is skipped with one report when no candidate is
   const launch = fakeLaunch({ answer: OK });
   assert.equal(await run(ctx, { launch }), 0);
   assert.equal(launch.calls.length, 0);
-  const reports = ctx.tracker.reports();
+  const reports = ctx.sync.reports();
   assert.equal(reports.length, 1);
   assert.equal(reports[0].status, 'skipped');
   assert.match(reports[0].summary, /No usable candidate: claude:opus: paid model not allowed/);
@@ -187,11 +188,11 @@ test('collect timeout defaults to ten minutes and uses the configured value', as
 // 9 (was 11). the prompt has preamble, routine prompt, open tasks, collected data and the read instruction
 test('the prompt has preamble, task prompt, open tasks, collected data and the read instruction', async () => {
   const ctx = setup({ ...RECURRING_TASK, collect: 'x' }, { preamble: 'Workspace rules.' });
-  ctx.tracker.tasks.push({ id: 'T-1', title: 'Known issue', assignee: '12', project: 'project-20' });
+  const existing = ctx.store.createTask({ title: 'Known issue', project: 'project-20' });
   const launch = fakeLaunch({ answer: OK });
   await run(ctx, { launch, collect: async () => 'collected rows' });
   const { prompt } = launch.calls[0];
-  const parts = ['Workspace rules.', 'Audit', 'T-1: Known issue', '# Collected data\n\ncollected rows', 'Do not edit files'];
+  const parts = ['Workspace rules.', 'Audit', `${existing.id}: Known issue`, '# Collected data\n\ncollected rows', 'Do not edit files'];
   const positions = parts.map((p) => prompt.indexOf(p));
   assert.ok(positions.every((i) => i >= 0), prompt);
   assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
@@ -232,7 +233,7 @@ test('large collected data goes as an attachment path instead of inline', async 
 // 12 (was 14). issues create deduplicated tasks and one report linking them
 test('issues create deduplicated tasks and one report linking them', async () => {
   const ctx = setup();
-  ctx.tracker.tasks.push({ id: 'existing', title: 'Known', assignee: '12', project: 'project-20' });
+  const existing = ctx.store.createTask({ title: 'Known', project: 'project-20', member_id: ctx.task.member_id });
   const findings = [
     { title: 'Known', severity: 'high', evidence: 'e', proposal: 'p' },
     { title: 'New one', severity: 'medium', evidence: 'e', proposal: 'p' },
@@ -240,12 +241,13 @@ test('issues create deduplicated tasks and one report linking them', async () =>
     { title: 'Nit', severity: 'low', evidence: 'e', proposal: 'p' },
   ];
   await run(ctx, { launch: fakeLaunch({ answer: answerWith({ status: 'issues', summary: 'Found', findings }, 'Markdown body') }) });
-  const created = ctx.tracker.calls.filter(([op]) => op === 'createTask');
-  assert.equal(created.length, 1);
-  assert.equal(created[0][1].title, 'New one');
-  const reports = ctx.tracker.reports();
+  const oneOffs = ctx.store.listTasks({ recurring: false });
+  const created = oneOffs.find((t) => t.title === 'New one');
+  assert.equal(oneOffs.length, 2);
+  assert.ok(created);
+  const reports = ctx.sync.reports();
   assert.equal(reports.length, 1);
-  assert.deepEqual(reports[0].findings.map((f) => f.task), ['existing', 'task-2', 'task-2', undefined]);
+  assert.deepEqual(reports[0].findings.map((f) => f.task), [existing.id, created.id, created.id, undefined]);
   assert.match(reports[0].body, /^Markdown body/);
   assert.ok(!reports[0].body.includes('```json'));
   ctx.store.close();
@@ -269,7 +271,7 @@ test('when every candidate fails at startup the error report says so and the ans
   const launch = failingLaunch();
   assert.equal(await run(ctx, { launch }), 1);
   assert.deepEqual(launch.calls.map((c) => c.model), ['sonnet', 'opus']);
-  const reports = ctx.tracker.reports();
+  const reports = ctx.sync.reports();
   assert.equal(reports.length, 1);
   assert.equal(reports[0].status, 'error');
   assert.match(reports[0].summary, /^all candidates failed at startup/);
@@ -282,7 +284,7 @@ test('when every candidate fails at startup the error report says so and the ans
 test('an explicit tool that fails at startup reports an error', async () => {
   const ctx = setup();
   assert.equal(await run(ctx, { launch: failingLaunch() }), 1);
-  const [report] = ctx.tracker.reports();
+  const [report] = ctx.sync.reports();
   assert.equal(report.status, 'error');
   assert.match(report.summary, /all candidates failed at startup: claude:sonnet/);
   assert.ok(!report.summary.includes('Should not be parsed'));
@@ -293,7 +295,7 @@ test('an explicit tool that fails at startup reports an error', async () => {
 test('an agent that exits non-zero after the startup window yields an error report', async () => {
   const ctx = setup();
   assert.equal(await run(ctx, { launch: failingLaunch({ duration: 120 }) }), 1);
-  const [report] = ctx.tracker.reports();
+  const [report] = ctx.sync.reports();
   assert.equal(report.status, 'error');
   assert.match(report.summary, /^agent exited 1/);
   assert.ok(!report.summary.includes('Should not be parsed'));
@@ -304,7 +306,7 @@ test('an agent that exits non-zero after the startup window yields an error repo
 test('an invalid answer yields an error report with the tails of agent.log, answer.md and collect.txt', async () => {
   const ctx = setup({ ...RECURRING_TASK, collect: 'x' });
   assert.equal(await run(ctx, { launch: fakeLaunch({ answer: 'no json here' }), collect: async () => 'collected' }), 1);
-  const [report] = ctx.tracker.reports();
+  const [report] = ctx.sync.reports();
   assert.equal(report.status, 'error');
   assert.match(report.summary, /missing fenced JSON report/);
   assert.match(report.body, /^Error: missing fenced JSON report/);
@@ -323,7 +325,7 @@ test('an agent timeout yields one error report and is not retried', async () => 
   const runnerClock = () => times.shift() ?? 900_000;
   assert.equal(await run(ctx, { launch, runnerClock }), 1);
   assert.equal(calls, 1);
-  const reports = ctx.tracker.reports();
+  const reports = ctx.sync.reports();
   assert.equal(reports.length, 1);
   assert.match(reports[0].summary, /timed out/);
   ctx.store.close();
@@ -339,7 +341,7 @@ test('a missing binary reports a clear error with PATH', async () => {
   } finally {
     process.env.PATH = saved;
   }
-  const [report] = ctx.tracker.reports();
+  const [report] = ctx.sync.reports();
   assert.equal(report.status, 'error');
   assert.match(report.summary, /claude/);
   assert.match(report.summary, /\/custom\/bin/);
@@ -355,7 +357,7 @@ test('a held lock skips the recurring task without running anything or touching 
   const launch = fakeLaunch({ answer: OK });
   assert.equal(await run(ctx, { launch, lock: { isAlive: () => true } }), 0);
   assert.equal(launch.calls.length, 0);
-  assert.equal(ctx.tracker.reports().length, 0);
+  assert.equal(ctx.sync.reports().length, 0);
   assert.equal(fs.readFileSync(lockFile, 'utf8'), '999999\n');
   ctx.store.close();
 });
@@ -369,7 +371,7 @@ test('a stale lock is cleaned and the recurring task runs', async () => {
   const launch = fakeLaunch({ answer: OK });
   assert.equal(await run(ctx, { launch, lock: { isAlive: () => false } }), 0);
   assert.equal(launch.calls.length, 1);
-  assert.equal(ctx.tracker.reports()[0].status, 'ok');
+  assert.equal(ctx.sync.reports()[0].status, 'ok');
   ctx.store.close();
 });
 
@@ -396,19 +398,19 @@ test('every outcome publishes exactly one report when a project is configured', 
   for (const [taskCfg, opts] of outcomes) {
     const ctx = setup(taskCfg);
     await run(ctx, opts);
-    assert.equal(ctx.tracker.reports().length, 1);
+    assert.equal(ctx.sync.reports().length, 1);
     ctx.store.close();
   }
 });
 
-// 23 (was 25). dry run never writes to tracker or store
-test('dry run never launches the agent and writes nothing to the tracker or store', async () => {
+// 23 (was 25). dry run never writes to sync or store
+test('dry run never launches the agent and writes nothing to sync or store', async () => {
   const ctx = setup();
   const launch = fakeLaunch({ answer: OK });
   const code = await run(ctx, { dryRun: true, launch });
   assert.equal(code, 0);
   assert.equal(launch.calls.length, 0);
-  assert.deepEqual(ctx.tracker.calls.map(([op]) => op), ['openTasks']);
+  assert.deepEqual(ctx.sync.calls, []);
   assert.equal(ctx.store.listRuns({ kind: 'task', taskId: ctx.task.id }).length, 0);
   const dry = JSON.parse(ctx.stdout.text());
   assert.equal(dry.candidate.model, 'sonnet');
@@ -416,12 +418,14 @@ test('dry run never launches the agent and writes nothing to the tracker or stor
   ctx.store.close();
 });
 
-// 24 (was 26). a tracker failure while publishing exits 1
-test('a tracker failure while publishing exits 1', async () => {
+// 24 (was 26). a failing sync extension warns and queues retry without failing the round
+test('a failing sync extension warns and queues retry without failing the round', async () => {
   const ctx = setup();
-  ctx.tracker.publishReport = async () => { throw new Error('tracker down'); };
-  assert.equal(await run(ctx, { launch: fakeLaunch({ answer: OK }) }), 1);
-  assert.match(ctx.stderr.text(), /reporting error: tracker down/);
+  ctx.sync.publishReport = async () => { throw new Error('sync down'); };
+  assert.equal(await run(ctx, { launch: fakeLaunch({ answer: OK }) }), 0);
+  assert.match(ctx.stderr.text(), /sync fake publish_report: sync down/);
+  assert.equal(ctx.store.listReports().length, 1);
+  assert.equal(ctx.store.listPendingOutbox().length, 1);
   ctx.store.close();
 });
 
@@ -439,16 +443,18 @@ test('runs write status.json and logs under <logs_dir>/tasks/<id>', async () => 
   ctx.store.close();
 });
 
-// 26 (was 28). works end to end with the file tracker
-test('works end to end with the file tracker', async () => {
+// 26 (was 28). works end to end with the file sync extension
+test('works end to end with the file sync extension', async () => {
   const ctx = setup();
-  const tracker = new FileTracker(path.join(ctx.root, 'reports'));
+  const fileSync = new FileSync(path.join(ctx.root, 'reports'));
   const findings = [{ title: 'Broken', severity: 'high', evidence: 'e', proposal: 'p' }];
   const launch = fakeLaunch({ answer: answerWith({ status: 'issues', summary: 'One', findings }) });
-  await run(ctx, { tracker, launch });
-  await run(ctx, { tracker, launch });
-  const open = await tracker.openTasks('project-20');
+  await run(ctx, { syncExtensions: { file: fileSync }, launch });
+  await run(ctx, { syncExtensions: { file: fileSync }, launch });
+  const open = ctx.store.openTasks('project-20');
   assert.equal(open.length, 1, 'the second run reuses the open task');
+  const mirrored = JSON.parse(fs.readFileSync(path.join(ctx.root, 'reports', 'tasks.json'), 'utf8'));
+  assert.equal(mirrored.length, 1);
   const reports = fs.readdirSync(path.join(ctx.root, 'reports', 'audit')).filter((f) => f.endsWith('.json'));
   assert.equal(reports.length, 2);
   ctx.store.close();
@@ -463,7 +469,7 @@ test('a fixed tool over quota is skipped with one report and no launch', async (
   assert.equal(await run(ctx, { launch, quota }), 0);
   assert.equal(launch.calls.length, 0);
   assert.deepEqual(seen, [{ tool: 'claude', model: 'sonnet', paid: false }]);
-  const [report] = ctx.tracker.reports();
+  const [report] = ctx.sync.reports();
   assert.equal(report.status, 'skipped');
   assert.match(report.summary, /quota limit exceeded: weekly 95%/);
   ctx.store.close();
@@ -474,7 +480,7 @@ test('a failing quota plugin skips a fixed tool', async () => {
   const ctx = setup();
   const quota = async () => { throw new Error("plugin 'q' exited 1; stderr: boom"); };
   assert.equal(await run(ctx, { launch: fakeLaunch({ answer: OK }), quota }), 0);
-  assert.match(ctx.tracker.reports()[0].summary, /quota check failed: plugin 'q' exited 1/);
+  assert.match(ctx.sync.reports()[0].summary, /quota check failed: plugin 'q' exited 1/);
   ctx.store.close();
 });
 
@@ -492,7 +498,7 @@ test('a tier recurring task skips candidates over quota and runs the next one', 
 test('a tier recurring task with every candidate over quota is skipped with the reasons', async () => {
   const ctx = setup(sizedTask());
   assert.equal(await run(ctx, { launch: fakeLaunch(), quota: async () => 'weekly 95%' }), 0);
-  const [report] = ctx.tracker.reports();
+  const [report] = ctx.sync.reports();
   assert.equal(report.status, 'skipped');
   assert.match(report.summary, /claude:sonnet: quota limit exceeded: weekly 95%; claude:opus@high: quota limit exceeded/);
   ctx.store.close();
@@ -514,7 +520,7 @@ test('a recurring task falls back to the next candidate when the first fails at 
   };
   assert.equal(await run(ctx, { launch }), 0);
   assert.deepEqual(tried, ['sonnet', 'opus']);
-  assert.equal(ctx.tracker.reports()[0].status, 'ok');
+  assert.equal(ctx.sync.reports()[0].status, 'ok');
   assert.match(ctx.stderr.text(), /Failed at startup: claude:sonnet \(log contains '429'\) -> trying claude:opus@high/);
   ctx.store.close();
 });
@@ -530,7 +536,7 @@ test('a recurring task retries an empty first answer and publishes the next cand
   };
   assert.equal(await run(ctx, { launch }), 0);
   assert.deepEqual(tried, ['sonnet', 'opus']);
-  assert.equal(ctx.tracker.reports()[0].status, 'ok');
+  assert.equal(ctx.sync.reports()[0].status, 'ok');
   assert.match(ctx.stderr.text(), /Failed at startup: claude:sonnet \(empty answer\) -> trying claude:opus@high/);
   ctx.store.close();
 });
@@ -544,6 +550,6 @@ test('dry run of a write recurring task prepares the prompt in read mode without
   const dry = JSON.parse(ctx.stdout.text());
   assert.match(dry.prompt, /Do not edit files or run writing commands/);
   assert.ok(!dry.prompt.includes('Fix things.'));
-  assert.equal(ctx.tracker.reports().length, 0);
+  assert.equal(ctx.sync.reports().length, 0);
   ctx.store.close();
 });

@@ -8,7 +8,6 @@ import { startMcpServer } from '../src/mcp.js';
 import { OPERATIONS, operationUsage, TOOLS } from '../src/operations.js';
 import { makeRoutes } from '../src/server.js';
 import { openStore } from '../src/store.js';
-import { makeTracker } from '../src/trackers/index.js';
 import { makeWorkspace, sink } from './helpers.js';
 
 function sampleUrl(http) {
@@ -25,7 +24,7 @@ test('every registry operation is exposed by MCP, HTTP REST routes, and CLI', ()
   const ws = makeWorkspace();
   const store = openStore(ws.root);
   try {
-    const routes = makeRoutes({ config: loadConfig(ws.configPath), store, tracker: () => ({}) });
+    const routes = makeRoutes({ config: loadConfig(ws.configPath), store });
     assert.equal(new Set(OPERATIONS.map((op) => op.name)).size, OPERATIONS.length);
     assert.equal(new Set(OPERATIONS.map((op) => op.mcp)).size, OPERATIONS.length);
     for (const op of OPERATIONS) {
@@ -57,7 +56,6 @@ test('HTTP agent start reserves the run ID passed to the detached process', asyn
   const routes = makeRoutes({
     config: loadConfig(ws.configPath),
     store,
-    tracker: () => ({}),
     spawn: (command, args, options) => { calls.push({ command, args, options }); return { pid: 4321, unref() {} }; },
   });
   try {
@@ -74,12 +72,11 @@ test('HTTP task tidy and task done endpoints use shared task handlers', async ()
   const ws = makeWorkspace({ tidy: { stale_after_days: 7 } });
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
-  const tracker = makeTracker(config.tracker, config.root, { store });
-  const staleId = store.createTask({ project: 'p', title: 'Stale' });
+  const staleId = store.createTask({ project: 'p', title: 'Stale' }).id;
   store.updateTask(staleId, { status: 'in_progress' });
   store.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run('2020-01-01T00:00:00Z', staleId);
-  const openId = store.createTask({ project: 'p', title: 'Finish me' });
-  const routes = makeRoutes({ config, store, tracker: () => tracker });
+  const openId = store.createTask({ project: 'p', title: 'Finish me' }).id;
+  const routes = makeRoutes({ config, store });
   try {
     const dry = await route(routes, 'POST', '/api/tasks/tidy')([], new URLSearchParams(), { dry_run: true });
     assert.deepEqual(dry.changed.map((task) => task.id), [staleId]);
@@ -97,7 +94,7 @@ test('HTTP watch pause, resume, run and memory search routes close REST gaps', a
   const team = store.createTeam({ name: 'Helper' });
   const watch = store.createWatch({ team_id: team.id, name: 'Echo', command: 'printf hi', every_minutes: 15 });
   const note = store.addMemory({ scope: 'global', text: 'Needle in haystack', author: 'tester' });
-  const routes = makeRoutes({ config: loadConfig(ws.configPath), store, tracker: () => ({}) });
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store });
   try {
     assert.equal(route(routes, 'POST', `/api/watches/${watch.id}/pause`)([watch.id]).status, 'paused');
     assert.equal(route(routes, 'POST', `/api/watches/${watch.id}/resume`)([watch.id]).status, 'active');
@@ -113,7 +110,7 @@ test('HTTP typed error mapping returns 400, 404, and 409 consistently', () => {
   const store = openStore(ws.root);
   const runId = store.startRun({ kind: 'agent', name: 'dev' });
   store.finishRun(runId, { status: 'ok', exitCode: 0 });
-  const routes = makeRoutes({ config: loadConfig(ws.configPath), store, tracker: () => ({}) });
+  const routes = makeRoutes({ config: loadConfig(ws.configPath), store });
   try {
     assert.throws(() => route(routes, 'GET', '/api/runs/999')(['999']), (err) => err.status === 404);
     assert.throws(() => route(routes, 'POST', `/api/runs/${runId}/messages`)([String(runId)], new URLSearchParams(), { message: 'late' }),
@@ -155,11 +152,9 @@ test('CLI run start, run show, runs list, and watch update work in text and JSON
 
 test('CLI status, presence list, report list, and report show work in text and JSON', async () => {
   const ws = makeWorkspace();
-  const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
-  const tracker = makeTracker(config.tracker, config.root, { store });
   store.setPresence('desk', { state: 'busy', cwd: ws.root });
-  const taskId = store.createTask({ project: 'p', title: 'Fixed' });
+  const taskId = store.createTask({ project: 'p', title: 'Fixed' }).id;
   store.updateTask(taskId, { status: 'done' });
   const reportId = store.recordReport({
     project: 'p', source: 'audit', title: 'Audit Report', status: 'issues', summary: 'Found one', body: '',
@@ -168,13 +163,13 @@ test('CLI status, presence list, report list, and report show work in text and J
   const runCli = async (argv) => {
     const stdout = sink();
     const stderr = sink();
-    const code = await main(['--config', ws.configPath, ...argv], { env: {}, store, tracker, stdout, stderr });
+    const code = await main(['--config', ws.configPath, ...argv], { env: {}, store, stdout, stderr });
     assert.equal(code, 0, stderr.text());
     return stdout.text();
   };
   try {
-    assert.equal(JSON.parse(await runCli(['status', '--json'])).tracker, config.tracker.type);
-    assert.match(await runCli(['status']), /tracker: local/);
+    assert.deepEqual(JSON.parse(await runCli(['status', '--json'])).sync, []);
+    assert.match(await runCli(['status']), /sync: none/);
     assert.equal(JSON.parse(await runCli(['presence', 'list', '--json']))[0].session, 'desk');
     assert.match(await runCli(['presence', 'list']), /desk \[busy\]/);
     assert.equal(JSON.parse(await runCli(['report', 'list', '--source', 'audit', '--json']))[0].id, reportId);

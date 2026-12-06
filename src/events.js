@@ -46,7 +46,7 @@ export function eventView(db, event, run = db.getRun(event.run_id)) {
   let team = null;
   if (owner?.kind === 'team') team = db.getTeam(owner.id);
   else if (owner?.kind === 'task') {
-    const task = db.getRecurringTask(owner.id);
+    const task = db.getTask(owner.id);
     if (task?.team_id) team = db.getTeam(task.team_id);
   } else if (owner?.kind === 'member') {
     const member = db.getMember(owner.id);

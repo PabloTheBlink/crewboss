@@ -54,20 +54,15 @@ test('rejects duplicate and unsafe names', () => {
   assert.throws(() => load([{ ...RECURRING_TASK, name: '../escape' }]), /invalid or duplicate task name/);
 });
 
-// 6. rejects an empty or non-string assignee and project
-test('rejects an empty or non-string assignee and project while allowing omission', () => {
+// 6. rejects an empty or non-string project and rejects legacy assignee key
+test('rejects an empty or non-string project while allowing omission and rejects legacy assignee key', () => {
   const minimal = { ...RECURRING_TASK };
-  delete minimal.assignee;
   delete minimal.project;
-  assert.equal(load([minimal])[0].assignee, undefined);
   assert.equal(load([minimal])[0].project, undefined);
-  for (const assignee of ['', '  ', 12, null]) {
-    assert.throws(() => load([{ ...RECURRING_TASK, assignee }]), /assignee/, String(assignee));
-  }
   for (const project of ['', '  ', 12, null]) {
     assert.throws(() => load([{ ...RECURRING_TASK, project }]), /project/, String(project));
   }
-  assert.equal(load([{ ...RECURRING_TASK, assignee: 'someone' }])[0].assignee, 'someone');
+  assert.throws(() => load([{ ...RECURRING_TASK, assignee: 'someone' }]), /unknown keys: assignee/);
 });
 
 // 7. rejects a prompt outside the root and other invalid fields

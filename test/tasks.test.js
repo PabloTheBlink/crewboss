@@ -5,8 +5,6 @@ import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
 import { openStore } from '../src/store.js';
-import { CommandTracker } from '../src/trackers/command.js';
-import { LocalTracker } from '../src/trackers/local.js';
 import { json, makeWorkspace, pluginSpawn, sink } from './helpers.js';
 
 async function run(argv, opts = {}) {
@@ -16,15 +14,18 @@ async function run(argv, opts = {}) {
   return { code, out: stdout.text(), err: stderr.text() };
 }
 
-function local() {
+function local(members = ['ana', 'bob']) {
   const { root } = makeWorkspace();
+  const db = openStore(root);
+  for (const name of members) db.createMember({ name });
+  db.close();
   const task = (...argv) => run(['task', ...argv], { cwd: root });
   return { root, task };
 }
 
-test('task add creates a local task and task list shows it', async () => {
+test('task add creates a store task assigned to a member and task list shows it', async () => {
   const { root, task } = local();
-  const added = await task('add', 'Fix the footer', '--project', 'web', '--notes', 'It overlaps', '--priority', 'high', '--assignee', 'ana');
+  const added = await task('add', 'Fix the footer', '--project', 'web', '--notes', 'It overlaps', '--priority', 'high', '--member', 'ana');
   assert.equal(added.code, 0);
   const id = added.out.trim();
   assert.match(id, /^[0-9a-f]{8}$/);
@@ -33,13 +34,21 @@ test('task add creates a local task and task list shows it', async () => {
   assert.equal(listed.out, `${id}  open        high   ana  due: -  [web] Fix the footer\n`);
   const store = openStore(root);
   assert.equal(store.getTask(id).notes, 'It overlaps');
+  assert.equal(store.getTask(id).member_name, 'ana');
   store.close();
 });
 
-test('task list filters by project, status and assignee, and prints JSON', async () => {
+test('task add rejects an unknown member name with a clear error', async () => {
+  const { task } = local([]);
+  const res = await task('add', 'Fix footer', '--project', 'web', '--member', 'ghost');
+  assert.equal(res.code, 1);
+  assert.match(res.err, /crewboss: error: member not found: ghost/);
+});
+
+test('task list filters by project, status and member, and prints JSON', async () => {
   const { task } = local();
-  const a = (await task('add', 'A', '--project', 'web', '--assignee', 'ana')).out.trim();
-  const b = (await task('add', 'B', '--project', 'web', '--assignee', 'bob')).out.trim();
+  const a = (await task('add', 'A', '--project', 'web', '--member', 'ana')).out.trim();
+  const b = (await task('add', 'B', '--project', 'web', '--member', 'bob')).out.trim();
   const c = (await task('add', 'C', '--project', 'api')).out.trim();
   await task('done', b);
   const ids = async (...argv) => JSON.parse((await task('list', '--json', ...argv)).out).map((t) => t.id);
@@ -47,29 +56,29 @@ test('task list filters by project, status and assignee, and prints JSON', async
   assert.deepEqual(await ids('--project', 'web'), [a]);
   assert.deepEqual(await ids('--status', 'done'), [b]);
   assert.deepEqual(await ids('--status', 'all', '--project', 'web'), [a, b]);
-  assert.deepEqual(await ids('--assignee', 'ana'), [a]);
+  assert.deepEqual(await ids('--member', 'ana'), [a]);
   assert.equal((await task('list', '--project', 'none')).out, 'No tasks.\n');
 });
 
-test('local tracker lists distinct project IDs and names', async () => {
+test('store lists distinct project IDs and names', () => {
   const { root } = makeWorkspace();
   const store = openStore(root);
   store.createTask({ project: 'alpha', title: 'One' });
   store.createTask({ project: 'alpha', title: 'Two' });
   store.createTask({ project: 'beta', title: 'Three' });
-  assert.deepEqual(await new LocalTracker(store).listProjects(), [
+  assert.deepEqual(store.listProjects(), [
     { id: 'alpha', name: 'alpha' }, { id: 'beta', name: 'beta' },
   ]);
   store.close();
 });
 
-test('task projects prints project names and JSON', async () => {
+test('task projects prints project names from the store and JSON', async () => {
   const { task } = local();
   await task('add', 'One', '--project', 'web');
   await task('add', 'Two', '--project', 'api');
-  assert.equal((await task('projects')).out, 'web  web\napi  api\n');
+  assert.equal((await task('projects')).out, 'api  api\nweb  web\n');
   assert.deepEqual(JSON.parse((await task('projects', '--json')).out), [
-    { id: 'web', name: 'web' }, { id: 'api', name: 'api' },
+    { id: 'api', name: 'api' }, { id: 'web', name: 'web' },
   ]);
 });
 
@@ -80,23 +89,26 @@ test('task show prints the task with notes and comments', async () => {
   await task('comment', id, 'Second look');
   const shown = await task('show', id);
   assert.equal(shown.code, 0);
-  assert.match(shown.out, new RegExp(`^${id}  Fix it\\nproject: web  status: open  priority: medium  assignee: -`));
+  assert.match(shown.out, new RegExp(`^${id}  Fix it\\nproject: web  status: open  priority: medium  member: -`));
   assert.match(shown.out, /Details here/);
   assert.match(shown.out, /Comments:\n- \S+ ana: First look\n- \S+ tester: Second look/);
   const data = JSON.parse((await task('show', id, '--json')).out);
   assert.deepEqual(data.comments.map((c) => [c.author, c.body]), [['ana', 'First look'], ['tester', 'Second look']]);
-  assert.match(data.updated_at, /T.*[+-]\d\d:\d\d$/);
+  assert.match(data.updated_at, /T.*[+-]\d\d:\d\d$|Z$/);
   assert.equal(data.done_at, null);
 });
 
-test('task update changes fields and task done closes the task', async () => {
+test('task update changes fields, supports --member / --no-member, and task done closes the task', async () => {
   const { task } = local();
-  const id = (await task('add', 'Old title', '--project', 'web')).out.trim();
-  const updated = await task('update', id, '--title', 'New title', '--status', 'in_progress', '--priority', 'low', '--json');
+  const id = (await task('add', 'Old title', '--project', 'web', '--member', 'ana')).out.trim();
+  const updated = await task('update', id, '--title', 'New title', '--status', 'in_progress', '--priority', 'low', '--member', 'bob', '--json');
   const data = JSON.parse(updated.out);
   assert.equal(data.title, 'New title');
   assert.equal(data.status, 'in_progress');
   assert.equal(data.priority, 'low');
+  assert.equal(data.member_name, 'bob');
+  const cleared = JSON.parse((await task('update', id, '--no-member', '--json')).out);
+  assert.equal(cleared.member_id, null);
   assert.equal((await task('done', id)).out, `updated ${id}: done\n`);
   assert.equal((await task('list')).out, 'No tasks.\n');
 });
@@ -151,109 +163,42 @@ test('task usage errors exit 2', async () => {
   }
 });
 
-test('the file tracker supports task commands without a local store', async () => {
-  const { root } = makeWorkspace({ tracker: { type: 'file', dir: 'reports' } });
+test('with file sync configured, task commands store in SQLite and mirror to <dir>/tasks.json', async () => {
+  const { root } = makeWorkspace({ sync: [{ type: 'file', dir: 'reports' }] });
   const added = await run(['task', 'add', 'File task', '--project', 'web'], { cwd: root });
   assert.equal(added.code, 0);
+  const id = added.out.trim();
   const { code, out } = await run(['task', 'list', '--json'], { cwd: root });
   assert.equal(code, 0);
-  assert.equal(JSON.parse(out)[0].id, added.out.trim());
-  assert.ok(!fs.existsSync(path.join(root, '.crewboss')));
+  assert.equal(JSON.parse(out)[0].id, id);
+  const mirrored = JSON.parse(fs.readFileSync(path.join(root, 'reports', 'tasks.json'), 'utf8'));
+  assert.equal(mirrored.length, 1);
+  assert.equal(mirrored[0].id, id);
+  assert.equal(mirrored[0].title, 'File task');
 });
 
-test('command tracker passes through timestamps and excludes done tasks missing done_at', async () => {
-  const rows = [
-    { id: 'open', title: 'Open', status: 'open', updated_at: '2026-01-01T00:00:00+00:00' },
-    { id: 'done', title: 'Done', status: 'done', updated_at: '2026-01-03T00:00:00+00:00', done_at: '2026-01-03T00:00:00+00:00' },
-    { id: 'missing', title: 'Missing', status: 'done' },
-  ];
-  const { tracker, inputs } = commandTracker(({ op }) => json({ result: op === 'update_task' ? rows[1] : rows }));
-  const listed = await tracker.listTasks({ status: 'all' });
-  assert.equal(listed[0].updated_at, rows[0].updated_at);
-  assert.equal(listed[1].done_at, rows[1].done_at);
-  assert.equal(listed[2].done_at, undefined);
-  assert.equal((await tracker.updateTask('done', { status: 'done' })).done_at, rows[1].done_at);
-  assert.equal(inputs()[1].op, 'update_task');
-  const { root } = makeWorkspace();
-  const result = await run(['task', 'list', '--json', '--done-since', '2026-01-02'], { cwd: root, tracker });
-  assert.deepEqual(JSON.parse(result.out).map((task) => task.id), ['open', 'done']);
-  assert.deepEqual(inputs().at(-1).args, { status: 'all' });
-});
-
-function commandTracker(respond) {
-  const spawn = pluginSpawn(respond);
-  const tracker = new CommandTracker({ command: ['tools/tracker'], options: { url: 'u' }, timeout_seconds: 5 }, '/root', { spawn });
-  const inputs = () => spawn.calls.map((c) => JSON.parse(c.input));
-  return { tracker, inputs };
-}
-
-const REMOTE = { id: 42, project: 'web', title: 'Remote task', status: 'open', priority: 'high', assignee: 'ana', notes: 'n' };
-
-test('with a command tracker, task list sends list_tasks with the given filters', async () => {
-  const { root } = makeWorkspace();
-  const { tracker, inputs } = commandTracker(() => json({ result: [REMOTE] }));
-  const { code, out } = await run(['task', 'list', '--project', 'web', '--status', 'all'], { cwd: root, tracker });
-  assert.equal(code, 0);
-  assert.equal(out, '42  open        high   ana  due: -  [web] Remote task\n');
-  assert.deepEqual(inputs(), [{ op: 'list_tasks', options: { url: 'u' }, args: { project: 'web', status: 'all' } }]);
-});
-
-test('command tracker passes task due dates through create, list and update', async () => {
-  const { root } = makeWorkspace();
-  const { tracker, inputs } = commandTracker(({ op, args }) => {
-    if (op === 'create_task') return json({ result: 'T-1' });
-    if (op === 'list_tasks') return json({ result: [{ ...REMOTE, due: '2026-11-24' }] });
-    if (op === 'update_task') return json({ result: { ...REMOTE, ...args.changes } });
-    return json({ error: 'unexpected' });
+test('with a command sync extension, add, update, done and comment push via outbox and pass stored refs', async () => {
+  const { root } = makeWorkspace({ sync: [{ name: 'ext', type: 'command', command: ['tools/sync'] }] });
+  const db = openStore(root);
+  db.createMember({ name: 'bob' });
+  db.close();
+  const inputs = [];
+  const syncSpawn = pluginSpawn((input) => {
+    inputs.push(input);
+    if (input.op === 'upsert_task') return json({ result: { ref: input.args.ref ?? 'T-1' } });
+    if (input.op === 'comment_task') return json({ result: null });
+    return json({ error: 'unsupported' });
   });
-  const opts = { cwd: root, tracker };
-  await run(['task', 'add', 'New', '--project', 'web', '--due', '2026-11-24'], opts);
-  const listed = await run(['task', 'list', '--json', '--due-before', '2026-11-24'], opts);
-  assert.equal(JSON.parse(listed.out)[0].due, '2026-11-24');
-  assert.equal(JSON.parse((await run(['task', 'update', '42', '--due', 'none', '--json'], opts)).out).due, null);
-  assert.deepEqual(inputs().map(({ op, args }) => [op, args]), [
-    ['create_task', { project: 'web', title: 'New', notes: '', priority: 'medium', assignee: '', due: '2026-11-24' }],
-    ['list_tasks', {}],
-    ['update_task', { id: '42', changes: { due: null } }],
-  ]);
-});
-
-test('with a command tracker, show, add, update, done and comment use the contract operations', async () => {
-  const { root } = makeWorkspace();
-  const { tracker, inputs } = commandTracker(({ op, args }) => {
-    if (op === 'list_tasks') return json({ result: [{ ...REMOTE, comments: [{ author: 'bob', body: 'hi' }] }] });
-    if (op === 'create_task') return json({ result: 'T-1' });
-    if (op === 'update_task') return json({ result: { ...REMOTE, ...args.changes } });
-    if (op === 'comment_task') return json({ result: null });
-    return json({ error: 'unexpected' });
-  });
-  const opts = { cwd: root, tracker };
-  assert.match((await run(['task', 'show', '42'], opts)).out, /bob: hi/);
-  assert.equal((await run(['task', 'add', 'New', '--project', 'web', '--priority', 'low'], opts)).out, 'T-1\n');
-  assert.equal((await run(['task', 'update', '42', '--assignee', 'bob'], opts)).out, 'updated 42: open\n');
-  assert.equal((await run(['task', 'done', '42'], opts)).out, 'updated 42: done\n');
-  assert.equal((await run(['task', 'comment', '42', 'Looks good'], opts)).out, 'commented on 42\n');
-  assert.deepEqual(inputs().map(({ op, args }) => [op, args]), [
-    ['list_tasks', { ids: ['42'], status: 'all' }],
-    ['create_task', { project: 'web', title: 'New', notes: '', priority: 'low', assignee: '' }],
-    ['update_task', { id: '42', changes: { assignee: 'bob' } }],
-    ['update_task', { id: '42', changes: { status: 'done' } }],
-    ['comment_task', { id: '42', author: 'tester', body: 'Looks good' }],
-  ]);
-});
-
-test('an unsupported operation warns and exits 2', async () => {
-  const { root } = makeWorkspace();
-  const { tracker } = commandTracker(() => json({ error: 'unsupported' }));
-  const { code, err } = await run(['task', 'comment', '42', 'x'], { cwd: root, tracker });
-  assert.equal(code, 2);
-  assert.equal(err, 'crewboss: warning: the tracker plugin does not support comment_task\n');
-});
-
-test('a malformed list_tasks result is an error with exit 1', async () => {
-  const { root } = makeWorkspace();
-  const { tracker } = commandTracker(() => json({ result: [{ name: 'no id' }] }));
-  const { code, err } = await run(['task', 'list'], { cwd: root, tracker });
-  assert.equal(code, 1);
-  assert.match(err, /list_tasks failed: result must be a list of tasks/);
+  const opts = { cwd: root, syncSpawn };
+  const id = (await run(['task', 'add', 'New', '--project', 'web', '--priority', 'low', '--due', '2026-11-24'], opts)).out.trim();
+  assert.equal((await run(['task', 'update', id, '--member', 'bob', '--due', 'none'], opts)).out, `updated ${id}: open\n`);
+  assert.equal((await run(['task', 'done', id], opts)).out, `updated ${id}: done\n`);
+  assert.equal((await run(['task', 'comment', id, 'Looks good'], opts)).out, `commented on ${id}\n`);
+  assert.deepEqual(inputs.map((i) => i.op), ['upsert_task', 'upsert_task', 'upsert_task', 'comment_task']);
+  assert.equal(inputs[0].args.task.due, '2026-11-24');
+  assert.equal(inputs[1].args.ref, 'T-1');
+  assert.equal(inputs[1].args.task.assignee, 'bob');
+  assert.equal(inputs[1].args.task.due, null);
+  assert.equal(inputs[2].args.task.status, 'done');
+  assert.deepEqual(inputs[3].args, { ref: 'T-1', author: 'tester', body: 'Looks good' });
 });

@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
-import { TrackerError, UnsupportedError } from './errors.js';
+import { UnsupportedError } from './errors.js';
 import { resolveRunId, runEventsCommand } from './events.js';
 import { initWorkspace } from './init.js';
 import { startMcpServer } from './mcp.js';
@@ -14,16 +14,15 @@ import { runModCommand } from './mods.js';
 import { executeOperation, OPERATION_BY_MCP, operationUsage, ParamsError, parseCliOperation } from './operations.js';
 import { PERSONA_MODES } from './personas.js';
 import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from './presence.js';
-import { memberView, recurringTaskView, syncConfigTasks, teamView } from './recurring.js';
+import { memberView, syncConfigTasks, taskView, teamView } from './recurring.js';
 import { runMember, runRecurringTask, runTeam } from './round.js';
 import { manageSchedules } from './schedule.js';
 import {
   DEFAULT_HOST, DEFAULT_PORT, exposureWarning, isLoopback, isWildcard, noTokenWarning, parsePublicUrl, startServer,
 } from './server.js';
 import { resolveNotify } from './session.js';
-import { NOTIFY_KINDS, openStore } from './store.js';
+import { isRecurringTask, NOTIFY_KINDS, openStore } from './store.js';
 import { tick } from './tick.js';
-import { makeTracker } from './trackers/index.js';
 
 export const USAGE = `usage: crewboss [--config PATH] <command> ...
 
@@ -57,7 +56,7 @@ commands:
 operations (shared with MCP and HTTP; generated from src/operations.js):
 ${operationUsage()}
 
-Recurring tasks use rt-<8-hex> IDs (config/mod tasks also match by name); one-off tracker tasks use tracker IDs.
+All tasks (one-off and recurring) live in the store with 8-hex IDs (config/mod recurring tasks also match by name).
 Memory scopes: global (default for add), persona:<name>, project:<id>, task:<id>, team:<id>, member:<id>.
 presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
 uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
@@ -322,29 +321,9 @@ function parseCommand(argv) {
 async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
   const { operation, operationInput, operationRef, operationJson } = parsed;
   const needMode = typeof operation.needsStore === 'function' ? operation.needsStore(operationInput) : operation.needsStore;
-  const openLocalStore = needMode === false
-    ? false
-    : needMode === 'local-tracker'
-      ? (!deps.tracker && deps.store === undefined && config.tracker.type === 'local')
-      : deps.store === undefined;
+  const openLocalStore = needMode === false ? false : deps.store === undefined;
   const db = openLocalStore ? openStore(config.root, { reap: !env.CREWBOSS_RUN_ID }) : deps.store;
   try {
-    let activeTracker = deps.tracker ?? null;
-    const tracker = () => {
-      activeTracker ??= makeTracker(config.tracker, config.root, { store: db });
-      return activeTracker;
-    };
-    const taskTracker = () => {
-      const active = tracker();
-      if (!['listTasks', 'getTask', 'updateTask', 'commentTask'].every((m) => typeof active[m] === 'function')) {
-        throw new TrackerError(`the ${config.tracker.type} tracker does not support the task commands; use the local tracker or a command plugin`);
-      }
-      return active;
-    };
-    const listProjects = () => {
-      const active = tracker();
-      return typeof active.listProjects === 'function' ? active.listProjects() : [];
-    };
     const currentDate = () => {
       const value = deps.now ? deps.now() : Date.now();
       return value instanceof Date ? value : new Date(value);
@@ -364,8 +343,9 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
     const opCtx = {
       config,
       store: db,
-      taskTracker,
-      listProjects,
+      syncExtensions: deps.syncExtensions,
+      syncSpawn: deps.syncSpawn,
+      syncKill: deps.syncKill,
       spawn: deps.spawn ?? nodeSpawn,
       spawnTeam: deps.spawnTeam,
       spawnTask: deps.spawnTask,
@@ -400,7 +380,7 @@ function runInstallCommand(config, uninstall, deps) {
 
 /**
  * Run the CLI and resolve with the process exit code: 0 ok, 1 runtime error, 2 usage error.
- * The extra options inject collaborators for tests (launch, tracker, collect, which, systemctl, unitDir).
+ * The extra options inject collaborators for tests (launch, syncExtensions, collect, which, systemctl, unitDir).
  */
 export async function main(argv, {
   env = process.env,
@@ -453,7 +433,10 @@ export async function main(argv, {
         { cwd, stdin, stdout, stderr, spawn: deps.spawn, git: deps.git, lock: deps.lock, fetch: deps.fetch, env });
     }
     if (parsed.command === 'mcp') {
-      await startMcpServer(config, { stdin, stdout, stderr, env, spawn: deps.spawn, store: deps.store, tracker: deps.tracker });
+      await startMcpServer(config, {
+        stdin, stdout, stderr, env, spawn: deps.spawn, store: deps.store,
+        syncExtensions: deps.syncExtensions, syncSpawn: deps.syncSpawn, syncKill: deps.syncKill,
+      });
       return 0;
     }
     if (CLI_ONLY_EVENTS.includes(parsed.command)) {
@@ -471,11 +454,12 @@ export async function main(argv, {
       const db = deps.store ?? openStore(config.root);
       try {
         syncConfigTasks(db, config);
-        const task = db.getRecurringTask(parsed.taskId);
+        const task = db.getTask(parsed.taskId);
         if (!task) throw new Error(`task not found: ${parsed.taskId}`);
+        if (!isRecurringTask(task)) throw new Error(`task ${task.id} is not a recurring task`);
         if (parsed.dryRun) return await runRecurringTask(config, task, { ...deps, store: db, dryRun: true, stdout, stderr });
         const code = await runRecurringTask(config, task, { ...deps, store: db, stdout: parsed.json ? { write() {} } : stdout, stderr });
-        if (parsed.json) stdout.write(`${JSON.stringify(recurringTaskView(db, task.id, { logsDir: config.logsDir }), null, 2)}\n`);
+        if (parsed.json) stdout.write(`${JSON.stringify(taskView(db, task.id, { logsDir: config.logsDir }), null, 2)}\n`);
         return code;
       } finally { if (!deps.store) db.close(); }
     }

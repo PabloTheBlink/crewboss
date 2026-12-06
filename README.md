@@ -10,9 +10,9 @@ Run a crew of AI coding agents — Claude Code, Codex, opencode, agy — on the 
 
 - **Spend less:** Personas choose a model tier. crewboss tries candidates cheapest first, skips paid models unless you pass `--allow-paid`, skips models your quota plugin marks exhausted, and tries the next candidate if one fails at startup. Use the subscriptions you already pay for and mix in free models for small tasks.
 - **Talk while agents work:** Agents send questions with `notify`; follow them with `events --follow` and reply with `say`, from the terminal or an MCP client.
-- **Schedule recurring tasks:** Run teams, members, and recurring tasks on a fixed cadence or adaptive schedule, turning findings into tasks in your own tracker.
-- **Keep it local:** Run history, tasks, reports and memory live in one SQLite file. No account or server is required.
-- **Plug in your tools:** Use different agent CLIs, trackers, quota checks, offices (UIs), and mods.
+- **Schedule recurring tasks:** Run teams, members, and recurring tasks on a fixed cadence or adaptive schedule, turning findings into local tasks and optionally syncing them to external tools.
+- **Keep it local:** Run history, all tasks, reports, and memory live in one SQLite file. No account or server is required.
+- **Plug in your tools:** Use different agent CLIs, sync extensions, quota checks, channels, offices (UIs), and mods.
 
 ## Quick start
 
@@ -44,7 +44,7 @@ npx crewboss events
 | Plug point | Built-in options | Use it |
 |---|---|---|
 | [Agent CLIs](#agents) | Claude Code, Codex, opencode, agy | Set `"tiers": {"small": [{"tool": "claude", "model": "haiku"}], "medium": [], "large": []}` in `crewboss.json`. |
-| [Task trackers](#tasks) | Local SQLite, files, any tracker through a command (Jira, Linear or your own) | Set `"tracker": {"type": "file", "dir": "reports"}`; see [command trackers](#tracker). |
+| [Sync extensions](#sync-extensions) | Built-in `file` mirror or any external system through a command (Jira, Linear, etc.) | Set `"sync": [{"type": "file", "dir": "reports"}]`; see [sync extensions](#sync-extensions). |
 | [Quota](#quota) | Any command that tells crewboss to skip a candidate | Set `"quota": {"command": ["tools/check_quota.sh"]}`. |
 | [Clients](#talking-to-your-agents) | CLI, [MCP](#use-crewboss-from-claude-code-cursor-or-codex-mcp), [HTTP API](#api-and-offices) | Run `crewboss mcp` for an MCP client. |
 | [Offices and mods](#mods) | [office-3d](#offices), your own UI, personas, tasks and services from Git | Run `crewboss mod add github:PabloTheBlink/crewboss-office-3d`. |
@@ -140,7 +140,7 @@ Open the link it prints (it contains an access token) to see the run history, ta
 
 ### 5. Keep crewboss's files out of git
 
-crewboss writes its database, logs and (with the file tracker) reports inside the workspace. Add them to `.gitignore`:
+crewboss writes its database, logs, and (with the `file` sync extension) mirrored reports inside the workspace. Add them to `.gitignore`:
 
 ```
 .crewboss/
@@ -350,35 +350,35 @@ crewboss team rm Ops               # refuses while active recurring tasks exist;
 
 ## Tasks
 
-Crewboss manages both **one-off tracker tasks** and **recurring tasks** (IDs prefixed `rt-`) under the same `crewboss task` command:
+Crewboss owns all **one-off** and **recurring** tasks in SQLite under one unified model (8-character hex IDs, statuses `open`, `in_progress`, `paused`, `done`, `retired`, and member ownership via `--member`):
 
 ```bash
-# One-off tracker tasks (stored in SQLite by default, or file/command tracker)
+# One-off tasks
 crewboss task projects [--json]
-crewboss task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--member M] [--due-before YYYY-MM-DD] [--done-since DATE]
-crewboss task add "<title>" --project P [--member M] [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD]
+crewboss task list [--project P] [--status open|in_progress|paused|done|retired|all] [--member M] [--due-before YYYY-MM-DD] [--done-since DATE]
+crewboss task add "<title>" --project P [--member M] [--notes N] [--priority high|medium|low] [--due YYYY-MM-DD]
 crewboss task show <id>
-crewboss task update <id> [--title T] [--notes N] [--status open|in_progress|done] [--priority P] [--assignee A] [--due YYYY-MM-DD|none]
+crewboss task update <id> [--title T] [--notes N] [--status open|in_progress|paused|done|retired] [--priority P] [--member M|--no-member] [--due YYYY-MM-DD|none]
 crewboss task done <id>
 crewboss task comment <id> "<text>" [--author A]
 crewboss task tidy [--stale-days N] [--dry-run] [--json]
 
-# Recurring tasks (rt-*) — every recurring task belongs to a member
+# Recurring tasks — every recurring task belongs to a member
 crewboss task add "<title>" --member M --every 60 [--goal "..."] [--mode read|write] [--size small|medium|large] [--project P]
 crewboss task add "<title>" --member M --schedule "Mon *-*-* 09:00:00" [--prompt agents/tasks/audit.md] [--collect "npm outdated --json || true"]
 crewboss task add "<title>" --member M --adaptive --goal "Keep open issues under 20"
-crewboss task list --recurring [--member M] [--status active|paused|done|retired|all] [--json]
-crewboss task show <rt-id>
-crewboss task update <rt-id> [--title T] [--goal G] [--member M] [--every N | --schedule S | --adaptive] [--persona P|--no-persona] ...
-crewboss task pause <rt-id>
-crewboss task resume <rt-id>
-crewboss task wake <rt-id> [--reason "..."]
-crewboss task run <rt-id|name> [--dry-run] [--json]
-crewboss task say <rt-id> "<text>" [--author NAME]
+crewboss task list --recurring [--member M] [--status open|in_progress|paused|done|retired|all] [--json]
+crewboss task show <id>
+crewboss task update <id> [--title T] [--goal G] [--member M] [--every N | --schedule S | --adaptive] [--persona P|--no-persona] ...
+crewboss task pause <id>
+crewboss task resume <id>
+crewboss task wake <id> [--reason "..."]
+crewboss task run <id|name> [--dry-run] [--json]
+crewboss task say <id> "<text>" [--author NAME]
 crewboss task say --ref <external-message-id> "<text>"
-crewboss task messages <rt-id> [--after ID] [--limit N]
-crewboss task runs [rt-id] [--team NAME|ID] [--member NAME|ID] [--after ID] [--changed-since ISO] [--limit N]
-crewboss task rm <rt-id>
+crewboss task messages <id> [--after ID] [--limit N]
+crewboss task runs [id] [--team NAME|ID] [--member NAME|ID] [--after ID] [--changed-since ISO] [--limit N]
+crewboss task rm <id>
 ```
 
 You can also declare recurring tasks in `crewboss.json` under `"tasks"` (synced into the store automatically with `source: "config"`; missing members/teams are created on sync, removed entries are retired without losing history, and the CLI allows pausing/resuming them while keeping edits in config):
@@ -397,14 +397,13 @@ You can also declare recurring tasks in `crewboss.json` under `"tasks"` (synced 
       "prompt": "agents/tasks/deps-audit.md",
       "collect": "npm outdated --json || true",
       "timeout_minutes": 20,
-      "project": "my-project",
-      "assignee": "me"
+      "project": "my-project"
     }
   ]
 }
 ```
 
-When a recurring task has `project` set, `critical`, `high`, and `medium` findings create deduplicated tracker tasks and publish one report per run (also on error or skipped). Adaptive tasks choose `next_check_in_minutes` (15 minutes to 7 days) in their fenced JSON report; fixed-cadence tasks run according to `schedule` (`OnCalendar`) or `every_minutes`. Claude rounds resume their session within 3 hours (up to 24 hours old). Logs live in `logs/crewboss/tasks/<id>/<date>/`.
+When a recurring task has `project` set, `critical`, `high`, and `medium` findings create deduplicated local tasks (assigned to the recurring task's member) and record one report per run (also on error or skipped), pushing changes to any configured `sync` extensions via the outbox. Adaptive tasks choose `next_check_in_minutes` (15 minutes to 7 days) in their fenced JSON report; fixed-cadence tasks run according to `schedule` (`OnCalendar`) or `every_minutes`. Claude rounds resume their session within 3 hours (up to 24 hours old). Logs live in `logs/crewboss/tasks/<id>/<date>/`.
 
 ## Memory
 
@@ -459,8 +458,7 @@ For example, `.crewboss/mods/office-3d/crewboss-mod.json` can contain:
       "prompt": "prompts/review.md",
       "collect": "node \"$CREWBOSS_MOD_DIR/scripts/collect.mjs\"",
       "timeout_minutes": 20,
-      "project": "my-project",
-      "assignee": "me"
+      "project": "my-project"
     }
   ],
   "services": [
@@ -519,18 +517,18 @@ Set `"ui": "path/to/office"` in `crewboss.json`, relative to `root` (absolute pa
 
 By default the server listens on 127.0.0.1. It checks `Host` and `Origin`; on loopback it accepts the listening address and `localhost:<port>`. To reach it from other devices, use `--host 0.0.0.0 --public-url http://192.168.1.10:4317`. A public URL is required for wildcard hosts and becomes the only accepted origin. Use an HTTPS public URL when behind an HTTPS reverse proxy. Host checks, foreign-Origin refusal, JSON-only writes and security headers apply with or without token authentication. Anyone with access to an exposed no-token URL can control agents, tasks and routines.
 
-All endpoint paths below start at `/api`. List responses are JSON arrays; individual responses are JSON objects. `limit` is a positive integer capped at 500. Dates and timestamps are ISO strings unless noted. A task has `id`, `project`, `project_name`, `title`, `notes`, `status`, `priority`, `assignee`, `due` and comments; a run includes stored run fields plus `repo` and `task`.
+All endpoint paths below start at `/api`. List responses are JSON arrays; individual responses are JSON objects. `limit` is a positive integer capped at 500. Dates and timestamps are ISO strings unless noted. A task has `id`, `project`, `project_name`, `title`, `notes`, `status`, `priority`, `member_id`, `member_name`, `due`, `recurrence`, and comments (plus runs and messages for recurring tasks); a run includes stored run fields plus `repo` and `task`.
 
 | Method | Path | Query or JSON body | Response |
 |---|---|---|---|
-| GET | `/status` | — | `{tracker, recurringTasks, fullTextSearch}` |
-| GET | `/projects` | — | Project array: `[{id, name}]`. |
-| GET | `/tasks` | `recurring?` (`1` for recurring tasks), `project?`, `status?`, `assignee?`, `member?`, `done_since?`, `due_before?` | One-off or recurring task array with `project_name`. |
+| GET | `/status` | — | `{sync, tasks, recurringTasks, fullTextSearch}` |
+| GET | `/projects` | — | Project array: `[{id, name}]` (store projects merged with sync extension names). |
+| GET | `/tasks` | `recurring?` (`1` for recurring tasks), `project?`, `status?`, `member?`, `done_since?`, `due_before?` | One-off or recurring task array with `project_name`. |
 | GET | `/tasks/runs` | `id?`, `after?`, `team?`, `member?`, `limit?`, `changed_since?` | Recurring task, team, and member rounds, oldest first. |
-| POST | `/tasks` | One-off `{project, title, ...}` or recurring `{title, member, every_minutes\|schedule\|adaptive, ...}` | 201 task object or `{id}`. |
-| GET | `/tasks/:id` | — | One-off task, or recurring task (`rt-*`) with recent runs and messages. |
-| PATCH | `/tasks/:id` | One-off fields or store-owned recurring task fields | Updated task. |
-| DELETE | `/tasks/:id` | `{}` | Remove a store-owned recurring task (`{id, removed:true}`). |
+| POST | `/tasks` | One-off `{project, title, ...}` or recurring `{title, member, every_minutes\|schedule\|adaptive, ...}` | 201 task object. |
+| GET | `/tasks/:id` | — | One-off task with comments, or recurring task with recent runs and messages. |
+| PATCH | `/tasks/:id` | One-off or store-owned recurring task fields | Updated task. |
+| DELETE | `/tasks/:id` | `{}` | Remove a store-owned task (`{id, removed:true}`). |
 | POST | `/tasks/:id/comments` | `{body, author?}` | 201 comment object (one-off tasks). |
 | POST | `/tasks/:id/pause`, `/resume`, `/wake`, `/run` | `{}` or `{reason?}` or `{dry_run?}` | Manage or trigger a recurring task (`run` returns 202 with PID; 409 if locked). |
 | GET/POST | `/tasks/:id/messages` | `limit?`, `after?` / `{text, author?}` | Recurring task conversation. |
@@ -559,7 +557,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | `ui` | unset | Optional static office folder with `index.html`, relative to `root` or absolute; `serve --ui DIR` overrides it relative to the current directory. |
 | `preamble` | `""` | Text added at the start of every prompt (rules of your workspace). |
 | `write_instructions` | `""` | Added to routines that run in write mode. |
-| `tracker` | `{"type": "local"}` | Where tasks go: `local` (the database), `{"type": "file", "dir": "reports"}` (JSON and Markdown files) or a `command` plugin (see below). |
+| `sync` | `[]` | Zero or more sync extensions: `{"type": "file", "dir": "reports"}` or `{"type": "command", "command": [...], "options"?: {}, "timeout_seconds"?: 60}` (with optional unique `name`). |
 | `tidy` | unset | Optional `{"stale_after_days": 14}`; integer 1–365. Enables `task tidy` without a flag and a daily 07:00 local tidy schedule when `crewboss install` runs. |
 | `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
 | `channel` | `null` | `{"command": [...], "options": {}, "timeout_seconds": 30}`: delivers outgoing team and standalone task messages. |
@@ -580,7 +578,7 @@ Config recurring task keys (`tasks[]`):
 | `prompt` or `goal` | Markdown prompt file inside the workspace, or natural-language goal. |
 | `size`, or `tool` + `model` (+ `effort`) | Which models may run it (defaults to member/persona size). |
 | `timeout_minutes` | 1 to 1440. |
-| `project`, `assignee` | Where new tasks and reports go (any text your tracker understands). |
+| `project` | Project ID for new one-off tasks and reports created from findings. |
 | `mode` | `read` (default) or `write`. |
 | `collect`, `collect_timeout_minutes` | Shell command whose output the agent receives, and its time limit (default 10, less than `timeout_minutes`). |
 | `allowed_tools`, `disallowed_tools` | Claude Code tool allow/disallow lists. |
@@ -611,13 +609,20 @@ print(json.dumps({"result": {"ref": str(request["args"]["message_id"])}}))
 
 The file is relative to the workspace root. A separate channel plugin can deliver the same payload elsewhere, route replies to a specific message through `task say --ref`, and send plain text with no reply target to `crewboss team say <default team>`.
 
-### Tracker
+### Sync extensions
+
+crewboss owns all tasks and reports in SQLite. Configure zero or more `sync` extensions to push tasks, comments, and reports outward and optionally pull external changes:
 
 ```json
-"tracker": {"type": "command", "command": ["python3", "tools/my_tracker.py"], "options": {"url": "https://tasks.example.com"}}
+"sync": [
+  {"type": "file", "dir": "reports"},
+  {"type": "command", "name": "external", "command": ["python3", "tools/my_sync.py"], "options": {"url": "https://tasks.example.com"}}
+]
 ```
 
-crewboss runs the command once per operation:
+Every task write, comment, and report enqueues a durable `sync_outbox` row in the same SQLite transaction. The caller flushes due outbox entries best-effort, and `crewboss tick` retries failed entries with backoff and runs optional pulls. A failing sync extension logs a warning and never blocks or fails crewboss operations. Removing `sync` from `crewboss.json` leaves every task intact and usable in the store.
+
+A `command` sync extension runs once per operation:
 
 ```
 stdin:  {"op": "<operation>", "options": {...your options...}, "args": {...}}
@@ -626,18 +631,15 @@ stdout: {"result": ...}   or   {"error": "message"}
 
 | `op` | `args` | `result` |
 |---|---|---|
-| `open_tasks` | `{project}` | open tasks: `[{"id", "title", "assignee"}]` |
-| `create_task` | `{project, title, notes, priority, assignee, due?}`; `due` is `YYYY-MM-DD` or `null` | the new task's id |
-| `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
-| `list_projects` (optional) | `{}` | `[ {"id": "...", "name": "..."} ]`; older plugins may omit it and crewboss falls back to distinct task project IDs |
-| `list_tasks` (optional) | `{project?, status?, assignee?, ids?}`; no `status` means not done, `"all"` means all | `[{"id", "title", "project", "notes", "status", "priority", "assignee", "due"?, "updated_at"?, "done_at"?, "comments"?}]`; timestamps are ISO 8601 with offset, `done_at` is null until done |
-| `update_task` (optional) | `{id, changes: {title?, notes?, status?, priority?, assignee?, due?}}`; `due` is `YYYY-MM-DD` or `null` | the updated task, optionally with `updated_at` and `done_at` |
-| `comment_task` (optional) | `{id, author, body}` | the comment, or `null` |
+| `upsert_task` | `{task: {id, project, title, notes, status, priority, assignee, due, created_at, updated_at, done_at}, ref: string \| null}` | `{ref: "<external id>"}` (stored in `task_refs`) |
+| `comment_task` (optional) | `{ref, author, body, created_at}` | comment object or `null` |
+| `publish_report` | `{project, source, title, status, summary, body, findings}` | `{url?, ref?, id?}` or `null` |
+| `changes` (optional pull) | `{since: cursor \| null}` | `{tasks: [{ref, title, notes?, status?, priority?, project?, assignee?, due?, updated_at}], cursor}` |
+| `list_projects` (optional) | `{}` | `[{"id": "...", "name": "..."}]` (merged with store projects in `projects list`) |
 
-Routines need the first three. The optional ones are used by `crewboss task` and API clients; answer `{"error": "unsupported"}` for any you do not implement. Trackers without due date support may ignore `due`. Statuses are `open`, `in_progress` and `done`; priorities `high`, `medium` and `low`.
-For `done_since`, crewboss requests all statuses and filters the results itself; a done task without `done_at` is excluded. `task tidy` needs `list_tasks`, `update_task`, and `comment_task`; tasks without `updated_at` are skipped.
+Answer `{"error": "unsupported"}` for optional operations you do not implement. During `changes`, external tasks match by `ref`; new refs create local tasks, existing refs update only when the remote `updated_at` is newer than the local row, and `assignee` resolves against configured `members` (unknown names are left unassigned with a warning).
 
-Reports and run history are always kept in the local database too, whatever the tracker.
+The built-in `file` sync extension mirrors tasks and comments to `<dir>/tasks.json` and writes reports to `<dir>/<source>/<YYYYmmdd-HHMM>[-n].md` and `.json`.
 
 ### Quota
 
@@ -651,15 +653,15 @@ stdin `{"candidate": {"tool", "model", "effort"?, "paid"}}`, stdout `{"skip": nu
 
 | Path | What |
 |---|---|
-| `.crewboss/crewboss.db` | SQLite database: tasks (local tracker), run history, run events, reports, memory. |
+| `.crewboss/crewboss.db` | SQLite database: tasks, teams, members, run history, messages, reports, memory, and sync outbox/refs. |
 | `logs/crewboss/agents/<persona>/<date>/` | `prompt.txt`, `agent.log`, `answer.md`, `choice.json` of each agent run. |
 | `logs/crewboss/tasks/<id>/<date>/` | `prompt.txt`, `agent.log`, `answer.md`, `collect.txt`, `status.json` of each recurring task run. |
 | `logs/crewboss/teams/<id>/<date>/` | Logs of each team round (`members/<id>/<date>/` for member shifts). |
-| `reports/` | Tasks and reports, only with the `file` tracker. |
+| `reports/` | Mirrored tasks and reports, only when a `file` sync extension is configured. |
 
 ## Troubleshooting
 
-- **Exit codes:** 0 success, 1 error, 2 wrong usage (or a tracker operation the plugin does not support). `crewboss --help` lists every command.
+- **Exit codes:** 0 success, 1 error, 2 wrong usage. `crewboss --help` lists every command.
 - **"Required binary 'claude' not found in PATH":** install the agent CLI, or make sure it is in the `PATH` of the shell (scheduled jobs use the `PATH` you had when you ran `crewboss install`; run it again after fixing it).
 - **The API says "missing or invalid token":** on an exposed server, open the full link printed by `crewboss serve` or send a Bearer token; the token changes on every start unless you set `CREWBOSS_TOKEN`.
 - **"database schema version N is newer than this crewboss supports":** the workspace was used by a newer crewboss. Upgrade with `npm install -g crewboss`.

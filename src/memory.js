@@ -17,7 +17,7 @@ export function isValidScope(scope) {
   const kind = scope.slice(0, colon);
   const value = scope.slice(colon + 1);
   if (kind === 'persona') return NAME_RE.test(value) || value.split('/').length === 2 && value.split('/').every((part) => NAME_RE.test(part));
-  if (kind === 'task') return /^rt-[a-zA-Z0-9_-]+$/.test(value);
+  if (kind === 'task') return /^[a-f0-9]{8}$/.test(value);
   if (kind === 'team') return /^[a-f0-9]{8}$/.test(value);
   if (kind === 'member') return /^[a-f0-9]{8}$/.test(value);
   if (kind === 'project') return value.trim() !== '' && !/[\r\n]/.test(value);

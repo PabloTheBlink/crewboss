@@ -23,8 +23,8 @@ import { parseReport } from './report-parser.js';
 import { agentMarkdown, publishTaskReport, reportBody, taskAlert } from './reports.js';
 import { humanStamp, newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
-import { openStore, storePath } from './store.js';
-import { makeTracker } from './trackers/index.js';
+import { isRecurringTask, openStore, storePath } from './store.js';
+import { flushOutbox, syncExtensionNames } from './sync/index.js';
 
 const MINUTES = 60_000;
 const ERROR_TAIL_CHARS = 4000;
@@ -83,12 +83,6 @@ export function skippedReasons(skipped) {
 function tail(file, chars) {
   try { return fs.readFileSync(file, 'utf8').slice(-chars); }
   catch { return ''; }
-}
-
-async function loadOpenTasksSafe(tracker, filters = {}) {
-  if (!tracker || typeof tracker.listTasks !== 'function') return [];
-  try { return await tracker.listTasks(filters); }
-  catch { return []; }
 }
 
 async function launchWithSession({
@@ -258,13 +252,15 @@ function routeOutgoingMessages(db, target, {
  * The single round pipeline shared by agent runs, recurring-task rounds, member shifts, and team rounds.
  * Owns: locking, candidate selection (tier/forced/fixed/deep/quota/paid), run dir, prompt.txt,
  * communication permission check, launch with fallback & session resume, answer reading, shared report
- * parsing, memory notes, findings -> tracker tasks + report, run recording, outgoing message routing,
- * error streak notices, and channel delivery.
+ * parsing, memory notes, findings -> store tasks + report + best-effort sync outbox flush, run recording,
+ * outgoing message routing, error streak notices, and channel delivery.
  */
 export async function executeRound(config, spec, options = {}) {
   const {
     store = undefined,
-    tracker = undefined,
+    syncExtensions = undefined,
+    syncSpawn = undefined,
+    syncKill = undefined,
     launch = runners.launch,
     collect = collectData,
     which = findBinary,
@@ -353,7 +349,6 @@ export async function executeRound(config, spec, options = {}) {
     }
 
     // 2. Structured round path (recurring task, member shift, team round).
-    const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: db });
     const startedDate = new Date(nowMs());
     const round = dryRun ? null : beginRound(db, {
       kind: spec.kind,
@@ -423,7 +418,7 @@ export async function executeRound(config, spec, options = {}) {
 
       promptResult = await spec.prepare({
         db, runId, runDir, usable, skipped, deepCandidates, deepNote,
-        activeTracker, now: new Date(nowMs()), collect,
+        now: new Date(nowMs()), collect,
       });
       const { prompt, attachment = null, session = null, extraDryRun = {} } = promptResult;
       unreadIds = promptResult.unreadIds ?? [];
@@ -524,8 +519,7 @@ export async function executeRound(config, spec, options = {}) {
     const endedIso = endedDate.toISOString();
     const runStatus = status === 'done' ? 'ok' : status;
 
-    // 3. Findings -> tracker tasks + report when a project is configured.
-    let reportPublished = true;
+    // 3. Findings -> store tasks + report + best-effort sync outbox flush when a project is configured.
     if (spec.project) {
       let finalBody;
       if (status === 'error' || status === 'skipped') {
@@ -538,30 +532,17 @@ export async function executeRound(config, spec, options = {}) {
         finalBody = reportBody(body || summary, collected, report.notify ?? null);
       }
       const reportTitle = spec.project.title(endedDate);
-      let recordedFindings = report.findings ?? [];
-      try {
-        const output = await publishTaskReport(
-          activeTracker,
-          { name: spec.project.source, project: spec.project.project, assignee: spec.project.assignee },
-          { findings: report.findings ?? [], summary },
-          { title: reportTitle, body: finalBody || summary, status: runStatus },
-        );
-        recordedFindings = output.findings;
-        publishedReference = output.reference ?? null;
-      } catch (err) {
-        reportPublished = false;
-        stderr.write(`${spec.ownerLabel}: reporting error: ${err.message}\n`);
-      }
-      db.recordReport({
-        runId,
-        project: spec.project.project,
-        source: spec.project.source,
-        title: reportTitle,
-        status: runStatus,
-        summary,
-        body: finalBody || summary,
-        findings: recordedFindings.map((f) => (f.severity === 'critical' ? { ...f, severity: 'high' } : f)),
+      const extNames = syncExtensions ? (syncExtensions instanceof Map ? [...syncExtensions.keys()] : Object.keys(syncExtensions)) : syncExtensionNames(config);
+      publishTaskReport(
+        db,
+        { name: spec.project.source, project: spec.project.project, assignee: spec.project.assignee, memberId: spec.project.memberId },
+        { findings: report.findings ?? [], summary },
+        { title: reportTitle, body: finalBody || summary, status: runStatus, runId, syncExtensions: extNames, now: endedIso },
+      );
+      const flushed = await flushOutbox(config, db, {
+        now: () => endedDate, stderr, extensions: syncExtensions ?? null, spawn: syncSpawn, kill: syncKill,
       });
+      publishedReference = flushed.reportRef ?? null;
     }
 
     // 4. Memory notes.
@@ -620,7 +601,7 @@ export async function executeRound(config, spec, options = {}) {
     });
 
     await deliverMessages(config, db, { clock: nowMs, stderr, channelSpawn });
-    return status === 'error' || !reportPublished ? 1 : 0;
+    return status === 'error' ? 1 : 0;
   } finally {
     release?.();
     if (!store) db.close();
@@ -634,8 +615,9 @@ export async function runRecurringTask(config, task, options = {}) {
   const db = options.store ?? openStore(config.root);
   const ownedStore = !options.store;
   try {
-    const current = db.getRecurringTask(task.id ?? task) ?? task;
+    const current = db.getTask(task.id ?? task) ?? task;
     if (!current) throw new Error(`task not found: ${task.id ?? task}`);
+    if (!isRecurringTask(current)) throw new Error(`task ${current.id} is not a recurring task`);
     const member = current.member_id ? db.getMember(current.member_id) : null;
     if (!member) throw new Error(`recurring task ${current.id} has no member`);
     const team = member.team_id ? db.getTeam(member.team_id) : null;
@@ -692,11 +674,12 @@ export async function runRecurringTask(config, task, options = {}) {
       project: current.project ? {
         source: current.name ?? `task:${current.id}`,
         project: current.project,
-        assignee: current.assignee ?? member.name,
+        assignee: member.name,
+        memberId: member.id,
         title: (date) => `${current.title} ${humanStamp(date)}`,
       } : null,
       session: {
-        set: (sid, startedAt) => db.setRecurringTaskSession(current.id, sid, startedAt),
+        set: (sid, startedAt) => db.setTaskSession(current.id, sid, startedAt),
       },
       messageTarget: {
         kind: 'task',
@@ -714,7 +697,7 @@ export async function runRecurringTask(config, task, options = {}) {
         return currentNextCheckAt;
       },
       previousRun: (storeRef, runId) => storeRef.listRuns({ kind: 'task', taskId: current.id, limit: 2 }).find((r) => r.id !== runId),
-      prepare: async ({ db: storeRef, runId, runDir, usable, deepCandidates, activeTracker, now, collect }) => {
+      prepare: async ({ db: storeRef, runId, runDir, usable, deepCandidates, now, collect }) => {
         let collected = '';
         let collectPath = null;
         if (current.collect) {
@@ -729,7 +712,7 @@ export async function runRecurringTask(config, task, options = {}) {
             fs.writeFileSync(collectPath, collected, 'utf8');
           }
         }
-        const openTasks = current.project ? await activeTracker.openTasks(current.project) : [];
+        const openTasks = current.project ? storeRef.openTasks(current.project) : [];
         const scopes = taskMemoryScopes(current, { member, team, personaName: effectivePersonaName });
         const memory = memorySection(storeRef, scopes, config.memoryMaxBytes);
         const communication = current.prompt_file
@@ -749,15 +732,15 @@ export async function runRecurringTask(config, task, options = {}) {
       },
       afterRun: ({ db: storeRef, runDir, status, runStatus, summary, actions, report, warning, endedIso }) => {
         const pendingReply = storeRef.unreadMessages('task', current.id).length > 0;
-        if (report.question && !pendingReply) storeRef.setRecurringTaskAwaitingReply(current.id, true, endedIso);
+        if (report.question && !pendingReply) storeRef.setTaskAwaitingReply(current.id, true, endedIso);
         if (status === 'done' && current.source === 'store' && !pendingReply) {
-          storeRef.setRecurringTaskStatus(current.id, 'done', endedIso);
+          storeRef.setTaskStatus(current.id, 'done', { now: endedIso });
         }
         writeJson(path.join(runDir, 'status.json'), {
           status: runStatus,
           summary,
           actions,
-          next_check_at: storeRef.getRecurringTask(current.id).next_check_at,
+          next_check_at: storeRef.getTask(current.id).next_check_at,
           warning,
         });
       },
@@ -812,13 +795,13 @@ export async function runMember(config, member, options = {}) {
         lead,
         languageHint: current.name,
       },
-      prepare: async ({ db: storeRef, runId, activeTracker, now }) => {
+      prepare: async ({ db: storeRef, runId, now }) => {
         const scopes = [
           'global', `member:${current.id}`,
           ...(team ? [`team:${team.id}`] : []),
           ...(current.role ? [`persona:${current.role}`] : []),
         ];
-        const openTasks = await loadOpenTasksSafe(activeTracker, { assignee: current.name });
+        const openTasks = storeRef.listTasks({ recurring: false, memberId: current.id });
         const prompt = buildMemberPrompt(config, current, {
           persona, team, lead, mode,
           memory: memorySection(storeRef, scopes, config.memoryMaxBytes),
@@ -888,7 +871,7 @@ export async function runTeam(config, team, options = {}) {
       },
       defaultErrorNextCheckAt: (nowTimestamp) => new Date(nowTimestamp + 60 * MINUTES).toISOString(),
       previousRun: (storeRef, runId) => storeRef.listRuns({ kind: 'team', teamId: current.id, limit: 2 }).find((r) => r.id !== runId),
-      prepare: async ({ db: storeRef, runId, usable, activeTracker, now }) => {
+      prepare: async ({ db: storeRef, runId, usable, now }) => {
         const fullTeam = { ...current, watches: storeRef.listWatches({ teamId: current.id }) };
         const scopes = [
           'global', `team:${current.id}`,
@@ -900,20 +883,20 @@ export async function runTeam(config, team, options = {}) {
         isBrief = Boolean(options.brief || (unread.length === 0 && isBriefDue(current, now)));
         const teamMembers = storeRef.listMembers({ teamId: current.id });
         const memberLatestRuns = storeRef.listLatestRunsByMember(teamMembers.map((m) => m.id));
-        const allOpenTasks = teamMembers.length ? await loadOpenTasksSafe(activeTracker, {}) : [];
-        const tasksByAssignee = new Map();
+        const allOpenTasks = teamMembers.length ? storeRef.listTasks({ recurring: false }) : [];
+        const tasksByMember = new Map();
         for (const t of allOpenTasks) {
-          if (!t.assignee) continue;
-          const list = tasksByAssignee.get(t.assignee) ?? [];
+          if (!t.member_id) continue;
+          const list = tasksByMember.get(t.member_id) ?? [];
           list.push(t);
-          tasksByAssignee.set(t.assignee, list);
+          tasksByMember.set(t.member_id, list);
         }
         const members = teamMembers.map((m) => ({
           ...m,
-          open_tasks: tasksByAssignee.get(m.name) ?? [],
+          open_tasks: tasksByMember.get(m.id) ?? [],
           last_run: memberLatestRuns.get(m.id) ?? null,
         }));
-        const owned = storeRef.listRecurringTasks({ status: 'all', teamId: current.id, includeRetired: false });
+        const owned = storeRef.listTasks({ recurring: true, status: 'all', teamId: current.id, includeRetired: false });
         const ownedIds = owned.map((t) => t.id);
         const latestRuns = storeRef.listLatestRunsByTask(ownedIds);
         const briefRuns = isBrief

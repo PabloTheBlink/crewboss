@@ -1,6 +1,6 @@
 # crewboss
 
-Orquestador agnóstico de agentes de IA por CLI: lanza **agentes** (personas en `.md`), **teams** con **members** y **tareas recurrentes** (programadas por `tick`) que analizan o corrigen algo y publican un informe con hallazgos en un **gestor de tareas** enchufable.
+Orquestador agnóstico de agentes de IA por CLI: lanza **agentes** (personas en `.md`), **teams** con **members** y **tareas** (puntuales y recurrentes programadas por `tick`) en su almacén SQLite, con **extensiones de sincronización (`sync`)** opcionales para reflejar o importar tareas e informes en gestores externos.
 
 Lo usarán dos sitios distintos, así que **nada del código puede asumir ninguno de ellos**:
 - **Trabajo**: solo Claude Code (`claude`) y el gestor de tareas de la empresa.
@@ -56,7 +56,7 @@ crewboss [--config PATH] mcp
 
 En systemd, la unidad `tick` usa `KillMode=process` para que las ejecuciones desacopladas de tareas recurrentes, miembros y teams sobrevivan al cierre del proceso oneshot. En launchd, esos procesos se lanzan en su propio grupo de procesos desacoplado.
 
-La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por último en `./crewboss.json`. La **raíz** del workspace usuario es la clave opcional `root` (relativa a la carpeta del fichero de configuración, o absoluta; debe existir y ser una carpeta, si no es un `ConfigError` con el valor y la ruta resuelta) o, sin ella, la carpeta del fichero de configuración. Todas las rutas relativas se resuelven contra la raíz (`resolveRoot` en `src/config.js`, que deja el resultado en `config.root`), y es también el `cwd` de colectores y plugins, el `WorkingDirectory` de las unidades de systemd y launchd y la base de `agent --dir`. Los logs, el almacén `.crewboss/` y los informes del tracker `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
+La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por último en `./crewboss.json`. La **raíz** del workspace usuario es la clave opcional `root` (relativa a la carpeta del fichero de configuración, o absoluta; debe existir y ser una carpeta, si no es un `ConfigError` con el valor y la ruta resuelta) o, sin ella, la carpeta del fichero de configuración. Todas las rutas relativas se resuelven contra la raíz (`resolveRoot` en `src/config.js`, que deja el resultado en `config.root`), y es también el `cwd` de colectores y plugins, el `WorkingDirectory` de las unidades de systemd y launchd y la base de `agent --dir`. Los logs, el almacén `.crewboss/` y los ficheros de la extensión de sincronización `file` quedan dentro de esa raíz: el workspace usuario debe ignorarlos en su `.gitignore`.
 
 ## Configuración (`crewboss.json`)
 
@@ -77,7 +77,7 @@ La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por �
     "medium": [{"tool": "claude", "model": "sonnet"}],
     "large":  [{"tool": "claude", "model": "opus", "paid": true}]
   },
-  "tracker": {"type": "file", "dir": "reports"},
+  "sync": [{"type": "file", "dir": "reports"}],
   "quota": null,
   "tasks": [
     {
@@ -93,8 +93,7 @@ La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por �
       "collect": "npm outdated --json",
       "collect_timeout_minutes": 10,
       "timeout_minutes": 20,
-      "project": "PROJ",
-      "assignee": "someone"
+      "project": "PROJ"
     }
   ]
 }
@@ -104,13 +103,13 @@ La configuración se busca en `--config`, después en `$CREWBOSS_CONFIG` y por �
 - `ui: "mod:<nombre>"` selecciona la carpeta UI de un mod configurado; falla si el mod no declara `ui`. La carpeta del mod debe contener `index.html` al cargar el manifiesto.
 - `root`: opcional; ver arriba. `crewboss serve` recarga `crewboss.json` al cambiar, pero si cambia la raíz conserva la configuración anterior y avisa de que hay que reiniciarlo (el almacén ya está abierto en la raíz antigua).
 - `tiers`: exactamente `small`, `medium` y `large`; cada uno, lista de candidatos `{tool, model, effort?, paid?}` de más barato a más caro. `paid` es opcional y vale `false` por defecto. `tool` tiene que ser un runner existente.
-- `tracker.type`: `local` (por defecto: tareas en el almacén SQLite), `file` (ficheros) o `command` (plugin ejecutable, ver «Plugins»).
+- `sync`: opcional, lista de cero o más extensiones de sincronización (`[]` por defecto). Cada entrada es `{"type": "file", "dir": "reports", "name"?: "..."}` o `{"type": "command", "command": [...], "options"?: {...}, "timeout_seconds"?: 60, "name"?: "..."}` (`name` es único y por defecto toma `type`). La clave antigua `tracker` se rechaza.
 - `tidy.stale_after_days`: opcional, entero de 1 a 365; activa `task tidy` sin flag y su unidad diaria a las 07:00 locales al ejecutar `crewboss install`. No lanza un agente.
 - `quota`: `null`, o bien un plugin ejecutable `{"command": [...]}`.
 - `channel`: `null`, o un plugin ejecutable `{"command": [...], "options": {...}, "timeout_seconds": 30}`; ver «Plugins».
-- `tasks`: lista de tareas recurrentes declaradas en config (sincronizadas al almacén con `source = 'config'`). Cada tarea requiere `name` y `member` (con `role` y `team` opcionales; el miembro y el team se crean automáticamente si no existen). Admite `schedule` (OnCalendar) o `every_minutes` (no ambos; sin ninguno, adaptativa), `goal` o `prompt` (fichero dentro de la raíz), `size` o `tool` + `model` (+ `effort`), `mode` (`read` por defecto o `write`), `collect`, `collect_timeout_minutes`, `timeout_minutes`, `project`, `assignee`, `allowed_tools`, `disallowed_tools`, `deep_size`, `deep_allow_paid`, `deep_max_per_hour`, `options`. Cualquier otra clave es un error.
-- `project` y `assignee` son cadenas opacas no vacías: solo las interpreta el tracker.
-- Valida la configuración al cargarla, con errores claros y rechazando claves desconocidas (ver `loadConfig`, `loadTiers` y `loadTasks` en `src/config.js`).
+- `tasks`: lista de tareas recurrentes declaradas en config (sincronizadas al almacén con `source = 'config'`). Cada tarea requiere `name` y `member` (con `role` y `team` opcionales; el miembro y el team se crean automáticamente si no existen). Admite `schedule` (OnCalendar) o `every_minutes` (no ambos; sin ninguno, adaptativa), `goal` o `prompt` (fichero dentro de la raíz), `size` o `tool` + `model` (+ `effort`), `mode` (`read` por defecto o `write`), `collect`, `collect_timeout_minutes`, `timeout_minutes`, `project`, `allowed_tools`, `disallowed_tools`, `deep_size`, `deep_allow_paid`, `deep_max_per_hour`, `options`. Cualquier otra clave es un error.
+- `project` es una cadena opaca no vacía; la asignación siempre apunta a un miembro real (`member_id`).
+- Valida la configuración al cargarla, con errores claros y rechazando claves desconocidas (ver `loadConfig`, `loadTiers`, `loadSync` y `loadTasks` en `src/config.js`).
 
 ## Mods instalados
 
@@ -128,7 +127,7 @@ La búsqueda de personas usa primero `personas_dir`, luego los mods. `<mod>/<per
 
 Los plugins son **ejecutables en cualquier lenguaje**. crewboss los lanza sin shell, con `cwd` = raíz, les escribe **un** JSON por stdin, cierra stdin y lee **un** JSON de stdout. Si el proceso sale con código distinto de 0, supera su `timeout_seconds` (por defecto 60) o no devuelve JSON válido, es un error (con el final de stderr en el mensaje). El grupo de procesos se mata al vencer el timeout, igual que el colector.
 
-**Tracker** (`{"type": "command", "command": ["python3", "tools/my_tracker.py"], "options": {...}, "timeout_seconds": 60}`). Una ejecución por operación:
+**Sync (`sync[]`)** (`{"type": "command", "name"?: "...", "command": ["python3", "tools/my_sync.py"], "options"?: {...}, "timeout_seconds"?: 60}` o `{"type": "file", "dir": "reports"}`). crewboss es propietario de todas las tareas en SQLite; las extensiones de sincronización empujan cambios desde la cola duradera `sync_outbox`, importan cambios externos opcionales en `tick`, y nunca bloquean ni hacen fallar operaciones locales de crewboss si fallan. Una ejecución por operación:
 
 ```
 stdin:  {"op": "<operación>", "options": {...}, "args": {...}}
@@ -137,18 +136,17 @@ stdout: {"result": ...}   o   {"error": "mensaje"}
 
 | `op` | `args` | `result` |
 |---|---|---|
-| `open_tasks` | `{project}` | lista de tareas **abiertas**: `[{"id", "title", "assignee"}]` |
-| `create_task` | `{project, title, notes, priority, assignee}` | id de la tarea (cadena) |
-| `publish_report` | `{project, source, title, status, summary, body, findings}` | `null` |
-| `list_projects` (opcional) | `{}` | `[ {"id": "...", "name": "..."} ]`; si falta o no está implementado, crewboss deriva los IDs de proyecto de `list_tasks` |
-| `list_tasks` (opcional) | `{project?, status?, assignee?, ids?}`; sin `status`, las que no están hechas; `"all"`, todas | lista de tareas `{id, title, project, notes, status, priority, assignee, updated_at?, done_at?, comments?}`; fechas ISO 8601 con offset |
-| `update_task` (opcional) | `{id, changes: {title?, notes?, status?, priority?, assignee?}}` | la tarea actualizada, con `updated_at?` y `done_at?` opcionales |
-| `comment_task` (opcional) | `{id, author, body}` | el comentario o `null` |
+| `upsert_task` | `{task: {id, project, title, notes, status, priority, assignee, due, created_at, updated_at, done_at}, ref: string \| null}` | `{ref: "<id externo>"}` (guardado en `task_refs`) |
+| `comment_task` (opcional) | `{ref, author, body, created_at}` | objeto o `null` |
+| `publish_report` | `{project, source, title, status, summary, body, findings}` | `{url?, ref?, id?}` o `null` |
+| `changes` (pull opcional) | `{since: cursor \| null}` | `{tasks: [{ref, title, notes?, status?, priority?, project?, assignee?, due?, updated_at}], cursor}` |
+| `list_projects` (opcional) | `{}` | `[{"id": "...", "name": "..."}]` (se fusiona con los proyectos del almacén en `projects list`) |
 
-`priority` vale `"high"` o `"medium"` en las tareas que crean las rutinas; `crewboss task add` también admite `"low"`. `status` vale `open`, `in_progress` o `done`. `task show` usa `list_tasks` con `{ids: [id], status: "all"}` y `task done` usa `update_task` con `{status: "done"}`. Si el plugin responde `{"error": "unsupported"}`, se avisa y se sale con 2. El tracker `file` admite también los comandos de tareas. Cualquier otro fallo del tracker se convierte en `TrackerError`, que define el paquete.
+Responder `{"error": "unsupported"}` (`UnsupportedError`) en operaciones opcionales descarta el envío/pull sin error. Las escrituras locales de tareas puntuales, comentarios e informes encolan la fila correspondiente en `sync_outbox` dentro de la misma transacción SQLite; el llamador intenta entregarla inmediatamente (best-effort) y `tick` reintenta las pendientes con backoff y ejecuta `changes` por cada extensión. Al importar con `changes`, las tareas se emparejan por `ref` en `task_refs`; si ya existe, gana el `updated_at` más reciente, y `assignee` se resuelve contra `members` (si no existe, queda sin asignar con aviso). Quitar `sync` de la configuración deja todas las tareas intactas y operativas en el almacén.
 
-El tracker `file` integrado implementa el mismo contrato en proceso: guarda las tareas en `<dir>/tasks.json` (ids uuid cortos, `status: "open"` mientras estén abiertas; se pueden actualizar con `crewboss task`) y cada informe en `<dir>/<source>/<YYYYmmdd-HHMM>[-n].md` y `.json`. Sirve para probar y para quien no tenga API.
-`task list --done-since`, `GET /api/tasks?done_since=` y MCP `task_list.done_since` incluyen tareas abiertas y en progreso, más las terminadas desde el instante indicado; una fecha sola usa medianoche local. Las tareas terminadas sin `done_at` quedan fuera. `task tidy` devuelve tareas en progreso sin actividad a `open` mediante `update_task` y añade un comentario mediante `comment_task`; omite y señala las que carecen de `updated_at`.
+La extensión integrada `file` (`src/sync/file.js`) refleja las tareas en `<dir>/tasks.json` (con sus comentarios) y escribe cada informe en `<dir>/<source>/<YYYYmmdd-HHMM>[-n].md` y `.json`. Sirve para pruebas, copias locales legibles o entornos sin API.
+
+`task list --done-since`, `GET /api/tasks?done_since=` y MCP `task_list.done_since` leen del almacén SQLite e incluyen tareas abiertas y en progreso más las terminadas desde el instante indicado (una fecha sola usa medianoche local; las terminadas sin `done_at` quedan fuera). `task tidy` devuelve tareas en progreso sin actividad a `open`, añade un comentario y encola la actualización en `sync_outbox`.
 
 **Quota (opcional)** (`{"command": [...], "timeout_seconds": 30}`):
 
@@ -185,15 +183,15 @@ Un runner por CLI: construye el comando según el modo `read` o `write`, y el la
 - Se conserva el **fallback** en el pipeline único (`executeRound` en `src/round.js`), compartido por `agent`, tareas recurrentes, turnos de miembro y rondas de team: si un candidato termina con `answer.md` vacío (también si solo contiene espacios) o su parte de `agent.log` dice `no output produced`, se prueba el siguiente del nivel sin límite de tiempo. También se reintenta si, en menos de 60 s, hay una salida distinta de 0 o errores como 429, quota o model_not_found en su parte del log. Se vacía `answer.md` antes de cada intento para no reutilizar la respuesta anterior. Se informa como `Failed at startup: herramienta:model (motivo) -> trying herramienta:model`. Una excepción al lanzar (binario ausente, timeout) cuenta como salida 1 con su duración real, así que un timeout tras una ejecución larga no se reintenta. Con `--model` no hay reintentos.
 - Los candidatos con `paid: true` se excluyen salvo `--allow-paid` (en `agent`) o rondas profundas con `deep_allow_paid`.
 
-## Tareas recurrentes, teams, members y buzón único
+## Tareas, teams, members y buzón único
 
-Las antiguas rutinas y duties se han unificado en un único concepto: **tareas recurrentes** (`recurring_tasks`, prefijo `rt-`), junto con **teams**, **members** y un único buzón (`messages`). Todas las rondas (`agent`, `task`, `member`, `team`) pasan por un solo pipeline (`executeRound` en `src/round.js`) y un solo planificador (`tick` en `src/tick.js`).
+Todas las tareas —puntuales y recurrentes— viven en una única tabla `tasks` en SQLite con IDs hexadecimales de 8 caracteres (`[a-f0-9]{8}`), junto con **teams**, **members** y un único buzón (`messages`). Todas las rondas (`agent`, `task`, `member`, `team`) pasan por un solo pipeline (`executeRound` en `src/round.js`) y un solo planificador (`tick` en `src/tick.js`).
 
-- **Almacén (migración 24):** `recurring_tasks` (IDs `rt-<8-hex>`) sustituye a `duties` con columnas de cadencia (`schedule`, `every_minutes`, o ambas `NULL` para adaptativas), `name` único para tareas de config/mod, `member_id` (propietario obligatorio; una tarea recurrente sin miembro es inválida), `collect`, `collect_timeout_minutes`, `prompt_file`, `project`, `assignee`, `mode`, `size`, `tool`, `model`, `effort`, `allowed_tools`, `disallowed_tools`, `timeout_minutes`, campos `deep_*`, `status` (`active|paused|done|retired`), `next_check_at`, `last_run_at`, `awaiting_reply`, `session_*`, `digest`, `source` (`store|config|mod:<nombre>`). `runs.kind` acepta `agent|task|team|member` con `task_id`; `messages.owner_kind` acepta `run|task|team|member`; la memoria usa `task:<id>` (además de `global`, `persona:<name>`, `project:<id>`, `team:<id>`, `member:<id>`). La migración 24 migra duties a `rt-<id>` (creando un miembro por defecto solo si existía alguna duty sin miembro), convierte runs `routine`/`duty` a `task`, y al sincronizar `tasks` de config/mods (`syncConfigTasks` en `src/recurring.js`) remapea runs y memoria `routine:<name>` heredados al ID `rt-*` correspondiente.
+- **Almacén (migración 25):** `tasks` unifica tareas puntuales (`recurrence IS NULL`) y recurrentes (`recurrence IN ('schedule', 'every_minutes', 'adaptive')`). Los estados unificados son `open | in_progress | paused | done | retired` (`active` de `recurring_tasks` migra a `open`). El asignado/propietario es `member_id` (FK a `members(id) ON DELETE SET NULL`, obligatorio en tareas recurrentes; crear una tarea puntual con un `--member` inexistente es error). Las tablas auxiliares de sincronización son `task_id_map` (resolución de IDs heredados `rt-*` -> nuevo ID de 8 hex), `task_refs` (referencias externas por extensión), `sync_outbox` (cola duradera de envíos) y `sync_cursors` (cursores de pull por extensión). `runs.kind` acepta `agent|task|team|member` con `task_id`; `messages.owner_kind` acepta `run|task|team|member`; la memoria usa `task:<8-hex>` (además de `global`, `persona:<name>`, `project:<id>`, `team:<id>`, `member:<id>`). La migración 25 fusiona `recurring_tasks` en `tasks`, crea miembros para asignados de texto heredados, reescribe referencias `rt-*` en `runs`, `messages`, `memory`, `reports` y `findings`, y guarda el mapeo en `task_id_map`.
 - **Configuración y mods sincronizados:** `syncConfigTasks` crea/actualiza en el almacén las tareas de `crewboss.json` (`tasks`) y de mods activados (`mods.<mod>.tasks`), creando automáticamente el `member` (y `team`) si faltan, retirando (`status = 'retired'`) las eliminadas del config sin borrar su historial, y preservando pausas hechas por CLI. La CLI/MCP/HTTP rechazan editar o borrar tareas `config`/`mod:*`, pero permiten `pause`/`resume`/`run`/`wake`.
-- **Planificador e instalador únicos (`tick`, `crewboss install|uninstall`):** `crewboss install` (Linux systemd / macOS launchd, `src/schedule.js`, `src/units.js`, `src/launchd.js`) instala únicamente el timer `tick` (cada 5 min), el timer diario opcional `tidy` (si existe `tidy.stale_after_days`) y los servicios de mods activados (`<unit_prefix>service-<mod>-<servicio>`), retirando cualquier unidad de rutina antigua con el mismo prefijo. `tick` ejecuta sensores (`watches`) vencidos, entrega mensajes pendientes al canal y lanza en procesos desacoplados con candado propio (`<logs_dir>/tasks/<id>.lock`, `members/<id>.lock`, `teams/<id>.lock`) las tareas recurrentes vencidas (`schedule` OnCalendar, `every_minutes`, `next_check_at` adaptativo o mensaje/wake sin leer), los turnos de miembro con mensajes `in` sin leer y las rondas de team vencidas.
-- **Rondas, prompts y enrutado:** el pipeline único (`executeRound` en `src/round.js`) cubre selección de candidato, `collect` opcional (adjunto si supera ~60 KB), `prompt.txt` (`src/prompts.js`), comprobación de permisos de comunicación, lanzamiento con fallback y reanudación de sesión Claude (`planSession`), `parseReport`, notas de memoria, hallazgos a tareas deduplicadas + informe cuando `project` está definido (`src/reports.js`), registro en `runs` y enrutado de mensajes salientes. Los mensajes y preguntas de un miembro no líder (en su turno o en su tarea recurrente) van al buzón de su líder como `in`/`update` y despiertan al team; los de un líder van al hilo del team hacia el usuario y el canal; los de un miembro sin team van al hilo de la tarea y al canal.
-- **Interfaz unificada (`task` / `/api/tasks` / `task_*`):** `routines` y `duty` desaparecen. `crewboss task add "<title>" --member M (--every N | --schedule "<OnCalendar>" | --adaptive) ...` crea una tarea recurrente (`rt-*`); sin flag de recurrencia crea una tarea puntual en el tracker (`--project P`, y `--member M` asigna `assignee = member.name`). `task list --recurring`, `task show|update|pause|resume|wake|rm|run|say|messages|runs <id>` operan sobre tareas recurrentes (aceptando también `name` para tareas de config/mod en `task run` y búsquedas). `team rm` rechaza borrar un team con tareas recurrentes activas salvo con `--with-tasks`.
+- **Planificador e instalador únicos (`tick`, `crewboss install|uninstall`):** `crewboss install` (Linux systemd / macOS launchd, `src/schedule.js`, `src/units.js`, `src/launchd.js`) instala únicamente el timer `tick` (cada 5 min), el timer diario opcional `tidy` (si existe `tidy.stale_after_days`) y los servicios de mods activados (`<unit_prefix>service-<mod>-<servicio>`), retirando cualquier unidad de rutina antigua con el mismo prefijo. `tick` reintenta `sync_outbox`, importa cambios externos (`pullSync`), ejecuta sensores (`watches`) vencidos, entrega mensajes pendientes al canal y lanza en procesos desacoplados con candado propio (`<logs_dir>/tasks/<id>.lock`, `members/<id>.lock`, `teams/<id>.lock`) las tareas recurrentes vencidas (`schedule` OnCalendar, `every_minutes`, `next_check_at` adaptativo o mensaje/wake sin leer), los turnos de miembro con mensajes `in` sin leer y las rondas de team vencidas.
+- **Rondas, prompts y enrutado:** el pipeline único (`executeRound` en `src/round.js`) cubre selección de candidato, `collect` opcional (adjunto si supera ~60 KB), `prompt.txt` (`src/prompts.js`), comprobación de permisos de comunicación, lanzamiento con fallback y reanudación de sesión Claude (`planSession`), `parseReport`, notas de memoria, hallazgos a tareas deduplicadas en el almacén + informe + entrega best-effort de `sync_outbox` cuando `project` está definido (`src/reports.js`), registro en `runs` y enrutado de mensajes salientes. Los mensajes y preguntas de un miembro no líder (en su turno o en su tarea recurrente) van al buzón de su líder como `in`/`update` y despiertan al team; los de un líder van al hilo del team hacia el usuario y el canal; los de un miembro sin team van al hilo de la tarea y al canal.
+- **Interfaz unificada (`task` / `/api/tasks` / `task_*`):** `routines` y `duty` desaparecen. `crewboss task add "<title>" --member M (--every N | --schedule "<OnCalendar>" | --adaptive) ...` crea una tarea recurrente; sin flag de recurrencia crea una tarea puntual en el almacén (`--project P`, `--member M` opcional). `task list [--recurring]`, `task show|update|done|comment|pause|resume|wake|rm|run|say|messages|runs <id>` operan sobre el almacén unificado (aceptando `name` para tareas de config/mod y antiguos IDs `rt-*` vía `task_id_map`). `team rm` rechaza borrar un team con tareas recurrentes abiertas salvo con `--with-tasks`.
 
 ## Agentes
 

@@ -6,8 +6,6 @@ import { test } from 'node:test';
 
 import { StoreError } from '../src/errors.js';
 import { MIGRATIONS, Store, migrate, openStore, storePath } from '../src/store.js';
-import { LocalTracker } from '../src/trackers/local.js';
-import { makeTracker } from '../src/trackers/index.js';
 import { tmpDir } from './helpers.js';
 
 const store = () => openStore(tmpDir());
@@ -48,10 +46,10 @@ test('opening a root creates .crewboss/crewboss.db with WAL, foreign keys and th
 test('reopening an up-to-date database applies nothing and keeps data', () => {
   const root = tmpDir();
   const first = openStore(root);
-  const id = first.createTask({ project: 'p', title: 'Keep me' });
+  const task = first.createTask({ project: 'p', title: 'Keep me' });
   first.close();
   const second = openStore(root);
-  assert.equal(second.getTask(id).title, 'Keep me');
+  assert.equal(second.getTask(task.id).title, 'Keep me');
   assert.equal(second.version, MIGRATIONS.at(-1).version);
   second.close();
 });
@@ -99,18 +97,23 @@ test('a store whose migration fails is closed and reports StoreError', () => {
 
 test('tasks: create, list open ones by project and close them', () => {
   const s = store();
-  const a = s.createTask({ project: 'p', title: 'A', notes: 'n', priority: 'high', assignee: 'me' });
+  const me = s.createMember({ name: 'me' });
+  const a = s.createTask({ project: 'p', title: 'A', notes: 'n', priority: 'high', member_id: me.id });
   const b = s.createTask({ project: 'p', title: 'B' });
   s.createTask({ project: 'other', title: 'C' });
-  assert.match(a, /^[0-9a-f]{8}$/);
-  assert.deepEqual(s.openTasks('p'), [{ id: a, title: 'A', assignee: 'me' }, { id: b, title: 'B', assignee: '' }]);
-  s.setTaskStatus(b, 'in_progress');
-  s.setTaskStatus(a, 'done');
-  assert.deepEqual(s.openTasks('p').map((t) => t.id), [b]);
-  const task = s.getTask(a);
+  assert.match(a.id, /^[0-9a-f]{8}$/);
+  assert.deepEqual(s.openTasks('p'), [
+    { id: a.id, title: 'A', member_id: me.id, assignee: 'me' },
+    { id: b.id, title: 'B', member_id: null, assignee: '' },
+  ]);
+  s.setTaskStatus(b.id, 'in_progress');
+  s.setTaskStatus(a.id, 'done');
+  assert.deepEqual(s.openTasks('p').map((t) => t.id), [b.id]);
+  const task = s.getTask(a.id);
   assert.equal(task.priority, 'high');
   assert.equal(task.status, 'done');
-  assert.throws(() => s.createTask({ project: 'p', title: 'x', priority: 'urgent' }), /CHECK constraint/);
+  assert.throws(() => s.createTask({ project: 'p', title: 'x', priority: 'urgent' }), /invalid task priority/);
+  assert.throws(() => s.createTask({ project: 'p', title: 'x', member_id: 'ghost' }), /member not found/);
   s.close();
 });
 
@@ -164,7 +167,7 @@ test('a report with an invalid finding is not stored at all', () => {
 test('a version 1 database is upgraded to the latest schema and keeps its data', () => {
   const root = tmpDir();
   const v1 = new Store(storePath(root), { migrations: MIGRATIONS.slice(0, 1) });
-  const id = v1.createTask({ project: 'p', title: 'From v1' });
+  const { id } = v1.createTask({ project: 'p', title: 'From v1' });
   v1.db.prepare("INSERT INTO runs (kind, name, status, started_at) VALUES ('agent', 'dev', 'running', 'x')").run();
   assert.equal(v1.version, 1);
   v1.close();
@@ -262,30 +265,31 @@ test('opening a store inside an agent does not reap a launcher pid outside its n
 
 test('tasks: filtered lists, partial updates and comments', () => {
   const s = store();
-  const a = s.createTask({ project: 'p', title: 'A', assignee: 'ana' });
+  const ana = s.createMember({ name: 'ana' });
+  const a = s.createTask({ project: 'p', title: 'A', member_id: ana.id });
   const b = s.createTask({ project: 'p', title: 'B' });
-  s.updateTask(b, { status: 'done' });
-  assert.deepEqual(s.listTasks().map((t) => t.id), [a]);
-  assert.deepEqual(s.listTasks({ status: 'all' }).map((t) => t.id), [a, b]);
-  assert.deepEqual(s.listTasks({ ids: [b], status: 'all' }).map((t) => t.id), [b]);
+  s.updateTask(b.id, { status: 'done' });
+  assert.deepEqual(s.listTasks().map((t) => t.id), [a.id]);
+  assert.deepEqual(s.listTasks({ status: 'all' }).map((t) => t.id), [a.id, b.id]);
+  assert.deepEqual(s.listTasks({ ids: [b.id], status: 'all' }).map((t) => t.id), [b.id]);
   assert.deepEqual(s.listTasks({ ids: [] }), []);
-  assert.deepEqual(s.listTasks({ assignee: 'ana' }).map((t) => t.id), [a]);
-  const updated = s.updateTask(a, { title: 'A2', notes: undefined });
+  assert.deepEqual(s.listTasks({ memberId: ana.id }).map((t) => t.id), [a.id]);
+  const updated = s.updateTask(a.id, { title: 'A2', notes: undefined });
   assert.equal(updated.title, 'A2');
   assert.equal(s.updateTask('missing', { title: 'x' }), null);
-  const comment = s.addComment(a, { author: 'bob', body: 'Hi' });
-  assert.equal(comment.task_id, a);
-  assert.deepEqual(s.comments(a).map((c) => [c.author, c.body]), [['bob', 'Hi']]);
+  const comment = s.addComment(a.id, { author: 'bob', body: 'Hi' });
+  assert.equal(comment.task_id, a.id);
+  assert.deepEqual(s.comments(a.id).map((c) => [c.author, c.body]), [['bob', 'Hi']]);
   assert.equal(s.addComment('missing', { body: 'x' }), null);
-  s.db.prepare('DELETE FROM tasks WHERE id = ?').run(a);
-  assert.deepEqual(s.comments(a), []);
+  s.db.prepare('DELETE FROM tasks WHERE id = ?').run(a.id);
+  assert.deepEqual(s.comments(a.id), []);
   s.close();
 });
 
 test('task due dates survive store reopen and can be cleared', () => {
   const root = tmpDir();
   const first = openStore(root);
-  const id = first.createTask({ project: 'p', title: 'A', due: '2028-02-29' });
+  const { id } = first.createTask({ project: 'p', title: 'A', due: '2028-02-29' });
   assert.equal(first.listTasks()[0].due, '2028-02-29');
   first.close();
   const second = openStore(root);
@@ -297,7 +301,7 @@ test('task due dates survive store reopen and can be cleared', () => {
 
 test('task due dates reject invalid store values', () => {
   const s = store();
-  const id = s.createTask({ project: 'p', title: 'A' });
+  const { id } = s.createTask({ project: 'p', title: 'A' });
   assert.throws(() => s.createTask({ project: 'p', title: 'B', due: '2026-02-30' }), /invalid due date/);
   assert.throws(() => s.updateTask(id, { due: 123 }), /invalid due date/);
   assert.equal(s.getTask(id).due, null);
@@ -307,7 +311,7 @@ test('task due dates reject invalid store values', () => {
 test('migration 8 adds due dates to existing tasks', () => {
   const root = tmpDir();
   const old = new Store(storePath(root), { migrations: MIGRATIONS.slice(0, 7) });
-  const id = old.createTask({ project: 'p', title: 'Old' });
+  const { id } = old.createTask({ project: 'p', title: 'Old' });
   old.close();
   const current = openStore(root);
   assert.equal(current.getTask(id).due, null);
@@ -315,15 +319,84 @@ test('migration 8 adds due dates to existing tasks', () => {
   current.close();
 });
 
-test('the local tracker keeps tasks in the store and leaves reports to the history', async () => {
-  const s = store();
-  const tracker = makeTracker({ type: 'local' }, '/unused', { store: s });
-  assert.ok(tracker instanceof LocalTracker);
-  const id = await tracker.createTask('p', 'Broken', 'Evidence', 'high', 'me');
-  assert.deepEqual(await tracker.openTasks('p'), [{ id, title: 'Broken', assignee: 'me' }]);
-  await tracker.publishReport('p', 'audit', 't', 'ok', 's', 'b', []);
-  assert.equal(s.listReports().length, 0);
-  await assert.rejects(tracker.createTask('p', 't', 'n', 'urgent', 'me'), /invalid priority/);
-  assert.throws(() => makeTracker({ type: 'local' }, '/unused'), /needs the local store/);
+test('migration 25 merges recurring_tasks into tasks, remaps rt-* IDs and references, and preserves all data', () => {
+  const root = tmpDir();
+  const dbPath = storePath(root);
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA foreign_keys = ON');
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 24)), 24);
+  const t = '2026-12-05T10:00:00.000Z';
+
+  // Existing member + one-off task with existing member + one-off task with free-text assignee + colliding ID!
+  db.prepare("INSERT INTO members (id, name, team_id, role, lead, created_at, updated_at) VALUES ('m1111111', 'Alice', NULL, NULL, 0, ?, ?)").run(t, t);
+  db.prepare("INSERT INTO tasks (id, project, title, notes, status, priority, assignee, due, created_at, updated_at) VALUES ('deadbeef', 'web', 'One-off colliding', 'n1', 'open', 'high', 'Alice', '2026-12-10', ?, ?)").run(t, t);
+  db.prepare("INSERT INTO tasks (id, project, title, notes, status, priority, assignee, created_at, updated_at) VALUES ('11112222', 'web', 'One-off legacy assignee', 'n2', 'in_progress', 'low', 'LegacyBob', ?, ?)").run(t, t);
+  db.prepare("INSERT INTO task_comments (task_id, author, body, created_at) VALUES ('deadbeef', 'Alice', 'Keep comment', ?)").run(t);
+
+  // Two recurring tasks: one non-colliding (rt-aaaa1111 -> aaaa1111) and one colliding (rt-deadbeef -> fresh 8-hex).
+  db.prepare(`INSERT INTO recurring_tasks
+    (id, name, title, goal, member_id, schedule, status, source, created_at, updated_at)
+    VALUES ('rt-aaaa1111', 'audit', 'Hourly audit', 'Audit all', 'm1111111', 'hourly', 'active', 'config', ?, ?)`).run(t, t);
+  db.prepare(`INSERT INTO recurring_tasks
+    (id, title, goal, member_id, every_minutes, status, source, created_at, updated_at)
+    VALUES ('rt-deadbeef', 'Colliding recurring', 'Watch queue', 'm1111111', 30, 'paused', 'store', ?, ?)`).run(t, t);
+
+  // Linked memory, mailbox messages, runs, and reports referencing rt-* IDs.
+  db.prepare("INSERT INTO memory (scope, text, author, created_at, updated_at) VALUES ('task:rt-aaaa1111', 'Remember audit', 'task:rt-aaaa1111', ?, ?)").run(t, t);
+  db.prepare("INSERT INTO memory (scope, text, author, created_at, updated_at) VALUES ('task:rt-deadbeef', 'Remember colliding', 'task:rt-deadbeef', ?, ?)").run(t, t);
+  db.prepare("INSERT INTO messages (owner_kind, owner_id, direction, kind, text, at) VALUES ('task', 'rt-aaaa1111', 'in', 'message', 'Hello audit', ?)").run(t);
+  db.prepare("INSERT INTO messages (owner_kind, owner_id, direction, kind, text, at) VALUES ('task', 'rt-deadbeef', 'out', 'message', 'Hello colliding', ?)").run(t);
+  db.prepare("INSERT INTO runs (id, kind, name, status, started_at, notify, task_id, member_id) VALUES (50, 'task', 'audit', 'ok', ?, 'task:rt-aaaa1111', 'rt-aaaa1111', 'm1111111')").run(t);
+  db.prepare("INSERT INTO runs (id, kind, name, status, started_at, notify, task_id, member_id) VALUES (51, 'task', 'Colliding recurring', 'ok', ?, 'task:rt-deadbeef', 'rt-deadbeef', 'm1111111')").run(t);
+  db.prepare("INSERT INTO reports (run_id, project, source, title, status, summary, body, created_at) VALUES (51, 'web', 'task:rt-deadbeef', 'R1', 'ok', 's', 'b', ?)").run(t);
+  db.close();
+
+  // Open with latest Store (applies migration 25).
+  const s = openStore(root);
+  assert.equal(s.version, 25);
+  assert.ok(!tables(s.db).includes('recurring_tasks'));
+  assert.deepEqual(s.db.prepare('PRAGMA foreign_key_check').all(), []);
+
+  // One-off tasks kept intact with member_id FK and comments.
+  const oneOff1 = s.getTask('deadbeef');
+  assert.equal(oneOff1.title, 'One-off colliding');
+  assert.equal(oneOff1.recurrence, null);
+  assert.equal(oneOff1.member_id, 'm1111111');
+  assert.equal(oneOff1.member_name, 'Alice');
+  assert.equal(s.comments('deadbeef').length, 1);
+
+  const oneOff2 = s.getTask('11112222');
+  assert.equal(oneOff2.member_name, 'LegacyBob');
+  assert.ok(oneOff2.member_id);
+  assert.equal(s.getMember('LegacyBob').id, oneOff2.member_id);
+
+  // Non-colliding recurring task stripped rt- prefix and kept old ID resolving.
+  const rec1 = s.getTask('aaaa1111');
+  assert.equal(rec1.id, 'aaaa1111');
+  assert.equal(rec1.status, 'open');
+  assert.equal(rec1.recurrence, 'schedule');
+  assert.equal(s.getTask('rt-aaaa1111').id, 'aaaa1111');
+  assert.equal(s.getTask('audit').id, 'aaaa1111');
+
+  // Colliding recurring task got a fresh 8-hex ID without overwriting one-off deadbeef, and rt-deadbeef still resolves!
+  const rec2 = s.getTask('rt-deadbeef');
+  assert.match(rec2.id, /^[a-f0-9]{8}$/);
+  assert.notEqual(rec2.id, 'deadbeef');
+  assert.equal(rec2.status, 'paused');
+  assert.equal(rec2.recurrence, 'every_minutes');
+  assert.equal(rec2.every_minutes, 30);
+
+  // Memory, messages, runs, and reports all rewritten consistently!
+  assert.equal(s.listMemory({ scopes: ['task:aaaa1111'] })[0].text, 'Remember audit');
+  assert.equal(s.listMemory({ scopes: ['task:aaaa1111'] })[0].author, 'task:aaaa1111');
+  assert.equal(s.listMemory({ scopes: [`task:${rec2.id}`] })[0].text, 'Remember colliding');
+  assert.equal(s.listMessages('task', 'aaaa1111')[0].text, 'Hello audit');
+  assert.equal(s.listMessages('task', rec2.id)[0].text, 'Hello colliding');
+  assert.equal(s.getRun(50).task_id, 'aaaa1111');
+  assert.equal(s.getRun(50).notify, 'task:aaaa1111');
+  assert.equal(s.getRun(51).task_id, rec2.id);
+  assert.equal(s.getRun(51).notify, `task:${rec2.id}`);
+  assert.equal(s.listReports({ source: `task:${rec2.id}` }).length, 1);
   s.close();
 });

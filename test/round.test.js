@@ -16,7 +16,7 @@ test('single round pipeline executes agent, recurring task, member shift, and te
   try {
     const team = store.createTeam({ name: 'Ops', goal: 'Keep services up', lead: 'Alice', lead_role: 'dev' });
     const bob = store.createMember({ name: 'Bob', team_id: team.id, role: 'dev' });
-    const task = store.createRecurringTask({
+    const task = store.createTask({
       title: 'Check queue',
       goal: 'Keep queue short',
       member_id: bob.id,
@@ -85,7 +85,7 @@ test('single round pipeline executes agent, recurring task, member shift, and te
       assert.ok(fs.existsSync(path.join(r.log_dir, 'prompt.txt')));
     }
     // Lead's recurring task messages go straight to the team thread.
-    const leadTask = store.createRecurringTask({ title: 'Lead check', goal: 'Review KPIs', member_id: team.lead.id });
+    const leadTask = store.createTask({ title: 'Lead check', goal: 'Review KPIs', member_id: team.lead.id, recurrence: 'adaptive' });
     const leadTaskLaunch = fakeLaunch({
       answer: answerWith({ status: 'active', summary: 'KPIs up', messages: ['Signups up 12%'], next_check_in_minutes: 60 }),
     });

@@ -16,7 +16,7 @@ export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'tracker', 'quota', 'channel', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods',
+  'tiers', 'sync', 'quota', 'channel', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
@@ -103,33 +103,40 @@ function validateTimeout(value, fallback, where) {
   return timeout;
 }
 
-export function loadTracker(data) {
-  if (!isObject(data)) throw new ConfigError('tracker must be an object');
-  if (data.type === 'local') {
-    const unknown = unknownKeys(data, new Set(['type']));
-    if (unknown.length) throw new ConfigError(`tracker local: unknown keys: ${unknown.join(', ')}`);
-    return { type: 'local' };
-  }
-  if (data.type === 'file') {
-    const unknown = unknownKeys(data, new Set(['type', 'dir']));
-    if (unknown.length) throw new ConfigError(`tracker file: unknown keys: ${unknown.join(', ')}`);
-    const dir = data.dir ?? 'reports';
-    if (typeof dir !== 'string' || !dir.trim()) throw new ConfigError('tracker file: dir must be a nonempty string');
-    return { type: 'file', dir };
-  }
-  if (data.type === 'command') {
-    const unknown = unknownKeys(data, new Set(['type', 'command', 'options', 'timeout_seconds']));
-    if (unknown.length) throw new ConfigError(`tracker command: unknown keys: ${unknown.join(', ')}`);
-    const options = data.options ?? {};
-    if (!isObject(options)) throw new ConfigError('tracker command: options must be an object');
+export function loadSync(data) {
+  if (data === undefined) return [];
+  if (!Array.isArray(data)) throw new ConfigError('sync must be a list');
+  const seen = new Set();
+  return data.map((entry) => {
+    if (!isObject(entry)) throw new ConfigError('each sync entry must be an object');
+    if (entry.type !== 'file' && entry.type !== 'command') {
+      throw new ConfigError(`sync type must be 'file' or 'command', got ${show(entry.type)}`);
+    }
+    const name = entry.name ?? entry.type;
+    if (typeof name !== 'string' || !NAME_RE.test(name)) {
+      throw new ConfigError(`sync ${entry.type}: invalid name ${show(entry.name)}`);
+    }
+    if (seen.has(name)) throw new ConfigError(`duplicate sync extension name: ${name}`);
+    seen.add(name);
+    if (entry.type === 'file') {
+      const unknown = unknownKeys(entry, new Set(['name', 'type', 'dir']));
+      if (unknown.length) throw new ConfigError(`sync file: unknown keys: ${unknown.join(', ')}`);
+      const dir = entry.dir ?? 'reports';
+      if (typeof dir !== 'string' || !dir.trim()) throw new ConfigError('sync file: dir must be a nonempty string');
+      return { name, type: 'file', dir };
+    }
+    const unknown = unknownKeys(entry, new Set(['name', 'type', 'command', 'options', 'timeout_seconds']));
+    if (unknown.length) throw new ConfigError(`sync command: unknown keys: ${unknown.join(', ')}`);
+    const options = entry.options ?? {};
+    if (!isObject(options)) throw new ConfigError('sync command: options must be an object');
     return {
+      name,
       type: 'command',
-      command: validateCommand(data.command, 'tracker command'),
+      command: validateCommand(entry.command, 'sync command'),
       options,
-      timeout_seconds: validateTimeout(data.timeout_seconds, 60, 'tracker command'),
+      timeout_seconds: validateTimeout(entry.timeout_seconds, 60, 'sync command'),
     };
-  }
-  throw new ConfigError(`tracker type must be 'local', 'file' or 'command', got ${show(data.type)}`);
+  });
 }
 
 export function loadQuota(data) {
@@ -157,7 +164,7 @@ export function loadChannel(data) {
 const CONFIG_TASK_KEYS = new Set([
   'name', 'title', 'enabled', 'member', 'role', 'team', 'schedule', 'every_minutes',
   'goal', 'prompt', 'collect', 'collect_timeout_minutes', 'timeout_minutes', 'mode',
-  'size', 'tool', 'model', 'effort', 'project', 'assignee',
+  'size', 'tool', 'model', 'effort', 'project',
   'allowed_tools', 'disallowed_tools', 'options',
   'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
 ]);
@@ -244,7 +251,6 @@ function validateConfigTask(task, seen, root) {
     }
   }
   if ('project' in task && !nonEmptyString(task.project)) throw new ConfigError(`${where}: project must be a nonempty string`);
-  if ('assignee' in task && !nonEmptyString(task.assignee)) throw new ConfigError(`${where}: assignee must be a nonempty string`);
   if ('deep_size' in task && !TIER_SIZES.includes(task.deep_size)) throw new ConfigError(`${where}: invalid deep_size ${show(task.deep_size)}`);
   if ('deep_allow_paid' in task && typeof task.deep_allow_paid !== 'boolean') {
     throw new ConfigError(`${where}: deep_allow_paid must be a boolean`);
@@ -480,7 +486,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     writeInstructions: optionalString(data, 'write_instructions', ''),
     unitPrefix,
     tiers: loadTiers(data.tiers),
-    tracker: loadTracker(data.tracker ?? { type: 'local' }),
+    sync: loadSync(data.sync),
     tasks,
     tidy: data.tidy ?? {},
     quota: loadQuota(data.quota),

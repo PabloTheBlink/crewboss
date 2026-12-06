@@ -12,7 +12,7 @@ import { runRecurringTask } from '../src/round.js';
 import { buildCommand } from '../src/runners/claude.js';
 import { openStore } from '../src/store.js';
 import { tick } from '../src/tick.js';
-import { answerWith, fakeTracker, makeWorkspace, runCli, sink } from './helpers.js';
+import { answerWith, makeWorkspace, runCli, sink } from './helpers.js';
 
 const T0 = Date.parse('2026-12-03T10:00:00.000Z');
 const HOUR = 3_600_000;
@@ -24,9 +24,9 @@ function fixture() {
   const ws = makeWorkspace();
   const db = openStore(ws.root);
   const member = db.createMember({ name: 'Worker' }, new Date(T0).toISOString());
-  const task = db.createRecurringTask({
-    goal: 'Watch the queue', title: 'Queue', member_id: member.id,
-  }, new Date(T0).toISOString());
+  const task = db.createTask({
+    goal: 'Watch the queue', title: 'Queue', recurrence: 'adaptive', member_id: member.id,
+  }, { now: new Date(T0).toISOString() });
   return { ...ws, config: loadConfig(ws.configPath), db, member, task };
 }
 
@@ -47,9 +47,9 @@ function scriptedLaunch(plan = () => 0) {
 
 async function round(f, launch, at, extra = {}) {
   const clock = () => at;
-  const task = f.db.getRecurringTask(f.task.id);
+  const task = f.db.getTask(f.task.id);
   return runRecurringTask(f.config, task, {
-    store: f.db, clock, launch, tracker: fakeTracker(), stdout: sink(), stderr: sink(), ...extra,
+    store: f.db, clock, launch, stdout: sink(), stderr: sink(), ...extra,
   });
 }
 
@@ -90,10 +90,10 @@ test('round N+1 resumes the session of round N when it ended ok less than 3 hour
   assert.equal(await round(f, launch, T0), 0);
   const first = launch.calls[0].opts.session;
   assert.equal(first.resume, false);
-  assert.equal(f.db.getRecurringTask(f.task.id).session_id, first.id);
+  assert.equal(f.db.getTask(f.task.id).session_id, first.id);
   assert.equal(await round(f, launch, T0 + HOUR), 0);
   assert.deepEqual({ id: launch.calls[1].opts.session.id, resume: launch.calls[1].opts.session.resume }, { id: first.id, resume: true });
-  assert.equal(f.db.getRecurringTask(f.task.id).session_started_at, new Date(T0).toISOString());
+  assert.equal(f.db.getTask(f.task.id).session_started_at, new Date(T0).toISOString());
   f.db.close();
 });
 
@@ -161,7 +161,7 @@ test('if resuming fails the round retries once with a new session and says so in
   const run = f.db.listRuns({ kind: 'task', taskId: f.task.id, limit: 1 })[0];
   assert.equal(run.status, 'ok');
   assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /Resuming session .* failed; retrying once with a new session/);
-  assert.equal(f.db.getRecurringTask(f.task.id).session_id, launch.calls[2].opts.session.id);
+  assert.equal(f.db.getTask(f.task.id).session_id, launch.calls[2].opts.session.id);
   f.db.close();
 });
 
@@ -171,10 +171,10 @@ test('task wake errors on a missing or inactive recurring task and exits non-zer
   const stderr = sink();
   assert.notEqual(await runCli(['task', 'wake', 'nope'], { cwd: f.root, stdout: sink(), stderr, now: () => T0 }), 0);
   assert.match(stderr.text(), /task not found: nope/);
-  f.db.setRecurringTaskStatus(f.task.id, 'paused', new Date(T0).toISOString());
+  f.db.setTaskStatus(f.task.id, 'paused', { now: new Date(T0).toISOString() });
   const stderr2 = sink();
   assert.notEqual(await runCli(['task', 'wake', f.task.id], { cwd: f.root, stdout: sink(), stderr: stderr2, now: () => T0 }), 0);
-  assert.match(stderr2.text(), /only active tasks can be woken/);
+  assert.match(stderr2.text(), /only open tasks can be woken/);
   f.db.close();
 });
 
@@ -189,7 +189,7 @@ test('task wake accumulates reasons, shows them, reaches the prompt and is clear
     assert.equal(code, 0, stderr.text());
     return JSON.parse(stdout.text());
   };
-  assert.ok(Date.parse(f.db.getRecurringTask(f.task.id).next_check_at) > later);
+  assert.ok(Date.parse(f.db.getTask(f.task.id).next_check_at) > later);
   await call('wake', f.task.id, '--reason', 'deploy failed');
   await call('wake', f.task.id);
   const woken = await call('wake', f.task.id, '--reason', 'queue is at 500');
@@ -204,7 +204,7 @@ test('task wake accumulates reasons, shows them, reaches the prompt and is clear
   assert.equal(await round(f, launch, later), 0);
   assert.equal(launch.calls.length, 1);
   assert.match(launch.calls[0].prompt, /Te han despertado antes de tiempo \(2 avisos\):\n- deploy failed\n- queue is at 500/);
-  assert.deepEqual(f.db.getRecurringTask(f.task.id).wake_reasons, []);
+  assert.deepEqual(f.db.getTask(f.task.id).wake_reasons, []);
 
   // A later normal round has no wake line.
   await round(f, launch, later + 2 * HOUR);

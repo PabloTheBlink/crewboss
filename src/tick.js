@@ -1,4 +1,4 @@
-/** The single scheduler (`crewboss tick`): syncs config tasks, runs sensors, and spawns detached due work. */
+/** The single scheduler (`crewboss tick`): syncs config tasks, flushes/pulls sync extensions, runs sensors, and spawns detached due work. */
 import path from 'node:path';
 
 import { acquireLock, isLockHeld } from './lock.js';
@@ -7,6 +7,7 @@ import {
   deliverMessages, isTaskDue, spawnMemberRun, spawnTaskRun, spawnTeamRun, syncConfigTasks,
 } from './recurring.js';
 import { openStore } from './store.js';
+import { flushOutbox, pullSync } from './sync/index.js';
 import { runWatch } from './watches.js';
 
 const MINUTES = 60_000;
@@ -24,6 +25,17 @@ export async function tick(config, options = {}) {
     syncConfigTasks(db, config, now);
     await deliverMessages(config, db, options);
 
+    // Sync extensions: retry/deliver pending pushes and pull external changes (never blocks tick).
+    const syncOpts = {
+      now: () => now,
+      stderr,
+      extensions: options.syncExtensions ?? null,
+      spawn: options.syncSpawn,
+      kill: options.syncKill,
+    };
+    await flushOutbox(config, db, syncOpts);
+    await pullSync(config, db, syncOpts);
+
     // 1. Sensors (watches) run cheap read-only checks first so changes can wake teams in this tick.
     for (const watch of db.listWatches({ due: nowIso })) {
       if (db.getTeam(watch.team_id)?.paused_at) continue;
@@ -37,7 +49,7 @@ export async function tick(config, options = {}) {
     }
 
     // 2. Spawn detached due recurring tasks, each guarded by its own lock.
-    for (const task of db.listRecurringTasks({ status: 'active', includeRetired: false })) {
+    for (const task of db.listTasks({ recurring: true, status: 'open', includeRetired: false })) {
       if (!isTaskDue(task, now)) continue;
       if (isLockHeld(path.join(config.logsDir, 'tasks', `${task.id}.lock`), options.lock ?? {})) continue;
       try {

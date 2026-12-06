@@ -1,4 +1,4 @@
-/** Pure helpers for findings deduplication, tracker reporting, and Markdown body formatting. */
+/** Pure helpers for findings deduplication, store reporting, and Markdown body formatting. */
 import { JSON_BLOCK_RE } from './report-parser.js';
 
 const TASK_SEVERITIES = new Set(['critical', 'high', 'medium']);
@@ -29,7 +29,7 @@ export function findingProject(finding, defaultProject) {
 }
 
 /**
- * Decide which critical/high/medium findings need a new tracker task. Dedup is by
+ * Decide which critical/high/medium findings need a new one-off task. Dedup is by
  * (project, title, assignee) against open tasks and within the report. Findings
  * matching an open task get its id.
  */
@@ -61,16 +61,19 @@ export function planTasks(findings, openTasks, assignee, project) {
 }
 
 /**
- * Create pending tracker tasks, link them to their findings, and publish the report.
- * With dryRun, only reads open tasks.
+ * Create pending one-off tasks in the store, link them to their findings, and record the report
+ * (enqueuing outbox entries for any configured sync extensions in the same transactions).
+ * With dryRun, only reads open tasks from the store.
  */
-export async function publishTaskReport(tracker, target, report, { dryRun = false, title, body, status }) {
-  const { name, project, assignee } = target;
+export function publishTaskReport(store, target, report, {
+  dryRun = false, title, body, status, runId = null, syncExtensions = [], now = undefined,
+}) {
+  const { name, project, assignee, memberId = null } = target;
   const openByProject = new Map();
   for (const finding of report.findings) {
     if (!TASK_SEVERITIES.has(finding.severity)) continue;
     const proj = findingProject(finding, project);
-    if (!openByProject.has(proj)) openByProject.set(proj, await tracker.openTasks(proj));
+    if (!openByProject.has(proj)) openByProject.set(proj, store.openTasks(proj));
   }
   const { findings, pending } = planTasks(report.findings, openByProject, assignee, project);
   const projectOf = (task) => task.project ?? project;
@@ -79,15 +82,32 @@ export async function publishTaskReport(tracker, target, report, { dryRun = fals
     ...pending.map((task) => `task project ${projectOf(task)}: ${task.title} (assignee ${task.assignee})\n${task.notes}`),
   ];
   if (dryRun) return { lines, findings };
+  const resolvedMemberId = memberId ?? (assignee ? store.getMember(assignee)?.id ?? null : null);
   for (const task of pending) {
-    const id = await tracker.createTask(projectOf(task), task.title, task.notes, task.priority, task.assignee);
+    const created = store.createTask({
+      project: projectOf(task),
+      title: task.title,
+      notes: task.notes,
+      priority: task.priority,
+      member_id: resolvedMemberId,
+    }, { ...(now ? { now } : {}), syncExtensions });
     for (const finding of findings) {
       if (TASK_SEVERITIES.has(finding.severity) && finding.title === task.title && !finding.task
-          && findingProject(finding, project) === projectOf(task)) finding.task = id;
+          && findingProject(finding, project) === projectOf(task)) finding.task = created.id;
     }
   }
-  const reference = await tracker.publishReport(project, name, title, status, report.summary, body, findings);
-  return { lines, findings, reference };
+  const normalizedFindings = findings.map((f) => (f.severity === 'critical' ? { ...f, severity: 'high' } : f));
+  const reportId = store.recordReport({
+    runId,
+    project,
+    source: name,
+    title,
+    status,
+    summary: report.summary,
+    body,
+    findings: normalizedFindings,
+  }, { syncExtensions, ...(now ? { now } : {}) });
+  return { lines, findings, reportId };
 }
 
 export function reportReference(value) {

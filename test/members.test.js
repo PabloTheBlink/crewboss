@@ -163,9 +163,9 @@ test('team round is lead-driven, uses lead role/tier/mode and member memory, and
   f.db.setMemberPaused(carol.id, true, at);
 
   // Give Bob two open tasks and one completed task (completed must not appear), plus a finished run.
-  const t1 = f.db.createTask({ project: 'infra', title: 'Rotate TLS cert', assignee: 'Bob', priority: 'high' });
-  const t2 = f.db.createTask({ project: 'infra', title: 'Tune worker pool', assignee: 'Bob' });
-  const tDone = f.db.createTask({ project: 'infra', title: 'Old done task', assignee: 'Bob' });
+  const t1 = f.db.createTask({ project: 'infra', title: 'Rotate TLS cert', member_id: bob.id, priority: 'high' }).id;
+  const t2 = f.db.createTask({ project: 'infra', title: 'Tune worker pool', member_id: bob.id }).id;
+  const tDone = f.db.createTask({ project: 'infra', title: 'Old done task', member_id: bob.id }).id;
   f.db.updateTask(tDone, { status: 'done' });
   const bobRun = f.db.startRun({ kind: 'member', name: 'Bob', memberId: bob.id, startedAt: at });
   f.db.finishRun(bobRun, { status: 'ok', summary: 'Checked load balancer metrics', endedAt: at });
@@ -211,7 +211,7 @@ test('recurring task owned by a member uses member role, tier, and memory, respe
   const team = f.db.createTeam({ name: 'Ops', lead: 'Alice' }, at);
   const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev', size: 'small' }, at);
   f.db.addMemory({ scope: `member:${bob.id}`, text: 'Bob note: restart workers softly' });
-  const task = f.db.createRecurringTask({ title: 'Workers', goal: 'Keep workers healthy', member_id: bob.id }, at);
+  const task = f.db.createTask({ title: 'Workers', goal: 'Keep workers healthy', member_id: bob.id, recurrence: 'adaptive' }, { now: at });
   assert.equal(task.member_id, bob.id);
   assert.equal(task.team_id, team.id);
 
@@ -288,8 +288,9 @@ test('member shift reads inbox and open tasks, saves memory, and delivers update
   const team = f.db.createTeam({ name: 'Ops', goal: 'Keep API fast', lead: 'Alice', lead_role: 'dev' }, at);
   const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev', size: 'small' }, at);
   f.db.addMemory({ scope: `member:${bob.id}`, text: 'Bob note: check Redis first' });
-  const taskId = f.db.createTask({ project: 'api', title: 'Investigate p99 spike', assignee: 'Bob', priority: 'high' });
-  f.db.createTask({ project: 'api', title: 'Someone else task', assignee: 'Other' });
+  const other = f.db.createMember({ name: 'Other' }, at);
+  const taskId = f.db.createTask({ project: 'api', title: 'Investigate p99 spike', member_id: bob.id, priority: 'high' }).id;
+  f.db.createTask({ project: 'api', title: 'Someone else task', member_id: other.id });
   sayToMember(f.config, f.db, 'Bob', 'Look at the /search latency spike', { now: at, author: 'Alice' });
 
   // Dry run shows prompt without marking inbox read or recording a run.

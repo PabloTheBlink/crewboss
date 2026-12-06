@@ -1,7 +1,7 @@
 /** Shared JSON-schema subset, typed errors, input validation, and spawn helper for operations. */
 import { parseModelArg } from '../candidates.js';
 import { isDueDate } from '../due.js';
-import { TrackerError, UnsupportedError } from '../errors.js';
+import { SyncError, UnsupportedError } from '../errors.js';
 import { isValidScope } from '../memory.js';
 import { TASK_PRIORITIES, TASK_STATUSES } from '../store.js';
 import { BIN_PATH } from '../units.js';
@@ -21,14 +21,6 @@ export const scope = str('Memory scope: global, persona:<name>, project:<id>, ta
 export const status = str('Task status.', { enum: TASK_STATUSES });
 export const priority = str('Task priority.', { enum: TASK_PRIORITIES });
 export const due = str('Due date as YYYY-MM-DD.');
-export const taskFields = {
-  title: text,
-  notes: str('Task notes.'),
-  status,
-  priority,
-  assignee: str('Assignee.'),
-  due: str('Due date as YYYY-MM-DD, or none to clear it.'),
-};
 
 export const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 export const isPositiveInt = (v) => Number.isSafeInteger(v) && v > 0;
@@ -101,15 +93,15 @@ export function validateInput(input, inputSchema, toolName, extraValidate = null
   return input;
 }
 
-/** Map domain errors from store/duties/watches into typed OperationErrors once. */
+/** Map domain errors from store/tasks/watches into typed OperationErrors once. */
 export function typedOperationError(error) {
-  if (error instanceof OperationError || error instanceof UnsupportedError || error instanceof TrackerError) return error;
+  if (error instanceof OperationError || error instanceof UnsupportedError || error instanceof SyncError) return error;
   const msg = error?.message ?? '';
   if (/^(?:run|task|memory note|team|member|watch|report|message ref) not found/i.test(msg)) {
     return notFound(msg);
   }
-  if (/(?:already |only active|owns |is managed by |cannot remove)/i.test(msg)) return conflict(msg);
-  if (/(?:invalid |must |needs |required|cannot be empty|out of range|persona file not found|working directory not found)/i.test(msg)) {
+  if (/(?:already |only open|owns |is managed by |cannot remove)/i.test(msg)) return conflict(msg);
+  if (/(?:invalid |must |needs |required|cannot be empty|out of range|persona file not found|working directory not found|is not a recurring task|only applies to)/i.test(msg)) {
     return badRequest(msg);
   }
   return error;

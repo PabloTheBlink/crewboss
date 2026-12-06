@@ -18,11 +18,11 @@ import { parseReport } from '../src/report-parser.js';
 import { runMember, runRecurringTask, runTeam } from '../src/round.js';
 import { manageSchedules } from '../src/schedule.js';
 import { makeRoutes } from '../src/server.js';
-import { MIGRATIONS, ORPHAN_SUMMARY, isRecurringId, migrate, openStore } from '../src/store.js';
+import { MIGRATIONS, ORPHAN_SUMMARY, isRecurringTask, migrate, openStore } from '../src/store.js';
 import { tick } from '../src/tick.js';
 import { renderUnits } from '../src/units.js';
 import {
-  RECURRING_TASK, answerWith, fakeLaunch, fakeTracker, json, makeTaskWorkspace, makeWorkspace, pluginSpawn, runCli, sink, tmpDir,
+  RECURRING_TASK, answerWith, fakeLaunch, fakeSyncExtension, json, makeTaskWorkspace, makeWorkspace, pluginSpawn, runCli, sink, tmpDir,
 } from './helpers.js';
 
 const at = '2026-12-06T10:00:00.000Z';
@@ -75,7 +75,7 @@ test('migration 24 renames duties to recurring_tasks, unifies runs/messages/memo
   db.prepare(`INSERT INTO reports (run_id, project, source, title, status, summary, body, created_at)
     VALUES (10, 'p1', 'duty:d1111111', 'Queue report', 'ok', 'All green', '', ?)`).run(t2);
 
-  assert.equal(migrate(db), 24);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 24)), 24);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
 
   // Old duties table gone; recurring_tasks exists with rt- IDs and non-null member_id for every row.
@@ -117,7 +117,8 @@ test('migration 24 renames duties to recurring_tasks, unifies runs/messages/memo
   const { created } = syncConfigTasks(store, config, new Date(at));
   assert.equal(created.length, 1);
   const syncedId = created[0].id;
-  assert.ok(isRecurringId(syncedId));
+  assert.ok(isRecurringTask(created[0]));
+  assert.match(syncedId, /^[a-f0-9]{8}$/);
   assert.equal(store.getRun(11).task_id, syncedId);
   assert.equal(store.getRun(11).member_id, created[0].member_id);
   assert.deepEqual(store.listMemory({ scopes: [`task:${syncedId}`] }).map((n) => n.text), ['Audit note']);
@@ -182,7 +183,7 @@ test('config tasks sync creates, auto-creates member with role and team, updates
   assert.match(errRm.text(), /config|crewboss\.json/i);
 
   assert.equal(await runCli(['task', 'pause', taskId], { cwd: ws.root, store, stdout: sink(), stderr: sink(), now: clock }), 0);
-  assert.equal(store.getRecurringTask(taskId).status, 'paused');
+  assert.equal(store.getTask(taskId).status, 'paused');
 
   // Updating config updates fields while keeping the same task ID and preserving CLI pause state.
   const data = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
@@ -190,8 +191,8 @@ test('config tasks sync creates, auto-creates member with role and team, updates
   fs.writeFileSync(ws.configPath, JSON.stringify(data));
   const second = syncConfigTasks(store, loadConfig(ws.configPath), new Date(at));
   assert.equal(second.updated.length, 1);
-  assert.equal(store.getRecurringTask(taskId).title, 'Security audit');
-  assert.equal(store.getRecurringTask(taskId).status, 'paused');
+  assert.equal(store.getTask(taskId).title, 'Security audit');
+  assert.equal(store.getTask(taskId).status, 'paused');
 
   // Removing from config retires the task without deleting its history.
   const runId = store.startRun({ kind: 'task', taskId, name: 'audit', startedAt: at });
@@ -200,14 +201,14 @@ test('config tasks sync creates, auto-creates member with role and team, updates
   fs.writeFileSync(ws.configPath, JSON.stringify(data));
   const third = syncConfigTasks(store, loadConfig(ws.configPath), new Date(at));
   assert.equal(third.retired.length, 1);
-  assert.equal(store.getRecurringTask(taskId).status, 'retired');
+  assert.equal(store.getTask(taskId).status, 'retired');
   assert.equal(store.listRuns({ kind: 'task', taskId }).length, 1);
 
   // Re-adding reactivates the retired task with the same ID.
   data.tasks = [{ ...RECURRING_TASK, name: 'audit', member: 'Scout', role: 'dev', team: 'Security', schedule: 'hourly' }];
   fs.writeFileSync(ws.configPath, JSON.stringify(data));
   syncConfigTasks(store, loadConfig(ws.configPath), new Date(at));
-  assert.equal(store.getRecurringTask(taskId).status, 'active');
+  assert.equal(store.getTask(taskId).status, 'open');
   store.close();
 });
 
@@ -221,36 +222,36 @@ test('tick enforces OnCalendar schedule, every_minutes, adaptive next_check_at, 
   const bob = db.createMember({ name: 'Bob', team_id: team.id, role: 'dev' }, at);
 
   // 1. OnCalendar schedule ('hourly'): not due before next hour, due once hour passes.
-  const tSched = db.createRecurringTask({
-    title: 'Hourly', goal: 'Check hourly', member_id: bob.id, schedule: 'hourly',
+  const tSched = db.createTask({
+    title: 'Hourly', goal: 'Check hourly', recurrence: 'schedule', member_id: bob.id, schedule: 'hourly',
     next_check_at: '2026-12-06T11:00:00.000Z',
-  }, at);
-  db.updateRecurringTask(tSched.id, { last_run_at: '2026-12-06T10:05:00.000Z' }, at);
-  assert.equal(isTaskDue(db.getRecurringTask(tSched.id), new Date('2026-12-06T10:30:00.000Z')), false);
-  assert.equal(isTaskDue(db.getRecurringTask(tSched.id), new Date('2026-12-06T11:00:00.000Z')), true);
+  }, { now: at });
+  db.updateTask(tSched.id, { last_run_at: '2026-12-06T10:05:00.000Z' }, { now: at });
+  assert.equal(isTaskDue(db.getTask(tSched.id), new Date('2026-12-06T10:30:00.000Z')), false);
+  assert.equal(isTaskDue(db.getTask(tSched.id), new Date('2026-12-06T11:00:00.000Z')), true);
 
   // 2. every_minutes (30): not due at +20m, due at +30m.
-  const tEvery = db.createRecurringTask({
-    title: 'Every30', goal: 'Check every 30m', member_id: bob.id, every_minutes: 30,
+  const tEvery = db.createTask({
+    title: 'Every30', goal: 'Check every 30m', recurrence: 'every_minutes', member_id: bob.id, every_minutes: 30,
     next_check_at: '2026-12-06T10:30:00.000Z',
-  }, at);
-  db.updateRecurringTask(tEvery.id, { last_run_at: '2026-12-06T10:00:00.000Z' }, at);
-  assert.equal(isTaskDue(db.getRecurringTask(tEvery.id), new Date('2026-12-06T10:20:00.000Z')), false);
-  assert.equal(isTaskDue(db.getRecurringTask(tEvery.id), new Date('2026-12-06T10:30:00.000Z')), true);
+  }, { now: at });
+  db.updateTask(tEvery.id, { last_run_at: '2026-12-06T10:00:00.000Z' }, { now: at });
+  assert.equal(isTaskDue(db.getTask(tEvery.id), new Date('2026-12-06T10:20:00.000Z')), false);
+  assert.equal(isTaskDue(db.getTask(tEvery.id), new Date('2026-12-06T10:30:00.000Z')), true);
 
   // 3. Adaptive: not due while next_check_at is in the future, due immediately on unread message or when time arrives.
-  const tAdapt = db.createRecurringTask({
-    title: 'Adaptive', goal: 'Watch queue', member_id: bob.id, next_check_at: '2026-12-06T12:00:00.000Z',
-  }, at);
-  assert.equal(isTaskDue(db.getRecurringTask(tAdapt.id), new Date('2026-12-06T10:30:00.000Z')), false);
+  const tAdapt = db.createTask({
+    title: 'Adaptive', goal: 'Watch queue', recurrence: 'adaptive', member_id: bob.id, next_check_at: '2026-12-06T12:00:00.000Z',
+  }, { now: at });
+  assert.equal(isTaskDue(db.getTask(tAdapt.id), new Date('2026-12-06T10:30:00.000Z')), false);
   db.deliver('task', tAdapt.id, { direction: 'in', kind: 'message', text: 'Run early', at: '2026-12-06T10:30:00.000Z' });
-  assert.equal(isTaskDue(db.getRecurringTask(tAdapt.id), new Date('2026-12-06T10:30:00.000Z')), true);
+  assert.equal(isTaskDue(db.getTask(tAdapt.id), new Date('2026-12-06T10:30:00.000Z')), true);
 
   // 4. Paused task skipped even with unread message.
-  const tPaused = db.createRecurringTask({ title: 'Paused', goal: 'Skip me', member_id: bob.id }, at);
-  db.setRecurringTaskStatus(tPaused.id, 'paused', at);
+  const tPaused = db.createTask({ title: 'Paused', goal: 'Skip me', recurrence: 'adaptive', member_id: bob.id }, { now: at });
+  db.setTaskStatus(tPaused.id, 'paused', { now: at });
   db.deliver('task', tPaused.id, { direction: 'in', kind: 'message', text: 'Still paused', at });
-  assert.equal(isTaskDue(db.getRecurringTask(tPaused.id), new Date('2026-12-06T11:00:00.000Z')), false);
+  assert.equal(isTaskDue(db.getTask(tPaused.id), new Date('2026-12-06T11:00:00.000Z')), false);
 
   // 5. Held lock prevents spawning tEvery; due member shift & due team round also spawn detached.
   fs.mkdirSync(path.join(config.logsDir, 'tasks'), { recursive: true });
@@ -277,7 +278,7 @@ test('single round pipeline executes agent, recurring task, member shift, and te
   const config = loadConfig(ws.configPath);
   const db = openStore(ws.root);
   syncConfigTasks(db, config, new Date(at));
-  const [cfgTask] = db.listRecurringTasks({ source: 'config' });
+  const [cfgTask] = db.listTasks({ recurring: true, source: 'config' });
 
   const team = db.createTeam({ name: 'Eng', goal: 'Ship clean code', lead: 'Alice', lead_role: 'dev' }, at);
   const bob = db.createMember({ name: 'Bob', team_id: team.id, role: 'dev', size: 'small' }, at);
@@ -288,8 +289,9 @@ test('single round pipeline executes agent, recurring task, member shift, and te
   const agentLaunch = fakeLaunch({ answer: 'Done fixing.' });
   assert.equal(await runAgent(config, 'dev', 'Run checks', { store: db, launch: agentLaunch, stdout: sink(), stderr: sink() }), 0);
 
-  // 2. Recurring task with collect + project findings -> creates deduplicated tracker task and publishes report
-  const tracker = fakeTracker([{ id: 'existing-1', project: 'project-20', title: 'Existing bug', assignee: '12' }]);
+  // 2. Recurring task with collect + project findings -> creates deduplicated store task and syncs report
+  db.createTask({ project: 'project-20', title: 'Existing bug', member_id: cfgTask.member_id }, { now: at });
+  const sync = fakeSyncExtension();
   const taskLaunch = fakeLaunch({
     answer: answerWith({
       status: 'issues',
@@ -303,10 +305,11 @@ test('single round pipeline executes agent, recurring task, member shift, and te
     }),
   });
   assert.equal(await runRecurringTask(config, cfgTask, {
-    store: db, tracker, launch: taskLaunch, collect: async () => 'metric=42', which: () => '/bin/claude', clock, stdout: sink(), stderr: sink(),
+    store: db, syncExtensions: { fake: sync }, launch: taskLaunch, collect: async () => 'metric=42', which: () => '/bin/claude', clock, stdout: sink(), stderr: sink(),
   }), 0);
-  assert.equal(tracker.calls.filter(([op]) => op === 'createTask').length, 1);
-  assert.equal(tracker.reports().length, 1);
+  assert.equal(db.listTasks({ recurring: false }).length, 2);
+  assert.equal(sync.upserts().length, 1);
+  assert.equal(sync.reports().length, 1);
   assert.match(taskLaunch.calls[0].prompt, /metric=42/);
   assert.ok(db.listMemory({ scopes: [`task:${cfgTask.id}`] }).some((n) => n.text === 'Pool leaks under burst load'));
 
@@ -337,10 +340,10 @@ test('recurring task continuity resumes Claude session, deep rounds obey hourly 
   const config = loadConfig(ws.configPath);
   const db = openStore(ws.root);
   const member = db.createMember({ name: 'Watchdog', role: 'dev', size: 'small' }, at);
-  const task = db.createRecurringTask({
-    title: 'Deep watch', goal: 'Investigate anomalies', member_id: member.id,
+  const task = db.createTask({
+    title: 'Deep watch', goal: 'Investigate anomalies', recurrence: 'adaptive', member_id: member.id,
     deep_size: 'large', deep_allow_paid: true, deep_max_per_hour: 1,
-  }, at);
+  }, { now: at });
 
   // First round: no prior session -> deep round (cap 0 < 1) using large paid tier and starting a new session.
   const plan1 = planRound(db, task, { now: new Date(at) });
@@ -348,7 +351,7 @@ test('recurring task continuity resumes Claude session, deep rounds obey hourly 
 
   const launch1 = fakeLaunch({ answer: answerWith({ summary: 'Deep sweep ok', status: 'active', next_check_in_minutes: 30 }) });
   assert.equal(await runRecurringTask(config, task, { store: db, launch: launch1, which: () => '/bin/claude', clock, stdout: sink() }), 0);
-  const after1 = db.getRecurringTask(task.id);
+  const after1 = db.getTask(task.id);
   assert.ok(after1.session_id);
   assert.equal(launch1.calls[0].candidate.model, 'opus');
   assert.match(launch1.calls[0].prompt, /# Round type: deep/);
@@ -386,20 +389,22 @@ test('CLI task add creates one-off tracker tasks vs recurring tasks and requires
 
   // One-off without --member
   const oneOff1 = JSON.parse((await call(['task', 'add', 'Fix typo', '--project', 'web', '--json'])).out);
-  assert.ok(!isRecurringId(oneOff1.id));
+  assert.ok(!isRecurringTask(oneOff1));
+  assert.match(oneOff1.id, /^[a-f0-9]{8}$/);
 
-  // One-off with --member sets assignee to member.name
+  // One-off with --member sets member_id / member_name
   const oneOff2 = JSON.parse((await call(['task', 'add', 'Review PR', '--project', 'web', '--member', 'Alice', '--json'])).out);
-  assert.ok(!isRecurringId(oneOff2.id));
+  assert.ok(!isRecurringTask(oneOff2));
   const shownOneOff = JSON.parse((await call(['task', 'show', oneOff2.id, '--json'])).out);
-  assert.equal(shownOneOff.assignee, 'Alice');
+  assert.equal(shownOneOff.member_name, 'Alice');
 
   // Recurring task with --every, --schedule, --adaptive
   const rEvery = JSON.parse((await call(['task', 'add', 'Health check', '--member', 'Alice', '--every', '15', '--json'])).out);
   const rSched = JSON.parse((await call(['task', 'add', 'Weekly digest', '--member', 'Alice', '--schedule', 'Mon *-*-* 09:00:00', '--json'])).out);
   const rAdapt = JSON.parse((await call(['task', 'add', 'Watch inbox', '--member', 'Alice', '--adaptive', '--goal', 'Keep inbox clear', '--json'])).out);
   for (const r of [rEvery, rSched, rAdapt]) {
-    assert.ok(isRecurringId(r.id));
+    assert.ok(isRecurringTask(r));
+    assert.match(r.id, /^[a-f0-9]{8}$/);
     assert.equal(r.member_id, alice.id);
   }
   assert.equal(rEvery.every_minutes, 15);
@@ -474,9 +479,9 @@ function taskFixture(config = {}) {
 }
 
 function addTask(db, member, extra = {}) {
-  return db.createRecurringTask({
-    title: 'Queue', goal: 'Keep queue short', member_id: member.id, ...extra,
-  }, at);
+  return db.createTask({
+    title: 'Queue', goal: 'Keep queue short', recurrence: 'adaptive', member_id: member.id, ...extra,
+  }, { now: at });
 }
 
 function toolsPersona(root, extra = '') {
@@ -542,13 +547,13 @@ test('recurring task CLI add list show pause resume and rm support JSON', async 
     return JSON.parse(stdout.text());
   };
   const created = await call('add', 'Queue', '--member', 'Worker', '--adaptive', '--goal', 'Keep queue short');
-  assert.equal(created.status, 'active');
+  assert.equal(created.status, 'open');
   assert.equal(created.size, null);
   assert.equal(created.next_check_at, at);
   assert.equal((await call('list', '--recurring')).length, 1);
   assert.deepEqual((await call('show', created.id)).runs, []);
   assert.equal((await call('pause', created.id)).status, 'paused');
-  assert.equal((await call('list', '--recurring', '--status', 'active')).length, 0);
+  assert.equal((await call('list', '--recurring', '--status', 'open')).length, 0);
   assert.equal((await call('resume', created.id)).next_check_at, at);
   assert.equal((await call('rm', created.id)).removed, true);
   assert.equal((await call('list', '--recurring')).length, 0);
@@ -609,9 +614,9 @@ test('task runs changed-since returns an older run finished after the poll time'
 test('tick spawns only due active recurring tasks and respects both tick and task locks', async () => {
   const f = taskFixture();
   const due = addTask(f.db, f.member);
-  const paused = addTask(f.db, f.member); f.db.setRecurringTaskStatus(paused.id, 'paused', at);
-  const done = addTask(f.db, f.member); f.db.setRecurringTaskStatus(done.id, 'done', at);
-  const later = addTask(f.db, f.member); f.db.updateRecurringTask(later.id, { next_check_at: '2026-12-07T10:00:00.000Z' }, at);
+  const paused = addTask(f.db, f.member); f.db.setTaskStatus(paused.id, 'paused', { now: at });
+  const done = addTask(f.db, f.member); f.db.setTaskStatus(done.id, 'done', { now: at });
+  const later = addTask(f.db, f.member); f.db.updateTask(later.id, { next_check_at: '2026-12-07T10:00:00.000Z' }, { now: at });
   const spawned = [];
   assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   assert.deepEqual(spawned, [due.id]);
@@ -645,7 +650,7 @@ test('tick marks an orphaned running task round as error and spawns the task aga
   assert.equal(orphan.summary, ORPHAN_SUMMARY);
   assert.match(orphan.ended_at, /T/);
   assert.deepEqual(spawned, [task.id]);
-  assert.equal(f.db.getRecurringTask(task.id).status, 'active');
+  assert.equal(f.db.getTask(task.id).status, 'open');
   f.db.close();
 });
 
@@ -735,33 +740,34 @@ test('previous runs keep one clipped latest result and four one-line older summa
   f.db.close();
 });
 
-// 12. store updateDuty changes fields, clears nullable fields with null, and updates updated_at
-test('store updateRecurringTask changes fields, clears nullable fields with null, and updates updated_at', () => {
+// 12. store updateTask changes fields, clears nullable fields with null, and updates updated_at
+test('store updateTask changes fields, clears nullable fields with null, and updates updated_at', () => {
   const f = taskFixture();
   const later = '2026-12-06T11:00:00.000Z';
   const later2 = '2026-12-06T12:00:00.000Z';
-  const task = addTask(f.db, f.member, { persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice' });
-  const updated = f.db.updateRecurringTask(task.id, {
-    title: 'New queue', goal: 'Keep queue empty', persona: 'dev', size: 'large', mode: 'write', project: 'p2', assignee: 'bob',
-  }, later);
+  const bob = f.db.createMember({ name: 'Bob' }, at);
+  const task = addTask(f.db, f.member, { persona: 'dev', size: 'small', mode: 'read', project: 'p1' });
+  const updated = f.db.updateTask(task.id, {
+    title: 'New queue', goal: 'Keep queue empty', persona: 'dev', size: 'large', mode: 'write', project: 'p2', member_id: bob.id,
+  }, { now: later });
   assert.equal(updated.title, 'New queue');
   assert.equal(updated.goal, 'Keep queue empty');
   assert.equal(updated.persona, 'dev');
   assert.equal(updated.size, 'large');
   assert.equal(updated.mode, 'write');
   assert.equal(updated.project, 'p2');
-  assert.equal(updated.assignee, 'bob');
+  assert.equal(updated.member_id, bob.id);
+  assert.equal(updated.member_name, 'Bob');
   assert.equal(updated.updated_at, later);
   assert.equal(updated.created_at, at);
-  assert.equal(updated.status, 'active');
-  const cleared = f.db.updateRecurringTask(task.id, { persona: null, size: null, project: null, assignee: null }, later2);
+  assert.equal(updated.status, 'open');
+  const cleared = f.db.updateTask(task.id, { persona: null, size: null, project: null }, { now: later2 });
   assert.equal(cleared.persona, null);
   assert.equal(cleared.size, null);
   assert.equal(cleared.project, null);
-  assert.equal(cleared.assignee, null);
   assert.equal(cleared.title, 'New queue');
   assert.equal(cleared.updated_at, later2);
-  assert.equal(f.db.updateRecurringTask('missing', { title: 'Nope' }, later2), null);
+  assert.equal(f.db.updateTask('missing', { title: 'Nope' }, { now: later2 }), null);
   f.db.close();
 });
 
@@ -776,7 +782,7 @@ test('task CLI update edits recurring fields, clears with --no-* flags, validate
     return { out: stdout.text(), err: stderr.text() };
   };
   const created = JSON.parse((await call(['add', 'Queue', '--member', 'Worker', '--adaptive', '--goal', 'Keep queue short', '--persona', 'dev',
-    '--size', 'small', '--project', 'demo', '--assignee', 'alice', '--json'])).out);
+    '--size', 'small', '--project', 'demo', '--json'])).out);
   const edited = JSON.parse((await call(['update', created.id, '--title', 'Updated queue', '--goal', 'Keep queue clear',
     '--mode', 'write', '--size', 'large', '--json'], 0, later)).out);
   assert.equal(edited.title, 'Updated queue');
@@ -784,19 +790,18 @@ test('task CLI update edits recurring fields, clears with --no-* flags, validate
   assert.equal(edited.mode, 'write');
   assert.equal(edited.size, 'large');
   assert.equal(edited.updated_at, '2026-12-06T11:00:00.000Z');
-  const cleared = JSON.parse((await call(['update', created.id, '--no-persona', '--no-size', '--no-project', '--no-assignee', '--json'])).out);
+  const cleared = JSON.parse((await call(['update', created.id, '--no-persona', '--no-size', '--no-project', '--json'])).out);
   assert.equal(cleared.persona, null);
   assert.equal(cleared.size, null);
   assert.equal(cleared.project, null);
-  assert.equal(cleared.assignee, null);
   const badPersona = await call(['update', created.id, '--persona', 'nobody'], 1);
   assert.match(badPersona.err, /task persona 'nobody': persona file not found/);
   const noChanges = await call(['update', created.id], 2);
   assert.match(noChanges.err, /task update needs at least one/);
   assert.match((await call(['update', created.id, '--persona', 'dev', '--no-persona'], 2)).err, /cannot be combined/);
-  assert.match((await call(['update', created.id, '--mode', 'invalid'], 2)).err, /task mode must be read or write/);
+  assert.match((await call(['update', created.id, '--mode', 'invalid'], 2)).err, /mode must be one of read, write/);
   const db = openStore(f.root);
-  const stored = db.getRecurringTask(created.id);
+  const stored = db.getTask(created.id);
   assert.equal(stored.title, 'Updated queue');
   assert.equal(stored.persona, null);
   db.close();
@@ -823,7 +828,7 @@ test('task CLI test without --config never touches a store named by an inherited
     if (prevRunId === undefined) delete process.env.CREWBOSS_RUN_ID; else process.env.CREWBOSS_RUN_ID = prevRunId;
   }
   const localDb = openStore(local.root);
-  assert.equal(localDb.listRecurringTasks().length, 1);
+  assert.equal(localDb.listTasks({ recurring: true }).length, 1);
   localDb.close();
   assert.equal(fs.existsSync(path.join(inherited.root, '.crewboss', 'crewboss.db')), false);
 });
@@ -951,7 +956,7 @@ test('recurring task inheriting member role gets its tools and dir on both the t
   const f = taskFixture();
   toolsPersona(f.root);
   const team = f.db.createTeam({ name: 'Nova', lead_role: 'supervisor' }, at);
-  const task = f.db.createRecurringTask({ goal: 'Watch', title: 'W', member_id: team.lead.id }, at);
+  const task = f.db.createTask({ goal: 'Watch', title: 'W', recurrence: 'adaptive', member_id: team.lead.id }, { now: at });
   const taskLaunch = fakeLaunch({ answer: response() });
   assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch: taskLaunch, stdout: sink() }), 0);
   const teamLaunch = fakeLaunch({ answer: response() });
@@ -1025,11 +1030,11 @@ test('recurring task digest is stored with the full summary and appears in the n
   const first = fakeLaunch({ answer: response({ summary: 'S'.repeat(2000), digest: 'Decision: review approved' }) });
   assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch: first, stdout: sink() }), 0);
   assert.equal(f.db.listRuns({ kind: 'task', taskId: task.id })[0].summary.length, 2000);
-  assert.equal(f.db.getRecurringTask(task.id).digest, 'Decision: review approved');
+  assert.equal(f.db.getTask(task.id).digest, 'Decision: review approved');
   const second = fakeLaunch({ answer: response({ digest: '' }) });
-  assert.equal(await runRecurringTask(f.config, f.db.getRecurringTask(task.id), { store: f.db, clock, launch: second, stdout: sink() }), 0);
+  assert.equal(await runRecurringTask(f.config, f.db.getTask(task.id), { store: f.db, clock, launch: second, stdout: sink() }), 0);
   assert.match(second.calls[0].prompt, /Summary so far: Decision: review approved/);
-  assert.equal(f.db.getRecurringTask(task.id).digest, 'Decision: review approved');
+  assert.equal(f.db.getTask(task.id).digest, 'Decision: review approved');
   f.db.close();
 });
 
@@ -1100,7 +1105,7 @@ test('recurring task run stores done status and scoped memory', async () => {
   const f = taskFixture(); const task = addTask(f.db, f.member);
   const launch = fakeLaunch({ answer: response({ status: 'done', memory: ['Keep examples short'] }) });
   assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch, stdout: sink() }), 0);
-  assert.equal(f.db.getRecurringTask(task.id).status, 'done');
+  assert.equal(f.db.getTask(task.id).status, 'done');
   assert.equal(f.db.listRuns({ kind: 'task', taskId: task.id })[0].status, 'ok');
   assert.equal(f.db.listMemory({ scopes: [`task:${task.id}`] })[0].text, 'Keep examples short');
   f.db.close();
@@ -1111,12 +1116,13 @@ test('recurring task findings create deduplicated tasks only with a project', as
   const f = taskFixture(); const withProject = addTask(f.db, f.member, { project: 'p' }); const without = addTask(f.db, f.member);
   const finding = { severity: 'high', title: 'Fix queue', evidence: 'Too many items', proposal: 'Triage now' };
   const launch = fakeLaunch({ answer: response({ findings: [finding] }) });
-  const tracker = fakeTracker();
-  await runRecurringTask(f.config, withProject, { store: f.db, clock, launch, tracker, stdout: sink() });
-  await runRecurringTask(f.config, withProject, { store: f.db, clock, launch, tracker, stdout: sink() });
-  await runRecurringTask(f.config, without, { store: f.db, clock, launch, tracker, stdout: sink() });
-  assert.equal(tracker.calls.filter(([op]) => op === 'createTask').length, 1);
-  assert.equal(tracker.calls.filter(([op]) => op === 'publishReport').length, 2);
+  const sync = fakeSyncExtension();
+  await runRecurringTask(f.config, withProject, { store: f.db, clock, launch, syncExtensions: { fake: sync }, stdout: sink() });
+  await runRecurringTask(f.config, withProject, { store: f.db, clock, launch, syncExtensions: { fake: sync }, stdout: sink() });
+  await runRecurringTask(f.config, without, { store: f.db, clock, launch, syncExtensions: { fake: sync }, stdout: sink() });
+  assert.equal(f.db.listTasks({ recurring: false }).length, 1);
+  assert.equal(sync.upserts().length, 1);
+  assert.equal(sync.reports().length, 2);
   f.db.close();
 });
 
@@ -1201,7 +1207,7 @@ test('task CLI rejects a missing persona at recurring task creation', async () =
   assert.equal(code, 1);
   assert.match(stderr.text(), /task persona 'nobody': persona file not found/);
   const db = openStore(f.root);
-  assert.deepEqual(db.listRecurringTasks(), []);
+  assert.deepEqual(db.listTasks({ recurring: true }), []);
   db.close();
 });
 
@@ -1213,7 +1219,7 @@ test('task show prints recurring task details and recent runs in human output', 
   f.db.close();
   const stdout = sink(); const stderr = sink();
   assert.equal(await runCli(['task', 'show', task.id], { cwd: f.root, stdout, stderr }), 0, stderr.text());
-  for (const phrase of ['Queue', 'Status: active', 'Mode: read', 'Size: small', 'Persona: dev', 'Project: demo',
+  for (const phrase of ['Queue', 'Status: open', 'Mode: read', 'Size: small', 'Persona: dev', 'Project: demo',
     'Next check:', 'Last run:', 'Goal: Keep queue short', 'Last runs:', '[ok] Checked progress', 'Actions: Reviewed queue']) {
     assert.ok(stdout.text().includes(phrase), phrase);
   }
@@ -1223,16 +1229,16 @@ test('task show prints recurring task details and recent runs in human output', 
 // 46. tick records preparation errors and continues to the next duty
 test('recurring task run records preparation errors and tick continues past spawn failures', async () => {
   const f = taskFixture();
-  const failing = addTask(f.db, f.member, { project: 'p' });
+  const failing = addTask(f.db, f.member, { project: 'p', collect: 'echo hi' });
   const next = addTask(f.db, f.member);
-  const tracker = { async openTasks() { throw new Error('tracker unavailable'); } };
-  assert.equal(await runRecurringTask(f.config, failing, { store: f.db, clock, launch: fakeLaunch({ answer: response() }), tracker, stdout: sink(), stderr: sink() }), 1);
+  const collect = async () => { throw new Error('collect unavailable'); };
+  assert.equal(await runRecurringTask(f.config, failing, { store: f.db, clock, launch: fakeLaunch({ answer: response() }), collect, stdout: sink(), stderr: sink() }), 1);
   assert.equal(f.db.listRuns({ kind: 'task', taskId: failing.id })[0].status, 'error');
-  assert.match(f.db.listRuns({ kind: 'task', taskId: failing.id })[0].summary, /tracker unavailable/);
+  assert.match(f.db.listRuns({ kind: 'task', taskId: failing.id })[0].summary, /collect unavailable/);
 
   const spawned = [];
   const stderr = sink();
-  f.db.updateRecurringTask(failing.id, { next_check_at: at }, at);
+  f.db.updateTask(failing.id, { next_check_at: at }, { now: at });
   assert.equal(await tick(f.config, {
     store: f.db, clock, stderr, stdout: sink(),
     spawnTask: (_, id) => {
@@ -1262,8 +1268,8 @@ test('tick units render every five minutes on systemd and launchd', () => {
 // 48. duty say and messages CLI use a real store and wake a waiting or done duty
 test('task say and messages CLI use a real store and wake a waiting or done recurring task', async () => {
   const f = taskFixture(); const task = addTask(f.db, f.member);
-  f.db.setRecurringTaskAwaitingReply(task.id, true, at);
-  f.db.setRecurringTaskStatus(task.id, 'done', at);
+  f.db.setTaskAwaitingReply(task.id, true, at);
+  f.db.setTaskStatus(task.id, 'done', { now: at });
   f.db.close();
   const call = async (...argv) => {
     const stdout = sink(); const stderr = sink();
@@ -1276,9 +1282,9 @@ test('task say and messages CLI use a real store and wake a waiting or done recu
   assert.equal(message.text, 'Proceed with the approved step');
   assert.equal((await call('messages', task.id, '--limit', '1'))[0].id, message.id);
   const db = openStore(f.root);
-  assert.equal(db.getRecurringTask(task.id).status, 'active');
-  assert.equal(db.getRecurringTask(task.id).awaiting_reply, 0);
-  assert.equal(db.getRecurringTask(task.id).next_check_at, at);
+  assert.equal(db.getTask(task.id).status, 'open');
+  assert.equal(db.getTask(task.id).awaiting_reply, 0);
+  assert.equal(db.getTask(task.id).next_check_at, at);
   db.close();
 });
 
@@ -1321,8 +1327,8 @@ test('recurring task reports create outbound messages and questions suspend tick
   const launch = fakeLaunch({ answer: response({ messages: ['A useful finding'], question: 'May I publish?' }) });
   assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch, stdout: sink() }), 0);
   assert.deepEqual(f.db.listMessages('task', task.id, { conversationOnly: true }).map((m) => m.kind), ['message', 'question']);
-  assert.equal(f.db.getRecurringTask(task.id).awaiting_reply, 1);
-  assert.equal(f.db.getRecurringTask(task.id).next_check_at, null);
+  assert.equal(f.db.getTask(task.id).awaiting_reply, 1);
+  assert.equal(f.db.getTask(task.id).next_check_at, null);
   const shown = sink();
   assert.equal(await runCli(['task', 'show', task.id], { cwd: f.root, store: f.db, stdout: shown, stderr: sink() }), 0);
   assert.match(shown.text(), /Status: waiting for reply/);
@@ -1333,7 +1339,7 @@ test('recurring task reports create outbound messages and questions suspend tick
   f.db.deliver('task', task.id, { direction: 'in', kind: 'message', text: 'Yes', at });
   assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   assert.deepEqual(spawned, [task.id]);
-  assert.equal(await runRecurringTask(f.config, f.db.getRecurringTask(task.id), { store: f.db, clock, launch: fakeLaunch({ answer: response() }), stdout: sink() }), 0);
+  assert.equal(await runRecurringTask(f.config, f.db.getTask(task.id), { store: f.db, clock, launch: fakeLaunch({ answer: response() }), stdout: sink() }), 0);
   assert.equal(f.db.listRuns({ kind: 'task', taskId: task.id }).length, 2);
   f.db.close();
 });
@@ -1364,7 +1370,7 @@ test('recurring task prompt includes unread messages and only a real run marks t
   await runRecurringTask(f.config, task, { store: f.db, clock, launch, stdout: sink() });
   assert.match(launch.calls[0].prompt, /Remember this answer/);
   assert.equal(f.db.unreadMessages('task', task.id).length, 0);
-  assert.equal(f.db.getRecurringTask(task.id).next_check_at, new Date(clock() + 60 * 60_000).toISOString());
+  assert.equal(f.db.getTask(task.id).next_check_at, new Date(clock() + 60 * 60_000).toISOString());
   f.db.close();
 });
 
@@ -1378,14 +1384,14 @@ test('recurring task reply during a run stays due and appears in the next round 
     return { returncode: 0, duration: 1 };
   };
   assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch: first, stdout: sink() }), 0);
-  assert.equal(f.db.getRecurringTask(task.id).next_check_at, at);
-  assert.equal(f.db.getRecurringTask(task.id).awaiting_reply, 0);
+  assert.equal(f.db.getTask(task.id).next_check_at, at);
+  assert.equal(f.db.getTask(task.id).awaiting_reply, 0);
   assert.equal(f.db.unreadMessages('task', task.id).length, 1);
   const spawned = [];
   assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   assert.deepEqual(spawned, [task.id]);
   const next = fakeLaunch({ answer: response() });
-  assert.equal(await runRecurringTask(f.config, f.db.getRecurringTask(task.id), { store: f.db, clock, launch: next, stdout: sink() }), 0);
+  assert.equal(await runRecurringTask(f.config, f.db.getTask(task.id), { store: f.db, clock, launch: next, stdout: sink() }), 0);
   assert.equal(next.calls.length, 1);
   assert.match(next.calls[0].prompt, /Unread user messages \(newest last\):\n- #[0-9]+ Reply during run/);
   assert.equal(f.db.unreadMessages('task', task.id).length, 0);
@@ -1395,7 +1401,7 @@ test('recurring task reply during a run stays due and appears in the next round 
 // 55. duty channel sends, stores refs, retries failures, and stays idle when absent
 test('recurring task channel sends, stores refs, retries failures, and stays idle when absent', async () => {
   const f = taskFixture(); const task = addTask(f.db, f.member);
-  f.db.setRecurringTaskStatus(task.id, 'paused', at);
+  f.db.setTaskStatus(task.id, 'paused', { now: at });
   f.config.channel = { command: ['channel'], options: { room: 'test' }, timeout_seconds: 30 };
   const message = f.db.deliver('task', task.id, { direction: 'out', kind: 'message', text: 'Hello', at });
   let fails = true;
@@ -1492,7 +1498,7 @@ test('task MCP say and messages expose the stored conversation', async () => {
 // 60. duty API say and messages routes validate and store replies
 test('task API say and messages routes validate and store replies', () => {
   const f = taskFixture(); const task = addTask(f.db, f.member);
-  const routes = makeRoutes({ config: f.config, store: f.db, tracker: () => fakeTracker() });
+  const routes = makeRoutes({ config: f.config, store: f.db });
   const invoke = (method, url, body = {}, query = new URLSearchParams()) => {
     const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
     const match = route[1].exec(url);
@@ -1509,7 +1515,7 @@ test('task API say and messages routes validate and store replies', () => {
 // 61. duty API stores authors, rejects invalid authors, and pages after a message ID
 test('task API stores authors, rejects invalid authors, and pages after a message ID', () => {
   const f = taskFixture(); const task = addTask(f.db, f.member);
-  const routes = makeRoutes({ config: f.config, store: f.db, tracker: () => fakeTracker() });
+  const routes = makeRoutes({ config: f.config, store: f.db });
   const invoke = (method, body = {}, query = new URLSearchParams()) => {
     const url = `/api/tasks/${task.id}/messages`;
     const route = routes.find(([m, pattern]) => m === method && pattern.test(url));

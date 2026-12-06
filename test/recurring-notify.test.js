@@ -11,7 +11,7 @@ import { runRecurringTask } from '../src/round.js';
 import { ownerFromAddress } from '../src/session.js';
 import { openStore } from '../src/store.js';
 import { tick } from '../src/tick.js';
-import { answerWith, fakeTracker, makeWorkspace, sink } from './helpers.js';
+import { answerWith, makeWorkspace, sink } from './helpers.js';
 
 const T0 = Date.parse('2026-12-03T10:00:00.000Z');
 const iso = (ms) => new Date(ms).toISOString();
@@ -23,11 +23,11 @@ function fixture() {
   const ws = makeWorkspace();
   const db = openStore(ws.root);
   const member = db.createMember({ name: 'Worker' }, iso(T0));
-  const task = db.createRecurringTask({
-    goal: 'Watch the queue', title: 'Queue', member_id: member.id,
-  }, iso(T0));
+  const task = db.createTask({
+    goal: 'Watch the queue', title: 'Queue', recurrence: 'adaptive', member_id: member.id,
+  }, { now: iso(T0) });
   // Push the next check far away so a wake is visible.
-  db.updateRecurringTask(task.id, { next_check_at: iso(T0 + 86_400_000) }, iso(T0));
+  db.updateTask(task.id, { next_check_at: iso(T0 + 86_400_000) }, { now: iso(T0) });
   return { ...ws, config: loadConfig(ws.configPath), db, member, task };
 }
 
@@ -40,7 +40,7 @@ function agentRun(db, notify, { status = 'ok', exitCode = 0, logDir = null } = {
 
 // 1. ownerFromAddress understands duty:<id> and team:<id> and nothing else
 test('ownerFromAddress understands task:<id>, team:<id>, and member:<id> and nothing else', () => {
-  assert.deepEqual(ownerFromAddress('task:rt-ab12cd34'), { kind: 'task', id: 'rt-ab12cd34' });
+  assert.deepEqual(ownerFromAddress('task:ab12cd34'), { kind: 'task', id: 'ab12cd34' });
   assert.deepEqual(ownerFromAddress('team:ab12cd34'), { kind: 'team', id: 'ab12cd34' });
   assert.deepEqual(ownerFromAddress('member:m1234567'), { kind: 'member', id: 'm1234567' });
   assert.equal(ownerFromAddress('uds:/tmp/cc-socks/1.sock'), null);
@@ -59,8 +59,8 @@ test('a recurring task round puts its own task:<id> address in the environment o
     fs.writeFileSync(path.join(runDir, 'answer.md'), report());
     return { returncode: 0, duration: 1 };
   };
-  const code = await runRecurringTask(f.config, f.db.getRecurringTask(f.task.id), {
-    store: f.db, clock: () => T0, launch, tracker: fakeTracker(), stdout: sink(), stderr: sink(),
+  const code = await runRecurringTask(f.config, f.db.getTask(f.task.id), {
+    store: f.db, clock: () => T0, launch, stdout: sink(), stderr: sink(),
   });
   assert.equal(code, 0);
   assert.equal(envs[0].CREWBOSS_NOTIFY, `task:${f.task.id}`);
@@ -70,11 +70,11 @@ test('a recurring task round puts its own task:<id> address in the environment o
 
 // 3. a duty or team address does not promise SendMessage to the agent
 test('a task, team, or member address does not promise SendMessage to the agent', () => {
-  assert.ok(!claudeAllowedTools([], { notify: 'task:rt-ab12cd34' }).includes('SendMessage'));
+  assert.ok(!claudeAllowedTools([], { notify: 'task:ab12cd34' }).includes('SendMessage'));
   assert.ok(!claudeAllowedTools([], { notify: 'team:ab12cd34' }).includes('SendMessage'));
   assert.ok(!claudeAllowedTools([], { notify: 'member:m1234567' }).includes('SendMessage'));
   assert.ok(claudeAllowedTools([], { notify: 'uds:/tmp/x.sock' }).includes('SendMessage'));
-  assert.doesNotMatch(communicationSection('', { notify: 'task:rt-ab12cd34', claude: true }), /SendMessage/);
+  assert.doesNotMatch(communicationSection('', { notify: 'task:ab12cd34', claude: true }), /SendMessage/);
   assert.doesNotMatch(communicationSection('', { notify: 'team:ab12cd34', claude: true }), /SendMessage/);
   assert.doesNotMatch(communicationSection('', { notify: 'member:m1234567', claude: true }), /SendMessage/);
 });
@@ -86,7 +86,7 @@ test('finishing a run launched by a recurring task wakes it with a reason; succe
   recordFinished(f.db, ok, { answerPath: '/logs/answer.md' });
   const failed = agentRun(f.db, `task:${f.task.id}`, { status: 'error', exitCode: 1 });
   recordFinished(f.db, failed);
-  const task = f.db.getRecurringTask(f.task.id);
+  const task = f.db.getTask(f.task.id);
   assert.equal(task.wake_reasons.length, 2);
   const [good, bad] = task.wake_reasons;
   assert.match(good, /^agent finished OK: dev@shop, ok, exit 0.*answer: \/logs\/answer\.md/);
@@ -100,7 +100,7 @@ test('finishing a run launched by a recurring task wakes it with a reason; succe
 test('a run whose notify is a live session does not touch any recurring task', () => {
   const f = fixture();
   recordFinished(f.db, agentRun(f.db, 'uds:/tmp/cc-socks/9.sock'));
-  assert.deepEqual(f.db.getRecurringTask(f.task.id).wake_reasons, []);
+  assert.deepEqual(f.db.getTask(f.task.id).wake_reasons, []);
   f.db.close();
 });
 
@@ -109,26 +109,26 @@ test('notify to a missing recurring task is logged in the run and never breaks t
   const f = fixture();
   const logDir = path.join(f.root, 'run-log');
   fs.mkdirSync(logDir);
-  const id = agentRun(f.db, 'task:rt-nope1234', { logDir });
+  const id = agentRun(f.db, 'task:deadbeef', { logDir });
   recordFinished(f.db, id); // must not throw
-  assert.match(fs.readFileSync(path.join(logDir, 'agent.log'), 'utf8'), /notify task:rt-nope1234 not delivered: task not found: rt-nope1234/);
+  assert.match(fs.readFileSync(path.join(logDir, 'agent.log'), 'utf8'), /notify task:deadbeef not delivered: task not found: deadbeef/);
   const stdout = sink(); const stderr = sink();
-  const running = f.db.startRun({ kind: 'agent', name: 'dev', notify: 'task:rt-nope1234' });
+  const running = f.db.startRun({ kind: 'agent', name: 'dev', notify: 'task:deadbeef' });
   const code = await main(['--config', f.configPath, 'notify', '--run', String(running), 'hola'], { env: {}, cwd: f.root, stdout, stderr });
   assert.equal(code, 0);
-  assert.match(stderr.text(), /task:rt-nope1234 not delivered/);
+  assert.match(stderr.text(), /task:deadbeef not delivered/);
   f.db.close();
 });
 
 // 7. a paused duty is not woken and the miss is logged
 test('a paused recurring task is not woken and the miss is logged', () => {
   const f = fixture();
-  f.db.setRecurringTaskStatus(f.task.id, 'paused', iso(T0));
+  f.db.setTaskStatus(f.task.id, 'paused', { now: iso(T0) });
   const logDir = path.join(f.root, 'run-log');
   fs.mkdirSync(logDir);
   recordFinished(f.db, agentRun(f.db, `task:${f.task.id}`, { logDir }));
-  assert.deepEqual(f.db.getRecurringTask(f.task.id).wake_reasons, []);
-  assert.match(fs.readFileSync(path.join(logDir, 'agent.log'), 'utf8'), /only active tasks can be woken/);
+  assert.deepEqual(f.db.getTask(f.task.id).wake_reasons, []);
+  assert.match(fs.readFileSync(path.join(logDir, 'agent.log'), 'utf8'), /only open tasks can be woken/);
   f.db.close();
 });
 
@@ -139,7 +139,7 @@ test('crewboss notify from an agent wakes the recurring task that launched it', 
   const code = await main(['--config', f.configPath, 'notify', '--kind', 'blocked', '--run', String(running), 'need a token'],
     { env: {}, cwd: f.root, stdout: sink(), stderr: sink() });
   assert.equal(code, 0);
-  assert.deepEqual(f.db.getRecurringTask(f.task.id).wake_reasons, ['agent blocked from dev@shop: need a token']);
+  assert.deepEqual(f.db.getTask(f.task.id).wake_reasons, ['agent blocked from dev@shop: need a token']);
   f.db.close();
 });
 
@@ -147,7 +147,7 @@ test('crewboss notify from an agent wakes the recurring task that launched it', 
 test('ten agents finishing together make ten reasons, one tick spawn, and a single round', async () => {
   const f = fixture();
   for (let i = 0; i < 10; i += 1) recordFinished(f.db, agentRun(f.db, `task:${f.task.id}`));
-  assert.equal(f.db.getRecurringTask(f.task.id).wake_reasons.length, 10);
+  assert.equal(f.db.getTask(f.task.id).wake_reasons.length, 10);
   const spawned = [];
   assert.equal(await tick(f.config, {
     store: f.db, clock: () => Date.now(), spawnTask: (_, id) => spawned.push(id), stdout: sink(), stderr: sink(),
@@ -160,12 +160,12 @@ test('ten agents finishing together make ten reasons, one tick spawn, and a sing
     fs.writeFileSync(path.join(runDir, 'answer.md'), report());
     return { returncode: 0, duration: 1 };
   };
-  assert.equal(await runRecurringTask(f.config, f.db.getRecurringTask(f.task.id), {
-    store: f.db, clock: () => Date.now(), launch, tracker: fakeTracker(), stdout: sink(), stderr: sink(),
+  assert.equal(await runRecurringTask(f.config, f.db.getTask(f.task.id), {
+    store: f.db, clock: () => Date.now(), launch, stdout: sink(), stderr: sink(),
   }), 0);
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /\(10 avisos\)/);
-  assert.deepEqual(f.db.getRecurringTask(f.task.id).wake_reasons, []);
+  assert.deepEqual(f.db.getTask(f.task.id).wake_reasons, []);
   f.db.close();
 });
 
@@ -177,7 +177,7 @@ test('a message to a recurring task wakes it via mailbox without starting a roun
   const message = sayToTask(f.config, f.db, f.task.id, '  mira la cola  ', { now: iso(T0) });
   assert.equal(message.text, 'mira la cola');
   assert.deepEqual(started, []);
-  const task = f.db.getRecurringTask(f.task.id);
+  const task = f.db.getTask(f.task.id);
   assert.equal(task.next_check_at, iso(T0));
   assert.deepEqual(f.db.unreadMessages('task', f.task.id).map((m) => [m.kind, m.text]), [['message', 'mira la cola']]);
 
@@ -191,9 +191,9 @@ test('a message to a recurring task wakes it via mailbox without starting a roun
 // 11. a message to a paused responsibility is stored without waking it
 test('a message to a paused recurring task is stored without waking it', () => {
   const f = fixture();
-  f.db.setRecurringTaskStatus(f.task.id, 'paused', iso(T0));
+  f.db.setTaskStatus(f.task.id, 'paused', { now: iso(T0) });
   sayToTask(f.config, f.db, f.task.id, 'hola', { now: iso(T0) });
-  assert.equal(f.db.getRecurringTask(f.task.id).status, 'paused');
+  assert.equal(f.db.getTask(f.task.id).status, 'paused');
   assert.deepEqual(f.db.pendingWakeReasons('task', f.task.id), []);
   f.db.close();
 });

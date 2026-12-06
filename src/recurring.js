@@ -9,10 +9,10 @@ import { nextRunAt, onCalendarToLaunchd } from './launchd.js';
 import { isLockHeld } from './lock.js';
 import { loadConfiguredPersona } from './personas.js';
 import { runPlugin } from './plugin.js';
-import { RECURRING_STATUSES } from './store.js';
+import { isRecurringTask, TASK_STATUSES } from './store.js';
 import { BIN_PATH } from './units.js';
 
-export { MEMBER_NAME_RE, RECURRING_STATUSES };
+export { MEMBER_NAME_RE, TASK_STATUSES };
 
 const MINUTES = 60_000;
 /** A round resumes the previous Claude conversation only if that round ended OK less than this long ago. */
@@ -54,7 +54,7 @@ export function computeNextCheckAt(task, from = new Date()) {
  *   - adaptive: next_check_at <= now.
  */
 export function isTaskDue(task, now = new Date()) {
-  if (!task || task.status !== 'active') return false;
+  if (!task || !isRecurringTask(task) || task.status !== 'open') return false;
   if (!task.member_id || task.member_paused_at || task.team_paused_at) return false;
   if (task.has_unread) return true;
   if (task.awaiting_reply) return false;
@@ -111,20 +111,21 @@ export function syncConfigTasks(store, config, now = new Date()) {
     }
 
     const source = cfg.mod ? `mod:${cfg.mod}` : 'config';
-    const existing = store.getRecurringTask(cfg.name);
+    const existing = store.getTask(cfg.name);
+    const recurrence = cfg.schedule ? 'schedule' : cfg.every_minutes !== undefined ? 'every_minutes' : 'adaptive';
     const desired = {
       name: cfg.name,
       title: cfg.title ?? cfg.name,
       goal: cfg.goal ?? '',
       member_id: member.id,
       persona: cfg.role ?? null,
+      recurrence,
       schedule: cfg.schedule ?? null,
       every_minutes: cfg.every_minutes ?? null,
       collect: cfg.collect ?? null,
       collect_timeout_minutes: cfg.collect_timeout_minutes ?? null,
       prompt_file: cfg.prompt ?? null,
       project: cfg.project ?? null,
-      assignee: cfg.assignee ?? null,
       mode: cfg.mode ?? 'read',
       size: cfg.size ?? null,
       tool: cfg.tool ?? null,
@@ -141,18 +142,18 @@ export function syncConfigTasks(store, config, now = new Date()) {
 
     if (!existing) {
       const nextCheckAt = cfg.schedule ? (nextRunAt(cfg.schedule, now)?.toISOString() ?? null) : nowIso;
-      const row = store.createRecurringTask({
+      const row = store.createTask({
         ...desired,
-        status: cfg.enabled === false ? 'paused' : 'active',
+        status: cfg.enabled === false ? 'paused' : 'open',
         next_check_at: nextCheckAt,
-      }, nowIso);
+      }, { now: nowIso });
       store.remapLegacyRoutine(cfg.name, row.id, member.id);
       created.push(row);
     } else {
       const status = cfg.enabled === false
         ? 'paused'
         : existing.status === 'retired'
-          ? 'active'
+          ? 'open'
           : existing.status;
       const scheduleChanged = existing.schedule !== desired.schedule || existing.every_minutes !== desired.every_minutes;
       const changes = {
@@ -160,7 +161,7 @@ export function syncConfigTasks(store, config, now = new Date()) {
         status,
         ...(scheduleChanged ? { next_check_at: cfg.schedule ? (nextRunAt(cfg.schedule, now)?.toISOString() ?? null) : nowIso } : {}),
       };
-      const row = store.updateRecurringTask(existing.id, changes, nowIso);
+      const row = store.updateTask(existing.id, changes, { now: nowIso });
       store.remapLegacyRoutine(cfg.name, row.id, member.id);
       updated.push(row);
     }
@@ -216,11 +217,11 @@ export function validateWakeReason(reason) {
 export const RECURRING_UPDATE_FIELDS = [
   'title', 'goal', 'member', 'schedule', 'every_minutes', 'adaptive',
   'collect', 'collect_timeout_minutes', 'prompt_file', 'persona', 'size', 'mode',
-  'project', 'assignee', 'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
+  'project', 'status', 'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
 ];
 const RECURRING_CLEARABLE_FIELDS = [
   'schedule', 'every_minutes', 'collect', 'collect_timeout_minutes', 'prompt_file',
-  'persona', 'size', 'project', 'assignee', 'timeout_minutes', 'deep_size',
+  'persona', 'size', 'project', 'timeout_minutes', 'deep_size',
 ];
 export const TEAM_UPDATE_FIELDS = ['name', 'goal', 'rules', 'brief_at'];
 const TEAM_CLEARABLE_FIELDS = ['goal', 'rules', 'brief_at'];
@@ -250,6 +251,10 @@ function validateRecurringField(key, value, { nullable = false } = {}) {
   }
   if (key === 'mode') {
     if (!['read', 'write'].includes(value)) throw new Error('task mode must be read or write');
+    return value;
+  }
+  if (key === 'status') {
+    if (!['open', 'paused', 'done'].includes(value)) throw new Error('recurring task status must be open, paused or done');
     return value;
   }
   if (key === 'timeout_minutes' || key === 'collect_timeout_minutes') {
@@ -310,7 +315,6 @@ export function validateRecurringTask(input) {
   const mode = input.mode !== undefined && input.mode !== null ? validateRecurringField('mode', input.mode) : 'read';
   const persona = input.persona !== undefined && input.persona !== null ? validateRecurringField('persona', input.persona) : null;
   const project = input.project !== undefined && input.project !== null ? validateRecurringField('project', input.project) : null;
-  const assignee = input.assignee !== undefined && input.assignee !== null ? validateRecurringField('assignee', input.assignee) : null;
   const deep_size = input.deep_size !== undefined && input.deep_size !== null ? validateRecurringField('deep_size', input.deep_size) : null;
   const deep_allow_paid = input.deep_allow_paid !== undefined && input.deep_allow_paid !== null
     ? validateRecurringField('deep_allow_paid', input.deep_allow_paid) : false;
@@ -321,6 +325,7 @@ export function validateRecurringTask(input) {
     title: input.title.trim(),
     goal,
     member: input.member.trim(),
+    recurrence: schedule ? 'schedule' : every_minutes !== null ? 'every_minutes' : 'adaptive',
     schedule,
     every_minutes,
     collect,
@@ -330,7 +335,6 @@ export function validateRecurringTask(input) {
     size,
     mode,
     project,
-    assignee,
     timeout_minutes,
     deep_size,
     deep_allow_paid,
@@ -353,9 +357,9 @@ export function validateRecurringTaskUpdate(changes) {
   if ([setSchedule, setEvery, setAdaptive].filter(Boolean).length > 1) {
     throw new Error('choose only one of schedule, every_minutes, or adaptive');
   }
-  if (setSchedule) result.every_minutes = null;
-  if (setEvery) result.schedule = null;
-  if (setAdaptive) { result.schedule = null; result.every_minutes = null; }
+  if (setSchedule) { result.recurrence = 'schedule'; result.every_minutes = null; }
+  if (setEvery) { result.recurrence = 'every_minutes'; result.schedule = null; }
+  if (setAdaptive) { result.recurrence = 'adaptive'; result.schedule = null; result.every_minutes = null; }
   delete result.adaptive;
   return result;
 }
@@ -555,8 +559,8 @@ export function resolveMember(db, ref) {
   return member;
 }
 
-export function resolveRecurringTask(db, idOrName) {
-  const task = db.getRecurringTask(idOrName);
+export function resolveTask(db, idOrName) {
+  const task = db.getTask(idOrName);
   if (!task) throw new Error(`task not found: ${idOrName}`);
   return task;
 }
@@ -564,20 +568,28 @@ export function resolveRecurringTask(db, idOrName) {
 export function memberView(db, idOrName) {
   const member = db.getMember(idOrName);
   if (!member) return null;
-  const tasks = db.listRecurringTasks({ status: 'all', memberId: member.id, includeRetired: false });
+  const tasks = db.listTasks({ recurring: true, status: 'all', memberId: member.id, includeRetired: false });
   const runs = db.listRuns({ memberId: member.id, limit: 5 });
   const messages = db.listMessages('member', member.id, { limit: 10, conversationOnly: true });
   return { ...member, tasks, runs, messages };
 }
 
-export function recurringTaskView(db, idOrName, { logsDir = null } = {}) {
-  const task = db.getRecurringTask(idOrName);
+export function taskView(db, idOrName, { logsDir = null } = {}) {
+  const task = db.getTask(idOrName);
   if (!task) return null;
+  if (isRecurringTask(task)) {
+    return {
+      ...task,
+      running: logsDir ? isLockHeld(path.join(logsDir, 'tasks', `${task.id}.lock`)) : false,
+      runs: db.listRuns({ kind: 'task', taskId: task.id, limit: 5 }),
+      messages: db.listMessages('task', task.id, { limit: 5, conversationOnly: true }),
+      comments: db.comments(task.id),
+    };
+  }
   return {
     ...task,
-    running: logsDir ? isLockHeld(path.join(logsDir, 'tasks', `${task.id}.lock`)) : false,
-    runs: db.listRuns({ kind: 'task', taskId: task.id, limit: 5 }),
-    messages: db.listMessages('task', task.id, { limit: 5, conversationOnly: true }),
+    comments: db.comments(task.id),
+    refs: db.getTaskRefs(task.id),
   };
 }
 
@@ -587,7 +599,7 @@ export function teamView(db, idOrName) {
   const rawMembers = db.listMembers({ teamId: team.id });
   const latestMemberRuns = db.listLatestRunsByMember(rawMembers.map((m) => m.id));
   const members = rawMembers.map((m) => ({ ...m, last_run: latestMemberRuns.get(m.id) ?? null }));
-  const rawTasks = db.listRecurringTasks({ status: 'all', teamId: team.id, includeRetired: false });
+  const rawTasks = db.listTasks({ recurring: true, status: 'all', teamId: team.id, includeRetired: false });
   const ids = rawTasks.map((t) => t.id);
   const latestRuns = db.listLatestRunsByTask(ids);
   const waitingQuestions = db.listWaitingTaskQuestions(ids);
@@ -629,8 +641,9 @@ export function spawnMemberRun(config, memberRef, { dryRun = false, spawn = node
 // ---- Messaging & channel delivery -------------------------------------------------------
 
 export function sayToTask(config, db, taskId, text, { now = new Date().toISOString(), author = undefined } = {}) {
-  const task = db.getRecurringTask(taskId);
+  const task = db.getTask(taskId);
   if (!task) throw new Error(`task not found: ${taskId}`);
+  if (!isRecurringTask(task)) throw new Error(`task ${task.id} is not a recurring task`);
   return db.deliver('task', task.id, {
     direction: 'in', kind: 'message', text: validateMessage(text), author: validateMessageAuthor(author), at: now,
   });

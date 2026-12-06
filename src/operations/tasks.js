@@ -1,4 +1,4 @@
-/** Tracker one-off task and recurring task operations (shared across CLI, MCP, and HTTP). */
+/** Unified task operations (one-off and recurring tasks in the store, shared across CLI, MCP, and HTTP). */
 import path from 'node:path';
 
 import { TIER_SIZES } from '../config.js';
@@ -8,12 +8,12 @@ import { isLockHeld } from '../lock.js';
 import { PERSONA_MODES } from '../personas.js';
 import {
   computeNextCheckAt, DEFAULT_ROUND_TIMEOUT_MINUTES, MAX_EVERY_MINUTES, MAX_ROUND_TIMEOUT_MINUTES,
-  RECURRING_STATUSES, recurringTaskView, resolveMember, resolveRecurringTask, resolveTeam,
-  sayToTask, validateMessage, validateMessageAfter, validateMessageAuthor, validateRecurringTask,
-  validateRecurringTaskUpdate, validateRunsFeedOptions, validateTaskPersona, validateTaskPromptFile,
-  validateWakeReason,
+  resolveMember, resolveTask, resolveTeam, sayToTask, taskView, validateMessage, validateMessageAfter,
+  validateMessageAuthor, validateRecurringTask, validateRecurringTaskUpdate, validateRunsFeedOptions,
+  validateTaskPersona, validateTaskPromptFile, validateWakeReason,
 } from '../recurring.js';
-import { isRecurringId, TASK_STATUSES } from '../store.js';
+import { isRecurringTask, TASK_STATUSES } from '../store.js';
+import { flushOutbox, listSyncProjects, syncExtensionNames } from '../sync/index.js';
 import { filterDoneSince, parseDoneSince } from '../task-time.js';
 import { tidyTasks } from '../tasks.js';
 import {
@@ -21,13 +21,18 @@ import {
   priority, prop, schema, str, taskId, text,
 } from './schema.js';
 
-const ALL_STATUSES = [...new Set([...TASK_STATUSES, ...RECURRING_STATUSES, 'all'])];
+const ALL_STATUSES = [...TASK_STATUSES, 'all'];
+const EDITABLE_STATUSES = ['open', 'in_progress', 'paused', 'done'];
 const RECURRING_ONLY_ADD_FIELDS = [
   'goal', 'collect', 'collect_timeout_minutes', 'prompt_file', 'persona', 'size', 'mode',
   'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
 ];
+const RECURRING_ONLY_UPDATE_FIELDS = [
+  'goal', 'schedule', 'every_minutes', 'adaptive', 'collect', 'collect_timeout_minutes',
+  'prompt_file', 'persona', 'size', 'mode', 'timeout_minutes', 'deep_size', 'deep_allow_paid',
+  'deep_max_per_hour',
+];
 const ONE_OFF_ONLY_FIELDS = ['notes', 'priority', 'due'];
-const TRACKER_UPDATE_FIELDS = new Set(['title', 'notes', 'status', 'priority', 'assignee', 'due']);
 
 const isRecurringAdd = (a) => Boolean(
   a.recurring || a.every_minutes !== undefined || a.schedule !== undefined || a.adaptive,
@@ -43,9 +48,15 @@ function needTeam(db, ref) {
   catch (err) { throw notFound(err.message); }
 }
 
-function needRecurringTask(db, idOrName) {
-  try { return resolveRecurringTask(db, idOrName); }
+function needTask(db, idOrName) {
+  try { return resolveTask(db, idOrName); }
   catch (err) { throw notFound(err.message); }
+}
+
+function needRecurringTask(db, idOrName) {
+  const task = needTask(db, idOrName);
+  if (!isRecurringTask(task)) throw badRequest(`task ${task.id} is not a recurring task`);
+  return task;
 }
 
 function checkTaskPersona(config, task) {
@@ -60,8 +71,26 @@ function checkTaskPromptFile(config, promptFile) {
 
 function checkStoreOwned(task) {
   if (task.source !== 'store') {
-    throw conflict(`recurring task ${task.id} is managed by ${task.source}; edit crewboss.json or use pause/resume`);
+    throw conflict(`task ${task.id} is managed by ${task.source}; edit crewboss.json or use pause/resume`);
   }
+}
+
+function activeSyncNames(ctx) {
+  if (ctx.syncExtensions) {
+    return ctx.syncExtensions instanceof Map ? [...ctx.syncExtensions.keys()] : Object.keys(ctx.syncExtensions);
+  }
+  return syncExtensionNames(ctx.config);
+}
+
+async function flushBestEffort(ctx) {
+  if (!activeSyncNames(ctx).length) return;
+  await flushOutbox(ctx.config, ctx.store, {
+    now: ctx.clock ?? (() => ctx.now ?? new Date()),
+    stderr: ctx.stderr ?? process.stderr,
+    extensions: ctx.syncExtensions ?? null,
+    spawn: ctx.syncSpawn,
+    kill: ctx.syncKill,
+  });
 }
 
 function cadenceLabel(task) {
@@ -70,9 +99,9 @@ function cadenceLabel(task) {
   return 'adaptive';
 }
 
-function formatTrackerTask(task) {
+function formatOneOffLine(task) {
   return `${task.id}  ${(task.status || '-').padEnd(11)} ${(task.priority || '-').padEnd(6)} `
-    + `${task.assignee || '-'}  due: ${task.due || '-'}  [${task.project}] ${task.title}`;
+    + `${task.member_name || '-'}  due: ${task.due || '-'}  [${task.project || '-'}] ${task.title}`;
 }
 
 function formatRecurringLine(task) {
@@ -85,10 +114,10 @@ function formatRecurringShort(task) {
   return `${task.id} ${task.status} ${task.title}\n`;
 }
 
-function formatTrackerDetails(task) {
+function formatOneOffDetails(task) {
   const lines = [
     `${task.id}  ${task.title}`,
-    `project: ${task.project}  status: ${task.status || '-'}  priority: ${task.priority || '-'}  assignee: ${task.assignee || '-'}  due: ${task.due || '-'}`,
+    `project: ${task.project || '-'}  status: ${task.status || '-'}  priority: ${task.priority || '-'}  member: ${task.member_name || '-'}  due: ${task.due || '-'}`,
   ];
   if (task.created_at || task.updated_at) lines.push(`created: ${task.created_at ?? '-'}  updated: ${task.updated_at ?? '-'}  done: ${task.done_at ?? '-'}`);
   if (task.notes) lines.push('', task.notes);
@@ -138,17 +167,11 @@ function formatRecurringDetails(task) {
 }
 
 async function projectNamesMap(ctx, req) {
-  if (req && !req.projectNames) {
-    req.projectNames = Promise.resolve().then(async () => {
-      const projects = await ctx.listProjects();
-      return new Map(projects.map((p) => [String(p.id), String(p.name)]));
-    }).catch(() => new Map());
-  }
-  if (req) return req.projectNames;
-  try {
-    const projects = await ctx.listProjects();
-    return new Map(projects.map((p) => [String(p.id), String(p.name)]));
-  } catch { return new Map(); }
+  const load = () => listSyncProjects(ctx.config, ctx.store, {
+    extensions: ctx.syncExtensions ?? null, spawn: ctx.syncSpawn, kill: ctx.syncKill,
+  }).then((projects) => new Map(projects.map((p) => [String(p.id), String(p.name)]))).catch(() => new Map());
+  if (req && !req.projectNames) req.projectNames = load();
+  return req ? req.projectNames : load();
 }
 
 async function withProjectName(task, ctx, req) {
@@ -161,8 +184,7 @@ export const TASK_OPERATIONS = [
   {
     name: 'projects.list',
     mcp: 'projects_list',
-    description: 'List tracker projects and their display names.',
-    needsStore: 'local-tracker',
+    description: 'List projects from the store and any configured sync extensions.',
     inputSchema: schema({}),
     http: { method: 'GET', path: '/api/projects' },
     cli: {
@@ -170,35 +192,29 @@ export const TASK_OPERATIONS = [
       positionals: [],
       format: (projects) => (projects.length ? `${projects.map(({ id, name }) => `${id}  ${name}`).join('\n')}\n` : 'No projects.\n'),
     },
-    handler: (ctx) => ctx.listProjects(),
+    handler: (ctx) => listSyncProjects(ctx.config, ctx.store, {
+      extensions: ctx.syncExtensions ?? null, spawn: ctx.syncSpawn, kill: ctx.syncKill,
+    }),
   },
   {
     name: 'task.list',
     mcp: 'task_list',
-    description: 'List one-off tracker tasks, or recurring tasks when recurring is true.',
-    needsStore: (a) => (a.recurring || a.member !== undefined ? true : 'local-tracker'),
+    description: 'List one-off tasks, or recurring tasks when recurring is true.',
     inputSchema: schema({
-      recurring: bool('List recurring tasks instead of one-off tracker tasks.'),
+      recurring: bool('List recurring tasks instead of one-off tasks.'),
       project: str('Project ID.'),
       status: str('Status filter.', { enum: ALL_STATUSES }),
-      assignee: str('Assignee.'),
       member: str('Filter by member ID or name.'),
       due_before: due,
       done_since: str('YYYY-MM-DD or ISO datetime; includes open tasks and recently done tasks.'),
     }),
     validate(a) {
       if (a.recurring) {
-        if (a.status !== undefined && ![...RECURRING_STATUSES, 'all'].includes(a.status)) {
-          throw new ParamsError(`status must be one of ${[...RECURRING_STATUSES, 'all'].join(', ')}`);
-        }
         if (a.due_before !== undefined || a.done_since !== undefined) {
-          throw new ParamsError('due_before and done_since only apply to one-off tracker tasks');
+          throw new ParamsError('due_before and done_since only apply to one-off tasks');
         }
-      } else {
-        if (a.status !== undefined && ![...TASK_STATUSES, 'all'].includes(a.status)) {
-          throw new ParamsError(`status must be one of ${[...TASK_STATUSES, 'all'].join(', ')}`);
-        }
-        if (a.done_since !== undefined) parseDoneSince(a.done_since);
+      } else if (a.done_since !== undefined) {
+        parseDoneSince(a.done_since);
       }
     },
     http: {
@@ -206,7 +222,7 @@ export const TASK_OPERATIONS = [
       path: '/api/tasks',
       format: async (rows, ctx, req) => {
         const names = await projectNamesMap(ctx, req);
-        return rows.map((task) => (task.project !== undefined && task.project !== null
+        return rows.map((task) => (task.project !== undefined && task.project !== null && task.project !== ''
           ? { ...task, project_name: names.get(String(task.project)) ?? String(task.project) }
           : task));
       },
@@ -216,13 +232,14 @@ export const TASK_OPERATIONS = [
       positionals: [],
       format: (tasks, input) => {
         if (!tasks.length) return input.recurring ? 'No recurring tasks.\n' : 'No tasks.\n';
-        return `${tasks.map(input.recurring ? formatRecurringLine : formatTrackerTask).join('\n')}\n`;
+        return `${tasks.map(input.recurring ? formatRecurringLine : formatOneOffLine).join('\n')}\n`;
       },
     },
-    async handler(ctx, a) {
+    handler(ctx, a) {
+      const memberId = a.member !== undefined ? needMember(ctx.store, a.member).id : null;
       if (a.recurring) {
-        const memberId = a.member !== undefined ? needMember(ctx.store, a.member).id : null;
-        const rows = ctx.store.listRecurringTasks({
+        const rows = ctx.store.listTasks({
+          recurring: true,
           status: a.status ?? 'all',
           memberId,
           project: a.project ?? null,
@@ -230,7 +247,7 @@ export const TASK_OPERATIONS = [
         });
         return rows.map((t) => {
           let nextRun = t.next_check_at ?? null;
-          if (t.status === 'active' && t.schedule && !nextRun) {
+          if (t.status === 'open' && t.schedule && !nextRun) {
             try { nextRun = nextRunAt(t.schedule, ctx.now ?? new Date())?.toISOString() ?? null; } catch { /* ignore */ }
           }
           return {
@@ -240,11 +257,12 @@ export const TASK_OPERATIONS = [
           };
         });
       }
-      const assignee = a.assignee ?? (a.member !== undefined ? needMember(ctx.store, a.member).name : null);
-      let rows = await ctx.taskTracker().listTasks({
+      let rows = ctx.store.listTasks({
+        recurring: false,
         project: a.project ?? null,
         status: a.done_since && a.status === undefined ? 'all' : a.status ?? null,
-        assignee,
+        memberId,
+        includeRetired: a.status === 'retired' || a.status === 'all',
         doneSince: a.done_since ?? null,
       });
       if (a.done_since) rows = filterDoneSince(rows, a.done_since);
@@ -255,7 +273,7 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.runs',
     mcp: 'task_runs',
-    description: 'List task, team, and member rounds, oldest first; optionally filter by recurring task ID, team, or member.',
+    description: 'List task, team, and member rounds, oldest first; optionally filter by task ID, team, or member.',
     inputSchema: schema({
       id: taskId,
       after: num('Return rounds after this ID.', { minimum: 0 }),
@@ -275,7 +293,7 @@ export const TASK_OPERATIONS = [
       format: (runs) => `${runs.map((run) => `#${run.id} ${run.team?.name ?? '—'} · ${run.task?.title ?? run.name} [${run.status}] ${run.started_at}→${run.ended_at ?? '—'} ${(run.summary ?? '').replace(/\s+/g, ' ').slice(0, 100)}`).join('\n')}\n`,
     },
     handler(ctx, a) {
-      const taskIdFilter = a.id !== undefined ? needRecurringTask(ctx.store, a.id).id : null;
+      const taskIdFilter = a.id !== undefined ? needTask(ctx.store, a.id).id : null;
       const teamId = a.team !== undefined ? needTeam(ctx.store, a.team).id : null;
       const memberId = a.member !== undefined ? needMember(ctx.store, a.member).id : null;
       return ctx.store.listRunsFeed({
@@ -289,8 +307,7 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.tidy',
     mcp: 'task_tidy',
-    description: 'Return stale in-progress tracker tasks to open.',
-    needsStore: 'local-tracker',
+    description: 'Return stale in-progress one-off tasks to open.',
     inputSchema: schema({
       stale_days: num('Days without activity, from 1 to 365.', { minimum: 1, maximum: 365 }),
       dry_run: bool('Describe changes without writing.'),
@@ -308,16 +325,20 @@ export const TASK_OPERATIONS = [
         return `${(lines.length ? lines : ['No stale tasks.']).join('\n')}\n`;
       },
     },
-    handler: (ctx, a) => tidyTasks(ctx.taskTracker(), a.stale_days ?? ctx.config.tidy?.stale_after_days, {
-      dryRun: a.dry_run ?? false,
-      now: ctx.clock ?? (() => new Date()),
-    }),
+    async handler(ctx, a) {
+      const result = tidyTasks(ctx.store, a.stale_days ?? ctx.config.tidy?.stale_after_days, {
+        dryRun: a.dry_run ?? false,
+        now: ctx.clock ?? (() => new Date()),
+        syncExtensions: activeSyncNames(ctx),
+      });
+      if (!a.dry_run && result.changed.length) await flushBestEffort(ctx);
+      return result;
+    },
   },
   {
     name: 'task.show',
     mcp: 'task_show',
-    description: 'Show a one-off tracker task or a recurring task (rt-*) with recent runs and messages.',
-    needsStore: (a) => (isRecurringId(a.id) ? true : 'local-tracker'),
+    description: 'Show a task (with comments and refs for one-off tasks, or recent runs and messages for recurring tasks).',
     inputSchema: schema({ id: taskId }, ['id']),
     http: {
       method: 'GET',
@@ -327,31 +348,24 @@ export const TASK_OPERATIONS = [
     cli: {
       words: 'task show',
       positionals: ['id'],
-      format: (task) => (isRecurringId(task.id) ? formatRecurringDetails(task) : formatTrackerDetails(task)),
+      format: (task) => (isRecurringTask(task) ? formatRecurringDetails(task) : formatOneOffDetails(task)),
     },
-    async handler(ctx, a) {
-      if (isRecurringId(a.id)) {
-        const view = recurringTaskView(ctx.store, a.id, { logsDir: ctx.config.logsDir });
-        if (!view) throw notFound(`task not found: ${a.id}`);
-        return view;
-      }
-      const row = await ctx.taskTracker().getTask(a.id);
-      if (!row) throw notFound(`task not found: ${a.id}`);
-      return row;
+    handler(ctx, a) {
+      const view = taskView(ctx.store, a.id, { logsDir: ctx.config.logsDir });
+      if (!view) throw notFound(`task not found: ${a.id}`);
+      return view;
     },
   },
   {
     name: 'task.add',
     mcp: 'task_add',
-    description: 'Create a one-off tracker task, or a recurring task when --every, --schedule, or --adaptive is set.',
-    needsStore: (a) => (isRecurringAdd(a) || a.member !== undefined ? true : 'local-tracker'),
+    description: 'Create a one-off task, or a recurring task when --every, --schedule, or --adaptive is set.',
     inputSchema: schema({
       title: text,
-      project: str('Project ID (required for one-off tracker tasks; optional for recurring tasks).'),
-      member: str('Owner member ID or name (required for recurring tasks; sets assignee for one-off tasks).'),
+      project: str('Project ID (required for one-off tasks; optional for recurring tasks).'),
+      member: str('Assigned member ID or name (required for recurring tasks; optional for one-off tasks).'),
       notes: str('One-off task notes.'),
       priority,
-      assignee: str('Assignee.'),
       due,
       recurring: bool('Create a recurring task (adaptive if neither schedule nor every_minutes is set).'),
       every_minutes: num('Repeat every N minutes (1 to 10080).', { minimum: 1, maximum: MAX_EVERY_MINUTES }),
@@ -372,7 +386,7 @@ export const TASK_OPERATIONS = [
     validate(a) {
       if (isRecurringAdd(a)) {
         for (const key of ONE_OFF_ONLY_FIELDS) {
-          if (a[key] !== undefined) throw new ParamsError(`${key} only applies to one-off tracker tasks`);
+          if (a[key] !== undefined) throw new ParamsError(`${key} only applies to one-off tasks`);
         }
         validateRecurringTask(a);
       } else {
@@ -397,7 +411,7 @@ export const TASK_OPERATIONS = [
       positionals: ['title'],
       flagNames: { every_minutes: 'every', prompt_file: 'prompt' },
       boolPairs: { deep_allow_paid: ['deep-allow-paid', 'no-deep-allow-paid'] },
-      format: (result) => (isRecurringId(result.id) ? formatRecurringShort(result) : `${result.id}\n`),
+      format: (result) => (isRecurringTask(result) ? formatRecurringShort(result) : `${result.id}\n`),
     },
     async handler(ctx, a) {
       if (isRecurringAdd(a)) {
@@ -407,40 +421,40 @@ export const TASK_OPERATIONS = [
         const member = needMember(ctx.store, spec.member);
         const now = ctx.now ?? new Date();
         const nextCheckAt = spec.schedule ? computeNextCheckAt(spec, now) : ctx.nowIso;
-        return ctx.store.createRecurringTask({
+        return ctx.store.createTask({
           ...spec,
           member_id: member.id,
           next_check_at: nextCheckAt,
           source: 'store',
-        }, ctx.nowIso);
+        }, { now: ctx.nowIso });
       }
       const trim = ctx.trimTaskFields !== false;
       const member = a.member !== undefined ? needMember(ctx.store, a.member) : null;
-      const assignee = a.assignee ?? member?.name ?? '';
-      return {
-        id: await ctx.taskTracker().createTask(
-          trim ? a.project.trim() : a.project,
-          trim ? a.title.trim() : a.title,
-          a.notes ?? '', a.priority ?? 'medium', assignee, a.due,
-        ),
-      };
+      const created = ctx.store.createTask({
+        project: trim ? a.project.trim() : a.project,
+        title: trim ? a.title.trim() : a.title,
+        notes: a.notes ?? '',
+        priority: a.priority ?? 'medium',
+        member_id: member?.id ?? null,
+        due: a.due ?? null,
+      }, { now: ctx.nowIso, syncExtensions: activeSyncNames(ctx) });
+      await flushBestEffort(ctx);
+      return created;
     },
   },
   {
     name: 'task.update',
     mcp: 'task_update',
-    description: 'Update one-off tracker task fields or store-owned recurring task fields.',
-    needsStore: (a) => (isRecurringId(a.id) ? true : 'local-tracker'),
+    description: 'Update one-off or store-owned recurring task fields.',
     inputSchema: schema({
       id: taskId,
       title: text,
       notes: str('One-off task notes.'),
-      status: str('One-off task status.', { enum: TASK_STATUSES }),
+      status: str('Task status.', { enum: EDITABLE_STATUSES }),
       priority,
-      assignee: nullableStr('Assignee, or null to clear on recurring tasks.'),
+      member: nullableStr('Assigned member ID or name, or null to unassign a one-off task.'),
       due: str('Due date as YYYY-MM-DD, or none to clear it.'),
       goal: text,
-      member: str('Owner member ID or name (recurring tasks).'),
       schedule: nullableStr('OnCalendar schedule, or null to clear.'),
       every_minutes: prop(['integer', 'null'], 'Repeat interval in minutes, or null to clear.', { minimum: 1, maximum: MAX_EVERY_MINUTES }),
       adaptive: bool('Switch recurring task to adaptive scheduling.'),
@@ -457,14 +471,14 @@ export const TASK_OPERATIONS = [
       deep_max_per_hour: num('Deep rounds allowed per hour, 0 to 100.', { minimum: 0, maximum: 100 }),
     }, ['id']),
     validate(a) {
-      const { id: targetId, ...rest } = a;
-      if (isRecurringId(targetId)) {
-        validateRecurringTaskUpdate(rest);
-      } else {
-        for (const key of Object.keys(rest)) {
-          if (!TRACKER_UPDATE_FIELDS.has(key)) throw new ParamsError(`${key} only applies to recurring tasks (rt-*)`);
-        }
-        if (rest.assignee === null) throw new ParamsError('assignee must be string');
+      const setSchedule = a.schedule !== undefined && a.schedule !== null;
+      const setEvery = a.every_minutes !== undefined && a.every_minutes !== null;
+      const setAdaptive = a.adaptive === true;
+      if ([setSchedule, setEvery, setAdaptive].filter(Boolean).length > 1) {
+        throw new ParamsError('choose only one of schedule, every_minutes, or adaptive');
+      }
+      if (setSchedule) {
+        validateRecurringTaskUpdate({ schedule: a.schedule });
       }
     },
     http: {
@@ -472,7 +486,7 @@ export const TASK_OPERATIONS = [
       path: '/api/tasks/:id',
       input: ([id], _, body) => {
         const out = { ...body, id };
-        if ('due' in body && !isRecurringId(id)) {
+        if ('due' in body) {
           if (!isDue(body.due)) throw new ParamsError('due must be a date in YYYY-MM-DD format or null');
           if (body.due === null) out.due = 'none';
         }
@@ -485,10 +499,10 @@ export const TASK_OPERATIONS = [
       positionals: ['id'],
       flagNames: { every_minutes: 'every', prompt_file: 'prompt' },
       clearFlags: {
+        'no-member': 'member',
         'no-persona': 'persona',
         'no-size': 'size',
         'no-project': 'project',
-        'no-assignee': 'assignee',
         'no-collect': 'collect',
         'no-collect-timeout-minutes': 'collect_timeout_minutes',
         'no-prompt': 'prompt_file',
@@ -496,13 +510,17 @@ export const TASK_OPERATIONS = [
         'no-deep-size': 'deep_size',
       },
       boolPairs: { deep_allow_paid: ['deep-allow-paid', 'no-deep-allow-paid'] },
-      format: (task) => (isRecurringId(task.id) ? formatRecurringShort(task) : `updated ${task.id}: ${task.status}\n`),
+      format: (task) => (isRecurringTask(task) ? formatRecurringShort(task) : `updated ${task.id}: ${task.status}\n`),
     },
-    handler(ctx, a) {
-      if (isRecurringId(a.id)) {
-        const existing = needRecurringTask(ctx.store, a.id);
-        checkStoreOwned(existing);
-        const { id: _id, ...rawChanges } = a;
+    async handler(ctx, a) {
+      const existing = needTask(ctx.store, a.id);
+      checkStoreOwned(existing);
+      const { id: _id, ...rawChanges } = a;
+      if (isRecurringTask(existing)) {
+        for (const key of ONE_OFF_ONLY_FIELDS) {
+          if (rawChanges[key] !== undefined) throw badRequest(`${key} only applies to one-off tasks`);
+        }
+        if (rawChanges.member === null) throw badRequest('recurring task requires a member');
         const changes = validateRecurringTaskUpdate(rawChanges);
         if (changes.member !== undefined) {
           changes.member_id = needMember(ctx.store, changes.member).id;
@@ -514,23 +532,36 @@ export const TASK_OPERATIONS = [
         if (changes.prompt_file !== undefined) {
           checkTaskPromptFile(ctx.config, changes.prompt_file);
         }
-        if (changes.schedule !== undefined || changes.every_minutes !== undefined) {
+        if (changes.schedule !== undefined || changes.every_minutes !== undefined || changes.recurrence !== undefined) {
           const merged = { ...existing, ...changes };
           changes.next_check_at = merged.schedule ? computeNextCheckAt(merged, ctx.now ?? new Date()) : ctx.nowIso;
         }
-        return ctx.store.updateRecurringTask(existing.id, changes, ctx.nowIso);
+        return ctx.store.updateTask(existing.id, changes, { now: ctx.nowIso });
       }
-      const changes = Object.fromEntries(
-        Object.entries(a).filter(([k]) => k !== 'id').map(([k, v]) => [k, k === 'due' && v === 'none' ? null : v]),
-      );
-      return ctx.taskTracker().updateTask(a.id, changes);
+      for (const key of RECURRING_ONLY_UPDATE_FIELDS) {
+        if (rawChanges[key] !== undefined) throw badRequest(`${key} only applies to recurring tasks`);
+      }
+      if (rawChanges.project === null) throw badRequest('project must not be empty');
+      const changes = {};
+      for (const [key, value] of Object.entries(rawChanges)) {
+        if (value === undefined) continue;
+        if (key === 'member') {
+          changes.member_id = value === null ? null : needMember(ctx.store, value).id;
+        } else if (key === 'due') {
+          changes.due = value === 'none' ? null : value;
+        } else {
+          changes[key] = value;
+        }
+      }
+      const updated = ctx.store.updateTask(existing.id, changes, { now: ctx.nowIso, syncExtensions: activeSyncNames(ctx) });
+      await flushBestEffort(ctx);
+      return updated;
     },
   },
   {
     name: 'task.done',
     mcp: 'task_done',
-    description: 'Mark a task done (one-off tracker task or store-owned recurring task).',
-    needsStore: (a) => (isRecurringId(a.id) ? true : 'local-tracker'),
+    description: 'Mark a store-owned task done.',
     inputSchema: schema({ id: taskId }, ['id']),
     http: {
       method: 'POST',
@@ -543,20 +574,19 @@ export const TASK_OPERATIONS = [
       positionals: ['id'],
       format: (task) => `updated ${task.id}: ${task.status}\n`,
     },
-    handler(ctx, a) {
-      if (isRecurringId(a.id)) {
-        const existing = needRecurringTask(ctx.store, a.id);
-        checkStoreOwned(existing);
-        return ctx.store.setRecurringTaskStatus(existing.id, 'done', ctx.nowIso);
-      }
-      return ctx.taskTracker().updateTask(a.id, { status: 'done' });
+    async handler(ctx, a) {
+      const existing = needTask(ctx.store, a.id);
+      checkStoreOwned(existing);
+      const syncExts = isRecurringTask(existing) ? [] : activeSyncNames(ctx);
+      const updated = ctx.store.setTaskStatus(existing.id, 'done', { now: ctx.nowIso, syncExtensions: syncExts });
+      if (syncExts.length) await flushBestEffort(ctx);
+      return updated;
     },
   },
   {
     name: 'task.comment',
     mcp: 'task_comment',
-    description: 'Comment on a one-off tracker task.',
-    needsStore: 'local-tracker',
+    description: 'Comment on a task.',
     inputSchema: schema({ id: taskId, text, author: str('Comment author.') }, ['id', 'text']),
     http: {
       method: 'POST',
@@ -577,38 +607,53 @@ export const TASK_OPERATIONS = [
       positionals: ['id', 'text'],
       format: (_, input) => `commented on ${input.id}\n`,
     },
-    handler: (ctx, a) => ctx.taskTracker().commentTask(a.id, a.author ?? ctx.env?.USER ?? '', a.text),
+    async handler(ctx, a) {
+      const existing = needTask(ctx.store, a.id);
+      const syncExts = isRecurringTask(existing) ? [] : activeSyncNames(ctx);
+      const comment = ctx.store.addComment(existing.id, { author: a.author ?? ctx.env?.USER ?? '', body: a.text }, {
+        now: ctx.nowIso,
+        syncExtensions: syncExts,
+      });
+      if (syncExts.length) await flushBestEffort(ctx);
+      return comment;
+    },
   },
   {
     name: 'task.pause',
     mcp: 'task_pause',
-    description: 'Pause a recurring task (works on store, config, and mod tasks).',
+    description: 'Pause a task (works on store, config, and mod tasks).',
     inputSchema: schema({ id: taskId }, ['id']),
     http: { method: 'POST', path: '/api/tasks/:id/pause', input: ([id]) => ({ id }) },
     cli: { words: 'task pause', positionals: ['id'], format: formatRecurringShort },
-    handler(ctx, a) {
-      const task = needRecurringTask(ctx.store, a.id);
-      if (task.status === 'retired') throw conflict(`recurring task ${task.id} is retired`);
-      return ctx.store.setRecurringTaskStatus(task.id, 'paused', ctx.nowIso);
+    async handler(ctx, a) {
+      const task = needTask(ctx.store, a.id);
+      if (task.status === 'retired') throw conflict(`task ${task.id} is retired`);
+      const syncExts = isRecurringTask(task) ? [] : activeSyncNames(ctx);
+      const updated = ctx.store.setTaskStatus(task.id, 'paused', { now: ctx.nowIso, syncExtensions: syncExts });
+      if (syncExts.length) await flushBestEffort(ctx);
+      return updated;
     },
   },
   {
     name: 'task.resume',
     mcp: 'task_resume',
-    description: 'Resume a paused recurring task (works on store, config, and mod tasks).',
+    description: 'Resume a paused task (works on store, config, and mod tasks).',
     inputSchema: schema({ id: taskId }, ['id']),
     http: { method: 'POST', path: '/api/tasks/:id/resume', input: ([id]) => ({ id }) },
     cli: { words: 'task resume', positionals: ['id'], format: formatRecurringShort },
-    handler(ctx, a) {
-      const task = needRecurringTask(ctx.store, a.id);
-      if (task.status === 'retired') throw conflict(`recurring task ${task.id} is retired`);
-      return ctx.store.setRecurringTaskStatus(task.id, 'active', ctx.nowIso);
+    async handler(ctx, a) {
+      const task = needTask(ctx.store, a.id);
+      if (task.status === 'retired') throw conflict(`task ${task.id} is retired`);
+      const syncExts = isRecurringTask(task) ? [] : activeSyncNames(ctx);
+      const updated = ctx.store.setTaskStatus(task.id, 'open', { now: ctx.nowIso, syncExtensions: syncExts });
+      if (syncExts.length) await flushBestEffort(ctx);
+      return updated;
     },
   },
   {
     name: 'task.wake',
     mcp: 'task_wake',
-    description: 'Wake an active recurring task now, optionally leaving a reason for its next round.',
+    description: 'Wake an open recurring task now, optionally leaving a reason for its next round.',
     inputSchema: schema({ id: taskId, reason: str('Why it is being woken.') }, ['id']),
     validate(a) {
       validateWakeReason(a.reason);
@@ -617,21 +662,21 @@ export const TASK_OPERATIONS = [
     cli: { words: 'task wake', positionals: ['id'], format: formatRecurringShort },
     handler(ctx, a) {
       const task = needRecurringTask(ctx.store, a.id);
-      try { return ctx.store.wakeRecurringTask(task.id, validateWakeReason(a.reason), ctx.nowIso); }
+      try { return ctx.store.wakeTask(task.id, validateWakeReason(a.reason), ctx.nowIso); }
       catch (err) { throw conflict(err.message); }
     },
   },
   {
     name: 'task.remove',
     mcp: 'task_remove',
-    description: 'Remove a store-owned recurring task.',
+    description: 'Remove a store-owned task.',
     inputSchema: schema({ id: taskId }, ['id']),
     http: { method: 'DELETE', path: '/api/tasks/:id', input: ([id]) => ({ id }) },
     cli: { words: 'task rm', positionals: ['id'], format: (removed) => `${removed.id} removed\n` },
     handler(ctx, a) {
-      const task = needRecurringTask(ctx.store, a.id);
+      const task = needTask(ctx.store, a.id);
       checkStoreOwned(task);
-      if (!ctx.store.removeRecurringTask(task.id)) throw notFound(`task not found: ${a.id}`);
+      if (!ctx.store.removeTask(task.id)) throw notFound(`task not found: ${a.id}`);
       return { id: task.id, removed: true };
     },
   },

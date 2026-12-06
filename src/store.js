@@ -1,6 +1,6 @@
 /**
- * Local store in SQLite (node:sqlite): tasks of the `local` tracker and the history
- * of runs and reports, in <root>/.crewboss/crewboss.db.
+ * Local store in SQLite (node:sqlite): tasks (one-off and recurring), teams, members,
+ * mailbox messages, watches, memory, runs, reports, and sync state in <root>/.crewboss/crewboss.db.
  *
  * Schema changes are append-only migrations: `meta.schema_version` records the last
  * one applied, each pending migration runs in its own transaction, and a database
@@ -1030,13 +1030,281 @@ export const MIGRATIONS = [
       END;
     `,
   },
+  {
+    version: 25,
+    // Merge recurring_tasks into tasks (one task model, optional recurrence, unified 8-hex IDs,
+    // member_id FK assignee, unified status set open/in_progress/paused/done/retired), record
+    // rt-* -> new id mapping in task_id_map, rewrite all references, and add sync tables
+    // (task_refs, sync_outbox, sync_cursors).
+    disableForeignKeys: true,
+    run(db) {
+      const nextHexId = (used) => {
+        for (;;) {
+          const candidate = randomUUID().replaceAll('-', '').slice(0, 8);
+          if (!used.has(candidate)) { used.add(candidate); return candidate; }
+        }
+      };
+
+      db.exec(`
+        DROP TRIGGER IF EXISTS messages_delete_run;
+        DROP TRIGGER IF EXISTS messages_delete_task;
+        DROP TRIGGER IF EXISTS messages_delete_team;
+        DROP TRIGGER IF EXISTS messages_delete_member;
+
+        CREATE TABLE tasks_v25 (
+          id TEXT PRIMARY KEY,
+          name TEXT UNIQUE,
+          project TEXT,
+          title TEXT NOT NULL,
+          notes TEXT NOT NULL DEFAULT '',
+          goal TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'paused', 'done', 'retired')),
+          priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('high', 'medium', 'low')),
+          member_id TEXT REFERENCES members (id) ON DELETE SET NULL,
+          due TEXT,
+          done_at TEXT,
+          recurrence TEXT CHECK (recurrence IS NULL OR recurrence IN ('schedule', 'every_minutes', 'adaptive')),
+          schedule TEXT,
+          every_minutes INTEGER CHECK (every_minutes IS NULL OR every_minutes BETWEEN 1 AND 10080),
+          persona TEXT,
+          collect TEXT,
+          collect_timeout_minutes INTEGER,
+          prompt_file TEXT,
+          mode TEXT NOT NULL DEFAULT 'read' CHECK (mode IN ('read', 'write')),
+          size TEXT CHECK (size IS NULL OR size IN ('small', 'medium', 'large')),
+          tool TEXT,
+          model TEXT,
+          effort TEXT,
+          allowed_tools TEXT NOT NULL DEFAULT '[]',
+          disallowed_tools TEXT NOT NULL DEFAULT '[]',
+          timeout_minutes INTEGER,
+          deep_size TEXT CHECK (deep_size IS NULL OR deep_size IN ('small', 'medium', 'large')),
+          deep_allow_paid INTEGER NOT NULL DEFAULT 0,
+          deep_max_per_hour INTEGER NOT NULL DEFAULT 4,
+          next_check_at TEXT,
+          last_run_at TEXT,
+          awaiting_reply INTEGER NOT NULL DEFAULT 0,
+          session_id TEXT,
+          session_started_at TEXT,
+          digest TEXT,
+          source TEXT NOT NULL DEFAULT 'store',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          CHECK (
+            (recurrence IS NULL AND schedule IS NULL AND every_minutes IS NULL)
+            OR (recurrence = 'schedule' AND schedule IS NOT NULL AND every_minutes IS NULL)
+            OR (recurrence = 'every_minutes' AND every_minutes IS NOT NULL AND schedule IS NULL)
+            OR (recurrence = 'adaptive' AND schedule IS NULL AND every_minutes IS NULL)
+          )
+        );
+
+        CREATE TABLE task_id_map (
+          old_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE
+        );
+        CREATE INDEX task_id_map_task ON task_id_map (task_id);
+
+        CREATE TABLE task_refs (
+          task_id TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+          extension TEXT NOT NULL,
+          ref TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (task_id, extension),
+          UNIQUE (extension, ref)
+        );
+        CREATE INDEX task_refs_ext_ref ON task_refs (extension, ref);
+
+        CREATE TABLE sync_outbox (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          extension TEXT NOT NULL,
+          op TEXT NOT NULL CHECK (op IN ('upsert_task', 'comment_task', 'publish_report')),
+          task_id TEXT REFERENCES tasks (id) ON DELETE CASCADE,
+          payload TEXT NOT NULL DEFAULT '{}',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          next_attempt_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          delivered_at TEXT
+        );
+        CREATE INDEX sync_outbox_pending ON sync_outbox (delivered_at, next_attempt_at, id);
+        CREATE INDEX sync_outbox_ext_task ON sync_outbox (extension, task_id, delivered_at);
+
+        CREATE TABLE sync_cursors (
+          extension TEXT PRIMARY KEY,
+          cursor TEXT,
+          updated_at TEXT NOT NULL
+        );
+      `);
+
+      const members = db.prepare('SELECT id, name FROM members').all();
+      const memberById = new Set(members.map((m) => m.id));
+      const memberByName = new Map(members.map((m) => [m.name, m.id]));
+      const usedMemberIds = new Set(memberById);
+      const insertMember = db.prepare(
+        'INSERT INTO members (id, name, team_id, role, lead, created_at, updated_at) VALUES (?, ?, NULL, NULL, 0, ?, ?)',
+      );
+
+      const oldTasks = db.prepare('SELECT * FROM tasks ORDER BY created_at, rowid').all();
+      const usedTaskIds = new Set(oldTasks.map((t) => t.id));
+      const insertOneOff = db.prepare(`INSERT INTO tasks_v25
+        (id, project, title, notes, status, priority, member_id, due, done_at, source, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'store', ?, ?)`);
+
+      for (const row of oldTasks) {
+        const assignee = typeof row.assignee === 'string' ? row.assignee.trim() : '';
+        let memberId = null;
+        if (assignee) {
+          if (memberById.has(assignee)) memberId = assignee;
+          else if (memberByName.has(assignee)) memberId = memberByName.get(assignee);
+          else {
+            memberId = nextHexId(usedMemberIds);
+            insertMember.run(memberId, assignee, row.created_at, row.updated_at);
+            memberById.add(memberId);
+            memberByName.set(assignee, memberId);
+          }
+        }
+        insertOneOff.run(
+          row.id, row.project, row.title, row.notes ?? '', row.status, row.priority ?? 'medium',
+          memberId, row.due ?? null, row.done_at ?? null, row.created_at, row.updated_at,
+        );
+      }
+
+      const oldRecurring = db.prepare('SELECT * FROM recurring_tasks ORDER BY created_at, id').all();
+      const insertRecurring = db.prepare(`INSERT INTO tasks_v25
+        (id, name, project, title, notes, goal, status, priority, member_id, due, done_at,
+         recurrence, schedule, every_minutes, persona, collect, collect_timeout_minutes, prompt_file,
+         mode, size, tool, model, effort, allowed_tools, disallowed_tools, timeout_minutes,
+         deep_size, deep_allow_paid, deep_max_per_hour, next_check_at, last_run_at,
+         awaiting_reply, session_id, session_started_at, digest, source, created_at, updated_at)
+        VALUES (?, ?, ?, ?, '', ?, ?, 'medium', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      const insertMap = db.prepare('INSERT INTO task_id_map (old_id, task_id) VALUES (?, ?)');
+
+      for (const rt of oldRecurring) {
+        const stripped = rt.id.startsWith('rt-') ? rt.id.slice(3) : rt.id;
+        let newId;
+        if (/^[a-f0-9]{8}$/.test(stripped) && !usedTaskIds.has(stripped)) {
+          newId = stripped;
+          usedTaskIds.add(newId);
+        } else {
+          newId = nextHexId(usedTaskIds);
+        }
+        const recurrence = rt.schedule ? 'schedule' : rt.every_minutes !== null ? 'every_minutes' : 'adaptive';
+        const status = rt.status === 'active' ? 'open' : rt.status;
+        const doneAt = status === 'done' ? rt.updated_at : null;
+        insertRecurring.run(
+          newId, rt.name ?? null, rt.project ?? null, rt.title, rt.goal ?? '', status,
+          rt.member_id ?? null, doneAt, recurrence, rt.schedule ?? null, rt.every_minutes ?? null,
+          rt.persona ?? null, rt.collect ?? null, rt.collect_timeout_minutes ?? null, rt.prompt_file ?? null,
+          rt.mode ?? 'read', rt.size ?? null, rt.tool ?? null, rt.model ?? null, rt.effort ?? null,
+          rt.allowed_tools ?? '[]', rt.disallowed_tools ?? '[]', rt.timeout_minutes ?? null,
+          rt.deep_size ?? null, rt.deep_allow_paid ?? 0, rt.deep_max_per_hour ?? 4,
+          rt.next_check_at ?? null, rt.last_run_at ?? null, rt.awaiting_reply ?? 0,
+          rt.session_id ?? null, rt.session_started_at ?? null, rt.digest ?? null,
+          rt.source ?? 'store', rt.created_at, rt.updated_at,
+        );
+        if (newId !== rt.id) insertMap.run(rt.id, newId);
+      }
+
+      db.exec(`
+        UPDATE messages
+          SET owner_id = (SELECT task_id FROM task_id_map WHERE old_id = messages.owner_id)
+          WHERE owner_kind = 'task' AND owner_id IN (SELECT old_id FROM task_id_map);
+
+        UPDATE memory
+          SET scope = 'task:' || (SELECT task_id FROM task_id_map WHERE old_id = substr(memory.scope, 6))
+          WHERE scope LIKE 'task:%' AND substr(scope, 6) IN (SELECT old_id FROM task_id_map);
+
+        UPDATE memory
+          SET author = 'task:' || (SELECT task_id FROM task_id_map WHERE old_id = substr(memory.author, 6))
+          WHERE author LIKE 'task:%' AND substr(author, 6) IN (SELECT old_id FROM task_id_map);
+
+        UPDATE reports
+          SET source = 'task:' || (SELECT task_id FROM task_id_map WHERE old_id = substr(reports.source, 6))
+          WHERE source LIKE 'task:%' AND substr(source, 6) IN (SELECT old_id FROM task_id_map);
+
+        UPDATE findings
+          SET task_id = (SELECT task_id FROM task_id_map WHERE old_id = findings.task_id)
+          WHERE task_id IN (SELECT old_id FROM task_id_map);
+
+        CREATE TABLE runs_v25 (
+          id INTEGER PRIMARY KEY,
+          kind TEXT NOT NULL CHECK (kind IN ('agent', 'task', 'team', 'member')),
+          name TEXT NOT NULL,
+          tool TEXT,
+          model TEXT,
+          status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'ok', 'issues', 'error', 'skipped')),
+          exit_code INTEGER,
+          dry_run INTEGER NOT NULL DEFAULT 0,
+          started_at TEXT NOT NULL,
+          ended_at TEXT,
+          duration_ms INTEGER,
+          log_dir TEXT,
+          summary TEXT NOT NULL DEFAULT '',
+          pid INTEGER,
+          work_dir TEXT,
+          notify TEXT,
+          preflight_required INTEGER NOT NULL DEFAULT 0,
+          task_id TEXT REFERENCES tasks (id) ON DELETE CASCADE,
+          team_id TEXT REFERENCES teams (id) ON DELETE CASCADE,
+          member_id TEXT REFERENCES members (id) ON DELETE SET NULL,
+          actions TEXT NOT NULL DEFAULT '[]',
+          next_check_at TEXT,
+          deep INTEGER NOT NULL DEFAULT 0,
+          tier TEXT
+        );
+
+        INSERT INTO runs_v25 (
+          id, kind, name, tool, model, status, exit_code, dry_run,
+          started_at, ended_at, duration_ms, log_dir, summary, pid, work_dir, notify,
+          preflight_required, task_id, team_id, member_id, actions, next_check_at, deep, tier
+        )
+        SELECT
+          r.id, r.kind, r.name, r.tool, r.model, r.status, r.exit_code, r.dry_run,
+          r.started_at, r.ended_at, r.duration_ms, r.log_dir, r.summary, r.pid, r.work_dir,
+          CASE WHEN r.notify LIKE 'task:%' AND EXISTS (SELECT 1 FROM task_id_map m WHERE m.old_id = substr(r.notify, 6))
+            THEN 'task:' || (SELECT m.task_id FROM task_id_map m WHERE m.old_id = substr(r.notify, 6))
+            ELSE r.notify END,
+          r.preflight_required,
+          COALESCE((SELECT m.task_id FROM task_id_map m WHERE m.old_id = r.task_id), r.task_id),
+          r.team_id, r.member_id, r.actions, r.next_check_at, r.deep, r.tier
+        FROM runs r
+        ORDER BY r.id;
+
+        DROP TABLE runs;
+        ALTER TABLE runs_v25 RENAME TO runs;
+        CREATE INDEX runs_kind_name_started ON runs (kind, name, started_at);
+        CREATE INDEX runs_task_id ON runs (task_id, id);
+        CREATE INDEX runs_team_id ON runs (team_id, id);
+        CREATE INDEX runs_member_id ON runs (member_id, id);
+
+        DROP TABLE recurring_tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_v25 RENAME TO tasks;
+        CREATE INDEX tasks_project_status ON tasks (project, status);
+        CREATE INDEX tasks_due ON tasks (recurrence, status, next_check_at);
+        CREATE INDEX tasks_member ON tasks (member_id);
+        CREATE INDEX tasks_source ON tasks (source);
+
+        CREATE TRIGGER messages_delete_run AFTER DELETE ON runs BEGIN
+          DELETE FROM messages WHERE owner_kind = 'run' AND owner_id = CAST(old.id AS TEXT);
+        END;
+        CREATE TRIGGER messages_delete_task AFTER DELETE ON tasks BEGIN
+          DELETE FROM messages WHERE owner_kind = 'task' AND owner_id = old.id;
+        END;
+        CREATE TRIGGER messages_delete_team AFTER DELETE ON teams BEGIN
+          DELETE FROM messages WHERE owner_kind = 'team' AND owner_id = old.id;
+        END;
+        CREATE TRIGGER messages_delete_member AFTER DELETE ON members BEGIN
+          DELETE FROM messages WHERE owner_kind = 'member' AND owner_id = old.id;
+        END;
+      `);
+    },
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
 
 export const MESSAGE_OWNER_KINDS = ['run', 'task', 'team', 'member'];
-export const RECURRING_ID_PREFIX = 'rt-';
-export const isRecurringId = (value) => typeof value === 'string' && value.startsWith(RECURRING_ID_PREFIX);
 export const MESSAGE_DIRECTIONS = ['out', 'in'];
 export const MESSAGE_KINDS = ['started', 'finished', 'blocked', 'question', 'note', 'reply', 'message', 'error', 'update', 'wake'];
 /** Kinds an agent can send with `crewboss notify` (started and finished are crewboss's own). */
@@ -1087,26 +1355,27 @@ export function ensureMemoryIndex(db, available = hasFts5(db)) {
 
 const NOTE_COLUMNS = 'memory.id, memory.scope, memory.text, memory.author, memory.created_at, memory.updated_at';
 
-export const TASK_STATUSES = ['open', 'in_progress', 'done'];
+export const TASK_STATUSES = ['open', 'in_progress', 'paused', 'done', 'retired'];
 export const TASK_PRIORITIES = ['high', 'medium', 'low'];
-export const RECURRING_STATUSES = ['active', 'paused', 'done', 'retired'];
-const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee', 'due'];
-const RECURRING_FIELDS = [
-  'name', 'title', 'goal', 'member_id', 'persona', 'schedule', 'every_minutes',
-  'collect', 'collect_timeout_minutes', 'prompt_file', 'project', 'assignee',
-  'mode', 'size', 'tool', 'model', 'effort', 'allowed_tools', 'disallowed_tools',
-  'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour', 'status',
-  'next_check_at', 'source',
+export const TASK_RECURRENCES = ['schedule', 'every_minutes', 'adaptive'];
+export const isRecurringTask = (task) => Boolean(task?.recurrence);
+
+const TASK_UPDATE_COLUMNS = [
+  'name', 'project', 'title', 'notes', 'goal', 'status', 'priority', 'member_id', 'due',
+  'recurrence', 'schedule', 'every_minutes', 'persona', 'collect', 'collect_timeout_minutes',
+  'prompt_file', 'mode', 'size', 'tool', 'model', 'effort', 'allowed_tools', 'disallowed_tools',
+  'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour', 'next_check_at', 'source',
 ];
-const RECURRING_SELECT = `SELECT rt.*,
+
+const TASK_SELECT = `SELECT t.*,
   m.name AS member_name, m.team_id AS team_id, m.lead AS member_lead, m.paused_at AS member_paused_at,
   tm.name AS team_name, tm.paused_at AS team_paused_at,
-  EXISTS (SELECT 1 FROM messages msg WHERE msg.owner_kind = 'task' AND msg.owner_id = rt.id AND msg.direction = 'in' AND msg.read_at IS NULL) AS has_unread
-  FROM recurring_tasks rt
-  LEFT JOIN members m ON m.id = rt.member_id
+  EXISTS (SELECT 1 FROM messages msg WHERE msg.owner_kind = 'task' AND msg.owner_id = t.id AND msg.direction = 'in' AND msg.read_at IS NULL) AS has_unread
+  FROM tasks t
+  LEFT JOIN members m ON m.id = t.member_id
   LEFT JOIN teams tm ON tm.id = m.team_id`;
 
-function recurringTaskRow(row, wakeReasons = []) {
+function taskRow(row, wakeReasons = []) {
   if (!row) return null;
   const { member_lead, has_unread, ...rest } = row;
   return {
@@ -1198,7 +1467,8 @@ export function migrate(db, migrations = MIGRATIONS) {
       if (disableFk) db.exec('PRAGMA foreign_keys = OFF');
       inTransaction(db, () => {
         if (readVersion(db) >= migration.version) return;
-        db.exec(migration.sql);
+        if (migration.sql) db.exec(migration.sql);
+        if (migration.run) migration.run(db);
         if (disableFk && db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('foreign key check failed');
         db.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
           .run(String(migration.version));
@@ -1296,27 +1566,30 @@ export class Store {
 
   // Unified mailbox (run events, duty conversations, team conversations, and wake signals).
 
-  /** Deliver a message to a run, recurring task, team, or member. Waking an owner is delivering an `in` message. */
+  /** Deliver a message to a run, task, team, or member. Waking an owner is delivering an `in` message. */
   deliver(ownerKind, ownerId, { direction = 'in', kind = 'message', text = '', author = null, ref = null, at = isoNow(), readAt = null } = {}) {
     if (!MESSAGE_OWNER_KINDS.includes(ownerKind)) throw new StoreError(`invalid message owner kind: ${ownerKind}`);
     if (!MESSAGE_DIRECTIONS.includes(direction)) throw new StoreError(`invalid message direction: ${direction}`);
     if (!MESSAGE_KINDS.includes(kind)) throw new StoreError(`invalid message kind: ${kind}`);
-    const idStr = String(ownerId);
+    let idStr = String(ownerId);
     return inTransaction(this.db, () => {
       if (ownerKind === 'run') {
         if (!this.db.prepare('SELECT 1 FROM runs WHERE id = ?').get(Number(ownerId))) {
           throw new StoreError(`cannot add message: run not found: ${ownerId}`);
         }
       } else if (ownerKind === 'task') {
-        const task = this.db.prepare('SELECT id, status FROM recurring_tasks WHERE id = ?').get(idStr);
+        const canonical = this.resolveTaskId(idStr);
+        const task = canonical ? this.db.prepare('SELECT id, status, recurrence FROM tasks WHERE id = ?').get(canonical) : null;
         if (!task) throw new StoreError(`task not found: ${idStr}`);
+        idStr = task.id;
         if (direction === 'in' && kind === 'wake') {
-          if (task.status !== 'active') throw new StoreError(`task ${idStr} is ${task.status}; only active tasks can be woken`);
-          this.db.prepare('UPDATE recurring_tasks SET awaiting_reply = 0, next_check_at = ?, updated_at = ? WHERE id = ?')
+          if (task.status !== 'open') throw new StoreError(`task ${idStr} is ${task.status}; only open tasks can be woken`);
+          this.db.prepare('UPDATE tasks SET awaiting_reply = 0, next_check_at = ?, updated_at = ? WHERE id = ?')
             .run(at, at, idStr);
         } else if (direction === 'in') {
-          this.db.prepare(`UPDATE recurring_tasks SET awaiting_reply = 0,
-            status = CASE WHEN status = 'done' THEN 'active' ELSE status END,
+          this.db.prepare(`UPDATE tasks SET awaiting_reply = 0,
+            status = CASE WHEN status = 'done' THEN 'open' ELSE status END,
+            done_at = CASE WHEN status = 'done' THEN NULL ELSE done_at END,
             next_check_at = CASE WHEN status IN ('paused', 'retired') THEN next_check_at ELSE ? END,
             updated_at = ? WHERE id = ?`).run(at, at, idStr);
         }
@@ -1386,9 +1659,9 @@ export class Store {
   }
 
   unreadTeamUpdates(teamId) {
-    return this.db.prepare(`SELECT m.*, rt.title AS task_title FROM messages m
-      JOIN recurring_tasks rt ON rt.id = m.owner_id
-      JOIN members mem ON mem.id = rt.member_id
+    return this.db.prepare(`SELECT m.*, t.title AS task_title FROM messages m
+      JOIN tasks t ON t.id = m.owner_id
+      JOIN members mem ON mem.id = t.member_id
       WHERE m.owner_kind = 'task' AND mem.team_id = ? AND m.direction = 'out'
         AND m.kind = 'update' AND m.read_at IS NULL ORDER BY m.id`)
       .all(teamId).map((row) => ({ ...row }));
@@ -1418,20 +1691,20 @@ export class Store {
 
   undeliveredMessages() {
     return this.db.prepare(`SELECT m.*,
-      rt.title AS task_title,
+      tk.title AS task_title,
       COALESCE(t.id, dt.id) AS team_id,
       COALESCE(t.name, dt.name) AS team_name
       FROM messages m
       LEFT JOIN teams t ON m.owner_kind = 'team' AND t.id = m.owner_id
-      LEFT JOIN recurring_tasks rt ON m.owner_kind = 'task' AND rt.id = m.owner_id
-      LEFT JOIN members dm ON dm.id = rt.member_id
+      LEFT JOIN tasks tk ON m.owner_kind = 'task' AND tk.id = m.owner_id
+      LEFT JOIN members dm ON dm.id = tk.member_id
       LEFT JOIN teams dt ON dt.id = dm.team_id
       WHERE m.owner_kind IN ('team', 'task')
         AND m.direction = 'out'
         AND m.delivered_at IS NULL
         AND m.kind IN ('message', 'question', 'error')
         AND NOT (m.owner_kind = 'task' AND dm.team_id IS NOT NULL)
-        AND ((m.owner_kind = 'team' AND t.id IS NOT NULL) OR (m.owner_kind = 'task' AND rt.id IS NOT NULL))
+        AND ((m.owner_kind = 'team' AND t.id IS NOT NULL) OR (m.owner_kind = 'task' AND tk.id IS NOT NULL))
       ORDER BY m.id`).all().map((row) => ({ ...row }));
   }
 
@@ -1459,89 +1732,193 @@ export class Store {
     return Number(this.db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE owner_kind = 'run'").get().id);
   }
 
-  // Recurring tasks (owned by a member; adaptive, interval-based, or OnCalendar scheduled).
+  // Unified tasks (one-off and recurring; crewboss store is always the source of truth).
 
-  createRecurringTask({
-    title, goal = '', member_id, name = null, persona = null, schedule = null, every_minutes = null,
-    collect = null, collect_timeout_minutes = null, prompt_file = null, project = null, assignee = null,
-    mode = 'read', size = null, tool = null, model = null, effort = null,
-    allowed_tools = [], disallowed_tools = [], timeout_minutes = null,
-    deep_size = null, deep_allow_paid = false, deep_max_per_hour = 4,
-    status = 'active', next_check_at = undefined, source = 'store',
-  }, now = new Date().toISOString()) {
-    if (!member_id) throw new StoreError('recurring task requires a member');
-    const nextCheck = next_check_at === undefined ? now : next_check_at;
-    const insert = this.db.prepare(`INSERT INTO recurring_tasks
-      (id, name, title, goal, member_id, persona, schedule, every_minutes,
-       collect, collect_timeout_minutes, prompt_file, project, assignee,
-       mode, size, tool, model, effort, allowed_tools, disallowed_tools,
-       timeout_minutes, deep_size, deep_allow_paid, deep_max_per_hour,
-       status, next_check_at, source, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    for (;;) {
-      const id = `${RECURRING_ID_PREFIX}${randomUUID().replaceAll('-', '').slice(0, 8)}`;
-      try {
-        insert.run(
-          id, name, title, goal, member_id, persona, schedule, every_minutes,
-          collect, collect_timeout_minutes, prompt_file, project, assignee,
-          mode, size, tool, model, effort, JSON.stringify(allowed_tools ?? []), JSON.stringify(disallowed_tools ?? []),
-          timeout_minutes, deep_size, deep_allow_paid ? 1 : 0, deep_max_per_hour,
-          status, nextCheck, source, now, now,
-        );
-        return this.getRecurringTask(id);
-      } catch (err) {
-        if (!/UNIQUE constraint failed: recurring_tasks\.id/.test(err.message)) throw err;
-      }
+  /** Resolve a task by current ID, config/mod name, or pre-migration ID (task_id_map). */
+  resolveTaskId(idOrName) {
+    if (idOrName === null || idOrName === undefined) return null;
+    const key = String(idOrName);
+    const direct = this.db.prepare('SELECT id FROM tasks WHERE id = ?').get(key);
+    if (direct) return direct.id;
+    if (this.version >= 25) {
+      const byName = this.db.prepare('SELECT id FROM tasks WHERE name = ?').get(key);
+      if (byName) return byName.id;
+      const mapped = this.db.prepare('SELECT task_id FROM task_id_map WHERE old_id = ?').get(key);
+      if (mapped) return mapped.task_id;
+    }
+    return null;
+  }
+
+  #assertMemberExists(memberId) {
+    if (memberId === null || memberId === undefined) return;
+    if (!this.db.prepare('SELECT 1 FROM members WHERE id = ?').get(memberId)) {
+      throw new StoreError(`member not found: ${memberId}`);
     }
   }
 
-  getRecurringTask(idOrName) {
-    const row = this.db.prepare(`${RECURRING_SELECT} WHERE rt.id = ?`).get(idOrName)
-      ?? this.db.prepare(`${RECURRING_SELECT} WHERE rt.name = ?`).get(idOrName);
+  #enqueueSyncTx(extensions, op, { taskId = null, payload = {} }, now) {
+    if (!extensions?.length || this.version < 25) return;
+    const insert = this.db.prepare(`INSERT INTO sync_outbox
+      (extension, op, task_id, payload, attempts, last_error, next_attempt_at, created_at)
+      VALUES (?, ?, ?, ?, 0, NULL, ?, ?)`);
+    const encoded = JSON.stringify(payload);
+    for (const extension of extensions) {
+      insert.run(extension, op, taskId, encoded, now, now);
+    }
+  }
+
+  /**
+   * Create a one-off or recurring task. One-off tasks have `recurrence = null` and enqueue
+   * `upsert_task` into `sync_outbox` for each extension in `syncExtensions` in the same transaction.
+   * Returns the created task row.
+   */
+  createTask({
+    title, project = null, notes = '', goal = '', status = 'open', priority = 'medium',
+    member_id = null, due = null, recurrence = undefined, schedule = null, every_minutes = null,
+    name = null, persona = null, collect = null, collect_timeout_minutes = null, prompt_file = null,
+    mode = 'read', size = null, tool = null, model = null, effort = null,
+    allowed_tools = [], disallowed_tools = [], timeout_minutes = null,
+    deep_size = null, deep_allow_paid = false, deep_max_per_hour = 4,
+    next_check_at = undefined, source = 'store', created_at = undefined, updated_at = undefined,
+    done_at = undefined,
+  }, { now = isoNow(), syncExtensions = [] } = {}) {
+    if (!isDue(due)) throw new StoreError('invalid due date; expected YYYY-MM-DD or null');
+    if (this.version < 25) {
+      const withDue = this.version >= 8;
+      const insert = this.db.prepare(`INSERT INTO tasks (id, project, title, notes, priority, assignee${withDue ? ', due' : ''}, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?${withDue ? ', ?' : ''}, ?, ?)`);
+      for (;;) {
+        const id = randomUUID().replaceAll('-', '').slice(0, 8);
+        try {
+          insert.run(id, project ?? '', title, notes, priority, '', ...(withDue ? [due] : []), now, now);
+          return this.getTask(id);
+        } catch (err) {
+          if (!/UNIQUE constraint failed: tasks\.id/.test(err.message)) throw new StoreError(`cannot create task: ${err.message}`);
+        }
+      }
+    }
+    const resolvedRecurrence = recurrence !== undefined
+      ? recurrence
+      : schedule ? 'schedule' : every_minutes !== null && every_minutes !== undefined ? 'every_minutes' : null;
+    if (resolvedRecurrence !== null && !TASK_RECURRENCES.includes(resolvedRecurrence)) {
+      throw new StoreError(`invalid task recurrence: ${resolvedRecurrence}`);
+    }
+    if (resolvedRecurrence && !member_id) throw new StoreError('recurring task requires a member');
+    if (!TASK_STATUSES.includes(status)) throw new StoreError(`invalid task status: ${status}`);
+    if (!TASK_PRIORITIES.includes(priority)) throw new StoreError(`invalid task priority: ${priority}`);
+    const createdAt = created_at ?? now;
+    const updatedAt = updated_at ?? createdAt;
+    const doneAt = done_at !== undefined ? done_at : status === 'done' ? updatedAt : null;
+    const nextCheck = resolvedRecurrence ? (next_check_at === undefined ? now : next_check_at) : null;
+    return inTransaction(this.db, () => {
+      this.#assertMemberExists(member_id);
+      const insert = this.db.prepare(`INSERT INTO tasks
+        (id, name, project, title, notes, goal, status, priority, member_id, due, done_at,
+         recurrence, schedule, every_minutes, persona, collect, collect_timeout_minutes, prompt_file,
+         mode, size, tool, model, effort, allowed_tools, disallowed_tools, timeout_minutes,
+         deep_size, deep_allow_paid, deep_max_per_hour, next_check_at, source, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      let id;
+      for (;;) {
+        id = randomUUID().replaceAll('-', '').slice(0, 8);
+        try {
+          insert.run(
+            id, name, project, title, notes, goal, status, priority, member_id, due, doneAt,
+            resolvedRecurrence, schedule, every_minutes, persona, collect, collect_timeout_minutes, prompt_file,
+            mode, size, tool, model, effort, JSON.stringify(allowed_tools ?? []), JSON.stringify(disallowed_tools ?? []),
+            timeout_minutes, deep_size, deep_allow_paid ? 1 : 0, deep_max_per_hour,
+            nextCheck, source, createdAt, updatedAt,
+          );
+          break;
+        } catch (err) {
+          if (!/UNIQUE constraint failed: tasks\.id/.test(err.message)) throw new StoreError(`cannot create task: ${err.message}`);
+        }
+      }
+      if (!resolvedRecurrence) {
+        this.#enqueueSyncTx(syncExtensions, 'upsert_task', { taskId: id }, now);
+      }
+      return this.getTask(id);
+    });
+  }
+
+  getTask(idOrName) {
+    if (this.version < 25) {
+      const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(idOrName);
+      return row ? { ...row } : null;
+    }
+    const id = this.resolveTaskId(idOrName);
+    if (!id) return null;
+    const row = this.db.prepare(`${TASK_SELECT} WHERE t.id = ?`).get(id);
     if (!row) return null;
-    return recurringTaskRow(row, this.pendingWakeReasons('task', row.id));
+    return taskRow(row, this.pendingWakeReasons('task', row.id));
   }
 
-  /** Wake an active recurring task by delivering an `in` wake message to its mailbox. */
-  wakeRecurringTask(id, reason = null, now = new Date().toISOString()) {
-    const text = typeof reason === 'string' ? reason.trim() : '';
-    this.deliver('task', id, { direction: 'in', kind: 'wake', text, at: now });
-    return this.getRecurringTask(id);
+  /** Open one-off tasks (status open or in_progress) of a project, oldest first. */
+  openTasks(project) {
+    return this.db.prepare(`SELECT t.id, t.title, t.member_id, COALESCE(m.name, '') AS assignee
+      FROM tasks t
+      LEFT JOIN members m ON m.id = t.member_id
+      WHERE t.recurrence IS NULL AND t.project = ? AND t.status IN (${OPEN_STATUSES.map(() => '?').join(', ')})
+      ORDER BY t.created_at, t.rowid`).all(project, ...OPEN_STATUSES).map((row) => ({ ...row }));
   }
 
-  setRecurringTaskSession(id, sessionId, startedAt) {
-    this.db.prepare('UPDATE recurring_tasks SET session_id = ?, session_started_at = ? WHERE id = ?').run(sessionId, startedAt, id);
+  /** Distinct non-empty project IDs from stored tasks. */
+  listProjects() {
+    return this.db.prepare("SELECT DISTINCT project FROM tasks WHERE project IS NOT NULL AND trim(project) <> '' ORDER BY project")
+      .all().map(({ project }) => ({ id: project, name: project }));
   }
 
-  listRecurringTasks({ status = 'all', memberId = null, teamId = null, project = null, source = null, includeRetired = true } = {}) {
-    const rows = this.db.prepare(`${RECURRING_SELECT}
-      WHERE (? = 'all' OR rt.status = ?)
-        AND (? = 1 OR rt.status <> 'retired')
-        AND (? IS NULL OR rt.member_id = ?)
-        AND (? IS NULL OR m.team_id = ?)
-        AND (? IS NULL OR rt.project = ?)
-        AND (? IS NULL OR rt.source = ?)
-      ORDER BY rt.next_check_at, rt.created_at, rt.id`)
-      .all(status, status, includeRetired ? 1 : 0, memberId, memberId, teamId, teamId, project, project, source, source);
-    const wakes = this.pendingWakeReasonsBatch('task', rows.map((r) => r.id));
-    return rows.map((row) => recurringTaskRow(row, wakes.get(row.id) ?? []));
+  /**
+   * List tasks filtered by recurrence, project, status, member, team, ids, source, and doneSince.
+   * `recurring`: true (recurring only), false (one-off only), or null (all).
+   * `status`: a TASK_STATUS, 'all', or null (excludes done and retired when doneSince is null).
+   */
+  listTasks({
+    recurring = false, project = null, status = null, memberId = null, teamId = null,
+    ids = null, source = null, includeRetired = false, doneSince = null,
+  } = {}) {
+    const where = [];
+    const params = [];
+    if (recurring === true) where.push('t.recurrence IS NOT NULL');
+    else if (recurring === false) where.push('t.recurrence IS NULL');
+    if (project !== null) { where.push('t.project = ?'); params.push(project); }
+    if (memberId !== null) { where.push('t.member_id = ?'); params.push(memberId); }
+    if (teamId !== null) { where.push('m.team_id = ?'); params.push(teamId); }
+    if (source !== null) { where.push('t.source = ?'); params.push(source); }
+    if (status === null && doneSince === null) {
+      where.push("t.status NOT IN ('done', 'retired')");
+    } else if (status !== null && status !== 'all') {
+      where.push('t.status = ?');
+      params.push(status);
+    } else if (!includeRetired) {
+      where.push("t.status <> 'retired'");
+    }
+    if (ids !== null) {
+      if (!ids.length) return [];
+      const resolved = [...new Set(ids.map((item) => this.resolveTaskId(item) ?? String(item)))];
+      where.push(`t.id IN (${resolved.map(() => '?').join(', ')})`);
+      params.push(...resolved);
+    }
+    const order = recurring === true ? 't.next_check_at, t.created_at, t.id' : 't.created_at, t.rowid';
+    const sql = `${TASK_SELECT} ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ${order}`;
+    const raw = this.db.prepare(sql).all(...params);
+    const wakes = this.pendingWakeReasonsBatch('task', raw.map((r) => r.id));
+    const rows = raw.map((row) => taskRow(row, wakes.get(row.id) ?? []));
+    return doneSince === null ? rows : filterDoneSince(rows, doneSince);
   }
 
-  setRecurringTaskStatus(id, status, now = new Date().toISOString(), { nextCheckAt = undefined } = {}) {
-    const existing = this.getRecurringTask(id);
+  /** Update task fields. One-off updates enqueue `upsert_task` in the same transaction. */
+  updateTask(idOrName, changes, { now = isoNow(), syncExtensions = [] } = {}) {
+    if (changes.due !== undefined && !isDue(changes.due)) throw new StoreError('invalid due date; expected YYYY-MM-DD or null');
+    if (changes.status !== undefined && !TASK_STATUSES.includes(changes.status)) {
+      throw new StoreError(`invalid task status: ${changes.status}`);
+    }
+    if (changes.priority !== undefined && !TASK_PRIORITIES.includes(changes.priority)) {
+      throw new StoreError(`invalid task priority: ${changes.priority}`);
+    }
+    const existing = this.getTask(idOrName);
     if (!existing) return null;
-    const next = nextCheckAt !== undefined
-      ? nextCheckAt
-      : status === 'active' ? (existing.schedule || existing.every_minutes ? existing.next_check_at : now) : existing.next_check_at;
-    this.db.prepare('UPDATE recurring_tasks SET status = ?, next_check_at = ?, updated_at = ? WHERE id = ?')
-      .run(status, next ?? now, now, id);
-    return this.getRecurringTask(id);
-  }
-
-  updateRecurringTask(id, changes, now = new Date().toISOString()) {
-    const existing = this.getRecurringTask(id);
-    if (!existing) return null;
-    const fields = RECURRING_FIELDS.filter((field) => changes[field] !== undefined);
+    const fields = TASK_UPDATE_COLUMNS.filter((field) => changes[field] !== undefined);
     if (!fields.length) return existing;
     const encode = (f) => {
       if (f === 'deep_allow_paid') return changes[f] ? 1 : 0;
@@ -1550,18 +1927,91 @@ export class Store {
       }
       return changes[f];
     };
-    this.db.prepare(`UPDATE recurring_tasks SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
-      .run(...fields.map(encode), now, id);
-    return this.getRecurringTask(id);
+    const doneAt = changes.status === 'done' && existing.status !== 'done' ? now
+      : changes.status !== undefined && changes.status !== 'done' ? null : existing.done_at;
+    return inTransaction(this.db, () => {
+      if (changes.member_id !== undefined) this.#assertMemberExists(changes.member_id);
+      this.db.prepare(`UPDATE tasks SET ${fields.map((f) => `${f} = ?`).join(', ')}, done_at = ?, updated_at = ? WHERE id = ?`)
+        .run(...fields.map(encode), doneAt, now, existing.id);
+      if (!existing.recurrence) {
+        this.#enqueueSyncTx(syncExtensions, 'upsert_task', { taskId: existing.id }, now);
+      }
+      return this.getTask(existing.id);
+    });
   }
 
-  removeRecurringTask(id) {
-    return this.db.prepare('DELETE FROM recurring_tasks WHERE id = ?').run(id).changes > 0;
+  setTaskStatus(idOrName, status, { now = isoNow(), nextCheckAt = undefined, syncExtensions = [] } = {}) {
+    if (!TASK_STATUSES.includes(status)) throw new StoreError(`invalid task status: ${status}`);
+    const existing = this.getTask(idOrName);
+    if (!existing) return null;
+    const doneAt = status === 'done' && existing.status !== 'done' ? now
+      : status !== 'done' ? null : existing.done_at;
+    const next = existing.recurrence
+      ? (nextCheckAt !== undefined
+        ? nextCheckAt
+        : status === 'open'
+          ? (existing.schedule || existing.every_minutes ? existing.next_check_at : now)
+          : existing.next_check_at)
+      : null;
+    return inTransaction(this.db, () => {
+      this.db.prepare('UPDATE tasks SET status = ?, done_at = ?, next_check_at = ?, updated_at = ? WHERE id = ?')
+        .run(status, doneAt, existing.recurrence ? (next ?? now) : null, now, existing.id);
+      if (!existing.recurrence) {
+        this.#enqueueSyncTx(syncExtensions, 'upsert_task', { taskId: existing.id }, now);
+      }
+      return this.getTask(existing.id);
+    });
   }
 
-  setRecurringTaskAwaitingReply(id, awaiting, now = new Date().toISOString()) {
-    this.db.prepare('UPDATE recurring_tasks SET awaiting_reply = ?, next_check_at = CASE WHEN ? THEN NULL ELSE ? END, updated_at = ? WHERE id = ?')
+  /** Wake an open recurring task by delivering an `in` wake message to its mailbox. */
+  wakeTask(idOrName, reason = null, now = isoNow()) {
+    const id = this.resolveTaskId(idOrName);
+    if (!id) throw new StoreError(`task not found: ${idOrName}`);
+    const text = typeof reason === 'string' ? reason.trim() : '';
+    this.deliver('task', id, { direction: 'in', kind: 'wake', text, at: now });
+    return this.getTask(id);
+  }
+
+  setTaskSession(idOrName, sessionId, startedAt) {
+    const id = this.resolveTaskId(idOrName) ?? idOrName;
+    this.db.prepare('UPDATE tasks SET session_id = ?, session_started_at = ? WHERE id = ?').run(sessionId, startedAt, id);
+  }
+
+  setTaskAwaitingReply(idOrName, awaiting, now = isoNow()) {
+    const id = this.resolveTaskId(idOrName) ?? idOrName;
+    this.db.prepare('UPDATE tasks SET awaiting_reply = ?, next_check_at = CASE WHEN ? THEN NULL ELSE ? END, updated_at = ? WHERE id = ?')
       .run(awaiting ? 1 : 0, awaiting ? 1 : 0, now, now, id);
+  }
+
+  removeTask(idOrName) {
+    const id = this.resolveTaskId(idOrName);
+    if (!id) return false;
+    return this.db.prepare('DELETE FROM tasks WHERE id = ?').run(id).changes > 0;
+  }
+
+  /** Add a comment to a task. Enqueues `comment_task` for one-off tasks in the same transaction. */
+  addComment(taskIdOrName, { author = '', body }, { now = isoNow(), syncExtensions = [] } = {}) {
+    const task = this.getTask(taskIdOrName);
+    if (!task) return null;
+    return inTransaction(this.db, () => {
+      const { lastInsertRowid } = this.db.prepare('INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)')
+        .run(task.id, author, body, now);
+      const commentId = Number(lastInsertRowid);
+      this.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(now, task.id);
+      if (!task.recurrence) {
+        this.#enqueueSyncTx(syncExtensions, 'comment_task', {
+          taskId: task.id,
+          payload: { comment_id: commentId, author, body, created_at: now },
+        }, now);
+      }
+      return { id: commentId, task_id: task.id, author, body, created_at: now };
+    });
+  }
+
+  comments(taskIdOrName) {
+    const id = this.resolveTaskId(taskIdOrName);
+    if (!id) return [];
+    return this.db.prepare('SELECT * FROM task_comments WHERE task_id = ? ORDER BY id').all(id).map((row) => ({ ...row }));
   }
 
   /** Map legacy routine runs (kind='task', task_id IS NULL, name=X) and routine:<name> memory to the synced task ID. */
@@ -1575,10 +2025,10 @@ export class Store {
   }
 
   /** Retire config/mod tasks whose name is no longer in `activeNames`. Returns retired IDs. */
-  retireMissingConfigTasks(activeNames, now = new Date().toISOString()) {
-    const rows = this.db.prepare("SELECT id, name FROM recurring_tasks WHERE source <> 'store' AND status <> 'retired'").all();
+  retireMissingConfigTasks(activeNames, now = isoNow()) {
+    const rows = this.db.prepare("SELECT id, name FROM tasks WHERE source <> 'store' AND status <> 'retired'").all();
     const retired = [];
-    const stmt = this.db.prepare("UPDATE recurring_tasks SET status = 'retired', updated_at = ? WHERE id = ?");
+    const stmt = this.db.prepare("UPDATE tasks SET status = 'retired', updated_at = ? WHERE id = ?");
     inTransaction(this.db, () => {
       for (const row of rows) {
         if (!activeNames.has(row.name)) {
@@ -1588,6 +2038,139 @@ export class Store {
       }
     });
     return retired;
+  }
+
+  // Sync extensions: external refs, durable outbox, pull cursors, and conflict-safe import.
+
+  getTaskRef(taskId, extension) {
+    const id = this.resolveTaskId(taskId);
+    if (!id) return null;
+    const row = this.db.prepare('SELECT ref FROM task_refs WHERE task_id = ? AND extension = ?').get(id, extension);
+    return row ? row.ref : null;
+  }
+
+  getTaskRefs(taskId) {
+    const id = this.resolveTaskId(taskId);
+    if (!id) return {};
+    const rows = this.db.prepare('SELECT extension, ref FROM task_refs WHERE task_id = ? ORDER BY extension').all(id);
+    return Object.fromEntries(rows.map((r) => [r.extension, r.ref]));
+  }
+
+  findTaskByRef(extension, ref) {
+    const row = this.db.prepare('SELECT task_id FROM task_refs WHERE extension = ? AND ref = ?').get(extension, String(ref));
+    return row ? this.getTask(row.task_id) : null;
+  }
+
+  setTaskRef(taskId, extension, ref, now = isoNow()) {
+    const id = this.resolveTaskId(taskId);
+    if (!id) throw new StoreError(`task not found: ${taskId}`);
+    this.db.prepare(`INSERT INTO task_refs (task_id, extension, ref, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (task_id, extension) DO UPDATE SET ref = excluded.ref, updated_at = excluded.updated_at`)
+      .run(id, extension, String(ref), now);
+  }
+
+  enqueueSync(extension, op, { taskId = null, payload = {} } = {}, now = isoNow()) {
+    const { lastInsertRowid } = this.db.prepare(`INSERT INTO sync_outbox
+      (extension, op, task_id, payload, attempts, last_error, next_attempt_at, created_at)
+      VALUES (?, ?, ?, ?, 0, NULL, ?, ?)`).run(extension, op, taskId, JSON.stringify(payload), now, now);
+    return Number(lastInsertRowid);
+  }
+
+  listPendingOutbox({ extension = null, due = null } = {}) {
+    const where = ['delivered_at IS NULL'];
+    const params = [];
+    if (extension !== null) { where.push('extension = ?'); params.push(extension); }
+    if (due !== null) { where.push('julianday(next_attempt_at) <= julianday(?)'); params.push(due); }
+    return this.db.prepare(`SELECT * FROM sync_outbox WHERE ${where.join(' AND ')} ORDER BY id ASC`)
+      .all(...params).map((row) => ({ ...row, payload: JSON.parse(row.payload) }));
+  }
+
+  hasPendingUpsert(extension, taskId) {
+    return Boolean(this.db.prepare(
+      "SELECT 1 FROM sync_outbox WHERE extension = ? AND task_id = ? AND op = 'upsert_task' AND delivered_at IS NULL LIMIT 1",
+    ).get(extension, taskId));
+  }
+
+  markOutboxDelivered(id, now = isoNow()) {
+    this.db.prepare('UPDATE sync_outbox SET delivered_at = ?, last_error = NULL WHERE id = ?').run(now, id);
+  }
+
+  recordOutboxError(id, error, { nextAttemptAt }) {
+    this.db.prepare('UPDATE sync_outbox SET attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?')
+      .run(String(error), nextAttemptAt, id);
+  }
+
+  getSyncCursor(extension) {
+    const row = this.db.prepare('SELECT cursor FROM sync_cursors WHERE extension = ?').get(extension);
+    return row ? row.cursor : null;
+  }
+
+  setSyncCursor(extension, cursor, now = isoNow()) {
+    this.db.prepare(`INSERT INTO sync_cursors (extension, cursor, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT (extension) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`)
+      .run(extension, cursor ?? null, now);
+  }
+
+  /**
+   * Import one task pulled from `extension` by external `ref`.
+   * New refs create a one-off task in the store; existing refs update only if remote `updated_at`
+   * is strictly newer than the stored `updated_at` (newest updated_at wins).
+   * Never echoes back to `extension`; enqueues `upsert_task` for `otherExtensions`.
+   */
+  applyPulledTask(extension, remote, { now = isoNow(), otherExtensions = [], warn = () => {} } = {}) {
+    const ref = String(remote.ref);
+    const updatedAt = remote.updated_at && !Number.isNaN(Date.parse(remote.updated_at)) ? remote.updated_at : now;
+    const status = TASK_STATUSES.includes(remote.status) ? remote.status : 'open';
+    const priority = TASK_PRIORITIES.includes(remote.priority) ? remote.priority : 'medium';
+    const due = remote.due !== undefined && isDue(remote.due) ? remote.due : null;
+    const project = typeof remote.project === 'string' ? remote.project : '';
+    const notes = typeof remote.notes === 'string' ? remote.notes : '';
+    const title = String(remote.title).trim();
+
+    let memberId = null;
+    if (remote.assignee !== undefined && remote.assignee !== null && String(remote.assignee).trim() !== '') {
+      const member = this.getMember(String(remote.assignee).trim());
+      if (member) memberId = member.id;
+      else warn(`unknown assignee '${remote.assignee}' for ref ${ref}; leaving unassigned`);
+    }
+
+    return inTransaction(this.db, () => {
+      const existing = this.findTaskByRef(extension, ref);
+      if (!existing) {
+        const doneAt = status === 'done' ? updatedAt : null;
+        let id;
+        const insert = this.db.prepare(`INSERT INTO tasks
+          (id, project, title, notes, status, priority, member_id, due, done_at, source, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'store', ?, ?)`);
+        for (;;) {
+          id = randomUUID().replaceAll('-', '').slice(0, 8);
+          try {
+            insert.run(id, project, title, notes, status, priority, memberId, due, doneAt, updatedAt, updatedAt);
+            break;
+          } catch (err) {
+            if (!/UNIQUE constraint failed: tasks\.id/.test(err.message)) throw err;
+          }
+        }
+        this.setTaskRef(id, extension, ref, now);
+        this.#enqueueSyncTx(otherExtensions, 'upsert_task', { taskId: id }, now);
+        return { action: 'created', task: this.getTask(id) };
+      }
+
+      const remoteMs = Date.parse(updatedAt);
+      const localMs = Date.parse(existing.updated_at);
+      if (!Number.isFinite(remoteMs) || (Number.isFinite(localMs) && remoteMs <= localMs)) {
+        return { action: 'skipped', task: existing };
+      }
+      const doneAt = status === 'done' && existing.status !== 'done' ? updatedAt
+        : status !== 'done' ? null : existing.done_at;
+      const nextMemberId = remote.assignee === undefined ? existing.member_id : memberId;
+      this.db.prepare(`UPDATE tasks SET project = ?, title = ?, notes = ?, status = ?, priority = ?,
+        member_id = ?, due = ?, done_at = ?, updated_at = ? WHERE id = ?`)
+        .run(project || existing.project, title, notes, status, priority, nextMemberId,
+          remote.due === undefined ? existing.due : due, doneAt, updatedAt, existing.id);
+      this.#enqueueSyncTx(otherExtensions, 'upsert_task', { taskId: existing.id }, now);
+      return { action: 'updated', task: this.getTask(existing.id) };
+    });
   }
 
   // Teams (departments owning a conversation thread, a lead member, members, responsibilities, and watches).
@@ -1687,13 +2270,13 @@ export class Store {
     const existing = this.getTeam(idOrName);
     if (!existing) return null;
     return inTransaction(this.db, () => {
-      const active = this.db.prepare(`SELECT COUNT(*) AS n FROM recurring_tasks
-        WHERE member_id IN (SELECT id FROM members WHERE team_id = ?) AND status = 'active'`).get(existing.id).n;
+      const active = this.db.prepare(`SELECT COUNT(*) AS n FROM tasks
+        WHERE recurrence IS NOT NULL AND member_id IN (SELECT id FROM members WHERE team_id = ?) AND status = 'open'`).get(existing.id).n;
       if (active > 0 && !withTasks) {
         throw new StoreError(`team '${existing.name}' owns ${active} active recurring ${active === 1 ? 'task' : 'tasks'}; pause or remove them first, or pass --with-tasks`);
       }
       if (withTasks) {
-        this.db.prepare('DELETE FROM recurring_tasks WHERE member_id IN (SELECT id FROM members WHERE team_id = ?)').run(existing.id);
+        this.db.prepare('DELETE FROM tasks WHERE recurrence IS NOT NULL AND member_id IN (SELECT id FROM members WHERE team_id = ?)').run(existing.id);
       }
       this.db.prepare('DELETE FROM teams WHERE id = ?').run(existing.id);
       return existing;
@@ -1892,16 +2475,17 @@ export class Store {
   }
 
   #updateTaskAfterRun(taskId, { status, digest, nextCheckAt, readMessageIds = [] }, now) {
-    if (digest !== undefined) this.db.prepare('UPDATE recurring_tasks SET digest = ? WHERE id = ?').run(digest, taskId);
+    if (digest !== undefined) this.db.prepare('UPDATE tasks SET digest = ? WHERE id = ?').run(digest, taskId);
     const markRead = this.db.prepare("UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'task' AND owner_id = ? AND direction = 'in' AND read_at IS NULL");
     for (const id of readMessageIds) markRead.run(now, id, taskId);
-    this.db.prepare(`UPDATE recurring_tasks SET last_run_at = ?,
+    this.db.prepare(`UPDATE tasks SET last_run_at = ?,
       next_check_at = CASE WHEN EXISTS (SELECT 1 FROM messages WHERE owner_kind = 'task' AND owner_id = ? AND direction = 'in' AND read_at IS NULL)
         THEN ? ELSE ? END,
       awaiting_reply = CASE WHEN EXISTS (SELECT 1 FROM messages WHERE owner_kind = 'task' AND owner_id = ? AND direction = 'in' AND read_at IS NULL)
         THEN 0 ELSE awaiting_reply END,
       status = CASE WHEN ? = 'done' THEN 'done' ELSE status END,
-      updated_at = ? WHERE id = ?`).run(now, taskId, now, nextCheckAt, taskId, status, now, taskId);
+      done_at = CASE WHEN ? = 'done' THEN ? ELSE done_at END,
+      updated_at = ? WHERE id = ?`).run(now, taskId, now, nextCheckAt, taskId, status, status, now, now, taskId);
   }
 
   #updateTeamAfterRun(teamId, { digest, nextCheckAt, readMessageIds = [], readUpdateIds = [], readLeadUpdateIds = [] }, now) {
@@ -1911,7 +2495,7 @@ export class Store {
     if (readUpdateIds.length) {
       const markUpdateRead = this.db.prepare(`UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'task'
         AND direction = 'out' AND kind = 'update' AND read_at IS NULL
-        AND owner_id IN (SELECT rt.id FROM recurring_tasks rt JOIN members m ON m.id = rt.member_id WHERE m.team_id = ?)`);
+        AND owner_id IN (SELECT t.id FROM tasks t JOIN members m ON m.id = t.member_id WHERE m.team_id = ?)`);
       for (const id of readUpdateIds) markUpdateRead.run(now, id, teamId);
     }
     if (readLeadUpdateIds.length) {
@@ -1937,17 +2521,17 @@ export class Store {
     if (after !== null) { where.push('r.id > ?'); params.push(after); }
     if (taskId !== null) { where.push('r.task_id = ?'); params.push(taskId); }
     if (teamId !== null) { where.push('COALESCE(t.id, mt.id) = ?'); params.push(teamId); }
-    if (memberId !== null) { where.push('COALESCE(r.member_id, rt.member_id) = ?'); params.push(memberId); }
+    if (memberId !== null) { where.push('COALESCE(r.member_id, tk.member_id) = ?'); params.push(memberId); }
     if (changedSince !== null) {
       where.push('(r.started_at >= ? OR r.ended_at >= ?)');
       params.push(changedSince, changedSince);
     }
-    const rows = this.db.prepare(`SELECT r.*, rt.title AS task_title, rt.name AS task_name, rt.persona AS task_persona, rt.source AS task_source,
+    const rows = this.db.prepare(`SELECT r.*, tk.title AS task_title, tk.name AS task_name, tk.persona AS task_persona, tk.source AS task_source,
       m.id AS member_meta_id, m.name AS member_name,
       COALESCE(t.id, mt.id) AS team_meta_id, COALESCE(t.name, mt.name) AS team_name
       FROM runs r
-      LEFT JOIN recurring_tasks rt ON r.kind = 'task' AND rt.id = r.task_id
-      LEFT JOIN members m ON m.id = COALESCE(r.member_id, rt.member_id)
+      LEFT JOIN tasks tk ON r.kind = 'task' AND tk.id = r.task_id
+      LEFT JOIN members m ON m.id = COALESCE(r.member_id, tk.member_id)
       LEFT JOIN teams t ON r.kind = 'team' AND t.id = r.team_id
       LEFT JOIN teams mt ON mt.id = m.team_id
       WHERE ${where.join(' AND ')}
@@ -1977,91 +2561,6 @@ export class Store {
   hasRunSince(id, since, exceptRunId = null) {
     return Boolean(this.db.prepare("SELECT 1 FROM runs WHERE kind = 'task' AND task_id = ? AND id IS NOT ? AND julianday(started_at) >= julianday(?) LIMIT 1")
       .get(id, exceptRunId, since));
-  }
-
-  // Tasks of the local tracker.
-
-  createTask({ project, title, notes = '', priority = 'medium', assignee = '', due = null }) {
-    if (!isDue(due)) throw new StoreError('invalid due date; expected YYYY-MM-DD or null');
-    const now = isoNow();
-    const withDue = this.version >= 8;
-    const insert = this.db.prepare(`INSERT INTO tasks (id, project, title, notes, priority, assignee${withDue ? ', due' : ''}, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?${withDue ? ', ?' : ''}, ?, ?)`);
-    for (;;) {
-      const id = randomUUID().replaceAll('-', '').slice(0, 8);
-      try {
-        insert.run(id, project, title, notes, priority, assignee, ...(withDue ? [due] : []), now, now);
-        return id;
-      } catch (err) {
-        if (!/UNIQUE constraint failed: tasks\.id/.test(err.message)) throw new StoreError(`cannot create task: ${err.message}`);
-      }
-    }
-  }
-
-  /** Open tasks (status open or in_progress) of a project, oldest first. */
-  openTasks(project) {
-    return this.db.prepare(`SELECT id, title, assignee FROM tasks WHERE project = ? AND status IN (${OPEN_STATUSES.map(() => '?').join(', ')})
-      ORDER BY created_at, rowid`).all(project, ...OPEN_STATUSES).map((row) => ({ ...row }));
-  }
-
-  getTask(id) {
-    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
-    return row ? { ...row } : null;
-  }
-
-  setTaskStatus(id, status) {
-    this.updateTask(id, { status });
-  }
-
-  /**
-   * Tasks filtered by project, assignee and ids. `status` is one of the task statuses,
-   * 'all', or null for every task that is not done. Oldest first.
-   */
-  listTasks({ project = null, status = null, assignee = null, ids = null, doneSince = null } = {}) {
-    const where = [];
-    const params = [];
-    if (project !== null) { where.push('project = ?'); params.push(project); }
-    if (assignee !== null) { where.push('assignee = ?'); params.push(assignee); }
-    if (status === null && doneSince === null) where.push("status <> 'done'");
-    else if (status !== null && status !== 'all') { where.push('status = ?'); params.push(status); }
-    if (ids !== null) {
-      if (!ids.length) return [];
-      where.push(`id IN (${ids.map(() => '?').join(', ')})`);
-      params.push(...ids);
-    }
-    const sql = `SELECT * FROM tasks ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at, rowid`;
-    const rows = this.db.prepare(sql).all(...params).map((row) => ({ ...row }));
-    return doneSince === null ? rows : filterDoneSince(rows, doneSince);
-  }
-
-  /** Change some task fields. Returns the task, or null if missing. */
-  updateTask(id, changes) {
-    if (changes.due !== undefined && !isDue(changes.due)) throw new StoreError('invalid due date; expected YYYY-MM-DD or null');
-    const fields = TASK_FIELDS.filter((field) => changes[field] !== undefined);
-    if (fields.length) {
-      const old = this.getTask(id);
-      if (!old) return null;
-      const now = isoNow();
-      const doneAt = changes.status === 'done' && old.status !== 'done' ? now
-        : changes.status !== undefined && changes.status !== 'done' ? null : old.done_at;
-      this.db.prepare(`UPDATE tasks SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ?, done_at = ? WHERE id = ?`)
-        .run(...fields.map((f) => changes[f]), now, doneAt, id);
-    }
-    return this.getTask(id);
-  }
-
-  /** Add a comment to a task. Returns the comment, or null if the task does not exist. */
-  addComment(taskId, { author = '', body }) {
-    if (!this.getTask(taskId)) return null;
-    const createdAt = isoNow();
-    const { lastInsertRowid } = this.db.prepare('INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)')
-      .run(taskId, author, body, createdAt);
-    this.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(createdAt, taskId);
-    return { id: Number(lastInsertRowid), task_id: taskId, author, body, created_at: createdAt };
-  }
-
-  comments(taskId) {
-    return this.db.prepare('SELECT * FROM task_comments WHERE task_id = ? ORDER BY id').all(taskId).map((row) => ({ ...row }));
   }
 
   // Memory notes.
@@ -2243,15 +2742,18 @@ export class Store {
     return this.db.prepare('SELECT * FROM presence ORDER BY started_at, session').all().map((row) => ({ ...row }));
   }
 
-  /** Store a report and its findings (with their task ids) in one transaction. */
-  recordReport({ runId = null, project, source, title, status, summary, body, findings = [] }) {
+  /** Store a report and its findings (with their task ids), enqueuing `publish_report` in the same transaction. */
+  recordReport({ runId = null, project, source, title, status, summary, body, findings = [] }, { syncExtensions = [], now = isoNow() } = {}) {
     return inTransaction(this.db, () => {
       const { lastInsertRowid } = this.db.prepare(`INSERT INTO reports (run_id, project, source, title, status, summary, body, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(runId, project, source, title, status, summary, body, isoNow());
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(runId, project, source, title, status, summary, body, now);
       const reportId = Number(lastInsertRowid);
       const insert = this.db.prepare(`INSERT INTO findings (report_id, position, severity, title, evidence, proposal, task_id)
         VALUES (?, ?, ?, ?, ?, ?, ?)`);
       findings.forEach((f, i) => insert.run(reportId, i, f.severity, f.title, f.evidence, f.proposal, f.task ?? null));
+      this.#enqueueSyncTx(syncExtensions, 'publish_report', {
+        payload: { report_id: reportId, project, source, title, status, summary, body, findings },
+      }, now);
       return reportId;
     });
   }

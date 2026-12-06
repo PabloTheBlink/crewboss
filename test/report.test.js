@@ -5,7 +5,15 @@ import { parseReport } from '../src/report-parser.js';
 import {
   agentMarkdown, formatOpenTasks, planTasks, publishTaskReport, reportBody,
 } from '../src/reports.js';
-import { RECURRING_TASK, answerWith, fakeTracker } from './helpers.js';
+import { openStore } from '../src/store.js';
+import { answerWith, tmpDir } from './helpers.js';
+
+function makeReportStore() {
+  const store = openStore(tmpDir());
+  const ops = store.createMember({ name: 'Ops' });
+  const target = { name: 'audit', project: 'project-20', assignee: ops.name, memberId: ops.id };
+  return { store, ops, target };
+}
 
 const TITLE = 'audit 2026-11-23 10:00';
 const finding = (title, severity = 'high') => ({ title, severity, evidence: '500', proposal: 'Fix' });
@@ -70,91 +78,104 @@ test('dedups high/medium findings by title and assignee against open tasks and w
   assert.equal(findings[0].task, undefined, 'input findings are not mutated');
 });
 
-test('dry run prints the report and planned tasks and only reads tasks', async () => {
-  const tracker = fakeTracker([{ id: 'existing', title: 'Broken URL', assignee: '12', project: 'project-99' }]);
+test('dry run prints the report and planned tasks without writing to the store', () => {
+  const { store, ops, target } = makeReportStore();
+  store.createTask({ project: 'project-99', title: 'Broken URL', member_id: ops.id });
   const report = { status: 'issues', summary: 'One issue', findings: [finding('Broken URL')] };
-  const { lines } = await publishTaskReport(tracker, RECURRING_TASK, report, { dryRun: true, title: TITLE, body: 'Body', status: 'issues' });
+  const { lines } = publishTaskReport(store, target, report, { dryRun: true, title: TITLE, body: 'Body', status: 'issues' });
   assert.match(lines[0], /^report audit: audit 2026-11-23 10:00 \[issues\]/);
   assert.equal(lines.length, 2, 'a task in another project does not deduplicate');
-  assert.match(lines[1], /task project project-20: Broken URL \(assignee 12\)/);
-  assert.deepEqual(tracker.calls, [['openTasks', { project: 'project-20' }]]);
+  assert.match(lines[1], /task project project-20: Broken URL \(assignee Ops\)/);
+  assert.equal(store.openTasks('project-20').length, 0);
+  assert.equal(store.listReports().length, 0);
+  store.close();
 });
 
-test('creates tasks before publishing and links the task id to every matching finding', async () => {
-  const tracker = fakeTracker();
+test('creates tasks before publishing and links the task id to every matching finding', () => {
+  const { store, ops, target } = makeReportStore();
   const report = { status: 'issues', summary: 'One issue', findings: [finding('Broken URL'), finding('Broken URL')] };
-  await publishTaskReport(tracker, RECURRING_TASK, report, { title: TITLE, body: 'Body', status: 'issues' });
-  assert.deepEqual(tracker.calls.map(([op]) => op), ['openTasks', 'createTask', 'publishReport']);
-  assert.deepEqual(tracker.calls[1][1], {
-    project: 'project-20', title: 'Broken URL', notes: 'Evidence: 500\n\nProposal: Fix', priority: 'high', assignee: '12',
-  });
-  const [published] = tracker.reports();
-  assert.deepEqual(published.findings.map((f) => f.task), ['task-1', 'task-1']);
-  assert.equal(published.project, 'project-20');
-  assert.equal(published.source, 'audit');
+  const { reportId } = publishTaskReport(store, target, report, { title: TITLE, body: 'Body', status: 'issues' });
+  const tasks = store.listTasks({ project: 'project-20' });
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].title, 'Broken URL');
+  assert.equal(tasks[0].notes, 'Evidence: 500\n\nProposal: Fix');
+  assert.equal(tasks[0].priority, 'high');
+  assert.equal(tasks[0].member_id, ops.id);
+  const stored = store.getReport(reportId);
+  assert.deepEqual(stored.findings.map((f) => f.task_id), [tasks[0].id, tasks[0].id]);
+  assert.equal(stored.project, 'project-20');
+  assert.equal(stored.source, 'audit');
+  store.close();
 });
 
-test('links an existing open task in the same project instead of creating one', async () => {
-  const tracker = fakeTracker([{ id: 'existing', title: 'Broken URL', assignee: '12', project: 'project-20' }]);
+test('links an existing open task in the same project instead of creating one', () => {
+  const { store, ops, target } = makeReportStore();
+  const existing = store.createTask({ project: 'project-20', title: 'Broken URL', member_id: ops.id });
   const report = { status: 'issues', summary: 'One issue', findings: [finding('Broken URL', 'medium')] };
-  await publishTaskReport(tracker, RECURRING_TASK, report, { title: TITLE, body: 'Body', status: 'issues' });
-  assert.deepEqual(tracker.calls.map(([op]) => op), ['openTasks', 'publishReport']);
-  assert.equal(tracker.reports()[0].findings[0].task, 'existing');
+  const { reportId } = publishTaskReport(store, target, report, { title: TITLE, body: 'Body', status: 'issues' });
+  assert.equal(store.listTasks({ project: 'project-20' }).length, 1);
+  assert.equal(store.getReport(reportId).findings[0].task_id, existing.id);
+  store.close();
 });
 
-test('low findings never create tasks nor read open tasks', async () => {
-  const tracker = fakeTracker();
-  await publishTaskReport(tracker, RECURRING_TASK, { status: 'ok', summary: 'Fine', findings: [finding('Nit', 'low')] },
+test('low findings never create tasks', () => {
+  const { store, target } = makeReportStore();
+  publishTaskReport(store, target, { status: 'ok', summary: 'Fine', findings: [finding('Nit', 'low')] },
     { title: TITLE, body: '', status: 'ok' });
-  assert.deepEqual(tracker.calls.map(([op]) => op), ['publishReport']);
+  assert.equal(store.listTasks({ status: 'all' }).length, 0);
+  assert.equal(store.listReports().length, 1);
+  store.close();
 });
 
-const created = (tracker) => tracker.calls.filter(([op]) => op === 'createTask').map(([, a]) => a);
-const opened = (tracker) => tracker.calls.filter(([op]) => op === 'openTasks').map(([, a]) => a.project);
-
-test('a finding without project goes to the routine project', async () => {
-  const tracker = fakeTracker();
-  await publishTaskReport(tracker, RECURRING_TASK, { status: 'issues', summary: 's', findings: [finding('A')] },
+test('a finding without project goes to the routine project', () => {
+  const { store, target } = makeReportStore();
+  publishTaskReport(store, target, { status: 'issues', summary: 's', findings: [finding('A')] },
     { title: TITLE, body: '', status: 'issues' });
-  assert.deepEqual(created(tracker).map((a) => a.project), ['project-20']);
+  assert.deepEqual(store.listTasks().map((t) => t.project), ['project-20']);
+  store.close();
 });
 
-test('a finding with project goes to that project and is deduplicated there', async () => {
-  const tracker = fakeTracker([{ id: 'known', title: 'B', assignee: '12', project: 'web' }]);
+test('a finding with project goes to that project and is deduplicated there', () => {
+  const { store, ops, target } = makeReportStore();
+  const known = store.createTask({ project: 'web', title: 'B', member_id: ops.id });
   const findings = [{ ...finding('A'), project: 'web' }, { ...finding('B'), project: 'web' }];
-  await publishTaskReport(tracker, RECURRING_TASK, { status: 'issues', summary: 's', findings }, { title: TITLE, body: '', status: 'issues' });
-  assert.deepEqual(created(tracker).map((a) => [a.project, a.title]), [['web', 'A']]);
-  assert.deepEqual(opened(tracker), ['web']);
-  const published = tracker.reports()[0];
-  assert.equal(published.project, 'project-20', 'the report stays with the routine');
-  assert.deepEqual(published.findings.map((f) => f.task), ['task-2', 'known']);
+  const { reportId } = publishTaskReport(store, target, { status: 'issues', summary: 's', findings }, { title: TITLE, body: '', status: 'issues' });
+  const webTasks = store.listTasks({ project: 'web' });
+  assert.deepEqual(webTasks.map((t) => t.title), ['B', 'A']);
+  const createdA = webTasks.find((t) => t.title === 'A');
+  const stored = store.getReport(reportId);
+  assert.equal(stored.project, 'project-20', 'the report stays with the task');
+  assert.deepEqual(stored.findings.map((f) => f.task_id), [createdA.id, known.id]);
+  store.close();
 });
 
-test('findings of two projects create each task in its own project, reading each project once', async () => {
-  const tracker = fakeTracker();
+test('findings of two projects create each task in its own project', () => {
+  const { store, target } = makeReportStore();
   const findings = [
     { ...finding('A'), project: 'web' }, { ...finding('B'), project: 'api' }, { ...finding('C'), project: 'web' }, finding('D'),
   ];
-  await publishTaskReport(tracker, RECURRING_TASK, { status: 'issues', summary: 's', findings }, { title: TITLE, body: '', status: 'issues' });
-  assert.deepEqual(opened(tracker), ['web', 'api', 'project-20']);
-  assert.deepEqual(created(tracker).map((a) => [a.project, a.title]),
+  publishTaskReport(store, target, { status: 'issues', summary: 's', findings }, { title: TITLE, body: '', status: 'issues' });
+  assert.deepEqual(store.listTasks().map((t) => [t.project, t.title]),
     [['web', 'A'], ['api', 'B'], ['web', 'C'], ['project-20', 'D']]);
+  store.close();
 });
 
-test('an invalid finding project falls back to the routine project', async () => {
+test('an invalid finding project falls back to the routine project', () => {
   for (const bad of ['', ' web', 'web ', 42, null, {}]) {
-    const tracker = fakeTracker();
-    await publishTaskReport(tracker, RECURRING_TASK, { status: 'issues', summary: 's', findings: [{ ...finding('A'), project: bad }] },
+    const { store, target } = makeReportStore();
+    publishTaskReport(store, target, { status: 'issues', summary: 's', findings: [{ ...finding('A'), project: bad }] },
       { title: TITLE, body: '', status: 'issues' });
-    assert.deepEqual(created(tracker).map((a) => a.project), ['project-20'], JSON.stringify(bad));
+    assert.deepEqual(store.listTasks().map((t) => t.project), ['project-20'], JSON.stringify(bad));
+    store.close();
   }
 });
 
-test('publishes each supported report status',async () => {
+test('publishes each supported report status', () => {
   for (const status of ['ok', 'issues', 'error', 'skipped']) {
-    const tracker = fakeTracker();
-    await publishTaskReport(tracker, RECURRING_TASK, { status, summary: 'Result', findings: [] }, { title: TITLE, body: 'Body', status });
-    assert.equal(tracker.reports()[0].status, status);
+    const { store, target } = makeReportStore();
+    const { reportId } = publishTaskReport(store, target, { status, summary: 'Result', findings: [] }, { title: TITLE, body: 'Body', status });
+    assert.equal(store.getReport(reportId).status, status);
+    store.close();
   }
 });
 

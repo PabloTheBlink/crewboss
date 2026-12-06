@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
-import { FileTracker } from '../src/trackers/file.js';
+import { FileSync } from '../src/sync/index.js';
 import { renderUnits, manageUnits } from '../src/units.js';
 import { renderPlist, manageLaunchd } from '../src/launchd.js';
 import { isoNow } from '../src/rundir.js';
@@ -37,7 +37,7 @@ test('migration 9 backfills updated_at and done_at from existing task timestamps
 
 test('local updated_at and done_at transition on change, comment, done and reopen', () => {
   const db = openStore(tmpDir());
-  const id = db.createTask({ project: 'p', title: 'A' });
+  const { id } = db.createTask({ project: 'p', title: 'A' });
   assert.match(db.getTask(id).updated_at, /T.*[+-]\d\d:\d\d$/);
   assert.equal(db.getTask(id).done_at, null);
   db.updateTask(id, { title: 'B' });
@@ -54,23 +54,18 @@ test('local updated_at and done_at transition on change, comment, done and reope
   db.close();
 });
 
-test('file tracker stores timestamps and updates them on changes and comments', async () => {
+test('file sync mirrors timestamps and updates them on changes and comments', async () => {
   let clock = '2026-01-01T10:00:00Z';
-  const tracker = new FileTracker(tmpDir(), { now: () => new Date(clock) });
-  const id = await tracker.createTask('p', 'A', '', 'high', '');
+  const dir = tmpDir();
+  const ext = new FileSync(dir, { now: () => new Date(clock) });
+  await ext.upsertTask({ task: { id: 'a1b2c3d4', project: 'p', title: 'A', priority: 'high', status: 'open', created_at: isoNow(new Date(clock)), updated_at: isoNow(new Date(clock)), done_at: null } });
   clock = '2026-01-02T10:00:00Z';
-  await tracker.updateTask(id, { status: 'done' });
-  assert.equal((await tracker.getTask(id)).done_at, isoNow(new Date('2026-01-02T10:00:00Z')));
+  await ext.upsertTask({ ref: 'a1b2c3d4', task: { id: 'a1b2c3d4', project: 'p', title: 'A', priority: 'high', status: 'done', updated_at: isoNow(new Date(clock)), done_at: isoNow(new Date(clock)) } });
+  assert.equal(ext.readTasks()[0].done_at, isoNow(new Date('2026-01-02T10:00:00Z')));
   clock = '2026-01-03T10:00:00Z';
-  await tracker.commentTask(id, 'me', 'Hi');
-  assert.equal((await tracker.getTask(id)).updated_at, isoNow(new Date('2026-01-03T10:00:00Z')));
-  assert.equal((await tracker.getTask(id)).done_at, isoNow(new Date('2026-01-02T10:00:00Z')));
-  await tracker.updateTask(id, { status: 'open' });
-  assert.equal((await tracker.getTask(id)).done_at, null);
-  clock = '2026-01-04T10:00:00Z';
-  await tracker.updateTask(id, { status: 'done' });
-  assert.deepEqual((await tracker.listTasks({ doneSince: '2026-01-04' })).map((row) => row.id), [id]);
-  assert.deepEqual(await tracker.listTasks({ status: 'done', doneSince: '2026-01-05' }), []);
+  await ext.commentTask({ ref: 'a1b2c3d4', author: 'me', body: 'Hi' });
+  assert.equal(ext.readTasks()[0].updated_at, isoNow(new Date('2026-01-03T10:00:00Z')));
+  assert.equal(ext.readTasks()[0].done_at, isoNow(new Date('2026-01-02T10:00:00Z')));
 });
 
 test('done_since filters store and CLI while combining status filters', async () => {
@@ -78,9 +73,9 @@ test('done_since filters store and CLI while combining status filters', async ()
   assert.equal(parseDoneSince('2026-01-02T12:30').getTime(), new Date(2026, 0, 2, 12, 30).getTime());
   const { root } = makeWorkspace();
   const db = openStore(root);
-  const open = db.createTask({ project: 'p', title: 'Open' });
-  const old = db.createTask({ project: 'p', title: 'Old' });
-  const recent = db.createTask({ project: 'p', title: 'Recent' });
+  const open = db.createTask({ project: 'p', title: 'Open' }).id;
+  const old = db.createTask({ project: 'p', title: 'Old' }).id;
+  const recent = db.createTask({ project: 'p', title: 'Recent' }).id;
   db.updateTask(old, { status: 'done' });
   db.updateTask(recent, { status: 'done' });
   db.db.prepare('UPDATE tasks SET done_at = ? WHERE id = ?').run('2026-01-01T00:00:00+00:00', old);
@@ -97,27 +92,24 @@ test('done_since filters store and CLI while combining status filters', async ()
 
 test('tidy selects by age, comments, dry runs, and skips missing updated_at', async () => {
   const { root } = makeWorkspace({ tidy: { stale_after_days: 7 } });
-  const changed = [];
-  const comments = [];
-  const tasks = [
-    { id: 'old', status: 'in_progress', updated_at: '2026-01-01T10:00:00+00:00' },
-    { id: 'new', status: 'in_progress', updated_at: '2026-01-09T10:00:00+00:00' },
-    { id: 'missing', status: 'in_progress' },
-  ];
-  const tracker = { listTasks: async () => tasks, getTask: async () => null,
-    updateTask: async (id, changes) => { changed.push([id, changes]); return { id, ...changes }; },
-    commentTask: async (id, author, body) => { comments.push([id, author, body]); return {}; } };
-  const deps = { tracker, now: at('2026-01-10T12:00:00Z') };
+  const db = openStore(root);
+  const old = db.createTask({ project: 'p', title: 'Old', status: 'in_progress' }, { now: '2026-01-01T10:00:00+00:00' }).id;
+  const fresh = db.createTask({ project: 'p', title: 'New', status: 'in_progress' }, { now: '2026-01-09T10:00:00+00:00' }).id;
+  const missing = db.createTask({ project: 'p', title: 'Missing', status: 'in_progress' }, { now: '' }).id;
+  const deps = { store: db, now: at('2026-01-10T12:00:00Z') };
   const preview = await run(root, ['tidy', '--dry-run', '--json'], deps);
   assert.equal(preview.code, 0);
-  assert.deepEqual(JSON.parse(preview.out).changed.map((row) => row.id), ['old']);
-  assert.deepEqual(JSON.parse(preview.out).skipped.map((row) => row.id), ['missing']);
-  assert.deepEqual(changed, []);
+  assert.deepEqual(JSON.parse(preview.out).changed.map((row) => row.id), [old]);
+  assert.deepEqual(JSON.parse(preview.out).skipped.map((row) => row.id), [missing]);
+  assert.equal(db.getTask(old).status, 'in_progress');
   const result = await run(root, ['tidy'], deps);
   assert.equal(result.code, 0);
-  assert.deepEqual(changed, [['old', { status: 'open' }]]);
-  assert.deepEqual(comments, [['old', 'crewboss', 'Moved back to open by crewboss task tidy: no activity for 7 days (last update 2026-01-01).']]);
-  assert.match(result.out, /skipped missing/);
+  assert.equal(db.getTask(old).status, 'open');
+  assert.equal(db.getTask(fresh).status, 'in_progress');
+  assert.equal(db.comments(old)[0].author, 'crewboss');
+  assert.equal(db.comments(old)[0].body, 'Moved back to open by crewboss task tidy: no activity for 7 days (last update 2026-01-01).');
+  assert.match(result.out, new RegExp(`skipped ${missing}`));
+  db.close();
 });
 
 test('tidy errors without stale days and validates explicit days', async () => {

@@ -9,7 +9,7 @@ import { ConfigError } from '../src/errors.js';
 import { renderPlist } from '../src/launchd.js';
 import { loadPersona } from '../src/personas.js';
 import { storePath } from '../src/store.js';
-import { makeTracker } from '../src/trackers/index.js';
+import { makeSyncExtension } from '../src/sync/index.js';
 import { renderUnits } from '../src/units.js';
 import { DEV_PERSONA, RECURRING_TASK, TIERS, sink, tmpDir } from './helpers.js';
 
@@ -80,7 +80,7 @@ test('task prompts must live inside the root, not the config folder', () => {
   assert.throws(() => loadConfig(configPath), /prompt must be an existing file inside/);
 });
 
-test('the store, the file tracker, logs and the units resolve against the root', async () => {
+test('the store, file sync, logs and the units resolve against the root', async () => {
   const { ws, confDir, configPath } = split(() => ({ root: '../ws', tasks: [RECURRING_TASK] }));
   const config = loadConfig(configPath);
 
@@ -91,7 +91,7 @@ test('the store, the file tracker, logs and the units resolve against the root',
   assert.ok(fs.existsSync(storePath(ws)));
   assert.ok(!fs.existsSync(path.join(confDir, '.crewboss')));
 
-  assert.equal(makeTracker({ type: 'file', dir: 'reports' }, config.root).dir, path.join(ws, 'reports'));
+  assert.equal(makeSyncExtension({ name: 'file', type: 'file', dir: 'reports' }, config.root).dir, path.join(ws, 'reports'));
 
   const tickEntry = { name: 'tick', tick: true, schedule: '*-*-* *:00/5:00' };
   const { service } = renderUnits(config, tickEntry, { env: {} });

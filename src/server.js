@@ -14,12 +14,11 @@ import http from 'node:http';
 import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
-import { TrackerError, UnsupportedError } from './errors.js';
+import { SyncError, UnsupportedError } from './errors.js';
 import { buildHttpRoutes, OperationError, ParamsError } from './operations.js';
 import { spawnMemberRun, spawnTaskRun, spawnTeamRun, syncConfigTasks } from './recurring.js';
 import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './rundir.js';
 import { openStore } from './store.js';
-import { makeTracker } from './trackers/index.js';
 
 export { MAX_ANSWER_BYTES, readCapped, taskFromPrompt };
 
@@ -198,22 +197,12 @@ async function readJson(req) {
 /** Generate all HTTP API routes directly from the shared operations registry. */
 export function makeRoutes(ctx) {
   const taskCache = new Map();
-  const taskTracker = () => {
-    const tracker = ctx.tracker();
-    if (typeof tracker.listTasks !== 'function') {
-      throw new OperationError(501, `the ${ctx.config.tracker.type} tracker does not support task management`);
-    }
-    return tracker;
-  };
-  const listProjects = async () => {
-    const tracker = ctx.tracker();
-    return typeof tracker.listProjects === 'function' ? tracker.listProjects() : [];
-  };
   return buildHttpRoutes(() => ({
     config: ctx.config,
     store: ctx.store,
-    taskTracker,
-    listProjects,
+    syncExtensions: ctx.syncExtensions,
+    syncSpawn: ctx.syncSpawn,
+    syncKill: ctx.syncKill,
     taskCache,
     spawn: ctx.spawn ?? nodeSpawn,
     spawnTask: ctx.spawnTask,
@@ -328,7 +317,7 @@ function errorResponse(res, err, stderr) {
     sendJson(res, 501, { error: err.message });
     return;
   }
-  if (err instanceof TrackerError) {
+  if (err instanceof SyncError) {
     sendJson(res, /not found/.test(err.message) ? 404 : 502, { error: err.message });
     return;
   }
@@ -351,7 +340,9 @@ export async function startServer(config, {
   noToken = false,
   env = process.env,
   store = undefined,
-  tracker = undefined,
+  syncExtensions = undefined,
+  syncSpawn = undefined,
+  syncKill = undefined,
   spawnTask = spawnTaskProcess,
   spawnTeam = spawnTeamProcess,
   spawnMember = spawnMemberProcess,
@@ -371,13 +362,15 @@ export async function startServer(config, {
   }
   const db = store ?? openStore(config.root);
   syncConfigTasks(db, config);
-  let activeTracker = tracker ?? null;
   let configStamp = configMtime(config.path);
   const ctx = {
     config,
     uiPath,
     uiRealPath: uiPath ? fs.realpathSync(uiPath) : null,
     store: db,
+    syncExtensions,
+    syncSpawn,
+    syncKill,
     token: secret,
     tokenRequired,
     env,
@@ -386,12 +379,8 @@ export async function startServer(config, {
     spawnMember,
     spawn,
     stderr,
-    tracker: () => {
-      activeTracker ??= makeTracker(ctx.config.tracker, ctx.config.root, { store: db });
-      return activeTracker;
-    },
     /**
-     * Reload crewboss.json when it changed on disk, so new recurring tasks or a new tracker show up
+     * Reload crewboss.json when it changed on disk, so new recurring tasks or sync config show up
      * without restarting. An invalid file keeps the last good config and is reported once.
      */
     refreshConfig: () => {
@@ -411,7 +400,6 @@ export async function startServer(config, {
           ctx.uiPath = nextUiPath;
           ctx.uiRealPath = nextUiRealPath;
         }
-        if (!tracker) activeTracker = null;
       } catch (err) {
         stderr.write(`crewboss serve: keeping the previous configuration: ${err.message}\n`);
       }

@@ -3,12 +3,10 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 
-import { PluginError, TrackerError } from '../src/errors.js';
+import { PluginError, SyncError, UnsupportedError } from '../src/errors.js';
 import { runPlugin } from '../src/plugin.js';
 import { makeQuotaChecker } from '../src/quota.js';
-import { CommandTracker } from '../src/trackers/command.js';
-import { FileTracker } from '../src/trackers/file.js';
-import { makeTracker } from '../src/trackers/index.js';
+import { CommandSync, FileSync, makeSyncExtension } from '../src/sync/index.js';
 import { json, pluginSpawn, tmpDir } from './helpers.js';
 
 test('runPlugin sends JSON on stdin and parses JSON from stdout', async () => {
@@ -57,69 +55,67 @@ test('runPlugin reports a plugin that cannot start', async () => {
   await assert.rejects(runPlugin(['nope'], {}, { spawn }), /failed to start: spawn nope ENOENT/);
 });
 
-function commandTracker(respond) {
+function commandSync(respond) {
   const spawn = pluginSpawn(respond);
-  const tracker = new CommandTracker({ command: ['tools/tracker'], options: { url: 'u' }, timeout_seconds: 5 }, '/root', { spawn });
-  return { tracker, spawn };
+  const ext = new CommandSync({ name: 'ext', command: ['tools/sync'], options: { url: 'u' }, timeout_seconds: 5 }, '/root', { spawn });
+  return { ext, spawn };
 }
 
-test('the command tracker sends each operation with its options and args', async () => {
-  const { tracker, spawn } = commandTracker(({ op }) => {
-    if (op === 'open_tasks') return json({ result: [{ id: 7, title: 'Known', assignee: 'a' }] });
-    if (op === 'create_task') return json({ result: 'T-9' });
+test('CommandSync sends push and pull operations with options and args', async () => {
+  const { ext, spawn } = commandSync(({ op }) => {
+    if (op === 'upsert_task') return json({ result: { ref: 'T-9' } });
+    if (op === 'comment_task') return json({ result: null });
+    if (op === 'publish_report') return json({ result: { url: 'https://ext.example/r/1' } });
+    if (op === 'changes') return json({ result: { tasks: [{ ref: 7, title: 'Known', project: 'P' }], cursor: 'c1' } });
     return json({ result: null });
   });
-  assert.deepEqual(await tracker.openTasks('P'), [{ id: '7', title: 'Known', assignee: 'a' }]);
-  assert.equal(await tracker.createTask('P', 'Title', 'Notes', 'high', 'a'), 'T-9');
-  await tracker.publishReport('P', 'audit', 'T', 'ok', 'S', 'B', []);
+  const task = { id: 'a1b2c3d4', project: 'P', title: 'Title', notes: 'Notes', status: 'open', priority: 'high', assignee: 'Alice', due: null };
+  assert.deepEqual(await ext.upsertTask({ task }), { ref: 'T-9' });
+  await ext.commentTask({ ref: 'T-9', author: 'Alice', body: 'Hi' });
+  assert.deepEqual(await ext.publishReport({ project: 'P', source: 'audit', title: 'T', status: 'ok', summary: 'S', body: 'B', findings: [] }),
+    { url: 'https://ext.example/r/1' });
+  assert.deepEqual(await ext.changes({ since: null }), {
+    tasks: [{ ref: '7', title: 'Known', notes: '', status: 'open', priority: 'medium', project: 'P' }],
+    cursor: 'c1',
+  });
   const inputs = spawn.calls.map((c) => JSON.parse(c.input));
-  assert.deepEqual(inputs[0], { op: 'open_tasks', options: { url: 'u' }, args: { project: 'P' } });
-  assert.deepEqual(inputs[1].args, { project: 'P', title: 'Title', notes: 'Notes', priority: 'high', assignee: 'a' });
+  assert.deepEqual(inputs[0], { op: 'upsert_task', options: { url: 'u' }, args: { task } });
+  assert.deepEqual(inputs[1], { op: 'comment_task', options: { url: 'u' }, args: { ref: 'T-9', author: 'Alice', body: 'Hi' } });
   assert.deepEqual(inputs[2].args, { project: 'P', source: 'audit', title: 'T', status: 'ok', summary: 'S', body: 'B', findings: [] });
+  assert.deepEqual(inputs[3], { op: 'changes', options: { url: 'u' }, args: { since: null } });
   assert.equal(spawn.calls[0].opts.cwd, '/root');
 });
 
-test('the command tracker turns plugin errors into TrackerError with stderr', async () => {
-  const failing = commandTracker(() => ({ stderr: 'auth failed', code: 1 }));
-  await assert.rejects(failing.tracker.openTasks('P'), (err) => err instanceof TrackerError
-    && /tracker open_tasks failed: plugin 'tools\/tracker' exited 1; stderr: auth failed/.test(err.message));
-  const invalid = commandTracker(() => ({ stdout: '<html>' }));
-  await assert.rejects(invalid.tracker.createTask('P', 't', 'n', 'high', 'a'), TrackerError);
+test('CommandSync turns plugin errors into SyncError with stderr and unsupported into UnsupportedError', async () => {
+  const failing = commandSync(() => ({ stderr: 'auth failed', code: 1 }));
+  await assert.rejects(failing.ext.upsertTask({ task: { id: '1', title: 't' } }), (err) => err instanceof SyncError
+    && /sync upsert_task failed: plugin 'tools\/sync' exited 1; stderr: auth failed/.test(err.message));
+  const invalid = commandSync(() => ({ stdout: '<html>' }));
+  await assert.rejects(invalid.ext.upsertTask({ task: { id: '1', title: 't' } }), SyncError);
+  const unsupported = commandSync(() => json({ error: 'unsupported' }));
+  await assert.rejects(unsupported.ext.changes({ since: null }), UnsupportedError);
 });
 
-test('the command tracker reports {"error"} responses and bad results', async () => {
-  await assert.rejects(commandTracker(() => json({ error: 'no such project' })).tracker.openTasks('P'),
-    /tracker open_tasks failed: no such project/);
-  await assert.rejects(commandTracker(() => json({ ok: true })).tracker.openTasks('P'), /has no result/);
-  await assert.rejects(commandTracker(() => json({ result: 'nope' })).tracker.openTasks('P'), /list of/);
-  await assert.rejects(commandTracker(() => json({ result: '' })).tracker.createTask('P', 't', 'n', 'high', 'a'), /task id/);
+test('CommandSync reports {"error"} responses and malformed results', async () => {
+  await assert.rejects(commandSync(() => json({ error: 'no such project' })).ext.upsertTask({ task: { id: '1', title: 't' } }),
+    /sync upsert_task failed: no such project/);
+  await assert.rejects(commandSync(() => json({ ok: true })).ext.upsertTask({ task: { id: '1', title: 't' } }), /has no result/);
+  await assert.rejects(commandSync(() => json({ result: { ref: '' } })).ext.upsertTask({ task: { id: '1', title: 't' } }), /\{ref\}/);
+  await assert.rejects(commandSync(() => json({ result: 'nope' })).ext.changes({ since: null }), /\{tasks:/);
+  await assert.rejects(commandSync(() => json({ result: { tasks: [{ ref: '1', title: 'T', due: '2026-02-30' }], cursor: null } })).ext.changes({ since: null }),
+    /invalid due date/);
 });
 
-test('command tracker lists named projects from the plugin', async () => {
-  const { tracker, spawn } = commandTracker(() => json({ result: [{ id: 'P-1', name: 'Planning' }] }));
-  assert.deepEqual(await tracker.listProjects(), [{ id: 'P-1', name: 'Planning' }]);
+test('CommandSync lists named projects from the plugin', async () => {
+  const { ext, spawn } = commandSync(() => json({ result: [{ id: 'P-1', name: 'Planning' }] }));
+  assert.deepEqual(await ext.listProjects(), [{ id: 'P-1', name: 'Planning' }]);
   assert.deepEqual(JSON.parse(spawn.calls[0].input), { op: 'list_projects', options: { url: 'u' }, args: {} });
 });
 
-test('command tracker falls back to distinct task projects when list_projects is unsupported', async () => {
-  const { tracker, spawn } = commandTracker(({ op }) => op === 'list_projects'
-    ? json({ error: 'unsupported' })
-    : json({ result: [{ id: '1', title: 'One', project: 'P' }, { id: '2', title: 'Two', project: 'P' }, { id: '3', title: 'Three', project: 'Q' }] }));
-  assert.deepEqual(await tracker.listProjects(), [{ id: 'P', name: 'P' }, { id: 'Q', name: 'Q' }]);
-  assert.deepEqual(spawn.calls.map((call) => JSON.parse(call.input).op), ['list_projects', 'list_tasks']);
-});
-
-test('command tracker falls back to task projects when list_projects fails', async () => {
-  const { tracker } = commandTracker(({ op }) => op === 'list_projects'
-    ? { stderr: 'temporary failure', code: 1 }
-    : json({ result: [{ id: '1', title: 'One', project: 'P' }] }));
-  assert.deepEqual(await tracker.listProjects(), [{ id: 'P', name: 'P' }]);
-});
-
-test('makeTracker builds file and command trackers', () => {
+test('makeSyncExtension builds file and command extensions', () => {
   const root = tmpDir();
-  assert.ok(makeTracker({ type: 'file', dir: 'r' }, root) instanceof FileTracker);
-  assert.ok(makeTracker({ type: 'command', command: ['x'], options: {}, timeout_seconds: 60 }, root) instanceof CommandTracker);
+  assert.ok(makeSyncExtension({ name: 'f', type: 'file', dir: 'r' }, root) instanceof FileSync);
+  assert.ok(makeSyncExtension({ name: 'c', type: 'command', command: ['x'], options: {}, timeout_seconds: 60 }, root) instanceof CommandSync);
 });
 
 test('the quota plugin receives the candidate and returns a skip reason', async () => {

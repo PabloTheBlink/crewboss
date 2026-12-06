@@ -6,16 +6,16 @@ export class ConfigError extends Error {
   }
 }
 
-/** A task tracker failed to read or write tasks or reports. */
-export class TrackerError extends Error {
+/** A sync extension failed to push or pull tasks or reports. */
+export class SyncError extends Error {
   constructor(message) {
     super(message);
-    this.name = 'TrackerError';
+    this.name = 'SyncError';
   }
 }
 
-/** The tracker does not implement an operation (a plugin answered {"error": "unsupported"}). */
-export class UnsupportedError extends TrackerError {
+/** A sync extension does not implement an optional operation (answered {"error": "unsupported"}). */
+export class UnsupportedError extends SyncError {
   constructor(message) {
     super(message);
     this.name = 'UnsupportedError';

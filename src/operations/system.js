@@ -5,15 +5,11 @@ import { livePresence, presenceLabel } from '../presence.js';
 import { runView } from '../rundir.js';
 import { id, limit, notFound, parseIntParam, schema, str } from './schema.js';
 
-async function reportTaskStatuses(ctx, ids) {
+function reportTaskStatuses(ctx, ids) {
   const unique = [...new Set(ids.filter(Boolean))];
   if (!unique.length) return new Map();
-  try {
-    const tracker = ctx.taskTracker?.();
-    if (typeof tracker?.listTasks !== 'function') return new Map();
-    const tasks = await tracker.listTasks({ ids: unique, status: 'all' });
-    return new Map(tasks.map((task) => [String(task.id), task.status]));
-  } catch { return new Map(); }
+  const tasks = ctx.store.listTasks({ recurring: null, ids: unique, status: 'all', includeRetired: true });
+  return new Map(tasks.map((task) => [String(task.id), task.status]));
 }
 
 function withReportTaskStatus(report, statuses) {
@@ -74,17 +70,19 @@ export const SYSTEM_OPERATIONS = [
   {
     name: 'status.show',
     mcp: 'status',
-    description: 'Show store and tracker status.',
+    description: 'Show store and sync status.',
     inputSchema: schema({}),
     http: { method: 'GET', path: '/api/status' },
     cli: {
       words: 'status',
       positionals: [],
-      format: (s) => `tracker: ${s.tracker}\nrecurring tasks: ${s.recurringTasks}\nfull-text search: ${s.fullTextSearch ? 'yes' : 'no'}\n`,
+      format: (s) => `sync: ${s.sync.length ? s.sync.map((e) => `${e.name} (${e.type})`).join(', ') : 'none'}\n`
+        + `tasks: ${s.tasks}\nrecurring tasks: ${s.recurringTasks}\nfull-text search: ${s.fullTextSearch ? 'yes' : 'no'}\n`,
     },
     handler: (ctx) => ({
-      tracker: ctx.config.tracker.type,
-      recurringTasks: ctx.store.listRecurringTasks({ status: 'all', includeRetired: false }).length,
+      sync: ctx.config.sync.map((ext) => ({ name: ext.name, type: ext.type })),
+      tasks: ctx.store.listTasks({ recurring: false, status: 'all', includeRetired: false }).length,
+      recurringTasks: ctx.store.listTasks({ recurring: true, status: 'all', includeRetired: false }).length,
       fullTextSearch: ctx.store.fts,
     }),
   },
@@ -130,10 +128,10 @@ export const SYSTEM_OPERATIONS = [
         ? `${rows.map((r) => `#${r.id} [${r.status}] ${r.source}: ${r.title} (${r.tasks_done}/${r.tasks_total} done)`).join('\n')}\n`
         : 'No reports.\n'),
     },
-    async handler(ctx, a) {
+    handler(ctx, a) {
       const reports = ctx.store.listReports({ source: a.source ?? null, limit: a.limit ?? 50 })
         .map((report) => ({ ...report, findings: ctx.store.getReport(report.id).findings }));
-      const statuses = await reportTaskStatuses(ctx, reports.flatMap((report) => report.findings.map((finding) => finding.task_id)));
+      const statuses = reportTaskStatuses(ctx, reports.flatMap((report) => report.findings.map((finding) => finding.task_id)));
       return reports.map((report) => {
         const { findings, ...summary } = withReportTaskStatus(report, statuses);
         return summary;
@@ -156,10 +154,10 @@ export const SYSTEM_OPERATIONS = [
       positionals: ['id'],
       format: formatReport,
     },
-    async handler(ctx, a) {
+    handler(ctx, a) {
       const report = ctx.store.getReport(a.id);
       if (!report) throw notFound(`report not found: ${a.id}`);
-      return withReportTaskStatus(report, await reportTaskStatuses(ctx, report.findings.map((finding) => finding.task_id)));
+      return withReportTaskStatus(report, reportTaskStatuses(ctx, report.findings.map((finding) => finding.task_id)));
     },
   },
 ];

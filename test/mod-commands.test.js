@@ -15,7 +15,7 @@ const OLD = 'a'.repeat(40);
 const NEW = 'b'.repeat(40);
 const taskEntry = (name = 'audit', collect = 'echo exact command') => ({
   name, member: 'Ops', enabled: true, schedule: 'Mon *-*-* 09:00:00', size: 'small', prompt: 'prompt.md', collect,
-  timeout_minutes: 20, project: 'demo', assignee: 'me',
+  timeout_minutes: 20, project: 'demo',
 });
 const manifest = (name = 'alpha', extra = {}) => ({ name, description: 'Example mod', personas: 'agents',
   tasks: [taskEntry()], ui: 'web', ...extra });
