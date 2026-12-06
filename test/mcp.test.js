@@ -6,6 +6,7 @@ import { test } from 'node:test';
 
 import { loadConfig } from '../src/config.js';
 import { startMcpServer } from '../src/mcp.js';
+import { OPERATIONS } from '../src/operations.js';
 import { openStore } from '../src/store.js';
 import { fakeLaunch, makeRoutineWorkspace, runCli, sink } from './helpers.js';
 
@@ -44,6 +45,37 @@ test('MCP task_list done_since includes open and recently done tasks', async () 
   db.close();
   const [res] = await f.ask([f.call('task_list', { done_since: '2026-01-02' })]);
   assert.deepEqual(res.result.structuredContent.items.map((row) => row.id), [open, recent]);
+});
+
+test('MCP task_tidy returns stale tasks to open and records a comment', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  const id = db.createTask({ project: 'p', title: 'Old task' });
+  db.updateTask(id, { status: 'in_progress' });
+  db.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run('2020-01-01T00:00:00Z', id);
+  db.close();
+  const [res] = await f.ask([f.call('task_tidy', { stale_days: 7 })]);
+  assert.deepEqual(res.result.structuredContent.changed.map((task) => task.id), [id]);
+  const checked = openStore(f.root);
+  assert.equal(checked.getTask(id).status, 'open');
+  assert.match(checked.comments(id)[0].body, /Moved back to open/);
+  checked.close();
+});
+
+test('MCP exposes HTTP report, status, and presence reads', async () => {
+  const f = fixture();
+  const db = openStore(f.root);
+  db.setPresence('desk', { state: 'busy', cwd: f.root });
+  const reportId = db.recordReport({ project: 'p', source: 'audit', title: 'Review', status: 'ok', summary: 'Done', body: '', findings: [] });
+  db.close();
+  const results = await f.ask([
+    f.call('status', {}, 1), f.call('presence_list', {}, 2),
+    f.call('reports_list', {}, 3), f.call('report_show', { id: reportId }, 4),
+  ]);
+  assert.equal(results[0].result.structuredContent.tracker, f.config.tracker.type);
+  assert.equal(results[1].result.structuredContent.items[0].session, 'desk');
+  assert.equal(results[2].result.structuredContent.items[0].id, reportId);
+  assert.equal(results[3].result.structuredContent.id, reportId);
 });
 
 test('MCP duty tools cover add list show pause resume remove and detached run', async () => {
@@ -174,7 +206,7 @@ test('MCP initialize defaults unsupported protocol versions to the latest', asyn
 test('MCP tools/list exposes complete strict input schemas', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
-  assert.equal(res.result.tools.length, 48);
+  assert.equal(res.result.tools.length, OPERATIONS.length);
   assert.ok(res.result.tools.some((tool) => tool.name === 'dot_pause'));
   assert.ok(res.result.tools.some((tool) => tool.name === 'dot_resume'));
   for (const tool of res.result.tools) {

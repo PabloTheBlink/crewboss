@@ -1,0 +1,268 @@
+/** Single operations registry shared by CLI, MCP, and HTTP adapters. */
+import { parseArgs } from 'node:util';
+
+import { DOT_OPERATIONS } from './operations/dots.js';
+import { DUTY_OPERATIONS } from './operations/duties.js';
+import { MEMORY_OPERATIONS } from './operations/memory.js';
+import { RUN_OPERATIONS } from './operations/runs.js';
+import {
+  OperationError, ParamsError, parseIntParam, typedOperationError, validateInput,
+} from './operations/schema.js';
+import { SYSTEM_OPERATIONS } from './operations/system.js';
+import { TASK_OPERATIONS } from './operations/tasks.js';
+import { WATCH_OPERATIONS } from './operations/watches.js';
+
+export { OperationError, ParamsError, validateInput };
+
+export const OPERATIONS = [
+  ...RUN_OPERATIONS,
+  ...TASK_OPERATIONS,
+  ...MEMORY_OPERATIONS,
+  ...SYSTEM_OPERATIONS,
+  ...DOT_OPERATIONS,
+  ...WATCH_OPERATIONS,
+  ...DUTY_OPERATIONS,
+];
+
+export const TOOLS = OPERATIONS.map(({ mcp: name, description, inputSchema }) => ({ name, description, inputSchema }));
+export const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
+export const OPERATION_BY_MCP = new Map(OPERATIONS.map((operation) => [operation.mcp, operation]));
+export const OPERATION_BY_NAME = new Map(OPERATIONS.map((operation) => [operation.name, operation]));
+
+/** Validate input and run a registered operation, mapping domain errors once. */
+export function executeOperation(mcpName, input, ctx) {
+  const operation = OPERATION_BY_MCP.get(mcpName);
+  if (!operation) throw new ParamsError(`unknown operation: ${mcpName}`);
+  const valid = validateInput(input, operation.inputSchema, operation.mcp, operation.validate);
+  try {
+    const result = operation.handler(ctx, valid);
+    return result && typeof result.then === 'function'
+      ? result.catch((error) => { throw typedOperationError(error); })
+      : result;
+  } catch (error) {
+    throw typedOperationError(error);
+  }
+}
+
+// ---- HTTP route generation --------------------------------------------------------------
+
+function compileHttpPath(http) {
+  const names = [];
+  const escaped = http.path.replace(/:([a-zA-Z0-9_]+)/g, (_, param) => {
+    names.push(param);
+    return `(${http.paramPatterns?.[param] ?? '[^/]+'})`;
+  });
+  return { regex: new RegExp(`^${escaped}$`), paramNames: names };
+}
+
+function queryToInput(operation, paramNames, params, query) {
+  const out = {};
+  paramNames.forEach((key, index) => {
+    const rule = operation.inputSchema.properties[key];
+    out[key] = isIntegerRule(rule) ? parseIntParam(params[index], key) : params[index];
+  });
+  for (const [key, rule] of Object.entries(operation.inputSchema.properties)) {
+    if (key in out) continue;
+    const raw = query.get(key);
+    if (raw === null) continue;
+    if (isIntegerRule(rule)) out[key] = parseIntParam(raw, key);
+    else if (rule.type === 'boolean') {
+      if (raw === 'true' || raw === '1') out[key] = true;
+      else if (raw === 'false' || raw === '0') out[key] = false;
+      else throw new ParamsError(`${key} must be true or false`);
+    } else {
+      out[key] = raw;
+    }
+  }
+  return out;
+}
+
+function isIntegerRule(rule) {
+  if (!rule) return false;
+  return rule.type === 'integer' || (Array.isArray(rule.type) && rule.type.includes('integer'));
+}
+
+function finishHttpResult(value, status, format, ctx, req) {
+  const wrap = (formatted) => (status === 200 ? formatted : [status, formatted]);
+  const apply = (resolved) => {
+    if (!format) return wrap(resolved);
+    const formatted = format(resolved, ctx, req);
+    return formatted && typeof formatted.then === 'function' ? formatted.then(wrap) : wrap(formatted);
+  };
+  return value && typeof value.then === 'function' ? value.then(apply) : apply(value);
+}
+
+/** Generate `[method, regex, handler]` HTTP routes from the registry; static paths first. */
+export function buildHttpRoutes(makeCtx) {
+  const entries = OPERATIONS.filter((op) => op.http).map((op) => {
+    const { regex, paramNames } = compileHttpPath(op.http);
+    const status = op.http.status ?? 200;
+    const handler = (params = [], query = new URLSearchParams(), body = {}, req = {}) => {
+      const ctx = makeCtx(req);
+      if (op.http.dispatch) {
+        const redirected = op.http.dispatch(params, query, body, ctx);
+        if (redirected) return executeOperation(redirected.mcp, redirected.input, ctx);
+      }
+      let input;
+      if (op.http.input) {
+        input = op.http.input(params, query, body, ctx);
+      } else if (op.http.method === 'GET') {
+        input = queryToInput(op, paramNames, params, query);
+      } else {
+        input = { ...body };
+        paramNames.forEach((key, index) => {
+          const rule = op.inputSchema.properties[key];
+          input[key] = isIntegerRule(rule) ? parseIntParam(params[index], key) : params[index];
+        });
+      }
+      const result = executeOperation(op.mcp, input, ctx);
+      return finishHttpResult(result, status, op.http.format, ctx, req);
+    };
+    return { staticPath: paramNames.length === 0, route: [op.http.method, regex, handler] };
+  });
+  return [
+    ...entries.filter((e) => e.staticPath).map((e) => e.route),
+    ...entries.filter((e) => !e.staticPath).map((e) => e.route),
+  ];
+}
+
+// ---- CLI parsing and usage generation ---------------------------------------------------
+
+const flagFor = (cli, key) => cli.flagNames?.[key] ?? key.replaceAll('_', '-');
+
+function formatCliSignature(op) {
+  const { cli, inputSchema } = op;
+  const parts = [cli.words];
+  const positionals = cli.positionals ?? [];
+  const positionalSet = new Set(positionals);
+  for (const key of positionals) parts.push(`<${key.replaceAll('_', '-')}>`);
+  const clearByField = new Map(Object.entries(cli.clearFlags ?? {}).map(([flag, field]) => [field, flag]));
+  const negatedByField = new Map(Object.entries(cli.negatedBooleans ?? {}).map(([flag, field]) => [field, flag]));
+  for (const [key, rule] of Object.entries(inputSchema.properties)) {
+    if (positionalSet.has(key)) continue;
+    if (cli.boolPairs?.[key]) {
+      const [yesFlag, noFlag] = cli.boolPairs[key];
+      parts.push(`[--${yesFlag}|--${noFlag}]`);
+      continue;
+    }
+    if (negatedByField.has(key)) {
+      parts.push(`[--${negatedByField.get(key)}]`);
+      continue;
+    }
+    const flag = flagFor(cli, key);
+    const clear = clearByField.get(key);
+    const val = rule.type === 'boolean' ? '' : ` ${rule.enum ? rule.enum.filter((v) => v !== null).join('|') : 'VAL'}`;
+    parts.push(clear ? `[--${flag}${val}|--${clear}]` : `[--${flag}${val}]`);
+  }
+  if (cli.refFlag) parts.push('[--ref REF]');
+  if (!cli.surfaceOnly) parts.push('[--json]');
+  return parts.join(' ');
+}
+
+/** Generate CLI help lines directly from the registry so commands and flags cannot drift. */
+export function operationUsage() {
+  return OPERATIONS.filter((op) => op.cli && !op.cli.surfaceOnly)
+    .map((op) => `  ${formatCliSignature(op)}\n      ${op.description}`)
+    .join('\n');
+}
+
+const CLI_OPERATIONS = OPERATIONS.filter((op) => op.cli && !op.cli.surfaceOnly);
+const CLI_BY_WORDS = new Map(CLI_OPERATIONS.map((op) => [op.cli.words, op]));
+const CLI_GROUPS = new Map();
+for (const op of CLI_OPERATIONS) {
+  const parts = op.cli.words.split(' ');
+  if (parts.length === 2) {
+    if (!CLI_GROUPS.has(parts[0])) CLI_GROUPS.set(parts[0], []);
+    CLI_GROUPS.get(parts[0]).push(parts[1]);
+  }
+}
+
+/**
+ * Parse argv for a registered CLI operation, or return null if the command is CLI-only.
+ * Throws ParamsError (exit 2) for usage or schema errors before opening config/store.
+ */
+export function parseCliOperation(command, rest, { extraGroupActions = {} } = {}) {
+  const twoWords = rest.length ? CLI_BY_WORDS.get(`${command} ${rest[0]}`) : null;
+  const oneWord = CLI_BY_WORDS.get(command) ?? null;
+  const operation = twoWords ?? oneWord;
+  if (!operation) {
+    const groupActions = CLI_GROUPS.get(command);
+    if (!groupActions) return null;
+    const allowed = [...groupActions, ...(extraGroupActions[command] ?? [])];
+    if (rest.length && allowed.includes(rest[0])) return null; // Handled by a CLI-only subcommand.
+    throw new ParamsError(`${command} needs one of: ${allowed.join(', ')}`);
+  }
+  const args = twoWords ? rest.slice(1) : rest;
+  const { cli, inputSchema } = operation;
+  const positionalsSpec = cli.positionals ?? [];
+  const positionalSet = new Set(positionalsSpec);
+  const options = { json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } };
+  const clearFlags = cli.clearFlags ?? {};
+  const boolPairs = cli.boolPairs ?? {};
+  const negatedBooleans = cli.negatedBooleans ?? {};
+  const pairFields = new Set(Object.keys(boolPairs));
+  const negatedFields = new Set(Object.values(negatedBooleans));
+
+  for (const [key, rule] of Object.entries(inputSchema.properties)) {
+    if (positionalSet.has(key) || pairFields.has(key) || negatedFields.has(key)) continue;
+    options[flagFor(cli, key)] = { type: rule.type === 'boolean' ? 'boolean' : 'string' };
+  }
+  for (const flag of Object.keys(clearFlags)) options[flag] = { type: 'boolean' };
+  for (const [yesFlag, noFlag] of Object.values(boolPairs)) {
+    options[yesFlag] = { type: 'boolean' };
+    options[noFlag] = { type: 'boolean' };
+  }
+  for (const flag of Object.keys(negatedBooleans)) options[flag] = { type: 'boolean' };
+  if (cli.refFlag) options.ref = { type: 'string' };
+
+  let parsed;
+  try { parsed = parseArgs({ args, options, allowPositionals: true, strict: true }); }
+  catch (err) { throw new ParamsError(err.message); }
+  const { values, positionals } = parsed;
+  if (values.help) return { help: true };
+
+  const usingRef = Boolean(cli.refFlag && values.ref !== undefined);
+  const expectedPos = usingRef ? positionalsSpec.filter((k) => k !== 'id') : positionalsSpec;
+  if (positionals.length !== expectedPos.length) {
+    throw new ParamsError(`${cli.words} needs ${expectedPos.map((k) => `<${k.replaceAll('_', '-')}>`).join(' ') || 'no arguments'}`);
+  }
+  if (usingRef && !values.ref.trim()) throw new ParamsError('--ref must not be empty');
+
+  const input = {};
+  expectedPos.forEach((key, index) => {
+    const rule = inputSchema.properties[key];
+    input[key] = isIntegerRule(rule) ? parseIntParam(positionals[index], key) : positionals[index];
+  });
+  for (const [key, rule] of Object.entries(inputSchema.properties)) {
+    if (positionalSet.has(key) || pairFields.has(key) || negatedFields.has(key)) continue;
+    const raw = values[flagFor(cli, key)];
+    if (raw === undefined) continue;
+    input[key] = isIntegerRule(rule) ? parseIntParam(raw, key) : raw;
+  }
+  for (const [clearFlag, field] of Object.entries(clearFlags)) {
+    const valueFlag = flagFor(cli, field);
+    if (values[clearFlag] && values[valueFlag] !== undefined) {
+      throw new ParamsError(`--${valueFlag} and --${clearFlag} cannot be combined`);
+    }
+    if (values[clearFlag]) input[field] = null;
+  }
+  for (const [field, [yesFlag, noFlag]] of Object.entries(boolPairs)) {
+    if (values[yesFlag] && values[noFlag]) throw new ParamsError(`--${yesFlag} and --${noFlag} cannot be combined`);
+    if (values[yesFlag]) input[field] = true;
+    if (values[noFlag]) input[field] = false;
+  }
+  for (const [flag, field] of Object.entries(negatedBooleans)) {
+    if (values[flag]) input[field] = false;
+  }
+
+  // Validate syntax/schema right away so usage errors exit 2 before opening config/store.
+  validateInput(usingRef ? { ...input, id: 'ref' } : input, inputSchema, operation.mcp, operation.validate);
+
+  return {
+    command: 'operation',
+    operation,
+    operationInput: input,
+    operationRef: usingRef ? values.ref : null,
+    operationJson: Boolean(values.json),
+  };
+}

@@ -1,0 +1,105 @@
+/** Scoped memory note operations. */
+import { id, limit, notFound, parseIntParam, schema, scope, str, text } from './schema.js';
+
+function formatNote(note) {
+  return `#${note.id} [${note.scope}] ${note.text} (${note.author || 'anonymous'}, ${note.created_at})`;
+}
+
+export const MEMORY_OPERATIONS = [
+  {
+    name: 'memory.add',
+    mcp: 'memory_add',
+    description: 'Add a scoped memory note.',
+    inputSchema: schema({ text, scope, author: str('Note author.') }, ['text']),
+    http: {
+      method: 'POST',
+      path: '/api/memory',
+      status: 201,
+      input: (_, __, body) => ({
+        ...body,
+        ...(typeof body.text === 'string' ? { text: body.text.trim() } : {}),
+        ...(body.author === undefined ? { author: 'web' } : {}),
+      }),
+    },
+    cli: {
+      words: 'memory add',
+      positionals: ['text'],
+      format: (note) => `${note.id}\n`,
+    },
+    handler: (ctx, a) => ctx.store.addMemory({
+      scope: a.scope ?? 'global', text: a.text, author: a.author ?? ctx.env?.USER ?? '',
+    }),
+  },
+  {
+    name: 'memory.list',
+    mcp: 'memory_list',
+    description: 'List memory notes.',
+    inputSchema: schema({ scope, limit }),
+    http: {
+      method: 'GET',
+      path: '/api/memory',
+      // Preserve GET /api/memory?q=... as an entry point to memory.search.
+      dispatch(params, query) {
+        const q = query.get('q');
+        if (q && q.trim()) {
+          const input = { query: q };
+          if (query.get('scope') !== null) input.scope = query.get('scope');
+          if (query.get('limit') !== null) input.limit = parseIntParam(query.get('limit'), 'limit');
+          return { mcp: 'memory_search', input };
+        }
+        return null;
+      },
+    },
+    cli: {
+      words: 'memory list',
+      positionals: [],
+      format: (notes) => (notes.length ? `${notes.map(formatNote).join('\n')}\n` : 'No notes.\n'),
+    },
+    handler: (ctx, a) => ctx.store.listMemory({ scopes: a.scope ? [a.scope] : null, limit: a.limit ?? 50 }),
+  },
+  {
+    name: 'memory.search',
+    mcp: 'memory_search',
+    description: 'Search memory notes.',
+    inputSchema: schema({ query: text, scope, limit }, ['query']),
+    http: {
+      method: 'GET',
+      path: '/api/memory/search',
+      input: (_, query) => {
+        const out = {};
+        const q = query.get('query') ?? query.get('q');
+        if (q !== null) out.query = q;
+        if (query.get('scope') !== null) out.scope = query.get('scope');
+        if (query.get('limit') !== null) out.limit = parseIntParam(query.get('limit'), 'limit');
+        return out;
+      },
+    },
+    cli: {
+      words: 'memory search',
+      positionals: ['query'],
+      format: (notes) => (notes.length ? `${notes.map(formatNote).join('\n')}\n` : 'No notes.\n'),
+    },
+    handler: (ctx, a) => ctx.store.searchMemory(a.query, { scopes: a.scope ? [a.scope] : null, limit: a.limit ?? 20 }),
+  },
+  {
+    name: 'memory.remove',
+    mcp: 'memory_remove',
+    description: 'Delete a memory note.',
+    inputSchema: schema({ id }, ['id']),
+    http: {
+      method: 'DELETE',
+      path: '/api/memory/:id',
+      paramPatterns: { id: '[0-9]+' },
+      input: ([noteId]) => ({ id: parseIntParam(noteId, 'id') }),
+    },
+    cli: {
+      words: 'memory rm',
+      positionals: ['id'],
+      format: ({ id: noteId }) => `removed #${noteId}\n`,
+    },
+    handler(ctx, a) {
+      if (!ctx.store.removeMemory(a.id)) throw notFound(`memory note not found: ${a.id}`);
+      return { id: a.id, removed: true };
+    },
+  },
+];

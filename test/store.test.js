@@ -243,6 +243,23 @@ test('opening the store marks running runs of dead processes as errors', () => {
   s.close();
 });
 
+test('opening a store inside an agent does not reap a launcher pid outside its namespace', () => {
+  const root = tmpDir();
+  const launcher = openStore(root, { pid: 98765 });
+  const runId = launcher.startRun({ kind: 'agent', name: 'worker' });
+  launcher.close();
+  const previous = process.env.CREWBOSS_RUN_ID;
+  process.env.CREWBOSS_RUN_ID = String(runId);
+  try {
+    const agent = openStore(root, { reap: true, isAlive: () => false });
+    assert.equal(agent.getRun(runId).status, 'running');
+    agent.close();
+  } finally {
+    if (previous === undefined) delete process.env.CREWBOSS_RUN_ID;
+    else process.env.CREWBOSS_RUN_ID = previous;
+  }
+});
+
 test('tasks: filtered lists, partial updates and comments', () => {
   const s = store();
   const a = s.createTask({ project: 'p', title: 'A', assignee: 'ana' });

@@ -16,7 +16,7 @@ test('shared round pipeline records agent routine and duty launches', async () =
   assert.deepEqual(selected.usable, [candidate]);
   for (const [kind, name, dutyId] of [['agent', 'dev', null], ['routine', 'audit', null], ['duty', duty.title, duty.id]]) {
     const { id, runDir } = beginRound(store, { kind, name, dutyId, base: path.join(root, 'logs', kind) });
-    writeRoundPrompt(runDir, `${kind} prompt`, { candidates: selected.usable });
+    writeRoundPrompt(runDir, `${kind} prompt`);
     const launch = fakeLaunch({ answer: `${kind} answer` });
     const result = await launchRound({ candidates: selected.usable, prompt: `${kind} prompt`, runDir, workDir: root,
       options: { launcher: launch, stdout: sink(), stderr: sink() } });

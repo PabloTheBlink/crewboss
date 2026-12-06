@@ -253,6 +253,6 @@ test('persona and routine listings expose their mod names', async () => {
   stdin.end();
   await done;
   const [personaResult, routineResult] = stdout.text().trim().split('\n').map(JSON.parse);
-  assert.deepEqual(personaResult.result.structuredContent.items.map((p) => [p.name, p.mod]), [['dev', null], ['alpha/dev', 'alpha']]);
+  assert.deepEqual(personaResult.result.structuredContent.items.map((p) => [p.name, p.mod]), [['alpha/dev', 'alpha'], ['dev', null]]);
   assert.equal(routineResult.result.structuredContent.items[0].mod, 'alpha');
 });

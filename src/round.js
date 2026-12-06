@@ -19,21 +19,17 @@ export async function selectRoundCandidates(config, { tier = null, forced = null
   return selectCandidates(tier, config.tiers, { allowPaid, forced, quota, warn });
 }
 
-export function beginRound(store, { kind, name, base = null, when = undefined, prompt = null,
+export function beginRound(store, { kind, name, base = null, when = undefined,
   runId = null, startedMessage = null, ...fields }) {
   const runDir = base ? newRunDir(base, when) : null;
   const id = runId === null ? store.startRun({ kind, name, logDir: runDir, ...fields })
     : store.claimAgentRun(runId, name, { logDir: runDir, ...fields });
-  if (prompt !== null && runDir) writeRoundPrompt(runDir, prompt);
-  if (startedMessage !== null) startRound(store, id, startedMessage);
+  if (startedMessage !== null) recordStarted(store, id, startedMessage);
   return { id, runDir };
 }
 
-export function startRound(store, id, message) { recordStarted(store, id, message); }
-
-export function writeRoundPrompt(runDir, prompt, { disallowedTools = [], where = '', candidates = [] } = {}) {
+export function writeRoundPrompt(runDir, prompt) {
   fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt, 'utf8');
-  assertRoundCommunication(candidates, disallowedTools, where);
 }
 
 export function assertRoundCommunication(candidates, disallowedTools = [], where = '') {

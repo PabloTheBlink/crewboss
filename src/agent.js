@@ -5,13 +5,13 @@ import path from 'node:path';
 import { formatCandidateLabel, parseModelArg } from './candidates.js';
 import { TIER_SIZES } from './config.js';
 import {
-  communicationSection, NOTIFY_ENV, runEnv,
+  communicationSection, NOTIFY_ENV, recordStarted, runEnv,
 } from './events.js';
 import { isDir, isFile, writeJson } from './fsutil.js';
 import { agentScopes, memorySection } from './memory.js';
 import { buildPrompt, loadConfiguredPersona, PERSONA_MODES } from './personas.js';
 import { makeQuotaChecker } from './quota.js';
-import { beginRound, finishRound, launchRound, selectRoundCandidates, skippedReasons, startRound, writeRoundPrompt } from './round.js';
+import { assertRoundCommunication, beginRound, finishRound, launchRound, selectRoundCandidates, skippedReasons, writeRoundPrompt } from './round.js';
 import * as runners from './runners/index.js';
 import { openStore, storePath } from './store.js';
 
@@ -87,8 +87,10 @@ export async function runAgent(config, personaName, task, {
     const choiceFile = path.join(runDir, 'choice.json');
     const base = { tier, mode: runMode, forced: forced !== null };
     const toolLists = { allowedTools: persona.allowedTools, disallowedTools: persona.disallowedTools, notify };
-    try { writeRoundPrompt(runDir, prompt, { candidates: usable, disallowedTools: persona.disallowedTools,
-      where: `persona '${persona.name}' disallowed_tools` }); }
+    try {
+      assertRoundCommunication(usable, persona.disallowedTools, `persona '${persona.name}' disallowed_tools`);
+      writeRoundPrompt(runDir, prompt);
+    }
     catch (err) { finishRound(history, id, { status: 'error', exitCode: 1, summary: err.message }); throw err; }
     /** Close the run in the history and tell the channel (not for dry runs, which launch nothing). */
     const finish = (fields, answerPath = null) => {
@@ -109,7 +111,7 @@ export async function runAgent(config, personaName, task, {
       return 0;
     }
 
-    startRound(history, id, task);
+    recordStarted(history, id, task);
     for (const item of skipped) stderr.write(skippedLine(item));
     let result;
     try {

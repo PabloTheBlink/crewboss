@@ -27,54 +27,30 @@ Pasos 1–3 y 5 del «Orden de trabajo» hechos; el 4 (tracker del trabajo, iERP
 
 Paquete npm con `"bin": {"crewboss": "bin/crewboss.js"}`; código en `src/`, tests en `test/`.
 
+`src/operations.js` (junto con `src/operations/*.js`) es la única fuente de verdad de todas las operaciones compartidas entre CLI, MCP y HTTP (nombre, descripción, esquema de entrada, validación, rutas REST, banderas CLI y formateadores). `crewboss --help`, MCP `tools/list` y las rutas `/api/*` de `serve` se generan automáticamente desde ese registro; aquí no se duplica la lista a mano.
+
+Comandos exclusivos de CLI (los demás vienen del registro y se consultan con `crewboss --help`):
+
 ```
 crewboss init [--dir DIR] [--force] [--json]
 crewboss [--config PATH] agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
-               [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE] [--run-id ID]
-crewboss [--config PATH] personas list [--json]
-crewboss [--config PATH] routines list
-crewboss [--config PATH] routines run <name> [--dry-run]
-crewboss [--config PATH] routines install | uninstall
-crewboss [--config PATH] dot add <name> [--persona P] [--size small|medium|large] [--mode read|write] [--brief-at HH:MM] [--rules TEXT] [--json]
-crewboss [--config PATH] dot list [--json]
-crewboss [--config PATH] dot show <name|id> [--json]
-crewboss [--config PATH] dot update <name|id> [--name N] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--brief-at HH:MM|--no-brief] [--rules TEXT|--no-rules] [--json]
-crewboss [--config PATH] dot rm <name|id> [--with-duties] [--json]
-crewboss [--config PATH] dot say <name|id> "<texto>" [--json]
-crewboss [--config PATH] duty add "<objetivo>" [--title T] [--persona P] [--size small|medium|large] [--mode read|write] [--project P] [--assignee A] [--dot D] [--timeout-minutes N] [--json]
-crewboss [--config PATH] duty update <id> [--title T] [--goal G] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--project P|--no-project] [--assignee A|--no-assignee] [--dot D|--no-dot] [--timeout-minutes N|--no-timeout-minutes] [--json]
-crewboss [--config PATH] duty list [--status active|paused|done|all] [--dot D] [--json]
-crewboss [--config PATH] duty show|pause|resume|rm <id> [--json]
-crewboss [--config PATH] duty run <id> [--dry-run] [--json]
-crewboss [--config PATH] duty wake <id> [--reason "<texto>"] [--json]
-crewboss [--config PATH] duty say <id> "<texto>" [--json] | duty say --ref <ref> "<texto>" [--json]
-crewboss [--config PATH] duty messages <id> [--limit N] [--json]
-crewboss [--config PATH] tick
-crewboss [--config PATH] task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--done-since DATE] [--json]
-crewboss [--config PATH] task projects [--json]
-crewboss [--config PATH] task tidy [--stale-days N] [--dry-run] [--json]
-crewboss [--config PATH] task show <id> [--json]
-crewboss [--config PATH] task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--json]
-crewboss [--config PATH] task update <id> [--title T] [--notes N] [--status S] [--priority P] [--assignee A] [--json]
-crewboss [--config PATH] task done <id> [--json]
-crewboss [--config PATH] task comment <id> "<text>" [--author A] [--json]
-crewboss [--config PATH] memory add "<text>" [--scope S] [--author A] [--json]
-crewboss [--config PATH] memory list [--scope S] [--limit N] [--json]
-crewboss [--config PATH] memory search "<query>" [--scope S] [--limit N] [--json]
-crewboss [--config PATH] memory rm <id> [--json]
-crewboss [--config PATH] serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR]
-crewboss [--config PATH] mcp
-crewboss [--config PATH] mod search [query] [--json] [--limit N]
+               [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
+               [--notify SESSION] [--run-id ID]
 crewboss [--config PATH] notify [--kind blocked|question|note] [--run ID] [--json] "<message>"
 crewboss [--config PATH] inbox [--run ID] [--json]
-crewboss [--config PATH] events [--follow] [--since ID] [--run ID] [--all] [--limit N] [--json]
-crewboss [--config PATH] say <run id> "<message>" [--no-remember] [--json]
+crewboss [--config PATH] events [--follow] [--since ID] [--run ID] [--session ADDR | --all-sessions] [--all] [--limit N] [--json]
 crewboss [--config PATH] presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]
+crewboss [--config PATH] routines run <name> [--dry-run] | routines install | routines uninstall
+crewboss [--config PATH] duty run <id> [--dry-run] [--json]
+crewboss [--config PATH] tick
+crewboss [--config PATH] mod add|search|list|update|remove|install ...
+crewboss [--config PATH] serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR] [--no-token]
+crewboss [--config PATH] mcp
 ```
 
 (`agent` también acepta `--notify <sesión>`, o `CREWBOSS_NOTIFY`; ver «Canal agente ↔ lanzador».)
 
-`mcp` sirve JSON-RPC 2.0 por stdin/stdout (un JSON por línea, solo protocolo en stdout). Expone `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, `dot_add`, `dot_list`, `dot_show`, `dot_update`, `dot_remove`, `dot_say`, `duty_add`, `duty_update`, `duty_list`, `duty_show`, `duty_messages`, `duty_say`, `duty_pause`, `duty_resume`, `duty_remove`, `duty_run` y `personas_list`. Recarga la configuración cuando cambia el fichero, conservando la anterior si es inválida o cambia `root`. `agent_start` reserva una fila `runs` con PID nulo antes de lanzar un proceso separado y devuelve su ID inmediatamente. El hijo recibe `agent --run-id ID`, que reclama atómicamente esa fila y falla si el ID no corresponde a una ejecución de agente pendiente con esa persona; este flag es interno y no crea un segundo run. `routine_run` lanza otro proceso separado y devuelve su PID.
+`mcp` sirve JSON-RPC 2.0 por stdin/stdout (un JSON por línea, solo protocolo en stdout) y expone todas las herramientas declaradas en el registro. Recarga la configuración cuando cambia el fichero, conservando la anterior si es inválida o cambia `root`. `agent_start` (y `POST /api/runs`, `run start`) reserva una fila `runs` con PID nulo antes de lanzar un proceso separado y devuelve su ID inmediatamente. El hijo recibe `agent --run-id ID`, que reclama atómicamente esa fila y falla si el ID no corresponde a una ejecución de agente pendiente con esa persona; este flag es interno y no crea un segundo run. `routine_run` lanza otro proceso separado y devuelve su PID.
 
 En systemd, la unidad `tick` usa `KillMode=process` para que las ejecuciones desacopladas de duties y dots sobrevivan al cierre del proceso oneshot. En launchd, esos procesos se lanzan en su propio grupo de procesos desacoplado.
 
@@ -229,7 +205,7 @@ Un **dot** es un asistente personal al que el usuario habla en lenguaje natural 
 - **Responsabilidades y reglas:** las duties con `dot_id` heredan las `rules` del dot (inyectadas encima de la guía genérica de aprobación), su `persona` cuando la duty no define una propia, la memoria `dot:<id>` y su identidad en el canal saliente (`args.dot = {id, name}` junto a `args.duty = {id, title}`). Los avisos `messages` de una responsabilidad se guardan como `update` privado, visible en su actividad y no entregado por el canal. La migración 15 añade este tipo al almacén. Cada update despierta la home duty con `wakeDuty` y el motivo `update from <título>`; el prompt del dot incluye los updates sin leer, ordenados del más antiguo al más reciente, y los marca leídos al terminar una ronda real, nunca en dry-run. El dot comunica al usuario cada resultado concreto (publicación, entrega, métrica que cambió, dinero, bloqueo o decisión necesaria) en una frase breve; agrupa varias novedades en un único mensaje y calla solo en rondas sin resultados. El resumen diario también lee estos updates. Las preguntas y errores de responsabilidades sí se entregan por el canal con la identidad del dot. Las respuestas a un `ref` de responsabilidad siguen yendo a esa responsabilidad.
 - **Resumen diario (`brief_at`):** si `brief_at` está definido, `tick` lanza la home duty una vez por día local a partir de esa hora (`last_brief_on`) con la instrucción de resumen diario (lo más relevante que hicieron las responsabilidades, el progreso o una decisión pendiente, en un único mensaje de un máximo de 200 caracteres).
 - **Watches (migración 17):** cada dot puede tener señales baratas de solo lectura (`watches`: nombre, comando, intervalo de 5 a 1440 minutos, salida/hash anteriores, próxima ejecución, error y estado). `tick` ejecuta los watches vencidos antes de lanzar las home duties: shell en la raíz del workspace, stdin cerrado, límite de 60 s con muerte del grupo de procesos y salida limitada a 20 KB. La primera salida establece la referencia; un cambio de hash despierta la home duty con un diff compacto de hasta 1500 caracteres. Tres errores consecutivos la despiertan una sola vez; los errores quedan registrados y los watches pausados no se ejecutan. Un watch nunca lanza un agente por sí mismo. CLI `watch add|list|show|pause|resume|rm|run`, herramientas MCP `watch_*` y API `/api/watches`; `watch run` muestra la salida sin despertar al dot. El marco del dot muestra sus watches y le pide crear señales estables y útiles, eliminar ruido y revisar en cada ronda las fechas de objetivos, memoria y conversación para actuar o pedir permiso ante vencimientos dentro de unas 48 horas.
-- **Interfaz:** CLI (`dot add|list|show|update|rm|say`, más `--dot`/`--no-dot` en `duty add|list|update`), MCP (`dot_add`, `dot_list`, `dot_show`, `dot_update`, `dot_remove`, `dot_say`, más `dot` en `duty_add|list|update`) y API HTTP (`/api/dots`, `/api/dots/:id`, `/api/dots/:id/messages`, más `dot` en `/api/duties`) con las mismas reglas de autenticación y origen. `dot show` ofrece la vista de actividad (responsabilidades con estado/próximo chequeo/última ejecución/pregunta pendiente, mensajes recientes, reglas y hora del resumen). `dot rm` rechaza borrar un dot mientras posea responsabilidades activas salvo con `--with-duties` (`with_duties` en MCP/API).
+- **Interfaz:** `src/operations.js` (`src/operations/*.js`) es la fuente de verdad de nombres, esquemas y operaciones compartidas entre CLI, MCP y HTTP; `crewboss --help`, MCP `tools/list` y las rutas REST de `/api/*` se generan desde ese registro. `dot show` ofrece la vista de actividad (responsabilidades con estado/próximo chequeo/última ejecución/pregunta pendiente, mensajes recientes, reglas y hora del resumen). `dot rm` rechaza borrar un dot mientras posea responsabilidades activas salvo con `--with-duties` (`with_duties` en MCP/API).
 
 ## Duties
 
@@ -239,7 +215,7 @@ La ejecución elige candidatos según `duty.size ?? persona.size ?? 'medium'`: e
 
 **Continuidad, despertar y tiempo por ronda (migración 14).** Con `claude`, la ronda N+1 retoma la conversación de la N: `duties.session_id`/`session_started_at` guardan la sesión (`--session-id <uuid>` al abrirla, `--resume <uuid>` al retomarla; `planSession` en `src/duties.js`). Se retoma solo si la ronda anterior terminó en `ok`/`issues` hace menos de 3 h y la sesión se abrió hace menos de 24 h; si no, sesión nueva. Si al retomar falla el runner, se reintenta una vez con sesión nueva y queda dicho en `agent.log`. `duty wake` pone `next_check_at` a ahora (y quita la espera de respuesta) y acumula motivos en `duties.wake_reasons`; la ronda los lee, los añade al prompt («Te han despertado antes de tiempo…») y los limpia al arrancar. El tope de una ronda es `duties.timeout_minutes` (60 min por defecto, antes 20 fijos).
 
-MCP ofrece `duty_add`, `duty_update`, `duty_list`, `duty_show`, `duty_messages`, `duty_say`, `duty_pause`, `duty_resume`, `duty_remove` y `duty_run` (proceso separado). La API HTTP ofrece las mismas operaciones bajo `/api/duties`: `GET`/`POST /api/duties`, `GET`/`PATCH`/`DELETE /api/duties/:id`, `POST /api/duties/:id/pause|resume|run`, `GET /api/duties/:id/messages` y `POST /api/duties/:id/messages` con `{text}`. Comparte la autenticación y las comprobaciones de origen de las demás rutas. La migración 12 añade `duty_messages` (id, duty_id con `ON DELETE CASCADE`, at, direction `in|out`, kind `message|question|error`, text, ref, delivered_at, read_at) y `duties.awaiting_reply`; la migración 15 añade `update` a los tipos de mensaje. `duty say <id> "<texto>"` acepta hasta 10 000 caracteres, reabre una duty terminada, limpia la espera y programa un chequeo inmediato; `--ref <ref>` identifica la duty por la referencia de un mensaje saliente. `duty messages <id> [--limit N]` y `duty show` enseñan la conversación; list/show indican «waiting for reply». Tras cada ejecución en la que hizo algo o aprendió algo nuevo, una duty independiente envía un único mensaje breve; una responsabilidad de un dot deja una nota breve para el dot sobre qué cambió y por qué importa, con los detalles en `summary`, `actions` y `findings` y solo calla si no pasó nada; las preferencias del usuario sobrescriben esta regla y se guardan en memoria como `PREFERENCE:`. Debe usar `question` antes de actos sin permiso que salgan de los sistemas del usuario o no se puedan deshacer (enviar algo a terceros o publicar en plataformas externas, gastar dinero, borrar datos), guardar `APPROVED:` o `DENIED:` como memoria y no tratar nunca el silencio como aprobación.
+Las operaciones de duty para CLI, MCP y HTTP se definen en `src/operations.js`; consulta el registro y `crewboss --help` para la lista actual. La API HTTP conserva las rutas de recursos bajo `/api/duties` y comparte la autenticación y las comprobaciones de origen de las demás rutas. La migración 12 añade `duty_messages` (id, duty_id con `ON DELETE CASCADE`, at, direction `in|out`, kind `message|question|error`, text, ref, delivered_at, read_at) y `duties.awaiting_reply`; la migración 15 añade `update` a los tipos de mensaje. `duty say <id> "<texto>"` acepta hasta 10 000 caracteres, reabre una duty terminada, limpia la espera y programa un chequeo inmediato; `--ref <ref>` identifica la duty por la referencia de un mensaje saliente. `duty messages <id> [--limit N]` y `duty show` enseñan la conversación; list/show indican «waiting for reply». Tras cada ejecución en la que hizo algo o aprendió algo nuevo, una duty independiente envía un único mensaje breve; una responsabilidad de un dot deja una nota breve para el dot sobre qué cambió y por qué importa, con los detalles en `summary`, `actions` y `findings` y solo calla si no pasó nada; las preferencias del usuario sobrescriben esta regla y se guardan en memoria como `PREFERENCE:`. Debe usar `question` antes de actos sin permiso que salgan de los sistemas del usuario o no se puedan deshacer (enviar algo a terceros o publicar en plataformas externas, gastar dinero, borrar datos), guardar `APPROVED:` o `DENIED:` como memoria y no tratar nunca el silencio como aprobación.
 
 La ventana de mensajes recientes del prompt incluye hasta 30 mensajes y unos 8 KB de conversación; descarta los más antiguos primero, conserva los entrantes sin leer y trunca mensajes enormes con una marca.
 

@@ -238,7 +238,7 @@ function pause(ms, stopped) {
 export async function runEventsCommand(config, action, args, {
   store = undefined, stdout = process.stdout, stderr = process.stderr, env = process.env, stopped = new Promise(() => {}), pollMs = FOLLOW_POLL_MS,
 } = {}) {
-  const db = store ?? openStore(config.root);
+  const db = store ?? openStore(config.root, { reap: action !== 'notify' && action !== 'inbox' && !env[RUN_ID_ENV] });
   try {
     const needRun = (id) => {
       const run = db.getRun(id);

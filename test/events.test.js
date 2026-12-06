@@ -87,6 +87,23 @@ test('notify writes an out event of the run in CREWBOSS_RUN_ID, finding the conf
   store.close();
 });
 
+test('notify and inbox leave a running launcher run untouched when its pid is invisible', async () => {
+  const ws = makeWorkspace();
+  const launcher = openStore(ws.root, { pid: 98765 });
+  const runId = launcher.startRun({ kind: 'agent', name: 'dev' });
+  launcher.close();
+  const env = { CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: ws.configPath };
+  for (const argv of [['notify', 'still working'], ['inbox']]) {
+    const stdout = sink();
+    const stderr = sink();
+    assert.equal(await main(argv, { env, stdout, stderr }), 0, stderr.text());
+  }
+  const observer = openStore(ws.root, { reap: false });
+  assert.equal(observer.getRun(runId).status, 'running');
+  assert.equal(observer.listEvents({ runId }).at(-1).message, 'still working');
+  observer.close();
+});
+
 test('run preflight planned becomes true for any note event starting with PLAN, case-insensitively', () => {
   const { root } = makeWorkspace();
   const store = openStore(root);

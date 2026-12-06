@@ -556,7 +556,8 @@ export class Store {
    * Open (creating it if needed) and migrate the database at `file`, then mark as
    * errors the runs left `running` by processes that no longer exist.
    */
-  constructor(file, { migrations = MIGRATIONS, pid = process.pid, isAlive = processAlive, fts5 = undefined } = {}) {
+  constructor(file, { migrations = MIGRATIONS, pid = process.pid, isAlive = processAlive, fts5 = undefined,
+    reap = true } = {}) {
     this.pid = pid;
     this.file = file;
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -569,8 +570,8 @@ export class Store {
     this.closed = false;
     try {
       this.version = migrate(this.db, migrations);
-      if (this.version >= 2) this.reapOrphanRuns(isAlive);
-      if (this.version >= 21) this.reapOrphanDutyRounds();
+      if (reap && !process.env.CREWBOSS_RUN_ID && this.version >= 2) this.reapOrphanRuns(isAlive);
+      if (reap && !process.env.CREWBOSS_RUN_ID && this.version >= 21) this.reapOrphanDutyRounds();
       this.fts = this.version >= 3 ? ensureMemoryIndex(this.db, fts5 ?? hasFts5(this.db)) : false;
     } catch (err) {
       this.close();

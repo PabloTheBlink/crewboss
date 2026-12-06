@@ -1,0 +1,228 @@
+/** Run, agent start, events, and launcher reply operations. */
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { TIER_SIZES } from '../config.js';
+import { eventView, sayToRun } from '../events.js';
+import { loadConfiguredPersona, PERSONA_MODES } from '../personas.js';
+import { MAX_ANSWER_BYTES, MAX_LOG_TAIL_BYTES, readCapped, runFile, runView } from '../rundir.js';
+import { EVENT_DIRECTIONS } from '../store.js';
+import {
+  badRequest, bool, conflict, detached, id, limit, notFound, num, parseIntParam, schema, str, text,
+} from './schema.js';
+
+const RUN_EVENTS_SHOWN = 200;
+
+function eventViews(db, rows) {
+  const runs = new Map();
+  return rows.map((event) => {
+    if (!runs.has(event.run_id)) runs.set(event.run_id, db.getRun(event.run_id));
+    return eventView(db, event, runs.get(event.run_id));
+  });
+}
+
+function formatRunLine(run) {
+  const repo = run.repo ? `@${run.repo}` : '';
+  const summary = (run.summary || run.task || '').replace(/\s+/g, ' ').slice(0, 100);
+  return `#${run.id} ${run.kind} ${run.name}${repo} [${run.status}] ${summary}`.trimEnd();
+}
+
+function formatRunDetail(run) {
+  const lines = [
+    `#${run.id} ${run.kind} ${run.name}${run.repo ? `@${run.repo}` : ''} [${run.status}]`,
+    `Started: ${run.started_at ?? '-'}  Ended: ${run.ended_at ?? '-'}  Exit: ${run.exit_code ?? '-'}`,
+  ];
+  if (run.tool || run.model) lines.push(`Model: ${run.tool ?? '?'}:${run.model ?? '?'}`);
+  if (run.task) lines.push(`Task: ${run.task}`);
+  if (run.summary) lines.push(`Summary: ${run.summary}`);
+  if (run.answer) lines.push('', run.answer.trimEnd());
+  return `${lines.join('\n')}\n`;
+}
+
+export const RUN_OPERATIONS = [
+  {
+    name: 'agent.start',
+    mcp: 'agent_start',
+    description: 'Start a detached persona run and return its reserved run ID.',
+    inputSchema: schema({
+      persona: str('Persona name.'),
+      task: text,
+      size: str('Model tier.', { enum: TIER_SIZES }),
+      mode: str('Agent mode.', { enum: PERSONA_MODES }),
+      model: str('Forced tool:model[@effort].'),
+      dir: str('Working directory relative to the workspace root.'),
+      allow_paid: bool('Allow paid candidates.'),
+      dry_run: bool('Record a dry run without launching an agent runner.'),
+    }, ['persona', 'task']),
+    http: { method: 'POST', path: '/api/runs', status: 202 },
+    cli: {
+      words: 'run start',
+      positionals: ['persona', 'task'],
+      format: (r) => `run #${r.run_id} started (${r.persona}, pid ${r.pid})\n`,
+    },
+    handler(ctx, a) {
+      const { config, store, spawn, env } = ctx;
+      let persona;
+      try { persona = loadConfiguredPersona(config, a.persona, { runMode: a.mode ?? null }); }
+      catch (err) { throw badRequest(err.message); }
+      const workDir = path.resolve(config.root, a.dir ?? persona.dir);
+      if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) {
+        throw badRequest(`working directory not found: ${workDir}`);
+      }
+      const runMode = a.mode ?? persona.mode;
+      const runId = store.startRun({
+        kind: 'agent', name: persona.name, dryRun: a.dry_run ?? false, workDir,
+        preflightRequired: runMode === 'write' && persona.preflight.length > 0, reserved: true,
+      });
+      const args = ['agent', a.persona, a.task, '--run-id', String(runId)];
+      for (const [key, flag] of [['size', '--size'], ['mode', '--mode'], ['model', '--model'], ['dir', '--dir']]) {
+        if (a[key] !== undefined) args.push(flag, a[key]);
+      }
+      if (a.allow_paid) args.push('--allow-paid');
+      if (a.dry_run) args.push('--dry-run');
+      try {
+        const pid = detached(spawn, args, config, env, (err) => {
+          try {
+            const run = store.getRun(runId);
+            if (run?.status === 'running' && run.pid === null) {
+              store.finishRun(runId, { status: 'error', exitCode: 1, summary: err.message });
+            }
+          } catch { /* Stream or store may already be closed after child failure. */ }
+        });
+        return { run_id: runId, persona: persona.name, pid, status: 'running' };
+      } catch (err) {
+        store.finishRun(runId, { status: 'error', exitCode: 1, summary: err.message });
+        throw err;
+      }
+    },
+  },
+  {
+    name: 'run.show',
+    mcp: 'run_show',
+    description: 'Show a run and its capped answer.',
+    inputSchema: schema({ run_id: id }, ['run_id']),
+    http: {
+      method: 'GET',
+      path: '/api/runs/:run_id',
+      paramPatterns: { run_id: '[0-9]+' },
+      input: ([runId]) => ({ run_id: parseIntParam(runId, 'run_id') }),
+    },
+    cli: {
+      words: 'run show',
+      positionals: ['run_id'],
+      format: formatRunDetail,
+    },
+    handler(ctx, a) {
+      const { config, store } = ctx;
+      const run = store.getRun(a.run_id);
+      if (!run) throw notFound(`run not found: ${a.run_id}`);
+      const read = (fileName, max, options) => {
+        const file = runFile(run, config.logsDir, fileName);
+        return file ? readCapped(file, max, options) : null;
+      };
+      const answer = read('answer.md', MAX_ANSWER_BYTES);
+      const prompt = read('prompt.txt', MAX_ANSWER_BYTES);
+      const log = read('agent.log', MAX_LOG_TAIL_BYTES, { tail: true });
+      return {
+        ...runView(run, config.logsDir, { fullTask: true, taskCache: ctx.taskCache }),
+        answer_path: answer ? runFile(run, config.logsDir, 'answer.md') : null,
+        answer: answer?.text ?? null,
+        answer_truncated: answer?.truncated ?? false,
+        prompt: prompt?.text ?? null,
+        log_tail: log?.text ?? null,
+        events: eventViews(store, store.listEvents({ runId: run.id, limit: RUN_EVENTS_SHOWN })),
+      };
+    },
+  },
+  {
+    name: 'runs.list',
+    mcp: 'runs_list',
+    description: 'List recent runs.',
+    inputSchema: schema({
+      kind: str('Run kind.', { enum: ['agent', 'routine'] }),
+      name: str('Persona or routine name.'),
+      status: str('Run status.', { enum: ['running', 'ok', 'issues', 'error', 'skipped'] }),
+      limit,
+    }),
+    http: { method: 'GET', path: '/api/runs' },
+    cli: {
+      words: 'runs list',
+      positionals: [],
+      format: (rows) => (rows.length ? `${rows.map(formatRunLine).join('\n')}\n` : 'No runs.\n'),
+    },
+    handler(ctx, a) {
+      const { config, store } = ctx;
+      return store.listRuns({ kind: a.kind ?? null, name: a.name ?? null, limit: 500 })
+        .filter((r) => !a.status || r.status === a.status)
+        .slice(0, a.limit ?? 50)
+        .map((run) => runView(run, config.logsDir, { taskCache: ctx.taskCache }));
+    },
+  },
+  {
+    name: 'events.list',
+    mcp: 'events',
+    description: 'List agent and launcher messages.',
+    inputSchema: schema({
+      run_id: id,
+      since: num('Return events after this event ID.', { minimum: 0 }),
+      direction: str('Event direction.', { enum: EVENT_DIRECTIONS }),
+      limit,
+    }),
+    http: {
+      method: 'GET',
+      path: '/api/events',
+      input: (_, query) => {
+        const out = {};
+        const run = query.get('run') ?? query.get('run_id');
+        if (run !== null) out.run_id = parseIntParam(run, 'run');
+        if (query.get('since') !== null) out.since = parseIntParam(query.get('since'), 'since');
+        if (query.get('direction') !== null) out.direction = query.get('direction');
+        if (query.get('limit') !== null) out.limit = parseIntParam(query.get('limit'), 'limit');
+        return out;
+      },
+    },
+    cli: { words: 'events', surfaceOnly: true },
+    handler(ctx, a) {
+      const { store } = ctx;
+      return eventViews(store, store.listEvents({
+        runId: a.run_id ?? null, since: a.since ?? 0, direction: a.direction ?? null, limit: a.limit ?? 100,
+      }));
+    },
+  },
+  {
+    name: 'run.say',
+    mcp: 'say',
+    description: 'Reply to a running agent or routine; remember the answer by default.',
+    inputSchema: schema({
+      run_id: id,
+      message: text,
+      remember: bool('Remember this answer in the run scope.'),
+    }, ['run_id', 'message']),
+    http: {
+      method: 'POST',
+      path: '/api/runs/:run_id/messages',
+      paramPatterns: { run_id: '[0-9]+' },
+      status: 201,
+      input: ([runId], _, body) => ({ ...body, run_id: parseIntParam(runId, 'run_id') }),
+    },
+    cli: {
+      words: 'say',
+      positionals: ['run_id', 'message'],
+      negatedBooleans: { 'no-remember': 'remember' },
+      format: (event) => `sent to run ${event.run_id} (event #${event.id})\n`,
+    },
+    handler(ctx, a) {
+      const { config, store, stderr } = ctx;
+      const run = store.getRun(a.run_id);
+      if (!run) throw notFound(`run not found: ${a.run_id}`);
+      if (run.status !== 'running') throw conflict(`run ${run.id} already finished (${run.status}); nobody will read it`);
+      let warning = null;
+      const result = sayToRun(store, run, a.message.trim(), {
+        remember: a.remember !== false && config.rememberAnswers,
+        memoryMaxBytes: config.memoryMaxBytes,
+        warn: (message) => { warning = message; stderr?.write(`Warning: ${message}\n`); },
+      });
+      return { ...eventViews(store, [result])[0], ...(warning ? { warning } : {}) };
+    },
+  },
+];

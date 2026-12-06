@@ -13,7 +13,7 @@ import { describeConfiguredPersonas, loadConfiguredPersona } from './personas.js
 import { makeQuotaChecker } from './quota.js';
 import { parseReport } from './report-parser.js';
 import { runPlugin } from './plugin.js';
-import { beginRound, finishRound, launchRound, selectRoundCandidates, writeRoundPrompt } from './round.js';
+import { assertRoundCommunication, beginRound, finishRound, launchRound, selectRoundCandidates, writeRoundPrompt } from './round.js';
 import { agentMarkdown, formatOpenTasks, publishRoutineReport } from './routines.js';
 import * as runners from './runners/index.js';
 import { openStore, storePath } from './store.js';
@@ -680,8 +680,10 @@ export async function runDuty(config, duty, {
         if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
         const allowedTools = persona?.allowedTools ?? [];
         const disallowedTools = persona?.disallowedTools ?? [];
-        if (persona) writeRoundPrompt(runDir, prompt, { candidates: usable, disallowedTools,
-          where: `persona '${persona.name}' disallowed_tools` });
+        if (persona) {
+          assertRoundCommunication(usable, disallowedTools, `persona '${persona.name}' disallowed_tools`);
+          writeRoundPrompt(runDir, prompt);
+        }
         const attempt = (candidates, sess) => launchRound({ candidates, prompt, runDir, workDir, options: {
           mode: effectiveMode, allowedTools, disallowedTools, storeDir: path.dirname(storePath(config.root)), env: { CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `duty:${duty.id}` },
           timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,

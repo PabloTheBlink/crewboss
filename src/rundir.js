@@ -41,3 +41,72 @@ export function newRunDir(base, date = new Date()) {
   fs.mkdirSync(dir);
   return dir;
 }
+
+/** Largest answer.md / prompt.txt returned over the API; longer files are cut and flagged. */
+export const MAX_ANSWER_BYTES = 200_000;
+export const MAX_LOG_TAIL_BYTES = 20_000;
+export const TASK_SUMMARY_CHARS = 300;
+
+/** Read a UTF-8 file, at most `max` bytes (the first ones, or the last with `tail`); null if missing. */
+export function readCapped(file, max, { tail = false } = {}) {
+  // No symlinks (O_NOFOLLOW), no blocking on a FIFO (O_NONBLOCK), and only regular files.
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd;
+  try {
+    fd = fs.openSync(file, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return null;
+    const { size } = stat;
+    const buffer = Buffer.alloc(Math.min(size, max));
+    fs.readSync(fd, buffer, 0, buffer.length, tail ? size - buffer.length : 0);
+    return { text: buffer.toString('utf8'), truncated: size > max };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The task of an agent run: what follows the last `# Task` heading of its prompt.txt. */
+export function taskFromPrompt(prompt) {
+  const marker = prompt.lastIndexOf('\n# Task\n');
+  const rest = marker >= 0 ? prompt.slice(marker + 8) : '';
+  return rest.split('\n# Attachment\n')[0].trim();
+}
+
+/** A run's log file, only if its real log_dir lives inside the configured real logsDir. */
+export function runFile(run, logsDir, name) {
+  if (!run.log_dir || !logsDir) return null;
+  let dir;
+  let logs;
+  try {
+    dir = fs.realpathSync(run.log_dir);
+    logs = fs.realpathSync(logsDir);
+  } catch {
+    return null;
+  }
+  if (!dir.startsWith(`${logs}${path.sep}`)) return null;
+  return path.join(dir, name);
+}
+
+/** A run enriched with its repo basename and task preview (from prompt.txt inside logsDir). */
+export function runView(run, logsDir, { fullTask = false, taskCache = null } = {}) {
+  let task = '';
+  if (run.kind === 'agent') {
+    if (taskCache?.has(run.id)) {
+      task = taskCache.get(run.id);
+    } else {
+      const file = runFile(run, logsDir, 'prompt.txt');
+      const prompt = file ? readCapped(file, MAX_ANSWER_BYTES) : null;
+      task = prompt ? taskFromPrompt(prompt.text) : '';
+      if (prompt && taskCache) taskCache.set(run.id, task);
+    }
+  }
+  return {
+    ...run,
+    repo: run.work_dir ? path.basename(run.work_dir) : null,
+    task: fullTask || task.length <= TASK_SUMMARY_CHARS ? task : `${task.slice(0, TASK_SUMMARY_CHARS)}…`,
+  };
+}

@@ -14,24 +14,15 @@ import http from 'node:http';
 import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
-import {
-  dotView, DUTY_STATUSES, dutyView, resolveDot, sayToDuty, spawnDutyRun, validateDot, validateDotPersona,
-  validateDotUpdate, validateDuty, validateDutyMessageAfter, validateDutyPersona, validateDutyUpdate, validateWakeReason,
-  validateDutyRunsOptions,
-} from './duties.js';
-import { isDue } from './due.js';
-import { eventView, sayToRun } from './events.js';
+import { spawnDutyRun } from './duties.js';
 import { TrackerError, UnsupportedError } from './errors.js';
-import { nextRunAt } from './launchd.js';
-import { isLockHeld } from './lock.js';
-import { isValidScope } from './memory.js';
-import { describeConfiguredPersonas } from './personas.js';
-import { livePresence, presenceLabel } from './presence.js';
-import { EVENT_DIRECTIONS, openStore, TASK_PRIORITIES, TASK_STATUSES } from './store.js';
+import { buildHttpRoutes, OperationError, ParamsError } from './operations.js';
+import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './rundir.js';
+import { openStore } from './store.js';
 import { makeTracker } from './trackers/index.js';
 import { BIN_PATH } from './units.js';
-import { filterDoneSince, parseDoneSince } from './task-time.js';
-import { validateWatch } from './watches.js';
+
+export { MAX_ANSWER_BYTES, readCapped, taskFromPrompt };
 
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
@@ -55,18 +46,6 @@ const SECURITY_HEADERS = {
   'Cache-Control': 'no-store',
 };
 const MAX_BODY_BYTES = 1_000_000;
-const MAX_LIMIT = 500;
-const LIST_STATUSES = [...TASK_STATUSES, 'all'];
-const TASK_FIELDS = ['title', 'notes', 'status', 'priority', 'assignee'];
-/** Largest answer.md the API returns; longer answers are cut and flagged. */
-export const MAX_ANSWER_BYTES = 200_000;
-const TASK_SUMMARY_CHARS = 300;
-const MAX_LOG_TAIL_BYTES = 20_000;
-/** Longest message the API can send to an agent. */
-const MAX_MESSAGE_CHARS = 10_000;
-const RUN_EVENTS_SHOWN = 200;
-const PRESENCE_EVENTS_SHOWN = 20;
-const PRESENCE_RUNS_SCANNED = 500;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -76,7 +55,6 @@ class HttpError extends Error {
 }
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
 
 export function isLoopback(host) {
   return host === 'localhost' || host === '::1' || /^127\./.test(host);
@@ -224,537 +202,32 @@ async function readJson(req) {
   }
 }
 
-function limitOf(query, fallback = 50) {
-  const raw = query.get('limit');
-  if (raw === null) return fallback;
-  if (!/^[1-9][0-9]*$/.test(raw)) throw new HttpError(400, 'limit must be a positive integer');
-  return Math.min(Number(raw), MAX_LIMIT);
-}
-
-function optionalString(body, key) {
-  if (body[key] === undefined) return undefined;
-  if (typeof body[key] !== 'string') throw new HttpError(400, `${key} must be a string`);
-  return body[key];
-}
-
-function optionalDue(body) {
-  if (body.due === undefined) return undefined;
-  if (!isDue(body.due)) throw new HttpError(400, 'due must be a date in YYYY-MM-DD format or null');
-  return body.due;
-}
-
-/** Read a UTF-8 file, at most `max` bytes (the first ones, or the last with `tail`); null if missing. */
-export function readCapped(file, max, { tail = false } = {}) {
-  // No symlinks (O_NOFOLLOW), no blocking on a FIFO (O_NONBLOCK), and only regular files.
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
-  let fd;
-  try {
-    fd = fs.openSync(file, flags);
-  } catch {
-    return null;
-  }
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) return null;
-    const { size } = stat;
-    const buffer = Buffer.alloc(Math.min(size, max));
-    fs.readSync(fd, buffer, 0, buffer.length, tail ? size - buffer.length : 0);
-    return { text: buffer.toString('utf8'), truncated: size > max };
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-/** The task of an agent run: what follows the last `# Task` heading of its prompt.txt. */
-export function taskFromPrompt(prompt) {
-  const marker = prompt.lastIndexOf('\n# Task\n');
-  const rest = marker >= 0 ? prompt.slice(marker + 8) : '';
-  return rest.split('\n# Attachment\n')[0].trim();
-}
-
-/** The next run of a routine as an ISO string, or null (disabled or a schedule launchd cannot use). */
-function nextRunOf(routine, now = new Date()) {
-  if (!routine.enabled) return null;
-  try {
-    return nextRunAt(routine.schedule, now)?.toISOString() ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/** Build the request handler. ctx: {config, store, tracker(), token, expectedHost, origin, spawnRoutine}. */
+/** Generate all HTTP API routes directly from the shared operations registry. */
 export function makeRoutes(ctx) {
-  const { store } = ctx;
-
-  // The handler supplies a fresh cache for each HTTP request. A failed optional lookup
-  // must not make task or routine listings unavailable.
-  const projectsFor = async (request) => {
-    if (!request.projectNames) {
-      request.projectNames = Promise.resolve().then(async () => {
-        const tracker = ctx.tracker();
-        if (typeof tracker.listProjects !== 'function') return new Map();
-        const projects = await tracker.listProjects();
-        return new Map(projects.map((project) => [String(project.id), String(project.name)]));
-      }).catch(() => new Map());
-    }
-    return request.projectNames;
-  };
-  const withProjectName = async (value, request) => {
-    if (!value) return value;
-    const projects = await projectsFor(request);
-    return { ...value, project_name: projects.get(String(value.project ?? '')) ?? String(value.project ?? '') };
-  };
-
+  const taskCache = new Map();
   const taskTracker = () => {
     const tracker = ctx.tracker();
     if (typeof tracker.listTasks !== 'function') {
-      throw new HttpError(501, `the ${ctx.config.tracker.type} tracker does not support task management`);
+      throw new OperationError(501, `the ${ctx.config.tracker.type} tracker does not support task management`);
     }
     return tracker;
   };
-
-  const routine = (name) => {
-    const found = ctx.config.routines.find((r) => r.name === name);
-    if (!found) throw new HttpError(404, `unknown routine: ${name}`);
-    return found;
-  };
-
-  const lockFile = (name) => path.join(ctx.config.logsDir, 'routines', `${name}.lock`);
-
-  /** A run's log file, only if its log_dir is inside the configured logs directory. */
-  const runFile = (run, name) => {
-    if (!run.log_dir) return null;
-    let dir;
-    let logs;
-    try {
-      // Real paths, so a symlinked run directory cannot point outside the logs directory.
-      dir = fs.realpathSync(run.log_dir);
-      logs = fs.realpathSync(ctx.config.logsDir);
-    } catch {
-      return null;
-    }
-    if (!dir.startsWith(`${logs}${path.sep}`)) return null;
-    return path.join(dir, name);
-  };
-
-  /** The task of an agent run, from its prompt.txt; cached, since prompts never change. */
-  const taskCache = new Map();
-  const taskOf = (run) => {
-    if (run.kind !== 'agent') return '';
-    if (taskCache.has(run.id)) return taskCache.get(run.id);
-    const file = runFile(run, 'prompt.txt');
-    const prompt = file ? readCapped(file, MAX_ANSWER_BYTES) : null;
-    const task = prompt ? taskFromPrompt(prompt.text) : '';
-    if (prompt) taskCache.set(run.id, task);
-    return task;
-  };
-
-  /** A run as the API shows it: the stored row plus its repository (the last part of work_dir) and task. */
-  const runView = (run, { fullTask = false } = {}) => {
-    const task = taskOf(run);
-    return {
-      ...run,
-      repo: run.work_dir ? path.basename(run.work_dir) : null,
-      task: fullTask || task.length <= TASK_SUMMARY_CHARS ? task : `${task.slice(0, TASK_SUMMARY_CHARS)}…`,
-    };
-  };
-
-  /** Events with the name and repository of their run, as the API shows them. */
-  const eventViews = (events) => {
-    const runs = new Map();
-    return events.map((event) => {
-      if (!runs.has(event.run_id)) runs.set(event.run_id, store.getRun(event.run_id));
-      const run = runs.get(event.run_id);
-      return eventView(store, event, run);
-    });
-  };
-
-  /**
-   * Current status of the given task ids in the tracker, as a Map id → status. Trackers
-   * that cannot list tasks, or fail, give an empty Map: reports still show, without status.
-   */
-  const taskStatuses = async (ids) => {
-    const unique = [...new Set(ids.filter(Boolean))];
+  const listProjects = async () => {
     const tracker = ctx.tracker();
-    if (!unique.length || typeof tracker.listTasks !== 'function') return new Map();
-    try {
-      const tasks = await tracker.listTasks({ ids: unique, status: 'all' });
-      return new Map(tasks.map((task) => [String(task.id), task.status]));
-    } catch {
-      return new Map();
-    }
+    return typeof tracker.listProjects === 'function' ? tracker.listProjects() : [];
   };
-
-  /** A report's findings with `task_status`, plus how many of its tasks are done. */
-  const withTaskStatus = (report, statuses) => {
-    const findings = report.findings.map((f) => ({ ...f, task_status: f.task_id ? statuses.get(String(f.task_id)) ?? null : null }));
-    const withTasks = findings.filter((f) => f.task_id);
-    return {
-      ...report,
-      findings,
-      tasks_total: withTasks.length,
-      tasks_done: withTasks.filter((f) => f.task_status === 'done').length,
-    };
-  };
-
-  return [
-    ['GET', /^\/api\/status$/, () => ({
-      tracker: ctx.config.tracker.type, routines: ctx.config.routines.length, fullTextSearch: store.fts,
-    })],
-    ['GET', /^\/api\/dots$/, () => store.listDots()],
-    ['GET', /^\/api\/watches$/, (_, query) => {
-      const dot = query.get('dot');
-      if (dot && !store.getDot(dot)) throw new HttpError(404, `dot not found: ${dot}`);
-      return store.listWatches({ dotId: dot ? store.getDot(dot).id : null });
-    }],
-    ['POST', /^\/api\/watches$/, (_, __, body) => {
-      try {
-        if (!nonEmpty(body.dot)) throw new HttpError(400, 'dot is required');
-        const dot = store.getDot(body.dot);
-        if (!dot) throw new HttpError(404, `dot not found: ${body.dot}`);
-        return [201, store.createWatch({ dot_id: dot.id, ...validateWatch(body) })];
-      } catch (err) { if (err instanceof HttpError) throw err; throw new HttpError(400, err.message); }
-    }],
-    ['GET', /^\/api\/watches\/([^/]+)$/, ([id]) => {
-      const watch = store.getWatch(id);
-      if (!watch) throw new HttpError(404, `watch not found: ${id}`);
-      return watch;
-    }],
-    ['PATCH', /^\/api\/watches\/([^/]+)$/, ([id], __, body) => {
-      if (!store.getWatch(id)) throw new HttpError(404, `watch not found: ${id}`);
-      try { return store.updateWatch(id, validateWatch(body, { partial: true })); }
-      catch (err) { throw new HttpError(400, err.message); }
-    }],
-    ['DELETE', /^\/api\/watches\/([^/]+)$/, ([id]) => {
-      if (!store.removeWatch(id)) throw new HttpError(404, `watch not found: ${id}`);
-      return { id, removed: true };
-    }],
-    ['POST', /^\/api\/dots$/, (_, __, body) => {
-      try {
-        const dot = validateDot(body);
-        validateDotPersona(ctx.config, dot);
-        return [201, store.createDot(dot)];
-      } catch (err) { throw new HttpError(/already exists/.test(err.message) ? 409 : 400, err.message); }
-    }],
-    ['GET', /^\/api\/dots\/([^/]+)$/, ([id]) => {
-      const dot = dotView(store, id);
-      if (!dot) throw new HttpError(404, `dot not found: ${id}`);
-      return dot;
-    }],
-    ['POST', /^\/api\/dots\/([^/]+)\/(pause|resume)$/, ([id, action]) => {
-      const dot = store.setDotPaused(id, action === 'pause');
-      if (!dot) throw new HttpError(404, `dot not found: ${id}`);
-      return dot;
-    }],
-    ['PATCH', /^\/api\/dots\/([^/]+)$/, ([id], __, body) => {
-      const existing = store.getDot(id);
-      if (!existing) throw new HttpError(404, `dot not found: ${id}`);
-      try {
-        const changes = validateDotUpdate(body);
-        if (changes.persona !== undefined || changes.mode !== undefined) {
-          validateDotPersona(ctx.config, { ...existing, ...changes });
-        }
-        return store.updateDot(existing.id, changes);
-      } catch (err) { throw new HttpError(/already exists/.test(err.message) ? 409 : 400, err.message); }
-    }],
-    ['DELETE', /^\/api\/dots\/([^/]+)$/, ([id], query, body) => {
-      const withDuties = query.get('with_duties') === 'true' || query.get('with_duties') === '1' || body.with_duties === true;
-      let removed;
-      try { removed = store.removeDot(id, { withDuties }); }
-      catch (err) { throw new HttpError(409, err.message); }
-      if (!removed) throw new HttpError(404, `dot not found: ${id}`);
-      return { id: removed.id, name: removed.name, removed: true };
-    }],
-    ['GET', /^\/api\/dots\/([^/]+)\/messages$/, ([id], query) => {
-      const dot = store.getDot(id);
-      if (!dot) throw new HttpError(404, `dot not found: ${id}`);
-      const raw = query.get('limit');
-      if (raw !== null && (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > 500)) throw new HttpError(400, 'limit must be from 1 to 500');
-      let after;
-      try { after = validateDutyMessageAfter(query.get('after')); }
-      catch (err) { throw new HttpError(400, err.message); }
-      return store.listDutyMessages(dot.home_duty_id, Number(raw ?? 50), after);
-    }],
-    ['POST', /^\/api\/dots\/([^/]+)\/messages$/, ([id], __, body) => {
-      const dot = store.getDot(id);
-      if (!dot) throw new HttpError(404, `dot not found: ${id}`);
-      try {
-        return [201, sayToDuty(ctx.config, store, dot.home_duty_id, body.text,
-          { author: body.author, spawnDuty: ctx.spawnDuty, spawn: ctx.spawn, env: ctx.env })];
-      } catch (err) { throw new HttpError(400, err.message); }
-    }],
-    ['GET', /^\/api\/duties$/, (_, query) => {
-      const status = query.get('status') ?? 'all';
-      if (![...DUTY_STATUSES, 'all'].includes(status)) throw new HttpError(400, 'invalid duty status');
-      const dotRef = query.get('dot');
-      let dotId = null;
-      if (dotRef !== null) {
-        const dot = store.getDot(dotRef);
-        if (!dot) throw new HttpError(404, `dot not found: ${dotRef}`);
-        dotId = dot.id;
-      }
-      return store.listDuties({ status, dotId });
-    }],
-    ['GET', /^\/api\/duty-runs$/, (_, query) => {
-      let options;
-      try { options = validateDutyRunsOptions({ after: query.get('after'), limit: query.get('limit'),
-        changedSince: query.get('changed_since') }); }
-      catch (err) { throw new HttpError(400, err.message); }
-      const dotRef = query.get('dot');
-      if (dotRef !== null && !dotRef.trim()) throw new HttpError(400, 'dot must not be empty');
-      const dot = dotRef === null ? null : store.getDot(dotRef);
-      if (dotRef !== null && !dot) throw new HttpError(404, `dot not found: ${dotRef}`);
-      return store.listRunsFeed({ ...options, dotId: dot?.id ?? null });
-    }],
-    ['POST', /^\/api\/duties$/, (_, __, body) => {
-      try {
-        const duty = validateDuty(body);
-        validateDutyPersona(ctx.config, duty);
-        const dot_id = duty.dot !== undefined && duty.dot !== null ? resolveDot(store, duty.dot).id : null;
-        return [201, store.createDuty({ ...duty, dot_id })];
-      }
-      catch (err) { throw new HttpError(400, err.message); }
-    }],
-    ['GET', /^\/api\/duties\/([^/]+)$/, ([id]) => {
-      const duty = dutyView(store, id);
-      if (!duty) throw new HttpError(404, `duty not found: ${id}`);
-      return duty;
-    }],
-    ['PATCH', /^\/api\/duties\/([^/]+)$/, ([id], __, body) => {
-      const existing = store.getDuty(id);
-      if (!existing) throw new HttpError(404, `duty not found: ${id}`);
-      try {
-        const changes = validateDutyUpdate(body);
-        if (changes.dot !== undefined) {
-          changes.dot_id = changes.dot === null ? null : resolveDot(store, changes.dot).id;
-          delete changes.dot;
-        }
-        if (changes.persona !== undefined || changes.mode !== undefined) {
-          validateDutyPersona(ctx.config, { ...existing, ...changes });
-        }
-        return store.updateDuty(id, changes);
-      } catch (err) { throw new HttpError(400, err.message); }
-    }],
-    ['GET', /^\/api\/duties\/([^/]+)\/messages$/, ([id], query) => {
-      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
-      const raw = query.get('limit');
-      if (raw !== null && (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > 500)) throw new HttpError(400, 'limit must be from 1 to 500');
-      let after;
-      try { after = validateDutyMessageAfter(query.get('after')); }
-      catch (err) { throw new HttpError(400, err.message); }
-      return store.listDutyMessages(id, Number(raw ?? 50), after);
-    }],
-    ['POST', /^\/api\/duties\/([^/]+)\/messages$/, ([id], __, body) => {
-      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
-      try {
-        return [201, sayToDuty(ctx.config, store, id, body.text,
-          { author: body.author, spawnDuty: ctx.spawnDuty, spawn: ctx.spawn, env: ctx.env })];
-      }
-      catch (err) { throw new HttpError(400, err.message); }
-    }],
-    ['POST', /^\/api\/duties\/([^/]+)\/(pause|resume)$/, ([id, action]) => {
-      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
-      return store.setDutyStatus(id, action === 'pause' ? 'paused' : 'active');
-    }],
-    ['POST', /^\/api\/duties\/([^/]+)\/wake$/, ([id], __, body) => {
-      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
-      let reason;
-      try { reason = validateWakeReason(body.reason); } catch (err) { throw new HttpError(400, err.message); }
-      try { return store.wakeDuty(id, reason); } catch (err) { throw new HttpError(409, err.message); }
-    }],
-    ['DELETE', /^\/api\/duties\/([^/]+)$/, ([id]) => {
-      let removed;
-      try { removed = store.removeDuty(id); }
-      catch (err) { throw new HttpError(409, err.message); }
-      if (!removed) throw new HttpError(404, `duty not found: ${id}`);
-      return { id, removed: true };
-    }],
-    ['POST', /^\/api\/duties\/([^/]+)\/run$/, ([id], __, body) => {
-      if (!store.getDuty(id)) throw new HttpError(404, `duty not found: ${id}`);
-      if (isLockHeld(path.join(ctx.config.logsDir, 'duties', `${id}.lock`))) throw new HttpError(409, `duty ${id} is already running`);
-      const pid = ctx.spawnDuty(ctx.config, id, body.dry_run === true);
-      return [202, { started: true, duty: id, pid }];
-    }],
-
-    ['GET', /^\/api\/projects$/, async () => {
-      const tracker = ctx.tracker();
-      if (typeof tracker.listProjects !== 'function') return [];
-      return tracker.listProjects();
-    }],
-    ['GET', /^\/api\/tasks$/, async (_, query, __, request) => {
-      const status = query.get('status');
-      if (status !== null && !LIST_STATUSES.includes(status)) throw new HttpError(400, `status must be one of ${LIST_STATUSES.join(', ')}`);
-      const doneSince = query.get('done_since');
-      if (doneSince !== null) {
-        try { parseDoneSince(doneSince); } catch { throw new HttpError(400, 'done_since must be YYYY-MM-DD or an ISO datetime'); }
-      }
-      let rows = await taskTracker().listTasks({ project: query.get('project'), status: doneSince !== null && status === null ? 'all' : status,
-        assignee: query.get('assignee'), doneSince });
-      rows = doneSince === null ? rows : filterDoneSince(rows, doneSince);
-      const projects = await projectsFor(request);
-      return rows.map((task) => ({ ...task, project_name: projects.get(String(task.project ?? '')) ?? String(task.project ?? '') }));
-    }],
-    ['POST', /^\/api\/tasks$/, async (_, __, body) => {
-      if (!nonEmpty(body.project) || !nonEmpty(body.title)) throw new HttpError(400, 'project and title are required');
-      const priority = body.priority ?? 'medium';
-      if (!TASK_PRIORITIES.includes(priority)) throw new HttpError(400, `priority must be one of ${TASK_PRIORITIES.join(', ')}`);
-      const due = optionalDue(body);
-      const id = await taskTracker().createTask(body.project.trim(), body.title.trim(),
-        optionalString(body, 'notes') ?? '', priority, optionalString(body, 'assignee') ?? '', due);
-      return [201, { id }];
-    }],
-    ['GET', /^\/api\/tasks\/([^/]+)$/, async ([id], __, ___, request) => {
-      const task = await taskTracker().getTask(id);
-      if (!task) throw new HttpError(404, `task not found: ${id}`);
-      return withProjectName(task, request);
-    }],
-    ['PATCH', /^\/api\/tasks\/([^/]+)$/, async ([id], __, body, request) => {
-      const changes = {};
-      for (const field of TASK_FIELDS) {
-        const value = optionalString(body, field);
-        if (value !== undefined) changes[field] = value;
-      }
-      const due = optionalDue(body);
-      if (due !== undefined) changes.due = due;
-      if (!Object.keys(changes).length) throw new HttpError(400, `send at least one of ${TASK_FIELDS.join(', ')}, due`);
-      if (changes.title !== undefined && !changes.title.trim()) throw new HttpError(400, 'title must not be empty');
-      if (changes.status !== undefined && !TASK_STATUSES.includes(changes.status)) {
-        throw new HttpError(400, `status must be one of ${TASK_STATUSES.join(', ')}`);
-      }
-      if (changes.priority !== undefined && !TASK_PRIORITIES.includes(changes.priority)) {
-        throw new HttpError(400, `priority must be one of ${TASK_PRIORITIES.join(', ')}`);
-      }
-      return withProjectName(await taskTracker().updateTask(id, changes), request);
-    }],
-    ['POST', /^\/api\/tasks\/([^/]+)\/comments$/, async ([id], __, body) => {
-      if (!nonEmpty(body.body)) throw new HttpError(400, 'body is required');
-      const author = optionalString(body, 'author') ?? 'web';
-      return [201, await taskTracker().commentTask(id, author, body.body)];
-    }],
-
-    ['GET', /^\/api\/routines$/, async (_, __, ___, request) => {
-      const projects = await projectsFor(request);
-      return ctx.config.routines.map((r) => ({
-        name: r.name,
-        mod: r.mod ?? null,
-        enabled: r.enabled,
-        schedule: r.schedule,
-        mode: r.mode,
-        dot: r.dot ?? null,
-        project: r.project,
-        project_name: projects.get(String(r.project)) ?? String(r.project),
-        choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
-        running: isLockHeld(lockFile(r.name)),
-        last: store.listRuns({ kind: 'routine', name: r.name, limit: 1 })[0] ?? null,
-        next_run: nextRunOf(r),
-      }));
-    }],
-    ['GET', /^\/api\/personas$/, () => describeConfiguredPersonas(ctx.config)],
-    ['POST', /^\/api\/routines\/([^/]+)\/run$/, ([name]) => {
-      routine(name);
-      if (isLockHeld(lockFile(name))) throw new HttpError(409, `routine ${name} is already running`);
-      const pid = ctx.spawnRoutine(ctx.config, name);
-      return [202, { started: true, routine: name, pid }];
-    }],
-
-    ['GET', /^\/api\/runs$/, (_, query) => {
-      const kind = query.get('kind');
-      if (kind !== null && kind !== 'agent' && kind !== 'routine') throw new HttpError(400, 'kind must be agent or routine');
-      return store.listRuns({ kind, name: query.get('name'), limit: limitOf(query) }).map((run) => runView(run));
-    }],
-    ['GET', /^\/api\/runs\/([0-9]+)$/, ([id]) => {
-      const run = store.getRun(Number(id));
-      if (!run) throw new HttpError(404, `run not found: ${id}`);
-      const read = (name, max, options) => {
-        const file = runFile(run, name);
-        return file ? readCapped(file, max, options) : null;
-      };
-      const answer = read('answer.md', MAX_ANSWER_BYTES);
-      const prompt = read('prompt.txt', MAX_ANSWER_BYTES);
-      const log = read('agent.log', MAX_LOG_TAIL_BYTES, { tail: true });
-      return {
-        ...runView(run, { fullTask: true }),
-        answer_path: answer ? runFile(run, 'answer.md') : null,
-        answer: answer?.text ?? null,
-        answer_truncated: answer?.truncated ?? false,
-        prompt: prompt?.text ?? null,
-        log_tail: log?.text ?? null,
-        events: eventViews(store.listEvents({ runId: run.id, limit: RUN_EVENTS_SHOWN })),
-      };
-    }],
-    ['POST', /^\/api\/runs\/([0-9]+)\/messages$/, ([id], __, body) => {
-      const run = store.getRun(Number(id));
-      if (!run) throw new HttpError(404, `run not found: ${id}`);
-      if (typeof body.message !== 'string' || !body.message.trim()) throw new HttpError(400, 'message is required');
-      if (body.message.length > MAX_MESSAGE_CHARS) throw new HttpError(400, `message is longer than ${MAX_MESSAGE_CHARS} characters`);
-      if (body.remember !== undefined && typeof body.remember !== 'boolean') throw new HttpError(400, 'remember must be a boolean');
-      if (run.status !== 'running') throw new HttpError(409, `run ${id} already finished (${run.status}); nobody will read it`);
-      let warning = null;
-      const result = sayToRun(store, run, body.message.trim(), {
-        remember: body.remember !== false && ctx.config.rememberAnswers,
-        memoryMaxBytes: ctx.config.memoryMaxBytes,
-        warn: (message) => { warning = message; },
-      });
-      return [201, { ...eventViews([result])[0], ...(warning ? { warning } : {}) }];
-    }],
-    ['GET', /^\/api\/events$/, (_, query) => {
-      const direction = query.get('direction');
-      if (direction !== null && !EVENT_DIRECTIONS.includes(direction)) throw new HttpError(400, `direction must be one of ${EVENT_DIRECTIONS.join(', ')}`);
-      const since = query.get('since');
-      if (since !== null && !/^[0-9]+$/.test(since)) throw new HttpError(400, 'since must be a non-negative integer');
-      const run = query.get('run');
-      if (run !== null && !/^[1-9][0-9]*$/.test(run)) throw new HttpError(400, 'run must be a positive integer');
-      return eventViews(store.listEvents({
-        since: since === null ? 0 : Number(since), runId: run === null ? null : Number(run), direction, limit: limitOf(query, 100),
-      }));
-    }],
-    ['GET', /^\/api\/presence$/, () => {
-      const running = store.listRuns({ limit: PRESENCE_RUNS_SCANNED }).filter((run) => run.status === 'running' && !run.dry_run);
-      return livePresence(store).map((row) => {
-        const agents = running.filter((run) => run.notify === row.session);
-        return {
-          ...row,
-          label: presenceLabel(row),
-          agent_count: agents.length,
-          agents: agents.map((run) => runView(run)),
-          events: eventViews(store.listEvents({ notify: row.session, direction: 'out', limit: PRESENCE_EVENTS_SHOWN })),
-        };
-      });
-    }],
-    ['GET', /^\/api\/reports$/, async (_, query) => {
-      const reports = store.listReports({ source: query.get('source'), limit: limitOf(query) })
-        .map((report) => ({ ...report, findings: store.getReport(report.id).findings }));
-      const statuses = await taskStatuses(reports.flatMap((r) => r.findings.map((f) => f.task_id)));
-      return reports.map((report) => {
-        const { findings, ...summary } = withTaskStatus(report, statuses);
-        return summary;
-      });
-    }],
-    ['GET', /^\/api\/reports\/([0-9]+)$/, async ([id]) => {
-      const report = store.getReport(Number(id));
-      if (!report) throw new HttpError(404, `report not found: ${id}`);
-      return withTaskStatus(report, await taskStatuses(report.findings.map((f) => f.task_id)));
-    }],
-
-    ['GET', /^\/api\/memory$/, (_, query) => {
-      const scope = query.get('scope');
-      if (scope !== null && !isValidScope(scope)) throw new HttpError(400, `invalid scope: ${scope}`);
-      const scopes = scope === null ? null : [scope];
-      const q = query.get('q');
-      const limit = limitOf(query);
-      return q && q.trim() ? store.searchMemory(q, { scopes, limit }) : store.listMemory({ scopes, limit });
-    }],
-    ['POST', /^\/api\/memory$/, (_, __, body) => {
-      const scope = body.scope ?? 'global';
-      if (!isValidScope(scope)) throw new HttpError(400, `invalid scope: ${scope}`);
-      if (!nonEmpty(body.text)) throw new HttpError(400, 'text is required');
-      return [201, store.addMemory({ scope, text: body.text.trim(), author: optionalString(body, 'author') ?? 'web' })];
-    }],
-    ['DELETE', /^\/api\/memory\/([0-9]+)$/, ([id]) => {
-      if (!store.removeMemory(Number(id))) throw new HttpError(404, `memory note not found: ${id}`);
-      return { id: Number(id), removed: true };
-    }],
-  ];
+  return buildHttpRoutes(() => ({
+    config: ctx.config,
+    store: ctx.store,
+    taskTracker,
+    listProjects,
+    taskCache,
+    spawn: ctx.spawn ?? nodeSpawn,
+    spawnRoutine: ctx.spawnRoutine,
+    spawnDuty: ctx.spawnDuty,
+    env: ctx.env ?? process.env,
+    stderr: ctx.stderr ?? process.stderr,
+  }));
 }
 
 function authorized(req, ctx) {
@@ -849,6 +322,14 @@ function errorResponse(res, err, stderr) {
     sendJson(res, err.status, { error: err.message });
     return;
   }
+  if (err instanceof ParamsError) {
+    sendJson(res, 400, { error: err.message });
+    return;
+  }
+  if (err instanceof OperationError) {
+    sendJson(res, err.status, { error: err.message });
+    return;
+  }
   if (err instanceof UnsupportedError) {
     sendJson(res, 501, { error: err.message });
     return;
@@ -879,6 +360,7 @@ export async function startServer(config, {
   tracker = undefined,
   spawnRoutine = spawnRoutineProcess,
   spawnDuty = spawnDutyProcess,
+  spawn = nodeSpawn,
   stderr = process.stderr,
 } = {}) {
   const uiPath = ui === undefined
@@ -905,6 +387,8 @@ export async function startServer(config, {
     env,
     spawnRoutine,
     spawnDuty,
+    spawn,
+    stderr,
     tracker: () => {
       activeTracker ??= makeTracker(ctx.config.tracker, ctx.config.root, { store: db });
       return activeTracker;
