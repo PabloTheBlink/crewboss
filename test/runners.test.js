@@ -19,6 +19,29 @@ test('codex write mode command', () => {
   ]);
 });
 
+test('codex write mode with network adds the workspace network flag', () => {
+  assert.deepEqual(cmd({ tool: 'codex', model: 'gpt-sol', network: true }, 'write'), [
+    'codex', 'exec', '-C', root, '-s', 'workspace-write', '-m', 'gpt-sol', '-c', 'features.apps=false',
+    '-c', 'sandbox_workspace_write.network_access=true', '--add-dir', path.join(root, '.crewboss'),
+    '-o', path.join(run, 'answer.md'), 'My Prompt',
+  ]);
+});
+
+test('codex write mode without network omits the workspace network flag', () => {
+  for (const candidate of [
+    { tool: 'codex', model: 'gpt-sol' },
+    { tool: 'codex', model: 'gpt-sol', network: false },
+  ]) {
+    assert.ok(!cmd(candidate, 'write').includes('sandbox_workspace_write.network_access=true'));
+  }
+});
+
+test('codex read mode with network omits the workspace network flag', () => {
+  const command = cmd({ tool: 'codex', model: 'gpt-sol', network: true }, 'read');
+  assert.ok(command.includes('read-only'));
+  assert.ok(!command.includes('sandbox_workspace_write.network_access=true'));
+});
+
 test('codex read mode omits store access', () => {
   const command = cmd({ tool: 'codex', model: 'gpt-luna' }, 'read');
   assert.ok(command.includes('read-only'));

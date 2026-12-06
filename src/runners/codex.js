@@ -10,6 +10,7 @@ export const SUPPORTS_ATTACHMENT = false;
 export function buildCommand(candidate, prompt, { runDir, workDir, storeDir, mode } = {}) {
   const sandbox = mode === 'write' ? 'workspace-write' : 'read-only';
   const cmd = ['codex', 'exec', '-C', String(workDir), '-s', sandbox, '-m', candidate.model, '-c', 'features.apps=false'];
+  if (mode === 'write' && candidate.network === true) cmd.push('-c', 'sandbox_workspace_write.network_access=true');
   if (mode === 'write' && storeDir) cmd.push('--add-dir', storeDir);
   if (candidate.effort) cmd.push('-c', `model_reasoning_effort=${candidate.effort}`);
   return [...cmd, '-o', path.join(runDir, 'answer.md'), prompt];

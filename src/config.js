@@ -17,7 +17,7 @@ const TOP_LEVEL_KEYS = new Set([
   'tiers', 'tracker', 'quota', 'channel', 'routines', 'memory', 'memory_max_bytes', 'ui', 'mods', 'tasks',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
-const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid']);
+const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
 const MOD_KEYS = new Set(['name', 'description', 'personas', 'routines', 'services', 'ui']);
 const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'routines', 'services']);
 
@@ -49,6 +49,9 @@ export function validateCandidate(candidate, where) {
   if (!validModel(candidate.model)) throw new ConfigError(`${where}: invalid model ${show(candidate.model)}`);
   if ('paid' in candidate && typeof candidate.paid !== 'boolean') {
     throw new ConfigError(`${where}: paid must be a boolean`);
+  }
+  if ('network' in candidate && typeof candidate.network !== 'boolean') {
+    throw new ConfigError(`${where}: network must be a boolean`);
   }
   if ('effort' in candidate && !EFFORTS.includes(candidate.effort)) {
     throw new ConfigError(`${where}: invalid effort ${show(candidate.effort)}`);

@@ -87,6 +87,22 @@ test('loadTiers accepts valid tiers and defaults paid to false', () => {
   assert.equal(tiers.medium[1].effort, 'high');
 });
 
+test('loadTiers accepts an optional boolean network field', () => {
+  const tiers = loadTiers({ ...TIERS, small: [
+    { tool: 'codex', model: 'gpt-sol', network: true },
+    { tool: 'codex', model: 'gpt-sol', network: false },
+    { tool: 'codex', model: 'gpt-sol' },
+  ] });
+  assert.deepEqual(tiers.small.map((candidate) => candidate.network), [true, false, undefined]);
+});
+
+test('loadTiers rejects a non-boolean network field', () => {
+  for (const network of ['true', 1, null]) {
+    assert.throws(() => loadTiers({ ...TIERS, small: [{ tool: 'codex', model: 'gpt-sol', network }] }),
+      /tier 'small': network must be a boolean/);
+  }
+});
+
 test('loadTiers rejects a non-object root and missing tiers', () => {
   assert.throws(() => loadTiers([]), ConfigError);
   assert.throws(() => loadTiers({ small: [] }), /exactly/);

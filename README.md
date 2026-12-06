@@ -638,7 +638,7 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 
 | Key | Default | Meaning |
 |---|---|---|
-| `tiers` | required | `small`, `medium` and `large`: lists of candidates `{tool, model, effort?, paid?}` from cheapest to most expensive. `tool` is `claude`, `codex`, `agy` or `opencode`. |
+| `tiers` | required | `small`, `medium` and `large`: lists of candidates `{tool, model, effort?, paid?, network?}` from cheapest to most expensive. `tool` is `claude`, `codex`, `agy` or `opencode`. `network` defaults to `false`; set it to `true` on a Codex candidate to allow network access in write mode. Read mode stays read-only without network access, and other runners ignore it. |
 | `root` | the config file's folder | Workspace root, relative to the config file's folder or absolute; it must be an existing folder. Every other relative path (personas, logs, prompts, skills, `.crewboss/`, `reports/`) and the working directory of collectors, plugins and scheduled routines resolve against it. `crewboss serve` needs a restart to pick up a new `root`. |
 | `personas_dir` | `agents` | Folder of persona files. |
 | `logs_dir` | `logs/crewboss` | Folder of run logs. |

@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Tier candidates accept `network: true` to enable network access for Codex write-mode runs; it defaults to `false` and has no effect in read mode or with other runners.
 - Duty and dot rounds keep a rolling conversation digest on each duty (migration 19) and warn when scoped memory notes exceed the prompt limit.
 - Duty round feed across CLI (`duty runs`), HTTP (`GET /api/duty-runs`) and MCP (`duty_runs`), with dot filtering, ID cursor and started/finished time polling.
 - Routines can name a dot to receive their requested notifications and high or critical findings after a run.
