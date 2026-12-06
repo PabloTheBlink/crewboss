@@ -25,8 +25,9 @@ export function parseReport(answer, { kind = 'routine', memoryScopes = [], now =
   let raw;
   try { raw = JSON.parse(blocks.at(-1)[1]); } catch (err) { throw new Error(`malformed JSON report: ${err.message}`); }
   const isTeam = kind === 'team';
-  const round = kind === 'duty' || isTeam;
-  const status = raw?.status ?? (isTeam ? 'active' : undefined);
+  const isMember = kind === 'member';
+  const round = kind === 'duty' || isTeam || isMember;
+  const status = raw?.status ?? (isTeam || isMember ? 'active' : undefined);
   if (!isObject(raw) || !(round ? ['active', 'done'] : ['ok', 'issues']).includes(status)) {
     throw new Error(round ? `${kind} report needs status active|done` : 'report needs status ok|issues');
   }
@@ -43,7 +44,8 @@ export function parseReport(answer, { kind = 'routine', memoryScopes = [], now =
     const memory = validList(raw.memory, (entry) => text(entry) ? entry : null, 'memory entries', warnings);
     const value = raw.next_check_in_minutes;
     let nextCheckAt;
-    if (isTeam && (value === undefined || value === null)) nextCheckAt = new Date(now.getTime() + 180 * 60_000).toISOString();
+    if (isMember) nextCheckAt = null;
+    else if (isTeam && (value === undefined || value === null)) nextCheckAt = new Date(now.getTime() + 180 * 60_000).toISOString();
     else if (!Number.isFinite(value) || value <= 0) {
       warnings.push(isTeam ? 'Invalid next_check_in_minutes; leaving unscheduled.' : 'Invalid or missing next_check_in_minutes; using 24 hours.');
       nextCheckAt = isTeam ? null : new Date(now.getTime() + 24 * 60 * 60_000).toISOString();

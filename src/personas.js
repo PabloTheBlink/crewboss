@@ -193,7 +193,7 @@ export function describeConfiguredPersonas(config) {
 /** Prompt = preamble + persona body + each skill file + memory section (if any) + communication section (if any) + the task. */
 export function buildPrompt(persona, task, root, preamble = '', memory = '', communication = '', mode = persona.mode) {
   const parts = preamble.trim() ? [preamble.trim()] : [];
-  parts.push(persona.body);
+  if (persona.body?.trim()) parts.push(persona.body);
   if (mode === 'write' && persona.preflight?.length) {
     const rules = persona.preflight.map((rule) => `## ${rule}\n\n${fs.readFileSync(path.resolve(persona.skillsRoot ?? root, rule), 'utf8').trim()}`);
     parts.push(`# Before you edit\n\nRead and follow these rules before changing files:\n\n${rules.join('\n\n')}\n\nBefore changing any file, send \`crewboss notify --kind note "PLAN: ..."\` naming the exact existing files and functions you will extend, or the new file and why nothing existing fits. If a rule conflicts with the task, or you cannot name what your change extends, send \`crewboss notify --kind question\` and wait for the answer via \`crewboss inbox\` instead of guessing.`);

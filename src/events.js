@@ -48,6 +48,9 @@ export function eventView(db, event, run = db.getRun(event.run_id)) {
   else if (owner?.kind === 'duty') {
     const duty = db.getDuty(owner.id);
     if (duty?.team_id) team = db.getTeam(duty.team_id);
+  } else if (owner?.kind === 'member') {
+    const member = db.getMember(owner.id);
+    if (member?.team_id) team = db.getTeam(member.team_id);
   }
   return { ...event, run_name: run?.name ?? null, repo: run?.work_dir ? path.basename(run.work_dir) : null,
     notify, team: team ? { id: team.id, name: team.name } : null };
@@ -60,7 +63,7 @@ export function sayToRun(store, run, message, { remember = true, memoryMaxBytes 
   let memoryId;
   if (remember && memoryMaxBytes > 0) {
     try {
-      const scope = run.kind === 'routine' ? `routine:${run.name}` : `persona:${run.name}`;
+      const scope = run.member_id ? `member:${run.member_id}` : run.kind === 'routine' ? `routine:${run.name}` : `persona:${run.name}`;
       if (!isValidScope(scope)) throw new Error(`invalid memory scope '${scope}'`);
       const previous = store.listRunEvents({ runId: run.id, direction: 'out' })
         .reverse().find((item) => item.kind === 'question' || item.kind === 'blocked');

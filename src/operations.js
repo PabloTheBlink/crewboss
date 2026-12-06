@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 
 import { TEAM_OPERATIONS } from './operations/teams.js';
 import { DUTY_OPERATIONS } from './operations/duties.js';
+import { MEMBER_OPERATIONS } from './operations/members.js';
 import { MEMORY_OPERATIONS } from './operations/memory.js';
 import { RUN_OPERATIONS } from './operations/runs.js';
 import {
@@ -20,6 +21,7 @@ export const OPERATIONS = [
   ...MEMORY_OPERATIONS,
   ...SYSTEM_OPERATIONS,
   ...TEAM_OPERATIONS,
+  ...MEMBER_OPERATIONS,
   ...WATCH_OPERATIONS,
   ...DUTY_OPERATIONS,
 ];

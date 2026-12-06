@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
-import { dutyView, runDuty, runTeam, teamView, tick } from './duties.js';
+import { dutyView, memberView, runDuty, runMember, runTeam, teamView, tick } from './duties.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { resolveRunId, runEventsCommand } from './events.js';
 import { initWorkspace } from './init.js';
@@ -28,9 +28,10 @@ export const USAGE = `usage: crewboss [--config PATH] <command> ...
 
 commands:
   init [--dir DIR] [--force] [--json]
-  agent <persona> "<task>" [--size small|medium|large] [--mode read|write]
+  agent <persona> "<task>" [--member NAME] [--size small|medium|large] [--mode read|write]
         [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
         [--notify SESSION] [--run-id ID] (reserved run)
+        (with --member <name>, <persona> may be omitted to use the member's role)
         (--notify defaults to $CREWBOSS_NOTIFY, else uds:$CLAUDE_CODE_MESSAGING_SOCKET, unless run inside an agent)
   notify [--kind blocked|question|note] [--run ID] [--json] "<message>"      (for agents: tell whoever launched you)
   inbox [--run ID] [--json]                                                  (for agents: read their messages)
@@ -41,6 +42,7 @@ commands:
   routines install | uninstall
   duty run <id> [--dry-run] [--json]
   team run <id> [--dry-run] [--json]
+  member run <id> [--dry-run] [--json]
   tick
   mod add <source> [--ref REF] [--yes] [--json]
   mod search [query] [--json] [--limit N]
@@ -55,7 +57,7 @@ commands:
 operations (shared with MCP and HTTP; generated from src/operations.js):
 ${operationUsage()}
 
-Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>, duty:<id>, team:<id>.
+Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>, duty:<id>, team:<id>, member:<id>.
 presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
 uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
 the main session label is --label, else <cwd folder>·<short id>; with $CREWBOSS_RUN_ID it does nothing.
@@ -66,6 +68,7 @@ The config is read from --config, then $CREWBOSS_CONFIG, then ./crewboss.json.
 class UsageError extends Error {}
 
 const AGENT_OPTIONS = {
+  member: { type: 'string' },
   size: { type: 'string' },
   mode: { type: 'string' },
   model: { type: 'string' },
@@ -87,6 +90,7 @@ const EXTRA_GROUP_ACTIONS = {
   routines: ['run', 'install', 'uninstall'],
   duty: ['run'],
   team: ['run'],
+  member: ['run'],
   presence: PRESENCE_ACTIONS,
 };
 
@@ -111,11 +115,17 @@ function parseGlobal(argv) {
 function parseAgent(rest) {
   const { values, positionals } = parseArgs({ args: rest, options: AGENT_OPTIONS, allowPositionals: true, strict: true });
   if (values.help) return { help: true };
-  if (positionals.length !== 2) throw new UsageError('agent needs <persona> and "<task>"');
   if (values.size && !TIER_SIZES.includes(values.size)) throw new UsageError(`--size must be one of ${TIER_SIZES.join(', ')}`);
   if (values.mode && !PERSONA_MODES.includes(values.mode)) throw new UsageError(`--mode must be one of ${PERSONA_MODES.join(', ')}`);
   if (values['run-id'] !== undefined && !/^[1-9][0-9]*$/.test(values['run-id'])) throw new UsageError('--run-id must be a positive integer');
-  return { persona: positionals[0], task: positionals[1], values };
+  if (values.member !== undefined) {
+    if (!values.member.trim()) throw new UsageError('--member must not be empty');
+    if (positionals.length === 1) return { persona: null, task: positionals[0], member: values.member.trim(), values };
+    if (positionals.length === 2) return { persona: positionals[0], task: positionals[1], member: values.member.trim(), values };
+    throw new UsageError('agent --member needs "<task>" (or <persona> "<task>")');
+  }
+  if (positionals.length !== 2) throw new UsageError('agent needs <persona> and "<task>"');
+  return { persona: positionals[0], task: positionals[1], member: null, values };
 }
 
 function parseInit(rest) {
@@ -164,6 +174,18 @@ function parseTeamRun(rest) {
   if (values.help) return { help: true };
   if (positionals.length !== 1) throw new UsageError('team run needs <id>');
   return { teamId: positionals[0], dryRun: Boolean(values['dry-run']), json: Boolean(values.json) };
+}
+
+function parseMemberRun(rest) {
+  const [, ...args] = rest;
+  const { values, positionals } = parseArgs({
+    args,
+    options: { 'dry-run': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+    allowPositionals: true, strict: true,
+  });
+  if (values.help) return { help: true };
+  if (positionals.length !== 1) throw new UsageError('member run needs <id>');
+  return { memberId: positionals[0], dryRun: Boolean(values['dry-run']), json: Boolean(values.json) };
 }
 
 function parseMod(rest) {
@@ -280,6 +302,7 @@ function parseCommand(argv) {
   if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
   if (global.command === 'duty') return { ...global, ...parseDutyRun(global.rest) };
   if (global.command === 'team') return { ...global, ...parseTeamRun(global.rest) };
+  if (global.command === 'member') return { ...global, ...parseMemberRun(global.rest) };
   if (global.command === 'tick') {
     if (global.rest.length) throw new UsageError('tick takes no arguments');
     return global;
@@ -343,6 +366,7 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
       spawn: deps.spawn ?? nodeSpawn,
       spawnTeam: deps.spawnTeam,
       spawnDuty: deps.spawnDuty,
+      spawnMember: deps.spawnMember,
       lock: deps.lock,
       env,
       stderr,
@@ -470,6 +494,17 @@ export async function main(argv, {
         return code;
       } finally { if (!deps.store) db.close(); }
     }
+    if (parsed.command === 'member') {
+      const db = deps.store ?? openStore(config.root);
+      try {
+        const member = db.getMember(parsed.memberId);
+        if (!member) throw new Error(`member not found: ${parsed.memberId}`);
+        if (parsed.dryRun) return await runMember(config, member, { ...deps, store: db, dryRun: true, stdout, stderr });
+        const code = await runMember(config, member, { ...deps, store: db, stdout: parsed.json ? { write() {} } : stdout, stderr });
+        if (parsed.json) stdout.write(`${JSON.stringify(memberView(db, member.id), null, 2)}\n`);
+        return code;
+      } finally { if (!deps.store) db.close(); }
+    }
     if (parsed.command === 'serve') {
       const warning = exposureWarning(parsed.host);
       if (warning) stderr.write(`crewboss: ${warning}\n`);
@@ -492,12 +527,13 @@ export async function main(argv, {
     const { values } = parsed;
     const resolved = resolveNotify(values.notify, env);
     return await runAgent(config, parsed.persona, parsed.task, {
+      member: parsed.member ?? null,
       size: values.size, mode: values.mode, model: values.model, dir: values.dir,
       allowPaid: values['allow-paid'] ?? false, dryRun: values['dry-run'] ?? false,
       runId: values['run-id'] ? Number(values['run-id']) : null,
       attachment: values.attachment ? path.resolve(cwd, values.attachment) : null,
       notify: resolved.notify, notifySource: resolved.source,
-      launch: deps.launch, stdout, stderr,
+      launch: deps.launch, store: deps.store, stdout, stderr,
     });
   } catch (err) {
     if (err instanceof ParamsError || err instanceof UsageError) return usageError(err);

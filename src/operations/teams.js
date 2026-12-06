@@ -1,13 +1,11 @@
 /** Team operations (shared across CLI, MCP, and HTTP). */
 import path from 'node:path';
 
-import { TIER_SIZES } from '../config.js';
 import {
   resolveTeam, sayToTeam, teamView, validateDutyMessage, validateDutyMessageAfter, validateDutyMessageAuthor,
-  validateTeam, validateTeamPersona, validateTeamUpdate,
+  validateMemberRole, validateTeam, validateTeamUpdate,
 } from '../duties.js';
 import { isLockHeld } from '../lock.js';
-import { PERSONA_MODES } from '../personas.js';
 import {
   badRequest, bool, conflict, detached, limit, notFound, nullableStr, num, schema, str, text,
 } from './schema.js';
@@ -20,14 +18,19 @@ function formatTeam(view) {
     `${view.name} (${view.id})`,
     ...(view.paused_at ? [`paused since ${view.paused_at}`] : []),
     `Goal: ${view.goal || 'none'}`,
-    `Mode: ${view.mode}`,
-    `Size: ${view.size ?? 'automatic'}`,
-    `Persona: ${view.persona ?? 'none'}`,
+    `Lead: ${view.lead ? `${view.lead.name} (${view.lead.role ?? 'no role'})` : 'none'}`,
     `Brief: ${view.brief_at ? `${view.brief_at} (last: ${view.last_brief_on ?? 'never'})` : 'off'}`,
     'Rules:',
     ...(view.rules.trim() ? view.rules.trim().split(/\r?\n/).map((line) => `  ${line}`) : ['  none']),
-    'Responsibilities:',
+    'Members:',
   ];
+  if (!view.members.length) lines.push('  none');
+  for (const m of view.members) {
+    const tags = [...(m.lead ? ['lead'] : []), `role: ${m.role ?? 'none'}`, m.paused_at ? 'paused' : 'active'];
+    const last = m.last_run ? `[${m.last_run.status}] ${m.last_run.summary || '(no summary)'}` : 'no runs';
+    lines.push(`  ${m.id} ${m.name} [${tags.join(', ')}] (last: ${last})`);
+  }
+  lines.push('Responsibilities:');
   if (!view.responsibilities.length) lines.push('  none');
   for (const r of view.responsibilities) {
     const state = r.awaiting_reply ? 'waiting for reply' : r.status;
@@ -49,15 +52,15 @@ function formatTeam(view) {
 }
 
 function formatTeamLine(t) {
-  return `${t.id} ${t.name} (${t.mode})${t.paused_at ? ` paused since ${t.paused_at}` : ''}\n`;
+  return `${t.id} ${t.name}${t.lead ? ` (lead: ${t.lead.name})` : ''}${t.paused_at ? ` paused since ${t.paused_at}` : ''}\n`;
 }
 
 function formatMessages(messages) {
   return `${messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`).join('\n')}\n`;
 }
 
-function checkTeamPersona(config, team) {
-  try { validateTeamPersona(config, team); }
+function checkLeadRole(config, role) {
+  try { validateMemberRole(config, { role }); }
   catch (err) { throw badRequest(err.message); }
 }
 
@@ -70,13 +73,12 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.add',
     mcp: 'team_add',
-    description: 'Create a team.',
+    description: 'Create a team and its lead member.',
     inputSchema: schema({
       name: text,
       goal: str('Team goal.'),
-      persona: text,
-      size: str('Tier.', { enum: TIER_SIZES }),
-      mode: str('Mode.', { enum: PERSONA_MODES }),
+      lead: str('Lead member name (defaults to the team name).'),
+      lead_role: str('Lead member role (persona name).'),
       brief_at: str('Daily brief local time as HH:MM.'),
       rules: str('Team rules text.'),
     }, ['name']),
@@ -85,7 +87,7 @@ export const TEAM_OPERATIONS = [
     cli: { words: 'team add', positionals: ['name'], format: formatTeamLine },
     handler(ctx, a) {
       const team = validateTeam(a);
-      checkTeamPersona(ctx.config, team);
+      checkLeadRole(ctx.config, team.lead_role);
       try { return ctx.store.createTeam(team, ctx.nowIso); }
       catch (err) { throw /already exists/.test(err.message) ? conflict(err.message) : err; }
     },
@@ -99,14 +101,14 @@ export const TEAM_OPERATIONS = [
     cli: {
       words: 'team list',
       positionals: [],
-      format: (teams) => `${teams.map((t) => `${t.id} ${t.name} (${t.mode}${t.brief_at ? `, brief ${t.brief_at}` : ''})${t.paused_at ? ` paused since ${t.paused_at}` : ''}`).join('\n')}\n`,
+      format: (teams) => `${teams.map((t) => `${t.id} ${t.name}${t.lead ? ` (lead: ${t.lead.name}${t.brief_at ? `, brief ${t.brief_at}` : ''})` : t.brief_at ? ` (brief ${t.brief_at})` : ''}${t.paused_at ? ` paused since ${t.paused_at}` : ''}`).join('\n')}\n`,
     },
     handler: (ctx) => ctx.store.listTeams(),
   },
   {
     name: 'team.show',
     mcp: 'team_show',
-    description: 'Show a team activity view with responsibilities and recent messages.',
+    description: 'Show a team activity view with members, responsibilities, and recent messages.',
     inputSchema: schema({ id: teamId }, ['id']),
     http: { method: 'GET', path: '/api/teams/:id', input: ([id]) => ({ id }) },
     cli: { words: 'team show', positionals: ['id'], format: formatTeam },
@@ -137,14 +139,11 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.update',
     mcp: 'team_update',
-    description: 'Update team fields; pass null to clear goal, persona, size, brief_at, or rules.',
+    description: 'Update team fields; pass null to clear goal, brief_at, or rules.',
     inputSchema: schema({
       id: teamId,
       name: text,
       goal: nullableStr('Team goal, or null to clear.'),
-      persona: nullableStr('Persona name, or null to clear.'),
-      size: nullableStr('Tier, or null to inherit.', { enum: [...TIER_SIZES, null] }),
-      mode: str('Mode.', { enum: PERSONA_MODES }),
       brief_at: nullableStr('Daily brief local time as HH:MM, or null to clear.'),
       rules: nullableStr('Team rules text, or null to clear.'),
     }, ['id']),
@@ -158,8 +157,6 @@ export const TEAM_OPERATIONS = [
       positionals: ['id'],
       clearFlags: {
         'no-goal': 'goal',
-        'no-persona': 'persona',
-        'no-size': 'size',
         'no-brief': 'brief_at',
         'no-rules': 'rules',
       },
@@ -169,9 +166,6 @@ export const TEAM_OPERATIONS = [
       const existing = needTeam(ctx.store, a.id);
       const { id: _id, ...rawChanges } = a;
       const changes = validateTeamUpdate(rawChanges);
-      if (changes.persona !== undefined || changes.mode !== undefined) {
-        checkTeamPersona(ctx.config, { ...existing, ...changes });
-      }
       try { return ctx.store.updateTeam(existing.id, changes, ctx.nowIso); }
       catch (err) { throw /already exists/.test(err.message) ? conflict(err.message) : err; }
     },

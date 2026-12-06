@@ -96,7 +96,7 @@ test('API duty-runs returns joined rounds and rejects invalid cursors, limits, d
   const db = openStore(ws.root);
   t.after(() => db.close());
   const team = db.createTeam({ name: 'Test team' });
-  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', team_id: team.id });
+  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', member_id: team.lead.id });
   const old = db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
   db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
   db.db.prepare('UPDATE runs SET status = ?, ended_at = ? WHERE id = ?')

@@ -55,10 +55,11 @@ Use status done only when the goal is complete. Choose the shortest interval in 
 Actions, memory, findings, messages, and question are optional. Omit them when empty or when there is nothing to send or ask.
 `;
 
-function teamFrame(team) {
+function teamFrame(team, lead = null) {
+  const leadName = lead?.name ?? team.name;
   const parts = [
     `# Team: ${team.name}`,
-    `You lead the ${team.name} team. You own ongoing responsibilities and talk directly to the user in natural language.`,
+    `You are ${leadName}, lead of team ${team.name}. You own ongoing responsibilities and talk directly to the user in natural language.`,
   ];
   if (team.goal?.trim()) {
     parts.push(`Your team's goal: ${team.goal.trim()}`);
@@ -70,17 +71,18 @@ function teamFrame(team) {
     MESSAGE_STYLE,
     'Answer every unread user message now; always send at least one item in messages back when replying to the user.',
     'You are the single voice for your responsibilities. Relay every concrete result to the user in ONE short sentence: something published or shipped, a metric that moved, money, a blocker, or a decision needed. Merge several updates into one message. Stay silent only in rounds with no result. Send at most one proactive (unprompted) message per team round.',
-    'Decide what to do: answer from what you know, take on a new ongoing responsibility, change/pause/stop one, launch an agent, manage tasks, or remember a preference.',
-    'You can manage your responsibilities and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
-    `- crewboss duty add "<goal>" --team ${team.id} [--mode read|write] [--title "..."] [--persona P] [--size S] [--project P] [--assignee A]`,
-    `- crewboss duty list --team ${team.id}`,
+    'Decide what to do: answer from what you know, take on a new ongoing responsibility, change/pause/stop one, hand work to a team member, launch an agent, manage tasks, or remember a preference.',
+    'You can manage your team, responsibilities, and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
+    `- crewboss duty add "<goal>" --member "${leadName}" [--mode read|write] [--title "..."] [--persona P] [--size S] [--project P] [--assignee A]`,
+    `- crewboss duty list --member "${leadName}"`,
+    `- crewboss member say <name> "<text>"`,
     `- crewboss watch add --team ${team.id} --name "Signal" --every 15 "read-only command"`,
     `- crewboss watch list --team ${team.id} | crewboss watch show|pause|resume|rm <id>`,
     'Create watches yourself for signals that matter to the user’s goals: sales, signups, traffic, errors, new comments, deadlines. Use read-only commands that print a short stable summary; omit timestamps that change on every run. Remove noisy watches.',
     'On every round, check dates and deadlines in your responsibilities’ goals, memory and conversation. If anything is due within about 48 hours, act now or ask for approval now instead of waiting.',
     '- crewboss duty show|update|pause|resume|rm <id>',
     '- crewboss duty say <id> "<text>"',
-    '- crewboss agent <persona> "<task>"',
+    '- crewboss agent <persona> "<task>" | crewboss agent --member <name> "<task>"',
     '- crewboss task list|show|add|update|done|comment ...',
     `- crewboss memory add "<text>" --scope team:${team.id} | crewboss memory list|search|rm ...`,
     'Record user preferences in memory starting with PREFERENCE:.',
@@ -94,6 +96,74 @@ function teamFrame(team) {
   ].join('\n'));
   parts.push(`# Watches\n\n${team.watches?.length ? team.watches.map((w) => `- ${w.name} (${w.id}): every ${w.every_minutes} min, last change ${w.last_change_at ?? 'never'}, last error ${w.last_error ?? 'none'} [${w.status}]`).join('\n') : 'None.'}`);
   return parts.join('\n\n');
+}
+
+function formatTeamMembers(members) {
+  if (!members.length) return '# Team members\n\nNone.';
+  const lines = ['# Team members', ''];
+  for (const m of members) {
+    const tags = [
+      ...(m.lead ? ['lead'] : []),
+      `role: ${m.role ?? 'none'}`,
+      m.paused_at ? 'paused' : 'active',
+    ];
+    const tasks = m.open_tasks?.length
+      ? `${m.open_tasks.length} (${m.open_tasks.map((t) => `#${t.id} "${t.title}"`).join(', ')})`
+      : 'none';
+    const last = m.last_run
+      ? `${m.last_run.started_at} [${m.last_run.status}] ${m.last_run.summary || '(no summary)'}`
+      : 'no runs yet';
+    lines.push(`- ${m.name} [${tags.join(', ')}] open tasks: ${tasks}; last run: ${last}`);
+  }
+  lines.push('', 'Hand work to a member by assigning a task (`crewboss task add --project <project> --assignee <name> ...`) or messaging them (`crewboss member say <name> "<text>"`).');
+  return lines.join('\n');
+}
+
+function memberFrame(member, team = null, lead = null) {
+  const parts = [`# Member: ${member.name}`];
+  if (team && member.lead) {
+    parts.push(`You are ${member.name}, lead of team ${team.name}. Read your inbox and assigned open tasks, take action, and report back.`);
+  } else if (team) {
+    parts.push(`You are ${member.name}, a member of team ${team.name}${lead ? ` (lead: ${lead.name})` : ''}. Read your inbox and assigned open tasks, take action, and report back.`);
+  } else {
+    parts.push(`You are ${member.name}. Read your inbox and assigned open tasks, take action, and report back.`);
+  }
+  if (team?.goal?.trim()) {
+    parts.push(`Your team's goal: ${team.goal.trim()}`);
+  }
+  if (team?.rules?.trim()) {
+    parts.push(`# Rules\n\n${team.rules.trim()}\n\nAlways follow these rules above any general guidance below.`);
+  }
+  const deliveryNote = team && !member.lead
+    ? `Your messages go to your team lead (${lead?.name ?? team.name}) as updates, not directly to the user. Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings. Use question when you need an answer.`
+    : team && member.lead
+      ? `Your messages go to the user in team ${team.name}'s conversation thread. Keep them concise and plain text.`
+      : 'Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings.';
+  parts.push([
+    MESSAGE_STYLE,
+    deliveryNote,
+    'You can manage your assigned tasks and memory with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
+    '- crewboss task list|show|add|update|done|comment ...',
+    `- crewboss memory add "<text>" --scope member:${member.id} | crewboss memory list|search|rm ...`,
+    'In read mode, only investigate and propose actions; do not make changes.',
+    "Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for an answer. Record granted permission in memory starting with APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.",
+    'End your answer with ONE fenced ```json block containing:',
+    '{"summary":"...","actions":["..."],"messages":["optional message"],"question":"optional question","memory":["durable lesson or preference"],"findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}',
+    'Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. actions, messages, question, memory, and findings are optional.',
+  ].join('\n'));
+  return parts.join('\n\n');
+}
+
+function formatMemberOpenTasks(tasks) {
+  if (!tasks.length) return '# Open tasks\n\nNone.';
+  const lines = ['# Open tasks', ''];
+  for (const t of tasks) {
+    const meta = [t.status, t.priority, t.project ? `project: ${t.project}` : null].filter(Boolean).join(', ');
+    const due = t.due ? ` (due ${t.due})` : '';
+    const notes = t.notes?.trim() ? `: ${clipChars(t.notes.replace(/\s+/g, ' ').trim(), 200)}` : '';
+    lines.push(`- #${t.id} [${meta}] ${t.title}${due}${notes}`);
+  }
+  return lines.join('\n');
 }
 
 function agentsSection(config) {
@@ -222,14 +292,17 @@ export function validateWakeReason(reason) {
   return reason.trim() || null;
 }
 
-export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'team', 'timeout_minutes',
+export const DUTY_UPDATE_FIELDS = ['title', 'goal', 'persona', 'size', 'mode', 'project', 'assignee', 'member', 'timeout_minutes',
   'deep_size', 'deep_allow_paid', 'deep_max_per_hour'];
-const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee', 'team', 'timeout_minutes', 'deep_size'];
+const DUTY_CLEARABLE_FIELDS = ['persona', 'size', 'project', 'assignee', 'member', 'timeout_minutes', 'deep_size'];
 /** Deep rounds a duty may run per hour unless it says otherwise. */
 export const DEFAULT_DEEP_MAX_PER_HOUR = 4;
 export const MAX_DEEP_MAX_PER_HOUR = 100;
-export const TEAM_UPDATE_FIELDS = ['name', 'goal', 'persona', 'size', 'mode', 'rules', 'brief_at'];
-const TEAM_CLEARABLE_FIELDS = ['goal', 'persona', 'size', 'rules', 'brief_at'];
+export const TEAM_UPDATE_FIELDS = ['name', 'goal', 'rules', 'brief_at'];
+const TEAM_CLEARABLE_FIELDS = ['goal', 'rules', 'brief_at'];
+export const MEMBER_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N}_-]*(?: [\p{L}\p{N}_-]+)*$/u;
+export const MEMBER_UPDATE_FIELDS = ['name', 'team', 'role', 'lead', 'size', 'mode'];
+const MEMBER_CLEARABLE_FIELDS = ['team', 'role', 'size', 'mode'];
 
 function validateDutyField(key, value, { nullable = false } = {}) {
   if (nullable && value === null) return null;
@@ -272,7 +345,7 @@ export function validateDuty(input) {
   if (input.title !== undefined) validateDutyField('title', input.title);
   if (input.size !== undefined && input.size !== null) validateDutyField('size', input.size);
   if (input.mode !== undefined && input.mode !== null) validateDutyField('mode', input.mode);
-  for (const key of ['persona', 'project', 'assignee', 'team']) {
+  for (const key of ['persona', 'project', 'assignee', 'member']) {
     if (input[key] !== undefined && input[key] !== null) validateDutyField(key, input[key]);
   }
   const timeout = input.timeout_minutes === undefined || input.timeout_minutes === null
@@ -313,14 +386,6 @@ function validateTeamField(key, value, { nullable = false } = {}) {
     if (typeof value !== 'string') throw new Error('team goal must be a string');
     return value.trim();
   }
-  if (key === 'size') {
-    if (!['small', 'medium', 'large'].includes(value)) throw new Error('team size must be small, medium or large');
-    return value;
-  }
-  if (key === 'mode') {
-    if (!['read', 'write'].includes(value)) throw new Error('team mode must be read or write');
-    return value;
-  }
   if (key === 'brief_at') {
     if (typeof value !== 'string' || !BRIEF_AT_RE.test(value)) throw new Error('team brief_at must be HH:MM (24-hour local time)');
     return value;
@@ -329,24 +394,30 @@ function validateTeamField(key, value, { nullable = false } = {}) {
     if (typeof value !== 'string') throw new Error('team rules must be a string');
     return value;
   }
+  if (key === 'lead') return validateMemberName(value);
+  if (key === 'lead_role') {
+    if (!validText(value)) throw new Error('team lead_role must not be empty');
+    return value.trim();
+  }
   if (!validText(value)) throw new Error(`team ${key} must not be empty`);
   return value;
 }
 
 export function validateTeam(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('team needs an object');
-  const allowed = new Set(TEAM_UPDATE_FIELDS);
+  const allowed = new Set([...TEAM_UPDATE_FIELDS, 'lead', 'lead_role']);
   for (const key of Object.keys(input)) {
     if (input[key] !== undefined && !allowed.has(key)) throw new Error(`unknown team field: ${key}`);
   }
+  const name = validateTeamField('name', input.name);
+  const lead = input.lead !== undefined && input.lead !== null ? validateTeamField('lead', input.lead) : validateMemberName(name);
   return {
-    name: validateTeamField('name', input.name),
+    name,
     goal: input.goal !== undefined && input.goal !== null ? validateTeamField('goal', input.goal) : '',
-    persona: input.persona !== undefined && input.persona !== null ? validateTeamField('persona', input.persona) : null,
-    size: input.size !== undefined && input.size !== null ? validateTeamField('size', input.size) : null,
-    mode: input.mode !== undefined && input.mode !== null ? validateTeamField('mode', input.mode) : 'write',
     rules: input.rules !== undefined && input.rules !== null ? validateTeamField('rules', input.rules) : '',
     brief_at: input.brief_at !== undefined && input.brief_at !== null ? validateTeamField('brief_at', input.brief_at) : null,
+    lead,
+    lead_role: input.lead_role !== undefined && input.lead_role !== null ? validateTeamField('lead_role', input.lead_role) : null,
   };
 }
 
@@ -362,16 +433,87 @@ export function validateTeamUpdate(changes) {
   return result;
 }
 
-export function validateTeamPersona(config, team) {
-  if (!team.persona) return;
-  try { loadConfiguredPersona(config, team.persona, { runMode: team.mode }); }
-  catch (err) { throw new Error(`team persona '${team.persona}': ${err.message}`); }
+export function validateMemberName(value) {
+  if (typeof value !== 'string') throw new Error('member name must be a string');
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 80 || !MEMBER_NAME_RE.test(trimmed)) {
+    throw new Error('member name must start with a letter or digit and use only letters, digits, spaces, hyphens, or underscores (at most 80 characters)');
+  }
+  return trimmed;
+}
+
+function validateMemberField(key, value, { nullable = false } = {}) {
+  if (nullable && value === null) return null;
+  if (key === 'name') return validateMemberName(value);
+  if (key === 'lead') {
+    if (typeof value !== 'boolean') throw new Error('member lead must be true or false');
+    return value;
+  }
+  if (key === 'size') {
+    if (!['small', 'medium', 'large'].includes(value)) throw new Error('member size must be small, medium or large');
+    return value;
+  }
+  if (key === 'mode') {
+    if (!['read', 'write'].includes(value)) throw new Error('member mode must be read or write');
+    return value;
+  }
+  if (!validText(value)) throw new Error(`member ${key} must not be empty`);
+  return value.trim();
+}
+
+export function validateMember(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('member needs an object');
+  const allowed = new Set(MEMBER_UPDATE_FIELDS);
+  for (const key of Object.keys(input)) {
+    if (input[key] !== undefined && !allowed.has(key)) throw new Error(`unknown member field: ${key}`);
+  }
+  return {
+    name: validateMemberField('name', input.name),
+    team: input.team !== undefined && input.team !== null ? validateMemberField('team', input.team) : null,
+    role: input.role !== undefined && input.role !== null ? validateMemberField('role', input.role) : null,
+    lead: input.lead !== undefined && input.lead !== null ? validateMemberField('lead', input.lead) : false,
+    size: input.size !== undefined && input.size !== null ? validateMemberField('size', input.size) : null,
+    mode: input.mode !== undefined && input.mode !== null ? validateMemberField('mode', input.mode) : null,
+  };
+}
+
+export function validateMemberUpdate(changes) {
+  if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new Error('member update needs an object');
+  const result = {};
+  for (const [key, value] of Object.entries(changes)) {
+    if (value === undefined) continue;
+    if (!MEMBER_UPDATE_FIELDS.includes(key)) throw new Error(`unknown member field: ${key}`);
+    result[key] = validateMemberField(key, value, { nullable: MEMBER_CLEARABLE_FIELDS.includes(key) });
+  }
+  if (!Object.keys(result).length) throw new Error(`member update needs at least one of ${MEMBER_UPDATE_FIELDS.join(', ')}`);
+  return result;
+}
+
+export function validateMemberRole(config, { role, mode = null }) {
+  if (!role) return;
+  try { loadConfiguredPersona(config, role, { runMode: mode }); }
+  catch (err) { throw new Error(`member role '${role}': ${err.message}`); }
 }
 
 export function resolveTeam(db, ref) {
   const team = db.getTeam(ref);
   if (!team) throw new Error(`team not found: ${ref}`);
   return team;
+}
+
+export function resolveMember(db, ref) {
+  const member = db.getMember(ref);
+  if (!member) throw new Error(`member not found: ${ref}`);
+  return member;
+}
+
+export function memberView(db, idOrName) {
+  const member = db.getMember(idOrName);
+  if (!member) return null;
+  const duties = db.listDuties({ status: 'all', memberId: member.id });
+  const runs = db.listRuns({ memberId: member.id, limit: 5 });
+  const messages = db.listMessages('member', member.id, { limit: 10, conversationOnly: true });
+  return { ...member, duties, runs, messages };
 }
 
 export function dutyView(db, id) {
@@ -386,6 +528,9 @@ export function dutyView(db, id) {
 export function teamView(db, idOrName) {
   const team = db.getTeam(idOrName);
   if (!team) return null;
+  const rawMembers = db.listMembers({ teamId: team.id });
+  const latestMemberRuns = db.listLatestRunsByMember(rawMembers.map((m) => m.id));
+  const members = rawMembers.map((m) => ({ ...m, last_run: latestMemberRuns.get(m.id) ?? null }));
   const duties = db.listDuties({ status: 'all', teamId: team.id });
   const ids = duties.map((d) => d.id);
   const latestRuns = db.listLatestRunsByDuty(ids);
@@ -396,15 +541,17 @@ export function teamView(db, idOrName) {
     waiting_question: d.awaiting_reply ? (waitingQuestions.get(d.id) ?? null) : null,
   }));
   const messages = db.listMessages('team', team.id, { limit: 10, conversationOnly: true });
-  return { ...team, responsibilities, messages, watches: db.listWatches({ teamId: team.id }) };
+  return { ...team, members, responsibilities, messages, watches: db.listWatches({ teamId: team.id }) };
 }
 
-export function buildTeamPrompt(config, team, { persona = null, otherTeams = [], responsibilities = [], brief = false,
-  memory = '', messages = [], unread = [], updates = [], wakeReasons = [], now = new Date() } = {}) {
+export function buildTeamPrompt(config, team, { lead = null, persona = null, mode = 'write', members = [], otherTeams = [],
+  responsibilities = [], brief = false, memory = '', messages = [], unread = [], updates = [], memberUpdates = [],
+  wakeReasons = [], now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
-  parts.push(teamFrame(team));
+  parts.push(teamFrame(team, lead));
+  parts.push(formatTeamMembers(members));
   const agents = agentsSection(config);
   if (agents) parts.push(agents);
   const peers = otherTeams.filter((other) => other.id !== team.id).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 12);
@@ -420,19 +567,45 @@ export function buildTeamPrompt(config, team, { persona = null, otherTeams = [],
   }
   parts.push(formatTeamResponsibilities(responsibilities));
   if (updates.length) parts.push(`# Unread responsibility updates (newest last)\n\n${updates.map((m) => `- ${m.at} ${m.duty_title}: ${m.text}`).join('\n')}`);
+  if (memberUpdates.length) parts.push(`# Unread member updates (newest last)\n\n${memberUpdates.map((m) => `- ${m.at} ${m.author ?? 'Member'}: ${m.text}`).join('\n')}`);
   if (memory.trim()) parts.push(memory.trim());
   if (team.digest || messages.length || unread.length) {
     const digest = clipUtf8(team.digest ?? '', 1200);
-    const { recent, fresh } = conversationLines(messages, unread, team.name, digest);
+    const { recent, fresh } = conversationLines(messages, unread, lead?.name ?? team.name, digest);
     parts.push(`# Conversation\n\n${digest ? `Summary so far: ${digest}\n\n` : ''}Recent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
   }
   if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
-  if (team.mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
+  if (mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
   parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
   return `${parts.join('\n\n')}\n`;
 }
 
-export function buildDutyPrompt(config, duty, { persona = null, team = null, memory = '', runs = [], openTasks = [],
+export function buildMemberPrompt(config, member, { persona = null, team = null, lead = null, mode = 'write',
+  memory = '', runs = [], openTasks = [], messages = [], unread = [], wakeReasons = [], now = new Date() } = {}) {
+  const parts = [];
+  if (config.preamble?.trim()) parts.push(config.preamble.trim());
+  if (persona?.body) parts.push(persona.body);
+  parts.push(memberFrame(member, team, lead));
+  if (memory.trim()) parts.push(memory.trim());
+  if (runs.length) {
+    const [latest, ...older] = runs.slice(0, 5);
+    const lines = [`- ${latest.started_at} [${latest.status}]: ${clipChars(latest.summary, 1500)}`];
+    if (latest.actions?.length) lines[0] += `; actions: ${clipChars(latest.actions.join('; '), 800)}`;
+    for (const run of older) lines.push(`- ${run.started_at} [${run.status}]: ${clipChars(run.summary, 200)}`);
+    parts.push(`# Previous runs\n\n${lines.join('\n')}`);
+  }
+  if (messages.length || unread.length) {
+    const { recent, fresh } = conversationLines(messages, unread, member.name, '');
+    parts.push(`# Inbox\n\nRecent messages:\n${recent || 'None'}\n\nUnread messages (newest last):\n${fresh || 'None'}`);
+  }
+  parts.push(formatMemberOpenTasks(openTasks));
+  if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
+  if (mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
+  parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
+  return `${parts.join('\n\n')}\n`;
+}
+
+export function buildDutyPrompt(config, duty, { persona = null, member = null, team = null, memory = '', runs = [], openTasks = [],
   messages = [], unread = [], wakeReasons = [], roundKind = null, now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
@@ -444,7 +617,7 @@ export function buildDutyPrompt(config, duty, { persona = null, team = null, mem
     ? `${top}\n\n${MESSAGE_STYLE}\n\n${RESPONSIBILITY_NOTE}\n\n# Rules\n\n${team.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.\n\n${FRAME_APPROVAL}`
     : `${top}\n\n${MESSAGE_STYLE}\n\n${team ? `${RESPONSIBILITY_NOTE}\n\n` : ''}${FRAME_APPROVAL}`;
   parts.push(frame, `# Goal\n\n${duty.goal}`);
-  if (team && !persona && !duty.persona && !team.persona) {
+  if (team && !persona && !duty.persona && !member?.role) {
     const agents = agentsSection(config);
     if (agents) parts.push(agents);
   }
@@ -565,12 +738,37 @@ export function spawnTeamRun(config, teamId, { dryRun = false, spawn = nodeSpawn
   return child.pid ?? null;
 }
 
+export function spawnMemberRun(config, memberRef, { dryRun = false, spawn = nodeSpawn, env = process.env } = {}) {
+  const args = [BIN_PATH, '--config', config.path, 'member', 'run', memberRef, ...(dryRun ? ['--dry-run'] : [])];
+  const child = spawn(process.execPath, args, { cwd: config.root, stdio: 'ignore', detached: true, env });
+  child.on?.('error', () => {});
+  child.unref?.();
+  return child.pid ?? null;
+}
+
 export function sayToDuty(config, db, dutyId, text, { now = new Date().toISOString(), author = undefined } = {}) {
   const duty = db.getDuty(dutyId);
   if (!duty) throw new Error(`duty not found: ${dutyId}`);
   return db.deliver('duty', duty.id, {
     direction: 'in', kind: 'message', text: validateDutyMessage(text), author: validateDutyMessageAuthor(author), at: now,
   });
+}
+
+export function sayToMember(config, db, memberIdOrName, text, { now = new Date().toISOString(), author = undefined } = {}) {
+  const member = db.getMember(memberIdOrName);
+  if (!member) throw new Error(`member not found: ${memberIdOrName}`);
+  return db.deliver('member', member.id, {
+    direction: 'in', kind: 'message', text: validateDutyMessage(text), author: validateDutyMessageAuthor(author), at: now,
+  });
+}
+
+async function loadOpenTasksSafe(tracker, filters = {}) {
+  if (!tracker || typeof tracker.listTasks !== 'function') return [];
+  try {
+    return await tracker.listTasks(filters);
+  } catch {
+    return [];
+  }
 }
 
 export function sayToTeam(config, db, teamId, text, {
@@ -651,10 +849,13 @@ export async function runDuty(config, duty, {
   const release = dryRun ? null : acquireLock(path.join(base, `${duty.id}.lock`), lock);
   try {
     if (!dryRun && !release) return 0;
-    if (!dryRun && duty.team_id && db.getTeam(duty.team_id)?.paused_at) return 0;
+    const current = db.getDuty(duty.id) ?? duty;
+    const member = current.member_id ? db.getMember(current.member_id) : null;
+    const team = member?.team_id ? db.getTeam(member.team_id) : null;
+    if (!dryRun && (member?.paused_at || team?.paused_at)) return 0;
     const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: db });
-    const round = dryRun ? null : beginRound(db, { kind: 'duty', name: duty.title, dutyId: duty.id,
-      base: path.join(base, duty.id), when: nowDate(clock), startedAt: nowDate(clock).toISOString() });
+    const round = dryRun ? null : beginRound(db, { kind: 'duty', name: current.title, dutyId: current.id,
+      memberId: member?.id ?? null, base: path.join(base, current.id), when: nowDate(clock), startedAt: nowDate(clock).toISOString() });
     const runDir = round?.runDir ?? null;
     if (runDir) {
       fs.writeFileSync(path.join(runDir, 'prompt.txt'), '');
@@ -662,19 +863,17 @@ export async function runDuty(config, duty, {
       fs.writeFileSync(path.join(runDir, 'answer.md'), '');
     }
     const runId = round?.id ?? null;
-    const current = db.getDuty(duty.id) ?? duty;
-    const allUnread = db.unreadMessages('duty', duty.id);
+    const allUnread = db.unreadMessages('duty', current.id);
     const unread = allUnread.filter((m) => m.kind !== 'wake');
     const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
     const planWakes = [...wakeReasons, ...unread.map((m) => m.text.trim()).filter(Boolean)];
-    const team = duty.team_id ? db.getTeam(duty.team_id) : null;
     let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
     let chosen = null; let agentExit = null;
     let report = { findings: [] }; let body = ''; let warning = null; let unreadIds = [];
     try {
-      const effectivePersonaName = duty.persona ?? team?.persona ?? null;
-      const persona = effectivePersonaName ? loadConfiguredPersona(config, effectivePersonaName, { runMode: duty.mode }) : null;
-      const size = duty.size ?? persona?.size ?? 'medium';
+      const effectivePersonaName = current.persona ?? member?.role ?? null;
+      const persona = effectivePersonaName ? loadConfiguredPersona(config, effectivePersonaName, { runMode: current.mode }) : null;
+      const size = current.size ?? member?.size ?? persona?.size ?? 'medium';
       const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
       // Normal rounds never use paid models. Only a deep round of a duty with deep_allow_paid may.
       let { usable, skipped } = await selectRoundCandidates(config, { tier: size, allowPaid: false, quota: check });
@@ -695,13 +894,19 @@ export async function runDuty(config, duty, {
         deepNote = `Deep round skipped: ${current.deep_max_per_hour} deep rounds already in the last hour; running as ${size}`;
       }
       const roundKind = !current.deep_size ? null : deepCandidates.length ? 'deep' : 'sweep';
-      const scopes = ['global', `duty:${duty.id}`, ...(team ? [`team:${team.id}`] : []), ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : []), ...(duty.project ? [`project:${duty.project}`] : [])];
-      const openTasks = duty.project ? await activeTracker.openTasks(duty.project) : [];
+      const scopes = [
+        'global', `duty:${current.id}`,
+        ...(member ? [`member:${member.id}`] : []),
+        ...(team ? [`team:${team.id}`] : []),
+        ...(effectivePersonaName ? [`persona:${effectivePersonaName}`] : []),
+        ...(current.project ? [`project:${current.project}`] : []),
+      ];
+      const openTasks = current.project ? await activeTracker.openTasks(current.project) : [];
       const now = nowDate(clock);
       const prompt = buildDutyPrompt(config, current, {
-        persona, team, memory: memorySection(db, scopes, config.memoryMaxBytes),
-        runs: db.listRuns({ kind: 'duty', dutyId: duty.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
-        openTasks, messages: db.listMessages('duty', duty.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
+        persona, member, team, memory: memorySection(db, scopes, config.memoryMaxBytes),
+        runs: db.listRuns({ kind: 'duty', dutyId: current.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
+        openTasks, messages: db.listMessages('duty', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
         unread, wakeReasons, roundKind, now,
       });
       unreadIds = allUnread.map((m) => m.id);
@@ -808,9 +1013,9 @@ export async function runDuty(config, duty, {
   }
 }
 
-/** Execute one team round. A held lock creates no run, so tick remains cheap and safe. */
+/** Execute one team round (the team lead's work). A held lock creates no run, so tick remains cheap and safe. */
 export async function runTeam(config, team, {
-  store = undefined, launch = runners.launch, quota = undefined, clock = Date.now,
+  store = undefined, tracker = undefined, launch = runners.launch, quota = undefined, clock = Date.now,
   lock = {}, stdout = process.stdout, stderr = process.stderr, dryRun = false, channelSpawn = undefined, brief: forceBrief = false,
 } = {}) {
   const db = store ?? openStore(config.root);
@@ -820,8 +1025,10 @@ export async function runTeam(config, team, {
     if (!dryRun && !release) return 0;
     const current = db.getTeam(team.id) ?? team;
     if (!dryRun && current.paused_at) return 0;
+    const lead = db.getTeamLead(current.id);
+    const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: db });
     const round = dryRun ? null : beginRound(db, { kind: 'team', name: current.name, teamId: current.id,
-      base: path.join(base, current.id), when: nowDate(clock), startedAt: nowDate(clock).toISOString() });
+      memberId: lead?.id ?? null, base: path.join(base, current.id), when: nowDate(clock), startedAt: nowDate(clock).toISOString() });
     const runDir = round?.runDir ?? null;
     if (runDir) {
       fs.writeFileSync(path.join(runDir, 'prompt.txt'), '');
@@ -835,16 +1042,37 @@ export async function runTeam(config, team, {
     const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
     let status = 'error'; let summary = ''; let actions = []; let nextCheckAt = new Date(clock() + 60 * MINUTES).toISOString();
     let chosen = null; let agentExit = null;
-    let report = { findings: [] }; let warning = null; let unreadIds = []; let updateIds = []; let brief = false;
+    let report = { findings: [] }; let warning = null; let unreadIds = []; let updateIds = []; let leadUpdateIds = []; let brief = false;
     try {
-      const persona = current.persona ? loadConfiguredPersona(config, current.persona, { runMode: current.mode }) : null;
-      const size = current.size ?? persona?.size ?? 'medium';
+      const persona = lead?.role ? loadConfiguredPersona(config, lead.role, { runMode: lead.mode ?? null }) : null;
+      const mode = lead?.mode ?? persona?.mode ?? 'write';
+      const size = lead?.size ?? persona?.size ?? 'medium';
       const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
       const { usable, skipped } = await selectRoundCandidates(config, { tier: size, allowPaid: false, quota: check });
-      const scopes = ['global', `team:${current.id}`, ...(current.persona ? [`persona:${current.persona}`] : [])];
+      const scopes = [
+        'global', `team:${current.id}`,
+        ...(lead ? [`member:${lead.id}`] : []),
+        ...(lead?.role ? [`persona:${lead.role}`] : []),
+      ];
       const updates = db.unreadTeamUpdates(current.id);
+      const memberUpdates = lead ? db.unreadMessages('member', lead.id, { kind: 'update' }) : [];
       const now = nowDate(clock);
       brief = Boolean(forceBrief || (unread.length === 0 && isBriefDue(current, now)));
+      const teamMembers = db.listMembers({ teamId: current.id });
+      const memberLatestRuns = db.listLatestRunsByMember(teamMembers.map((m) => m.id));
+      const allOpenTasks = teamMembers.length ? await loadOpenTasksSafe(activeTracker, {}) : [];
+      const tasksByAssignee = new Map();
+      for (const t of allOpenTasks) {
+        if (!t.assignee) continue;
+        const list = tasksByAssignee.get(t.assignee) ?? [];
+        list.push(t);
+        tasksByAssignee.set(t.assignee, list);
+      }
+      const members = teamMembers.map((m) => ({
+        ...m,
+        open_tasks: tasksByAssignee.get(m.name) ?? [],
+        last_run: memberLatestRuns.get(m.id) ?? null,
+      }));
       const owned = db.listDuties({ status: 'all', teamId: current.id });
       const ownedIds = owned.map((d) => d.id);
       const latestRuns = db.listLatestRunsByDuty(ownedIds);
@@ -857,13 +1085,14 @@ export async function runTeam(config, team, {
         waiting_question: d.awaiting_reply ? (waitingQuestions.get(d.id) ?? null) : null,
       }));
       const prompt = buildTeamPrompt(config, fullTeam, {
-        persona, otherTeams: db.listTeams(), responsibilities, brief,
+        lead, persona, mode, members, otherTeams: db.listTeams(), responsibilities, brief,
         memory: memorySection(db, scopes, config.memoryMaxBytes),
         messages: db.listMessages('team', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
-        unread, updates, wakeReasons, now,
+        unread, updates, memberUpdates, wakeReasons, now,
       });
       unreadIds = allUnread.map((m) => m.id);
       updateIds = updates.map((m) => m.id);
+      leadUpdateIds = memberUpdates.map((m) => m.id);
       const lastRun = db.listRuns({ kind: 'team', teamId: current.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
       const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
       if (dryRun) {
@@ -887,7 +1116,7 @@ export async function runTeam(config, team, {
           writeRoundPrompt(runDir, prompt);
         }
         const result = await runWithSession({
-          usable, prompt, runDir, workDir, mode: current.mode, allowedTools, disallowedTools, config,
+          usable, prompt, runDir, workDir, mode, allowedTools, disallowedTools, config,
           notify: `team:${current.id}`, timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
           session, launch, stdout, stderr, clock, ownerLabel: `team ${current.id}`,
           setSession: (sid, startedAt) => db.setTeamSession(current.id, sid, startedAt),
@@ -915,7 +1144,7 @@ export async function runTeam(config, team, {
     const endedIso = nowDate(clock).toISOString();
     finishRound(db, runId, { status, summary, actions, digest: report.digest, nextCheckAt,
       tool: chosen?.tool ?? null, model: chosen ? formatCandidateLabel(chosen) : undefined, exitCode: agentExit,
-      readMessageIds: unreadIds, readUpdateIds: updateIds, endedAt: endedIso });
+      readMessageIds: unreadIds, readUpdateIds: updateIds, readLeadUpdateIds: leadUpdateIds, endedAt: endedIso });
     if (brief && (status === 'ok' || status === 'issues')) {
       db.setTeamLastBrief(current.id, localDateString(nowDate(clock)), endedIso);
     }
@@ -941,6 +1170,150 @@ export async function runTeam(config, team, {
     await deliverMessages(config, db, { clock, stderr, channelSpawn });
     writeJson(path.join(runDir, 'status.json'), { status, summary, actions,
       next_check_at: db.getTeam(current.id).next_check_at, warning });
+    return status === 'error' ? 1 : 0;
+  } finally {
+    release?.();
+    if (!store) db.close();
+  }
+}
+
+/** Execute one member shift. A held lock creates no run, so tick remains cheap and safe. */
+export async function runMember(config, member, {
+  store = undefined, tracker = undefined, launch = runners.launch, quota = undefined, clock = Date.now,
+  lock = {}, stdout = process.stdout, stderr = process.stderr, dryRun = false, channelSpawn = undefined,
+} = {}) {
+  const db = store ?? openStore(config.root);
+  const current = db.getMember(member.id ?? member) ?? member;
+  const base = path.join(config.logsDir, 'members');
+  const release = dryRun ? null : acquireLock(path.join(base, `${current.id}.lock`), lock);
+  try {
+    if (!dryRun && !release) return 0;
+    const team = current.team_id ? db.getTeam(current.team_id) : null;
+    if (!dryRun && (current.paused_at || team?.paused_at)) return 0;
+    const lead = team ? db.getTeamLead(team.id) : null;
+    const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: db });
+    const round = dryRun ? null : beginRound(db, { kind: 'member', name: current.name, memberId: current.id,
+      base: path.join(base, current.id), when: nowDate(clock), startedAt: nowDate(clock).toISOString() });
+    const runDir = round?.runDir ?? null;
+    if (runDir) {
+      fs.writeFileSync(path.join(runDir, 'prompt.txt'), '');
+      fs.writeFileSync(path.join(runDir, 'agent.log'), '');
+      fs.writeFileSync(path.join(runDir, 'answer.md'), '');
+    }
+    const runId = round?.id ?? null;
+    const allUnread = db.unreadMessages('member', current.id);
+    const unread = allUnread.filter((m) => m.kind !== 'wake');
+    const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
+    let status = 'error'; let summary = ''; let actions = [];
+    let chosen = null; let agentExit = null;
+    let report = { findings: [] }; let warning = null; let unreadIds = [];
+    try {
+      const persona = current.role ? loadConfiguredPersona(config, current.role, { runMode: current.mode ?? null }) : null;
+      const mode = current.mode ?? persona?.mode ?? 'write';
+      const size = current.size ?? persona?.size ?? 'medium';
+      const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
+      const { usable, skipped } = await selectRoundCandidates(config, { tier: size, allowPaid: false, quota: check });
+      const scopes = [
+        'global', `member:${current.id}`,
+        ...(team ? [`team:${team.id}`] : []),
+        ...(current.role ? [`persona:${current.role}`] : []),
+      ];
+      const openTasks = await loadOpenTasksSafe(activeTracker, { assignee: current.name });
+      const now = nowDate(clock);
+      const prompt = buildMemberPrompt(config, current, {
+        persona, team, lead, mode,
+        memory: memorySection(db, scopes, config.memoryMaxBytes),
+        runs: db.listRuns({ memberId: current.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
+        openTasks,
+        messages: db.listMessages('member', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
+        unread, wakeReasons, now,
+      });
+      unreadIds = allUnread.map((m) => m.id);
+      if (dryRun) {
+        stdout.write(`${JSON.stringify({ candidate: usable[0] ?? null, skipped, prompt }, null, 2)}\n`);
+        return 0;
+      }
+      writeRoundPrompt(runDir, prompt);
+      const recordPlan = (candidate) => {
+        db.setRunPlan(runId, { deep: false, tier: size, model: candidate ? formatCandidateLabel(candidate) : null });
+      };
+      recordPlan(usable[0] ?? null);
+      if (!usable.length) {
+        status = 'skipped'; summary = `No usable candidate: ${skipped.map((s) => `${formatCandidateLabel(s.candidate)}: ${s.reason}`).join('; ')}`;
+      } else {
+        const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
+        if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
+        const allowedTools = persona?.allowedTools ?? [];
+        const disallowedTools = persona?.disallowedTools ?? [];
+        if (persona) {
+          assertRoundCommunication(usable, disallowedTools, `persona '${persona.name}' disallowed_tools`);
+          writeRoundPrompt(runDir, prompt);
+        }
+        const result = await launchRound({
+          candidates: usable, prompt, runDir, workDir, options: {
+            mode, allowedTools, disallowedTools, storeDir: path.dirname(storePath(config.root)),
+            env: { CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `member:${current.id}` },
+            timeoutSeconds: DEFAULT_ROUND_TIMEOUT_MINUTES * 60, checkStartup: true, launcher: launch, stdout, stderr,
+          },
+        });
+        chosen = result.chosen;
+        agentExit = result.proc?.returncode ?? null;
+        if (result.chosen) recordPlan(result.chosen);
+        if (!result.chosen) throw new Error('all candidates failed at startup');
+        if (result.error) throw result.error;
+        if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}`);
+        const parsed = parseReport(result.answer, { kind: 'member', now: nowDate(clock) });
+        status = parsed.findings.length ? 'issues' : 'ok';
+        summary = parsed.summary; actions = parsed.actions; warning = parsed.warning;
+        report = parsed;
+      }
+    } catch (err) {
+      if (dryRun) throw err;
+      summary = err.message;
+    }
+    if (warning) fs.appendFileSync(path.join(runDir, 'agent.log'), `\nWarning: ${warning}\n`);
+    if (status === 'error') fs.appendFileSync(path.join(runDir, 'agent.log'), `\nError: ${summary}\n`);
+    const memoryScope = `member:${current.id}`;
+    for (const note of report.memory ?? []) db.addMemory({ scope: memoryScope, text: note, author: memoryScope });
+    const endedIso = nowDate(clock).toISOString();
+    finishRound(db, runId, {
+      status, summary, actions, nextCheckAt: null,
+      tool: chosen?.tool ?? null, model: chosen ? formatCandidateLabel(chosen) : undefined, exitCode: agentExit,
+      readMessageIds: unreadIds, endedAt: endedIso,
+    });
+    const outgoing = [];
+    if (team && current.lead) {
+      for (const text of report.messages ?? []) {
+        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'message', text, author: current.name, at: endedIso }));
+      }
+      if (report.question) {
+        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'question', text: report.question, author: current.name, at: endedIso }));
+      }
+      await deliverMessages(config, db, { clock, stderr, channelSpawn });
+    } else if (team && lead) {
+      for (const text of report.messages ?? []) {
+        outgoing.push(db.deliver('member', current.id, { direction: 'out', kind: 'update', text, at: endedIso }));
+        db.deliver('member', lead.id, { direction: 'in', kind: 'update', text, author: current.name, at: endedIso });
+      }
+      if (report.question) {
+        outgoing.push(db.deliver('member', current.id, { direction: 'out', kind: 'question', text: report.question, at: endedIso }));
+        db.deliver('member', lead.id, { direction: 'in', kind: 'update', text: `Question: ${report.question}`, author: current.name, at: endedIso });
+      }
+      if (outgoing.length) {
+        db.deliver('team', team.id, { direction: 'in', kind: 'wake', text: `update from ${current.name}`, at: endedIso });
+      }
+    } else {
+      for (const text of report.messages ?? []) {
+        outgoing.push(db.deliver('member', current.id, { direction: 'out', kind: 'message', text, at: endedIso }));
+      }
+      if (report.question) {
+        outgoing.push(db.deliver('member', current.id, { direction: 'out', kind: 'question', text: report.question, at: endedIso }));
+      }
+    }
+    for (const message of outgoing) {
+      if (message.text.length > 300) fs.appendFileSync(path.join(runDir, 'agent.log'), `long message: ${message.text.length} chars\n`);
+    }
+    writeJson(path.join(runDir, 'status.json'), { status, summary, actions, warning });
     return status === 'error' ? 1 : 0;
   } finally {
     release?.();
@@ -980,9 +1353,18 @@ export async function tick(config, options = {}) {
         (options.stderr ?? process.stderr).write(`team ${team.id}: spawn warning: ${err.message}\n`);
       }
     }
+    for (const member of db.listDueMembers()) {
+      if (isLockHeld(path.join(config.logsDir, 'members', `${member.id}.lock`), options.lock ?? {})) continue;
+      try {
+        spawnMemberRun(config, member.name, { spawn: options.spawn, env: options.env });
+      } catch (err) {
+        (options.stderr ?? process.stderr).write(`member ${member.name}: spawn warning: ${err.message}\n`);
+      }
+    }
     const due = db.listDuties({ status: 'active', due: nowIso });
     let code = 0;
     for (const duty of due) {
+      if (duty.member_id && db.getMember(duty.member_id)?.paused_at) continue;
       if (duty.team_id && db.getTeam(duty.team_id)?.paused_at) continue;
       const result = await runDuty(config, duty, { ...options, store: db });
       if (result) code = result;

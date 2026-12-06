@@ -11,11 +11,12 @@ export const MESSAGING_TOKEN_ENV = 'CLAUDE_CODE_MESSAGING_TOKEN';
 export const UDS_PREFIX = 'uds:';
 export const DUTY_PREFIX = 'duty:';
 export const TEAM_PREFIX = 'team:';
+export const MEMBER_PREFIX = 'member:';
 
-/** The mailbox owner in a `duty:<id>` or `team:<id>` notify address, or null for any other address. */
+/** The mailbox owner in a `duty:<id>`, `team:<id>`, or `member:<id>` notify address, or null for any other address. */
 export function ownerFromAddress(address) {
   if (typeof address !== 'string') return null;
-  for (const [prefix, kind] of [[DUTY_PREFIX, 'duty'], [TEAM_PREFIX, 'team']]) {
+  for (const [prefix, kind] of [[DUTY_PREFIX, 'duty'], [TEAM_PREFIX, 'team'], [MEMBER_PREFIX, 'member']]) {
     if (address.startsWith(prefix)) {
       const id = address.slice(prefix.length).trim();
       return id ? { kind, id } : null;

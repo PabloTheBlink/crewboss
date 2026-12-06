@@ -20,6 +20,7 @@ export function isValidScope(scope) {
   if (kind === 'routine') return NAME_RE.test(value);
   if (kind === 'duty') return /^[a-f0-9]{8}$/.test(value);
   if (kind === 'team') return /^[a-f0-9]{8}$/.test(value);
+  if (kind === 'member') return /^[a-f0-9]{8}$/.test(value);
   if (kind === 'project') return value.trim() !== '' && !/[\r\n]/.test(value);
   return false;
 }

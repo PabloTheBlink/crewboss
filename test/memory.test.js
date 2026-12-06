@@ -93,11 +93,11 @@ test('reopening with FTS5 after a session without it rebuilds the index', () => 
   });
 });
 
-test('scopes are global, persona:<name>, project:<id> or routine:<name>', () => {
-  for (const scope of ['global', 'persona:dev', 'routine:deps-audit', 'project:PROJ-1', 'project:Sales Web']) {
+test('scopes are global, persona:<name>, project:<id>, routine:<name>, duty:<id>, team:<id> or member:<id>', () => {
+  for (const scope of ['global', 'persona:dev', 'routine:deps-audit', 'project:PROJ-1', 'project:Sales Web', 'duty:a1b2c3d4', 'team:a1b2c3d4', 'member:a1b2c3d4']) {
     assert.equal(isValidScope(scope), true, scope);
   }
-  for (const scope of ['', 'Global', 'persona:', 'persona:Bad Name', 'routine:../x', 'project:', 'project:a\nb', 'team:x', 7]) {
+  for (const scope of ['', 'Global', 'persona:', 'persona:Bad Name', 'routine:../x', 'project:', 'project:a\nb', 'team:x', 'member:x', 7]) {
     assert.equal(isValidScope(scope), false, String(scope));
   }
 });

@@ -47,6 +47,7 @@ export const RUN_OPERATIONS = [
     inputSchema: schema({
       persona: str('Persona name.'),
       task: text,
+      member: str('Member ID or name to attribute the run to.'),
       size: str('Model tier.', { enum: TIER_SIZES }),
       mode: str('Agent mode.', { enum: PERSONA_MODES }),
       model: str('Forced tool:model[@effort].'),
@@ -62,19 +63,26 @@ export const RUN_OPERATIONS = [
     },
     handler(ctx, a) {
       const { config, store, spawn, env } = ctx;
+      let member = null;
+      if (a.member !== undefined) {
+        member = store.getMember(a.member);
+        if (!member) throw notFound(`member not found: ${a.member}`);
+      }
       let persona;
-      try { persona = loadConfiguredPersona(config, a.persona, { runMode: a.mode ?? null }); }
+      try { persona = loadConfiguredPersona(config, a.persona, { runMode: a.mode ?? member?.mode ?? null }); }
       catch (err) { throw badRequest(err.message); }
       const workDir = path.resolve(config.root, a.dir ?? persona.dir);
       if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) {
         throw badRequest(`working directory not found: ${workDir}`);
       }
-      const runMode = a.mode ?? persona.mode;
+      const runMode = a.mode ?? member?.mode ?? persona.mode;
+      const runName = member ? member.name : persona.name;
       const runId = store.startRun({
-        kind: 'agent', name: persona.name, dryRun: a.dry_run ?? false, workDir,
+        kind: 'agent', name: runName, memberId: member?.id ?? null, dryRun: a.dry_run ?? false, workDir,
         preflightRequired: runMode === 'write' && persona.preflight.length > 0, reserved: true,
       });
       const args = ['agent', a.persona, a.task, '--run-id', String(runId)];
+      if (member) args.push('--member', member.name);
       for (const [key, flag] of [['size', '--size'], ['mode', '--mode'], ['model', '--model'], ['dir', '--dir']]) {
         if (a[key] !== undefined) args.push(flag, a[key]);
       }
@@ -89,7 +97,7 @@ export const RUN_OPERATIONS = [
             }
           } catch { /* Stream or store may already be closed after child failure. */ }
         });
-        return { run_id: runId, persona: persona.name, pid, status: 'running' };
+        return { run_id: runId, persona: persona.name, ...(member ? { member: member.name } : {}), pid, status: 'running' };
       } catch (err) {
         store.finishRun(runId, { status: 'error', exitCode: 1, summary: err.message });
         throw err;
@@ -139,7 +147,7 @@ export const RUN_OPERATIONS = [
     mcp: 'runs_list',
     description: 'List recent runs.',
     inputSchema: schema({
-      kind: str('Run kind.', { enum: ['agent', 'routine', 'duty', 'team'] }),
+      kind: str('Run kind.', { enum: ['agent', 'routine', 'duty', 'team', 'member'] }),
       name: str('Persona or routine name.'),
       status: str('Run status.', { enum: ['running', 'ok', 'issues', 'error', 'skipped'] }),
       limit,

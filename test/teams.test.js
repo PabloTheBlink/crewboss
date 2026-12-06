@@ -185,7 +185,7 @@ test('migration 22 migrates dots, home duties, messages, runs, wake_reasons, run
   db.prepare(`INSERT INTO memory (scope, text, author, created_at, updated_at)
     VALUES ('duty:resp0001', 'Keep queue under 10', 'duty:resp0001', ?, ?)`).run(t1, t1);
 
-  assert.equal(migrate(db), 22);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 22)), 22);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
 
   // Old tables and columns are gone.
@@ -274,7 +274,7 @@ test('migration 22 migrates dots, home duties, messages, runs, wake_reasons, run
 test('waking teams and duties via the mailbox makes them due, delivers to prompt, and marks read only after a real round', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Ops', goal: 'Keep latency low' }, at);
-  const duty = f.db.createDuty({ title: 'Queue', goal: 'Drain queue', team_id: team.id, next_check_at: '2026-12-05T00:00:00.000Z' }, at);
+  const duty = f.db.createDuty({ title: 'Queue', goal: 'Drain queue', member_id: team.lead.id, next_check_at: '2026-12-05T00:00:00.000Z' }, at);
   // Neither is due initially (team has next_check_at = NULL, duty is in the future).
   assert.deepEqual(f.db.listDueTeams(at), []);
   assert.deepEqual(f.db.listDuties({ status: 'active', due: at }), []);
@@ -370,7 +370,7 @@ test('team say author appears in the team prompt while unlabelled messages remai
 test('team and duty CLI reject invalid message authors', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Helper' }, at);
-  const duty = f.db.createDuty({ title: 'Queue', goal: 'Watch queue', team_id: team.id }, at);
+  const duty = f.db.createDuty({ title: 'Queue', goal: 'Watch queue', member_id: team.lead.id }, at);
   const commands = [['team', 'say', 'Helper', 'Hello'], ['duty', 'say', duty.id, 'Hello']];
   for (const command of commands) for (const author of ['Line\nbreak', '  ', 'x'.repeat(81)]) {
     const stderr = sink();
@@ -418,7 +418,7 @@ test('team add creates a team directly without any home duty and validates team 
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova', goal: 'Ship weekly', rules: 'allow: publish locally', brief_at: '09:00' }, at);
   assert.match(team.id, /^[a-f0-9]{8}$/);
-  assert.equal(team.mode, 'write');
+  assert.equal(team.lead.name, 'Nova');
   assert.equal(team.goal, 'Ship weekly');
   assert.equal(team.next_check_at, null);
   assert.equal(f.db.listDuties().length, 0);
@@ -432,7 +432,7 @@ test('team add creates a team directly without any home duty and validates team 
 test('team say and duty say --ref to a team store message and spawn detached team run', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Watch queue', title: 'Queue', team_id: team.id }, at);
+  const resp = f.db.createDuty({ goal: 'Watch queue', title: 'Queue', member_id: team.lead.id }, at);
   f.db.close();
 
   const spawn = fakeDetachedSpawn();
@@ -504,7 +504,7 @@ test('locked team keeps incoming message unread and picks it up after the curren
 test('tick runs due teams in their own process before responsibilities and never queues a team turn behind them', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Long audit', title: 'Audit', team_id: team.id }, at);
+  const resp = f.db.createDuty({ goal: 'Long audit', title: 'Audit', member_id: team.lead.id }, at);
   f.db.deliver('team', team.id, { direction: 'in', kind: 'message', text: 'Quick question', at });
 
   const order = [];
@@ -538,10 +538,10 @@ test('team frame includes goal, responsibilities, rules, unread messages, CLI in
   const team = f.db.createTeam({
     name: 'Nova',
     goal: 'Keep releases smooth and predictable',
-    persona: 'dev',
+    lead_role: 'dev',
     rules: 'allow: publish to our own websites\nask: post on external platforms\nblock: delete data',
   }, at);
-  const resp = f.db.createDuty({ goal: 'Track releases', title: 'Releases', team_id: team.id }, at);
+  const resp = f.db.createDuty({ goal: 'Track releases', title: 'Releases', member_id: team.lead.id }, at);
   const rId = f.db.startRun({ kind: 'duty', dutyId: resp.id, name: 'Queue', logDir: '/tmp/r1', startedAt: at });
   f.db.finishRun(rId, { status: 'ok', summary: 'All 3 packages green', actions: ['Checked npm'], nextCheckAt: at, endedAt: at });
   f.db.deliver('duty', resp.id, { direction: 'out', kind: 'question', text: 'May I tag v1.4?', at });
@@ -561,13 +561,14 @@ test('team frame includes goal, responsibilities, rules, unread messages, CLI in
 
   for (const phrase of [
     '# Team: Nova',
-    'You lead the Nova team',
+    'You are Nova, lead of team Nova.',
     "Your team's goal: Keep releases smooth and predictable",
     'allow: publish to our own websites',
     'ask: post on external platforms',
     'block: delete data',
-    `crewboss duty add "<goal>" --team ${team.id}`,
-    `crewboss duty list --team ${team.id}`,
+    'crewboss duty add "<goal>" --member "Nova"',
+    'crewboss duty list --member "Nova"',
+    'crewboss member say <name>',
     'crewboss duty show|update|pause|resume|rm <id>',
     'crewboss duty say <id>',
     'crewboss agent <persona>',
@@ -691,7 +692,7 @@ test('responsibility with its own or inherited persona omits Agents section', ()
   const duty = { goal: 'Keep docs accurate', mode: 'write', persona: null };
   const team = { id: 'team1', name: 'Nova' };
   assert.doesNotMatch(buildDutyPrompt(f.config, { ...duty, persona: 'dev' }, { team, now: new Date(at) }), /# Agents\n/);
-  assert.doesNotMatch(buildDutyPrompt(f.config, duty, { team: { ...team, persona: 'dev' }, now: new Date(at) }), /# Agents\n/);
+  assert.doesNotMatch(buildDutyPrompt(f.config, duty, { team, member: { id: 'm1', name: 'Nova', role: 'dev' }, now: new Date(at) }), /# Agents\n/);
   f.db.close();
 });
 
@@ -721,11 +722,11 @@ test('responsibility prompts include team rules above approval guidance, inherit
   const f = fixture();
   const team = f.db.createTeam({
     name: 'Nova',
-    persona: 'dev',
+    lead_role: 'dev',
     rules: 'allow: update staging docs\nblock: touch billing',
   }, at);
   f.db.addMemory({ scope: `team:${team.id}`, text: 'APPROVED: update staging docs' });
-  const resp = f.db.createDuty({ goal: 'Keep docs accurate', title: 'Docs', team_id: team.id }, at);
+  const resp = f.db.createDuty({ goal: 'Keep docs accurate', title: 'Docs', member_id: team.lead.id }, at);
   assert.equal(resp.persona, null);
 
   const launch = fakeLaunch({ answer: answerWith({ summary: 'Checked docs', next_check_in_minutes: 60, status: 'active' }) });
@@ -744,7 +745,7 @@ test('responsibility prompts include team rules above approval guidance, inherit
 test('outgoing messages carry team info for teams and responsibilities and route replies by ref', async () => {
   const f = fixture({ channel: { command: ['channel'], options: { room: 'main' } } });
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Watch uptime', title: 'Uptime', team_id: team.id }, at);
+  const resp = f.db.createDuty({ goal: 'Watch uptime', title: 'Uptime', member_id: team.lead.id }, at);
   const standalone = f.db.createDuty({ goal: 'Standalone task', title: 'Solo' }, at);
 
   const mTeam = f.db.deliver('team', team.id, { direction: 'out', kind: 'message', text: 'Hello from Nova', at });
@@ -772,8 +773,8 @@ test('outgoing messages carry team info for teams and responsibilities and route
 test('responsibility updates stay private, wake the team via mailbox, and are read only after its real round', async () => {
   const f = fixture({ channel: { command: ['channel'] } });
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const a = f.db.createDuty({ goal: 'Watch traffic', title: 'Traffic', team_id: team.id }, at);
-  const b = f.db.createDuty({ goal: 'Watch releases', title: 'Releases', team_id: team.id }, at);
+  const a = f.db.createDuty({ goal: 'Watch traffic', title: 'Traffic', member_id: team.lead.id }, at);
+  const b = f.db.createDuty({ goal: 'Watch releases', title: 'Releases', member_id: team.lead.id }, at);
   const solo = f.db.createDuty({ goal: 'Watch queue', title: 'Queue' }, at);
   const sent = pluginSpawn(({ args }) => json({ result: { ref: `ref-${args.message_id}` } }));
   for (const [duty, note] of [[a, 'Traffic changed enough to review.'], [b, 'Release shipped.']]) {
@@ -807,7 +808,7 @@ test('responsibility updates stay private, wake the team via mailbox, and are re
 test('responsibility questions and errors still reach the channel with the team label', async () => {
   const f = fixture({ channel: { command: ['channel'] } });
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Watch traffic', title: 'Traffic', team_id: team.id }, at);
+  const resp = f.db.createDuty({ goal: 'Watch traffic', title: 'Traffic', member_id: team.lead.id }, at);
   const sent = pluginSpawn(({ args }) => json({ result: { ref: `ref-${args.message_id}` } }));
   await runDuty(f.config, resp, { store: f.db, clock, channelSpawn: sent,
     launch: fakeLaunch({ answer: answerWith({ summary: 'Need approval', question: 'May I publish?', status: 'active', next_check_in_minutes: 60 }) }), stdout: sink() });
@@ -822,7 +823,7 @@ test('responsibility questions and errors still reach the channel with the team 
 test('daily brief runs once per local day at or after brief_at and not before', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova', brief_at: '09:00' }, at);
-  const resp = f.db.createDuty({ goal: 'Check metrics', title: 'Metrics', team_id: team.id }, at);
+  const resp = f.db.createDuty({ goal: 'Check metrics', title: 'Metrics', member_id: team.lead.id }, at);
   const rId = f.db.startRun({ kind: 'duty', dutyId: resp.id, name: 'Queue', logDir: '/tmp/m1', startedAt: at });
   f.db.finishRun(rId, { status: 'ok', summary: 'Traffic up 12%', actions: ['Checked analytics'], nextCheckAt: '2026-12-05T00:00:00.000Z', endedAt: at });
 
@@ -869,7 +870,7 @@ test('daily brief runs once per local day at or after brief_at and not before', 
 test('team rm refuses while owning active responsibilities unless --with-duties is passed', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Active work', title: 'Work', team_id: team.id }, at);
+  const resp = f.db.createDuty({ goal: 'Active work', title: 'Work', member_id: team.lead.id }, at);
   f.db.close();
 
   const err = sink();
@@ -888,7 +889,7 @@ test('team rm refuses while owning active responsibilities unless --with-duties 
 
   // With --with-duties, active responsibilities are deleted together with the team.
   const team2 = db.createTeam({ name: 'Aria' }, at);
-  const active2 = db.createDuty({ goal: 'Still active', title: 'Active2', team_id: team2.id }, at);
+  const active2 = db.createDuty({ goal: 'Still active', title: 'Active2', member_id: team2.lead.id }, at);
   db.close();
 
   assert.equal(await runCli(['team', 'rm', 'Aria', '--with-duties', '--json'], { cwd: f.root, stdout: sink(), stderr: sink() }), 0);
@@ -898,7 +899,7 @@ test('team rm refuses while owning active responsibilities unless --with-duties 
   db2.close();
 });
 
-test('team CLI and duty --team commands work end to end against a real store', async () => {
+test('team CLI and duty --member commands work end to end against a real store', async () => {
   const f = fixture(); f.db.close();
   const call = async (argv, expected = 0, extra = {}) => {
     const stdout = sink(); const stderr = sink();
@@ -908,30 +909,34 @@ test('team CLI and duty --team commands work end to end against a real store', a
   };
 
   const created = JSON.parse((await call([
-    'team', 'add', 'Nova', '--goal', 'Keep builds green', '--persona', 'dev', '--size', 'small', '--mode', 'write',
+    'team', 'add', 'Nova', '--goal', 'Keep builds green', '--lead', 'Alice', '--lead-role', 'dev',
     '--brief-at', '08:30', '--rules', 'allow: read logs', '--json',
   ])).out);
   assert.equal(created.name, 'Nova');
   assert.equal(created.goal, 'Keep builds green');
-  assert.equal(created.persona, 'dev');
-  assert.equal(created.size, 'small');
+  assert.equal(created.lead.name, 'Alice');
+  assert.equal(created.lead.role, 'dev');
   assert.equal(created.brief_at, '08:30');
   assert.equal(created.rules, 'allow: read logs');
 
   assert.equal(JSON.parse((await call(['team', 'list', '--json'])).out).length, 1);
 
-  // duty add/list/update --team and --no-team
-  const d1 = JSON.parse((await call(['duty', 'add', 'Check logs', '--title', 'Logs', '--team', 'Nova', '--json'])).out);
+  // duty add/list/update --member and --no-member
+  const d1 = JSON.parse((await call(['duty', 'add', 'Check logs', '--title', 'Logs', '--member', 'Alice', '--json'])).out);
   const d2 = JSON.parse((await call(['duty', 'add', 'Other task', '--title', 'Other', '--json'])).out);
+  assert.equal(d1.member_id, created.lead.id);
   assert.equal(d1.team_id, created.id);
+  assert.equal(d2.member_id, null);
   assert.equal(d2.team_id, null);
 
-  const filtered = JSON.parse((await call(['duty', 'list', '--team', 'Nova', '--json'])).out);
+  const filtered = JSON.parse((await call(['duty', 'list', '--member', 'Alice', '--json'])).out);
   assert.deepEqual(filtered.map((d) => d.id), [d1.id]);
 
-  const reassigned = JSON.parse((await call(['duty', 'update', d2.id, '--team', created.id, '--json'])).out);
+  const reassigned = JSON.parse((await call(['duty', 'update', d2.id, '--member', created.lead.id, '--json'])).out);
+  assert.equal(reassigned.member_id, created.lead.id);
   assert.equal(reassigned.team_id, created.id);
-  const detached = JSON.parse((await call(['duty', 'update', d2.id, '--no-team', '--json'])).out);
+  const detached = JSON.parse((await call(['duty', 'update', d2.id, '--no-member', '--json'])).out);
+  assert.equal(detached.member_id, null);
   assert.equal(detached.team_id, null);
 
   // team show human activity view and JSON
@@ -940,27 +945,26 @@ test('team CLI and duty --team commands work end to end against a real store', a
   assert.equal(spawn.calls.length, 1);
 
   const shownHuman = (await call(['team', 'show', 'Nova'])).out;
-  for (const phrase of ['Nova', 'Goal: Keep builds green', 'Brief: 08:30', 'allow: read logs', 'Logs', 'Status update?']) {
+  for (const phrase of ['Nova', 'Goal: Keep builds green', 'Lead: Alice (dev)', 'Members:', 'Brief: 08:30', 'allow: read logs', 'Logs', 'Status update?']) {
     assert.ok(shownHuman.includes(phrase), phrase);
   }
   const shownJson = JSON.parse((await call(['team', 'show', created.id, '--json'])).out);
+  assert.equal(shownJson.members.length, 1);
+  assert.equal(shownJson.members[0].name, 'Alice');
   assert.equal(shownJson.responsibilities.length, 1);
   assert.equal(shownJson.messages.length, 1);
 
-  // team update + --no-goal + --no-brief + --no-persona + --no-size + --no-rules
+  // team update + --no-goal + --no-brief + --no-rules
   const updated = JSON.parse((await call([
-    'team', 'update', 'Nova', '--name', 'Nova2', '--mode', 'read', '--no-goal', '--no-brief', '--no-persona', '--no-size', '--no-rules', '--json',
+    'team', 'update', 'Nova', '--name', 'Nova2', '--no-goal', '--no-brief', '--no-rules', '--json',
   ])).out);
   assert.equal(updated.name, 'Nova2');
   assert.equal(updated.goal, '');
-  assert.equal(updated.mode, 'read');
   assert.equal(updated.brief_at, null);
-  assert.equal(updated.persona, null);
-  assert.equal(updated.size, null);
   assert.equal(updated.rules, '');
 
   // Validation errors
-  assert.match((await call(['team', 'add', 'Bad', '--persona', 'nobody'], 1)).err, /team persona 'nobody'/);
+  assert.match((await call(['team', 'add', 'Bad', '--lead-role', 'nobody'], 1)).err, /member role 'nobody'/);
   assert.match((await call(['team', 'add', 'BadTime', '--brief-at', '25:00'], 2)).err, /HH:MM/);
   assert.match((await call(['team', 'update', 'Nova2'], 2)).err, /team update needs at least one/);
   assert.match((await call(['team', 'update', 'Nova2', '--brief-at', '09:00', '--no-brief'], 2)).err, /cannot be combined/);
@@ -1014,7 +1018,7 @@ test('team prompts list other teams with status and lookup rules only when anoth
     'crewboss team say <name> "<text>" --author "<your name>"', "Never copy another team's conversation into yours."]) {
     assert.ok(prompt.includes(phrase), phrase);
   }
-  const responsibility = f.db.createDuty({ title: 'Queue', goal: 'Check the queue', team_id: alpha.id }, at);
+  const responsibility = f.db.createDuty({ title: 'Queue', goal: 'Check the queue', member_id: alpha.lead.id }, at);
   const responsibilityPrompt = buildDutyPrompt(f.config, responsibility, { team: alpha });
   assert.ok(!responsibilityPrompt.includes('# Other teams'));
   const crowded = Array.from({ length: 14 }, (_, i) => ({ id: `other-${i}`, name: `Peer ${String(i).padStart(2, '0')}`,
@@ -1076,10 +1080,10 @@ test('MCP team tools and duty team parameter work end to end', async () => {
   const done = startMcpServer(f.config, { stdin, stdout, stderr: sink(), spawn });
   const send = (id, name, args = {}) => stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
 
-  send(1, 'team_add', { name: 'Nova', goal: 'Ship safely', persona: 'dev', brief_at: '09:00', rules: 'allow: local' });
+  send(1, 'team_add', { name: 'Nova', goal: 'Ship safely', lead_role: 'dev', brief_at: '09:00', rules: 'allow: local' });
   send(2, 'team_list', {});
-  send(3, 'duty_add', { goal: 'Check deploys', title: 'Deploys', team: 'Nova' });
-  send(4, 'duty_list', { team: 'Nova' });
+  send(3, 'duty_add', { goal: 'Check deploys', title: 'Deploys', member: 'Nova' });
+  send(4, 'duty_list', { member: 'Nova' });
   send(5, 'team_say', { id: 'Nova', text: 'Hi Nova' });
   send(6, 'team_show', { id: 'Nova' });
   send(7, 'team_update', { id: 'Nova', goal: 'Ship fast', brief_at: null, rules: 'ask: external' });
@@ -1127,7 +1131,7 @@ test('HTTP API /api/teams and /api/duties team routes enforce auth, origin, cont
 
   // Create team
   const created = await httpRequest(srv, 'POST', '/api/teams', {
-    headers: host, body: { name: 'Nova', goal: 'Keep API healthy', persona: 'dev', brief_at: '08:00', rules: 'allow: local' },
+    headers: host, body: { name: 'Nova', goal: 'Keep API healthy', lead_role: 'dev', brief_at: '08:00', rules: 'allow: local' },
   });
   assert.equal(created.status, 201);
   const team = created.json;
@@ -1143,11 +1147,12 @@ test('HTTP API /api/teams and /api/duties team routes enforce auth, origin, cont
   assert.equal(list.status, 200);
   assert.equal(list.json.length, 1);
 
-  // Create duty attached to team and filter /api/duties?team=Nova
-  const dRes = await httpRequest(srv, 'POST', '/api/duties', { headers: host, body: { goal: 'Check API', team: 'Nova' } });
+  // Create duty attached to team lead member and filter /api/duties?member=Nova
+  const dRes = await httpRequest(srv, 'POST', '/api/duties', { headers: host, body: { goal: 'Check API', member: 'Nova' } });
   assert.equal(dRes.status, 201);
+  assert.equal(dRes.json.member_id, team.lead.id);
   assert.equal(dRes.json.team_id, team.id);
-  const dList = await httpRequest(srv, 'GET', '/api/duties?team=Nova', { headers: host });
+  const dList = await httpRequest(srv, 'GET', '/api/duties?member=Nova', { headers: host });
   assert.equal(dList.status, 200);
   assert.deepEqual(dList.json.map((d) => d.id), [dRes.json.id]);
 
@@ -1210,7 +1215,7 @@ test('migration 20 adds nullable paused_at to existing and new dots', () => {
 test('team CLI pause and resume show pause time by name or ID without changing duty status', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Helper' }, at);
-  const duty = f.db.createDuty({ title: 'Review', goal: 'Review notes', team_id: team.id }, at);
+  const duty = f.db.createDuty({ title: 'Review', goal: 'Review notes', member_id: team.lead.id }, at);
   const run = f.db.startRun({ kind: 'team', teamId: team.id, name: 'Helper', logDir: '/tmp/team-cli-pause', startedAt: at });
   f.db.finishRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at, endedAt: at });
   f.db.setDutyStatus(duty.id, 'paused', at);
@@ -1237,8 +1242,8 @@ test('team CLI pause and resume show pause time by name or ID without changing d
 test('paused team retains messages and wakes while tick skips rounds, briefs and watches until resume', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Helper', brief_at: '00:00' }, at);
-  const active = f.db.createDuty({ title: 'Active work', goal: 'Review queue', team_id: team.id }, at);
-  const paused = f.db.createDuty({ title: 'Held work', goal: 'Review later', team_id: team.id }, at);
+  const active = f.db.createDuty({ title: 'Active work', goal: 'Review queue', member_id: team.lead.id }, at);
+  const paused = f.db.createDuty({ title: 'Held work', goal: 'Review later', member_id: team.lead.id }, at);
   f.db.setDutyStatus(paused.id, 'paused', at);
   const watch = f.db.createWatch({ team_id: team.id, name: 'Queue', command: 'printf stable' }, at);
   f.db.setTeamPaused(team.id, true, at);
@@ -1301,7 +1306,7 @@ test('paused team retains messages and wakes while tick skips rounds, briefs and
 test('a queued team or duty round skips after pause while an already running round can finish', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Helper' }, at);
-  const duty = f.db.createDuty({ title: 'Review', goal: 'Review queue', team_id: team.id }, at);
+  const duty = f.db.createDuty({ title: 'Review', goal: 'Review queue', member_id: team.lead.id }, at);
   f.db.wakeDuty(duty.id, 'queued work', at);
   f.db.setTeamPaused(team.id, true, at);
   const skippedLaunch = fakeLaunch({ answer: teamResponse() });

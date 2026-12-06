@@ -93,8 +93,8 @@ test('duty CLI add list show pause resume and rm support JSON', async () => {
 
 test('duty runs CLI orders after and recent limits oldest first with joined duty and team fields', async () => {
   const f = fixture();
-  const team = f.db.createTeam({ name: 'Test team', persona: 'helper' }, at);
-  const responsibility = add(f.db, { title: 'Review queue', team_id: team.id });
+  const team = f.db.createTeam({ name: 'Test team', lead_role: 'helper' }, at);
+  const responsibility = add(f.db, { title: 'Review queue', member_id: team.lead.id });
   const standalone = add(f.db, { title: 'Check logs' });
   const first = f.db.startRun({ kind: 'team', teamId: team.id, name: team.name, logDir: null, startedAt: at });
   const second = f.db.startRun({ kind: 'duty', dutyId: responsibility.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T10:01:00.000Z' });
@@ -460,8 +460,8 @@ test('duty without persona keeps empty tool lists and the workspace root', async
 test('duty inheriting the team persona gets its tools and dir, on both the responsibility and the team round', async () => {
   const f = fixture();
   toolsPersona(f.root);
-  const team = f.db.createTeam({ name: 'Nova', persona: 'supervisor' }, at);
-  const resp = f.db.createDuty({ goal: 'Watch', title: 'W', team_id: team.id }, at);
+  const team = f.db.createTeam({ name: 'Nova', lead_role: 'supervisor' }, at);
+  const resp = f.db.createDuty({ goal: 'Watch', title: 'W', member_id: team.lead.id }, at);
   const respLaunch = fakeLaunch({ answer: response() });
   assert.equal(await runDuty(f.config, resp, { store: f.db, clock, launch: respLaunch, stdout: sink() }), 0);
   const teamLaunch = fakeLaunch({ answer: response() });

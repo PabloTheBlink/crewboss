@@ -36,6 +36,7 @@ const skippedLine = (item) => {
  * Resolves with the exit code.
  */
 export async function runAgent(config, personaName, task, {
+  member = null,
   size = null,
   mode = null,
   model = null,
@@ -53,33 +54,47 @@ export async function runAgent(config, personaName, task, {
   stdout = process.stdout,
   stderr = process.stderr,
 } = {}) {
-  const persona = loadConfiguredPersona(config, personaName, { runMode: mode });
-  const workDir = path.resolve(config.root, dir || persona.dir);
-  if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
-  const runMode = mode || persona.mode;
-  if (!PERSONA_MODES.includes(runMode)) throw new Error(`invalid mode: '${runMode}'`);
-  const preflightRequired = runMode === 'write' && persona.preflight.length > 0;
-  const tier = size || persona.size;
-  if (!TIER_SIZES.includes(tier)) throw new Error(`invalid size: '${tier}'`);
-  if (attachment && !isFile(attachment)) throw new Error(`attachment not found: ${attachment}`);
-  const forced = model ? parseModelArg(model) : null;
-
   const history = store ?? openStore(config.root);
   try {
+    const memberRow = member ? history.getMember(member) : null;
+    if (member && !memberRow) throw new Error(`member not found: ${member}`);
+    const effectivePersonaName = personaName ?? memberRow?.role ?? null;
+    const persona = effectivePersonaName
+      ? loadConfiguredPersona(config, effectivePersonaName, { runMode: mode ?? memberRow?.mode ?? null })
+      : {
+        name: memberRow.name, mod: null, skillsRoot: config.root, size: 'medium', mode: 'write',
+        skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], body: '',
+      };
+    const workDir = path.resolve(config.root, dir || persona.dir);
+    if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
+    const runMode = mode || memberRow?.mode || persona.mode;
+    if (!PERSONA_MODES.includes(runMode)) throw new Error(`invalid mode: '${runMode}'`);
+    const preflightRequired = runMode === 'write' && persona.preflight.length > 0;
+    const tier = size || memberRow?.size || persona.size;
+    if (!TIER_SIZES.includes(tier)) throw new Error(`invalid size: '${tier}'`);
+    if (attachment && !isFile(attachment)) throw new Error(`attachment not found: ${attachment}`);
+    const forced = model ? parseModelArg(model) : null;
+    const runName = memberRow ? memberRow.name : persona.name;
+    const logSlug = effectivePersonaName ? persona.name : memberRow.id;
+    const memberId = memberRow?.id ?? null;
+
     const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
     const { usable, skipped } = await selectRoundCandidates(config, { tier,
       allowPaid, forced, quota: check, warn: (message) => stderr.write(`${message}\n`),
     });
     if (!usable.length) {
-      const { id } = beginRound(history, { kind: 'agent', name: persona.name, runId, dryRun, workDir, notify, preflightRequired });
+      const { id } = beginRound(history, { kind: 'agent', name: runName, memberId, runId, dryRun, workDir, notify, preflightRequired });
       finishRound(history, id, { status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${skippedReasons(skipped)}` }, { event: true });
       printSkipped(stderr, `No usable agent candidate in tier '${tier}':`, skipped);
       return 1;
     }
 
-    const { id, runDir } = beginRound(history, { kind: 'agent', name: persona.name,
-      base: path.join(config.logsDir, 'agents', persona.name), runId, dryRun, workDir, notify, preflightRequired });
-    const memory = memorySection(history, agentScopes(persona.name), config.memoryMaxBytes);
+    const { id, runDir } = beginRound(history, { kind: 'agent', name: runName, memberId,
+      base: path.join(config.logsDir, 'agents', logSlug), runId, dryRun, workDir, notify, preflightRequired });
+    const scopes = memberRow
+      ? ['global', `member:${memberRow.id}`, ...(memberRow.team_id ? [`team:${memberRow.team_id}`] : []), ...(effectivePersonaName ? [`persona:${persona.name}`] : [])]
+      : agentScopes(persona.name);
+    const memory = memorySection(history, scopes, config.memoryMaxBytes);
     const communication = communicationSection(config.preamble, { notify, claude: usable[0].tool === 'claude' });
     let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication, runMode);
     if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
@@ -103,6 +118,7 @@ export async function runAgent(config, personaName, task, {
       const storeDir = path.dirname(storePath(config.root));
       const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, storeDir, mode: runMode, attachment, ...toolLists });
       for (const item of skipped) stdout.write(skippedLine(item));
+      if (memberRow) stdout.write(`Member: ${memberRow.name} (${memberRow.id})\n`);
       stdout.write(`Choice: ${formatCandidateLabel(usable[0])} (tier: ${tier})\n`);
       stdout.write(`Mode: ${runMode}\n`);
       if (notify) stdout.write(`Notify: ${notify}${notifySource ? ` (from ${notifySource})` : ''}\n`);
