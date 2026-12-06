@@ -24,7 +24,7 @@ function local() {
 
 test('task add creates a local task and task list shows it', async () => {
   const { root, task } = local();
-  const added = await task('add', 'web', 'Fix the footer', '--notes', 'It overlaps', '--priority', 'high', '--assignee', 'ana');
+  const added = await task('add', 'Fix the footer', '--project', 'web', '--notes', 'It overlaps', '--priority', 'high', '--assignee', 'ana');
   assert.equal(added.code, 0);
   const id = added.out.trim();
   assert.match(id, /^[0-9a-f]{8}$/);
@@ -38,9 +38,9 @@ test('task add creates a local task and task list shows it', async () => {
 
 test('task list filters by project, status and assignee, and prints JSON', async () => {
   const { task } = local();
-  const a = (await task('add', 'web', 'A', '--assignee', 'ana')).out.trim();
-  const b = (await task('add', 'web', 'B', '--assignee', 'bob')).out.trim();
-  const c = (await task('add', 'api', 'C')).out.trim();
+  const a = (await task('add', 'A', '--project', 'web', '--assignee', 'ana')).out.trim();
+  const b = (await task('add', 'B', '--project', 'web', '--assignee', 'bob')).out.trim();
+  const c = (await task('add', 'C', '--project', 'api')).out.trim();
   await task('done', b);
   const ids = async (...argv) => JSON.parse((await task('list', '--json', ...argv)).out).map((t) => t.id);
   assert.deepEqual(await ids(), [a, c]);
@@ -65,8 +65,8 @@ test('local tracker lists distinct project IDs and names', async () => {
 
 test('task projects prints project names and JSON', async () => {
   const { task } = local();
-  await task('add', 'web', 'One');
-  await task('add', 'api', 'Two');
+  await task('add', 'One', '--project', 'web');
+  await task('add', 'Two', '--project', 'api');
   assert.equal((await task('projects')).out, 'web  web\napi  api\n');
   assert.deepEqual(JSON.parse((await task('projects', '--json')).out), [
     { id: 'web', name: 'web' }, { id: 'api', name: 'api' },
@@ -75,7 +75,7 @@ test('task projects prints project names and JSON', async () => {
 
 test('task show prints the task with notes and comments', async () => {
   const { task } = local();
-  const id = (await task('add', 'web', 'Fix it', '--notes', 'Details here')).out.trim();
+  const id = (await task('add', 'Fix it', '--project', 'web', '--notes', 'Details here')).out.trim();
   assert.equal((await task('comment', id, 'First look', '--author', 'ana')).out, `commented on ${id}\n`);
   await task('comment', id, 'Second look');
   const shown = await task('show', id);
@@ -91,7 +91,7 @@ test('task show prints the task with notes and comments', async () => {
 
 test('task update changes fields and task done closes the task', async () => {
   const { task } = local();
-  const id = (await task('add', 'web', 'Old title')).out.trim();
+  const id = (await task('add', 'Old title', '--project', 'web')).out.trim();
   const updated = await task('update', id, '--title', 'New title', '--status', 'in_progress', '--priority', 'low', '--json');
   const data = JSON.parse(updated.out);
   assert.equal(data.title, 'New title');
@@ -103,9 +103,9 @@ test('task update changes fields and task done closes the task', async () => {
 
 test('task due dates: add, update, clear, show and list before a day', async () => {
   const { task } = local();
-  const a = (await task('add', 'web', 'A', '--due', '2026-11-24')).out.trim();
-  const b = (await task('add', 'web', 'B', '--due', '2026-11-25')).out.trim();
-  await task('add', 'web', 'Unscheduled');
+  const a = (await task('add', 'A', '--project', 'web', '--due', '2026-11-24')).out.trim();
+  const b = (await task('add', 'B', '--project', 'web', '--due', '2026-11-25')).out.trim();
+  await task('add', 'Unscheduled', '--project', 'web');
   assert.match((await task('list')).out, new RegExp(`${a}.*due: 2026-11-24`));
   assert.match((await task('show', a)).out, /due: 2026-11-24/);
   assert.equal(JSON.parse((await task('show', a, '--json')).out).due, '2026-11-24');
@@ -118,11 +118,11 @@ test('task due dates: add, update, clear, show and list before a day', async () 
 
 test('task due date options reject invalid formats and calendar dates', async () => {
   const { task } = local();
-  const id = (await task('add', 'web', 'A')).out.trim();
+  const id = (await task('add', 'A', '--project', 'web')).out.trim();
   for (const argv of [
-    ['add', 'web', 'Bad', '--due', 'tomorrow'],
-    ['add', 'web', 'Bad', '--due', '2026-02-30'],
-    ['add', 'web', 'Bad', '--due', 'none'],
+    ['add', 'Bad', '--project', 'web', '--due', 'tomorrow'],
+    ['add', 'Bad', '--project', 'web', '--due', '2026-02-30'],
+    ['add', 'Bad', '--project', 'web', '--due', 'none'],
     ['update', id, '--due', '2026-1-01'],
     ['list', '--due-before', '2026-13-01'],
   ]) {
@@ -143,8 +143,8 @@ test('a missing task is an error with exit 1', async () => {
 
 test('task usage errors exit 2', async () => {
   const { task } = local();
-  for (const argv of [[], ['nope'], ['list', '--status', 'later'], ['add', 'web'], ['add', 'web', 'T', '--priority', 'urgent'],
-    ['update', 'id1'], ['update', 'id1', '--status', 'all'], ['show'], ['comment', 'id1'], ['add', 'web', '  ']]) {
+  for (const argv of [[], ['nope'], ['list', '--status', 'later'], ['add', 'OnlyTitle'], ['add', 'T', '--project', 'web', '--priority', 'urgent'],
+    ['update', 'id1'], ['update', 'id1', '--status', 'all'], ['show'], ['comment', 'id1'], ['add', '  ', '--project', 'web']]) {
     const { code, err } = await task(...argv);
     assert.equal(code, 2, argv.join(' '));
     assert.match(err, /^crewboss: error: .+\nRun crewboss --help for usage\.\n$/);
@@ -153,7 +153,7 @@ test('task usage errors exit 2', async () => {
 
 test('the file tracker supports task commands without a local store', async () => {
   const { root } = makeWorkspace({ tracker: { type: 'file', dir: 'reports' } });
-  const added = await run(['task', 'add', 'web', 'File task'], { cwd: root });
+  const added = await run(['task', 'add', 'File task', '--project', 'web'], { cwd: root });
   assert.equal(added.code, 0);
   const { code, out } = await run(['task', 'list', '--json'], { cwd: root });
   assert.equal(code, 0);
@@ -207,7 +207,7 @@ test('command tracker passes task due dates through create, list and update', as
     return json({ error: 'unexpected' });
   });
   const opts = { cwd: root, tracker };
-  await run(['task', 'add', 'web', 'New', '--due', '2026-11-24'], opts);
+  await run(['task', 'add', 'New', '--project', 'web', '--due', '2026-11-24'], opts);
   const listed = await run(['task', 'list', '--json', '--due-before', '2026-11-24'], opts);
   assert.equal(JSON.parse(listed.out)[0].due, '2026-11-24');
   assert.equal(JSON.parse((await run(['task', 'update', '42', '--due', 'none', '--json'], opts)).out).due, null);
@@ -229,7 +229,7 @@ test('with a command tracker, show, add, update, done and comment use the contra
   });
   const opts = { cwd: root, tracker };
   assert.match((await run(['task', 'show', '42'], opts)).out, /bob: hi/);
-  assert.equal((await run(['task', 'add', 'web', 'New', '--priority', 'low'], opts)).out, 'T-1\n');
+  assert.equal((await run(['task', 'add', 'New', '--project', 'web', '--priority', 'low'], opts)).out, 'T-1\n');
   assert.equal((await run(['task', 'update', '42', '--assignee', 'bob'], opts)).out, 'updated 42: open\n');
   assert.equal((await run(['task', 'done', '42'], opts)).out, 'updated 42: done\n');
   assert.equal((await run(['task', 'comment', '42', 'Looks good'], opts)).out, 'commented on 42\n');

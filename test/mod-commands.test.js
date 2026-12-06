@@ -13,12 +13,12 @@ const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.met
 
 const OLD = 'a'.repeat(40);
 const NEW = 'b'.repeat(40);
-const routine = (name = 'audit', collect = 'echo exact command') => ({
-  name, enabled: true, schedule: 'Mon *-*-* 09:00:00', size: 'small', prompt: 'prompt.md', collect,
+const taskEntry = (name = 'audit', collect = 'echo exact command') => ({
+  name, member: 'Ops', enabled: true, schedule: 'Mon *-*-* 09:00:00', size: 'small', prompt: 'prompt.md', collect,
   timeout_minutes: 20, project: 'demo', assignee: 'me',
 });
 const manifest = (name = 'alpha', extra = {}) => ({ name, description: 'Example mod', personas: 'agents',
-  routines: [routine()], ui: 'web', ...extra });
+  tasks: [taskEntry()], ui: 'web', ...extra });
 
 function files(dir, value) {
   fs.mkdirSync(path.join(dir, 'agents'), { recursive: true });
@@ -88,7 +88,7 @@ test('mod add expands github source and pins the full commit', async () => {
   assert.equal(result.code, 0);
   assert.equal(f.calls[0].args[2], 'https://github.com/owner/repo.git');
   assert.deepEqual(config(f).mods.alpha, { source: 'github:owner/repo', commit: OLD });
-  assert.match(result.out, /Routines and services are disabled/);
+  assert.match(result.out, /Tasks and services are disabled/);
 });
 
 test('mod add accepts HTTPS and local path sources', async () => {
@@ -105,7 +105,7 @@ test('mod add selects --ref and shows exact collect command in review', async ()
   assert.equal(result.code, 0);
   assert.equal(config(f).mods.alpha.commit, NEW);
   assert.match(result.out, /runs commands: echo exact command/);
-  assert.match(result.out, /Mon \*-\*-\* 09:00:00 \(read\)/);
+  assert.match(result.out, /Mon \*-\*-\* 09:00:00 \(read, member Ops\)/);
 });
 
 test('mod add review lists service commands and activation hint', async () => {
@@ -169,12 +169,12 @@ test('mod config write preserves other keys and order with normalized JSON', asy
   assert.ok(raw.endsWith('\n')); assert.match(raw, /\n  "tiers":/);
 });
 
-test('mod list reports installed and missing mods with enabled routines', async () => {
-  const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, routines: ['audit'] }, beta: { source: 'github:c/d', commit: NEW } } });
+test('mod list reports installed and missing mods with enabled tasks', async () => {
+  const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, tasks: ['audit'] }, beta: { source: 'github:c/d', commit: NEW } } });
   const result = await f.run(['list', '--json']);
   assert.equal(result.code, 0);
   const items = JSON.parse(result.out);
-  assert.equal(items[0].installed, true); assert.deepEqual(items[0].enabledRoutines, ['audit']);
+  assert.equal(items[0].installed, true); assert.deepEqual(items[0].enabledTasks, ['audit']);
   assert.equal(items[1].installed, false); assert.equal(items[0].commit, OLD.slice(0, 12));
 });
 
@@ -204,12 +204,12 @@ test('mod update reports unchanged commit', async () => {
 });
 
 test('mod update shows commits and changed collect then pins new commit', async () => {
-  const next = manifest('alpha', { routines: [routine('audit', 'echo changed command'), routine('new')] });
+  const next = manifest('alpha', { tasks: [taskEntry('audit', 'echo changed command'), taskEntry('new')] });
   const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, nextManifest: next });
   const result = await f.run(['update', 'alpha', '--yes']);
   assert.equal(result.code, 0); assert.match(result.out, /b123456 New change/);
   assert.match(result.out, /Changed collect audit: echo exact command -> echo changed command/);
-  assert.match(result.out, /Routines: \+new/); assert.equal(config(f).mods.alpha.commit, NEW);
+  assert.match(result.out, /Tasks: \+new/); assert.equal(config(f).mods.alpha.commit, NEW);
 });
 
 test('mod update refuses dirty checkout before fetch', async () => {
@@ -219,11 +219,11 @@ test('mod update refuses dirty checkout before fetch', async () => {
   assert.equal(f.calls.some((call) => call.args[0] === 'fetch'), false);
 });
 
-test('mod remove refuses selected UI and enabled routines', async () => {
+test('mod remove refuses selected UI and enabled tasks', async () => {
   const ui = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, ui: 'mod:alpha' });
   assert.match((await ui.run(['remove', 'alpha', '--yes'])).err, /change ui first/);
-  const routines = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, routines: ['audit'] } } });
-  assert.match((await routines.run(['remove', 'alpha', '--yes'])).err, /remove mods.alpha.routines first/);
+  const modTasks = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, tasks: ['audit'] } } });
+  assert.match((await modTasks.run(['remove', 'alpha', '--yes'])).err, /remove mods.alpha.tasks first/);
 });
 
 test('mod remove refuses enabled services', async () => {

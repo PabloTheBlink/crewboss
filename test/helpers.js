@@ -126,24 +126,25 @@ export function fakeLaunch({ returncode = 0, answer = 'Done.', error = null, dur
   return launch;
 }
 
-/** A routine with a fixed tool, like the reference fixture. */
-export const ROUTINE = {
+/** A config recurring task with a fixed tool, like the reference fixture. */
+export const RECURRING_TASK = {
   name: 'audit',
+  member: 'Ops',
   enabled: true,
   schedule: 'hourly',
   tool: 'claude',
   model: 'sonnet',
-  prompt: 'agents/routines/a.md',
+  prompt: 'agents/tasks/a.md',
   timeout_minutes: 15,
   project: 'project-20',
   assignee: '12',
 };
 
-/** Workspace with agents/routines/a.md and the given routines in crewboss.json. */
-export function makeRoutineWorkspace(routines = [ROUTINE], config = {}) {
-  const ws = makeWorkspace({ routines, ...config });
-  fs.mkdirSync(path.join(ws.root, 'agents/routines'), { recursive: true });
-  fs.writeFileSync(path.join(ws.root, 'agents/routines/a.md'), 'Audit', 'utf8');
+/** Workspace with agents/tasks/a.md and the given recurring tasks in crewboss.json. */
+export function makeTaskWorkspace(tasks = [RECURRING_TASK], config = {}) {
+  const ws = makeWorkspace({ tasks, ...config });
+  fs.mkdirSync(path.join(ws.root, 'agents/tasks'), { recursive: true });
+  fs.writeFileSync(path.join(ws.root, 'agents/tasks/a.md'), 'Audit', 'utf8');
   return ws;
 }
 

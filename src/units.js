@@ -1,4 +1,4 @@
-/** systemd user units (.service + .timer) for enabled routines. */
+/** systemd user units for tick, optional task tidy, and activated mod services. */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,31 +27,31 @@ function quote(word) {
   return `"${escaped.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 }
 
-export function unitName(config, routineName) {
-  return `${config.unitPrefix}${routineName}`;
+export function unitName(config, entryName) {
+  return `${config.unitPrefix}${entryName}`;
 }
 
-/** Render the .service and .timer for one routine. */
-export function renderUnits(config, routine, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
-  const unit = unitName(config, routine.name);
-  if (routine.service) {
-    const logFile = escapeSpecifiers(path.join(config.logsDir, 'services', `${routine.name}.log`));
+/** Render the .service (and optional .timer) for tick, tidy, or a mod service. */
+export function renderUnits(config, entry, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
+  const unit = unitName(config, entry.name);
+  if (entry.service) {
+    const logFile = escapeSpecifiers(path.join(config.logsDir, 'services', `${entry.name}.log`));
     const service = [
       '[Unit]',
-      `Description=crewboss service ${routine.name.replace(/^service-/, '')}`,
+      `Description=crewboss service ${entry.name.replace(/^service-/, '')}`,
       '',
       '[Service]',
       'Type=simple',
-      // Service commands may launch detached duty rounds that must survive a restart.
+      // Service commands may launch detached task/team/member rounds that must survive a restart.
       'KillMode=process',
       'Restart=always',
       'RestartSec=10',
       `Environment=${quote(`PATH=${env.PATH ?? ''}`)}`,
       `Environment=${quote(`HOME=${env.HOME ?? os.homedir()}`)}`,
       `Environment=${quote(`CREWBOSS_CONFIG=${config.path}`)}`,
-      `Environment=${quote(`CREWBOSS_MOD_DIR=${routine.modDir}`)}`,
+      `Environment=${quote(`CREWBOSS_MOD_DIR=${entry.modDir}`)}`,
       `WorkingDirectory=${escapeSpecifiers(config.root)}`,
-      `ExecStart=${serviceCommand(routine, { env, nodeCommand }).map(quote).join(' ')}`,
+      `ExecStart=${serviceCommand(entry, { env, nodeCommand }).map(quote).join(' ')}`,
       `StandardOutput=append:${logFile}`,
       `StandardError=append:${logFile}`,
       '',
@@ -61,17 +61,17 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
     ].join('\n');
     return { unit, service, timer: null };
   }
-  const logFile = escapeSpecifiers(path.join(config.logsDir, 'routines', `${routine.name}.log`));
+  const logFile = escapeSpecifiers(path.join(config.logsDir, `${entry.name}.log`));
   const execStart = [...nodeCommand, binPath, '--config', config.path,
-    ...(routine.tick ? ['tick'] : routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])].map(quote).join(' ');
+    ...(entry.tick ? ['tick'] : ['task', 'tidy'])].map(quote).join(' ');
   const service = [
     '[Unit]',
-    `Description=crewboss ${routine.tick ? 'tick' : routine.tidy ? 'task tidy' : `routine ${routine.name}`}`,
+    `Description=crewboss ${entry.tick ? 'tick' : 'task tidy'}`,
     '',
     '[Service]',
     'Type=oneshot',
-    ...(routine.tick ? [
-      // Tick launches detached duty runs that must survive the oneshot process exiting.
+    ...(entry.tick ? [
+      // Tick launches detached task, member, and team runs that must survive the oneshot process exiting.
       'KillMode=process',
     ] : []),
     `Environment=${quote(`PATH=${env.PATH ?? ''}`)}`,
@@ -84,10 +84,10 @@ export function renderUnits(config, routine, { env = process.env, nodeCommand = 
   ].join('\n');
   const timer = [
     '[Unit]',
-    `Description=crewboss ${routine.tick ? 'tick' : routine.tidy ? 'task tidy' : `routine ${routine.name}`} timer`,
+    `Description=crewboss ${entry.tick ? 'tick' : 'task tidy'} timer`,
     '',
     '[Timer]',
-    `OnCalendar=${routine.schedule}`,
+    `OnCalendar=${entry.schedule}`,
     'Persistent=true',
     `Unit=${unit}.service`,
     '',
@@ -109,8 +109,9 @@ export function runSystemctl(args, { check = true } = {}) {
 }
 
 /**
- * Install units for enabled routines and remove those of disabled or deleted ones
- * (every unit with the configured prefix). With uninstall, remove them all.
+ * Install units for tick, optional tidy, and activated mod services, and remove any
+ * leftover units with the configured prefix (including old per-routine units).
+ * With uninstall, remove them all.
  */
 export function manageUnits(config, {
   uninstall = false,
@@ -122,11 +123,11 @@ export function manageUnits(config, {
 } = {}) {
   const prefix = config.unitPrefix;
   const desired = uninstall ? [] : [...scheduledEntries(config), ...serviceEntries(config)];
-  const rendered = desired.map((routine) => [routine, renderUnits(config, routine, { env, nodeCommand, binPath })]);
+  const rendered = desired.map((entry) => [entry, renderUnits(config, entry, { env, nodeCommand, binPath })]);
   fs.mkdirSync(unitDir, { recursive: true });
-  fs.mkdirSync(path.join(config.logsDir, 'routines'), { recursive: true });
+  fs.mkdirSync(config.logsDir, { recursive: true });
   if (!uninstall && config.services?.length) fs.mkdirSync(path.join(config.logsDir, 'services'), { recursive: true });
-  const desiredNames = new Set(desired.map((routine) => routine.name));
+  const desiredNames = new Set(desired.map((entry) => entry.name));
   const existing = new Set(
     fs.readdirSync(unitDir)
       .filter((file) => file.startsWith(prefix) && /\.(service|timer)$/.test(file))
@@ -143,10 +144,10 @@ export function manageUnits(config, {
     if (timer !== null) fs.writeFileSync(path.join(unitDir, `${unit}.timer`), timer, 'utf8');
   }
   systemctl(['--user', 'daemon-reload'], { check: true });
-  for (const routine of desired) {
-    const unit = `${unitName(config, routine.name)}.${routine.service ? 'service' : 'timer'}`;
+  for (const entry of desired) {
+    const unit = `${unitName(config, entry.name)}.${entry.service ? 'service' : 'timer'}`;
     systemctl(['--user', 'enable', '--now', unit], { check: true });
-    if (routine.service) systemctl(['--user', 'restart', unit], { check: true });
+    if (entry.service) systemctl(['--user', 'restart', unit], { check: true });
   }
   return { installed: [...desiredNames], removed };
 }

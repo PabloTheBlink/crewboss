@@ -11,17 +11,17 @@ import { loadPersona } from '../src/personas.js';
 import { storePath } from '../src/store.js';
 import { makeTracker } from '../src/trackers/index.js';
 import { renderUnits } from '../src/units.js';
-import { DEV_PERSONA, ROUTINE, TIERS, sink, tmpDir } from './helpers.js';
+import { DEV_PERSONA, RECURRING_TASK, TIERS, sink, tmpDir } from './helpers.js';
 
-/** A workspace in base/ws (persona, skill, routine prompt) and crewboss.json in base/conf. */
+/** A workspace in base/ws (persona, skill, task prompt) and crewboss.json in base/conf. */
 function split(config) {
   const base = tmpDir();
   const ws = path.join(base, 'ws');
   fs.mkdirSync(path.join(ws, 'agents/skills'), { recursive: true });
-  fs.mkdirSync(path.join(ws, 'agents/routines'), { recursive: true });
+  fs.mkdirSync(path.join(ws, 'agents/tasks'), { recursive: true });
   fs.writeFileSync(path.join(ws, 'agents/skills/dummy.md'), '# Dummy Skill', 'utf8');
   fs.writeFileSync(path.join(ws, 'agents/dev.md'), DEV_PERSONA, 'utf8');
-  fs.writeFileSync(path.join(ws, 'agents/routines/a.md'), 'Audit', 'utf8');
+  fs.writeFileSync(path.join(ws, 'agents/tasks/a.md'), 'Audit', 'utf8');
   const confDir = path.join(base, 'conf');
   fs.mkdirSync(confDir);
   const configPath = path.join(confDir, 'crewboss.json');
@@ -38,13 +38,13 @@ test('without root, the root is the config folder (unchanged)', () => {
 });
 
 test('a relative root resolves against the config folder', () => {
-  const { ws, configPath } = split(() => ({ root: '../ws', routines: [ROUTINE], logs_dir: 'var/logs' }));
+  const { ws, configPath } = split(() => ({ root: '../ws', tasks: [RECURRING_TASK], logs_dir: 'var/logs' }));
   const config = loadConfig(configPath);
   assert.equal(config.root, ws);
   assert.equal(config.path, configPath);
   assert.equal(config.personasDir, path.join(ws, 'agents'));
   assert.equal(config.logsDir, path.join(ws, 'var/logs'));
-  assert.equal(config.routines[0].prompt, 'agents/routines/a.md');
+  assert.equal(config.tasks[0].prompt, 'agents/tasks/a.md');
 });
 
 test('an absolute root is used as is, and persona skills resolve against it', () => {
@@ -73,18 +73,18 @@ test('a root that is a file, empty or not a string is a ConfigError', () => {
   }
 });
 
-test('routine prompts must live inside the root, not the config folder', () => {
+test('task prompts must live inside the root, not the config folder', () => {
   const { confDir, configPath } = split(() => ({}));
   fs.writeFileSync(path.join(confDir, 'b.md'), 'Outside', 'utf8');
-  fs.writeFileSync(configPath, JSON.stringify({ tiers: TIERS, root: '../ws', routines: [{ ...ROUTINE, prompt: '../conf/b.md' }] }));
+  fs.writeFileSync(configPath, JSON.stringify({ tiers: TIERS, root: '../ws', tasks: [{ ...RECURRING_TASK, prompt: '../conf/b.md' }] }));
   assert.throws(() => loadConfig(configPath), /prompt must be an existing file inside/);
 });
 
 test('the store, the file tracker, logs and the units resolve against the root', async () => {
-  const { ws, confDir, configPath } = split(() => ({ root: '../ws', routines: [ROUTINE] }));
+  const { ws, confDir, configPath } = split(() => ({ root: '../ws', tasks: [RECURRING_TASK] }));
   const config = loadConfig(configPath);
 
-  const code = await main(['--config', configPath, 'task', 'add', 'demo', 'Something'], {
+  const code = await main(['--config', configPath, 'task', 'add', 'Something', '--project', 'demo'], {
     cwd: confDir, env: { USER: 'tester' }, stdout: sink(), stderr: sink(),
   });
   assert.equal(code, 0);
@@ -93,11 +93,12 @@ test('the store, the file tracker, logs and the units resolve against the root',
 
   assert.equal(makeTracker({ type: 'file', dir: 'reports' }, config.root).dir, path.join(ws, 'reports'));
 
-  const { service } = renderUnits(config, config.routines[0], { env: {} });
+  const tickEntry = { name: 'tick', tick: true, schedule: '*-*-* *:00/5:00' };
+  const { service } = renderUnits(config, tickEntry, { env: {} });
   assert.ok(service.includes(`WorkingDirectory=${ws}\n`));
-  assert.ok(service.includes(path.join(ws, 'logs/crewboss/routines/audit.log')));
+  assert.ok(service.includes(path.join(ws, 'logs/crewboss/tick.log')));
   assert.ok(service.includes(configPath));
-  const plist = renderPlist(config, config.routines[0], { env: {} });
+  const plist = renderPlist(config, tickEntry, { env: {} });
   assert.ok(plist.includes(`<key>WorkingDirectory</key><string>${ws}</string>`));
   assert.ok(plist.includes(`<string>${configPath}</string>`));
 });

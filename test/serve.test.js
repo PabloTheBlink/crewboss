@@ -10,21 +10,20 @@ import { loadConfig } from '../src/config.js';
 import { ConfigError } from '../src/errors.js';
 import {
   COOKIE_NAME, allowedAddresses, exposureWarning, generateToken, isLoopback, isWildcard, parsePublicUrl,
-  makeRoutes, routineRunCommand, startServer, taskFromPrompt,
+  makeRoutes, startServer, taskFromPrompt,
 } from '../src/server.js';
 import { openStore } from '../src/store.js';
-import { BIN_PATH } from '../src/units.js';
-import { ROUTINE, makeRoutineWorkspace, sink, tmpDir } from './helpers.js';
+import { RECURRING_TASK, makeTaskWorkspace, sink, tmpDir } from './helpers.js';
 
 const TOKEN = 'test-token-123';
 
 /** A real server on 127.0.0.1 and an ephemeral port, closed when the test ends. */
 async function serve(t, { config = {}, ...options } = {}) {
-  const ws = makeRoutineWorkspace([ROUTINE], config);
+  const ws = makeTaskWorkspace([RECURRING_TASK], config);
   const cfg = loadConfig(ws.configPath);
   const spawned = [];
   const srv = await startServer(cfg, {
-    port: 0, token: TOKEN, stderr: sink(), spawnRoutine: (c, name) => { spawned.push(name); return 4242; }, ...options,
+    port: 0, token: TOKEN, stderr: sink(), spawnTask: (c, id, dryRun) => { spawned.push({ id, dryRun }); return 4242; }, ...options,
   });
   t.after(() => srv.close());
   return { ...ws, config: cfg, srv, spawned };
@@ -65,98 +64,104 @@ function request(srv, method, pathname, {
   });
 }
 
-test('API duty endpoints cover create list show pause resume delete and detached run', async (t) => {
-  const ws = makeRoutineWorkspace();
+test('API recurring task endpoints cover create list show pause resume delete and detached run', async (t) => {
+  const ws = makeTaskWorkspace([]);
   const db = openStore(ws.root);
   t.after(() => db.close());
+  db.createMember({ name: 'Worker' });
   const started = [];
   const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}),
-    spawnDuty: (_, id, dryRun) => { started.push({ id, dryRun }); return 5252; } });
+    spawnTask: (_, id, dryRun) => { started.push({ id, dryRun }); return 5252; } });
   const call = (method, url, body = {}, query = new URLSearchParams()) => {
     const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
     assert.ok(route, `${method} ${url}`);
     return route[2](route[1].exec(url).slice(1), query, body, {});
   };
-  const [code, duty] = await call('POST', '/api/duties', { goal: 'Watch queue' });
+  const [code, task] = await call('POST', '/api/tasks', { title: 'Queue', goal: 'Watch queue', member: 'Worker', adaptive: true });
   assert.equal(code, 201);
-  const id = duty.id;
-  assert.equal((await call('GET', '/api/duties', {}, new URLSearchParams('status=active')))[0].id, id);
-  assert.deepEqual((await call('GET', `/api/duties/${id}`)).runs, []);
-  assert.equal((await call('POST', `/api/duties/${id}/pause`)).status, 'paused');
-  assert.equal((await call('POST', `/api/duties/${id}/resume`)).status, 'active');
-  const run = await call('POST', `/api/duties/${id}/run`, { dry_run: true });
+  const id = task.id;
+  assert.equal((await call('GET', '/api/tasks', {}, new URLSearchParams('recurring=1&status=active')))[0].id, id);
+  assert.deepEqual((await call('GET', `/api/tasks/${id}`)).runs, []);
+  assert.equal((await call('POST', `/api/tasks/${id}/pause`)).status, 'paused');
+  assert.equal((await call('POST', `/api/tasks/${id}/resume`)).status, 'active');
+  const run = await call('POST', `/api/tasks/${id}/run`, { dry_run: true });
   assert.equal(run[0], 202);
   assert.deepEqual(started, [{ id, dryRun: true }]);
-  assert.equal((await call('DELETE', `/api/duties/${id}`)).removed, true);
-  assert.throws(() => call('GET', `/api/duties/${id}`), /duty not found/);
+  assert.equal((await call('DELETE', `/api/tasks/${id}`)).removed, true);
+  await assert.rejects(async () => call('GET', `/api/tasks/${id}`), /task not found/);
 });
 
-test('API duty-runs returns joined rounds and rejects invalid cursors, limits, dates and teams', async (t) => {
-  const ws = makeRoutineWorkspace();
+test('API /api/tasks/runs returns joined rounds and rejects invalid cursors, limits, dates and teams', async (t) => {
+  const ws = makeTaskWorkspace([]);
   const db = openStore(ws.root);
   t.after(() => db.close());
   const team = db.createTeam({ name: 'Test team' });
-  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', member_id: team.lead.id });
-  const old = db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
-  db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
+  const task = db.createRecurringTask({ goal: 'Review queue', title: 'Queue', member_id: team.lead.id });
+  const old = db.startRun({ kind: 'task', taskId: task.id, memberId: team.lead.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
+  db.startRun({ kind: 'task', taskId: task.id, memberId: team.lead.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
   db.db.prepare('UPDATE runs SET status = ?, ended_at = ? WHERE id = ?')
     .run('ok', '2026-12-03T10:05:00.000Z', old);
   const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
-  const route = routes.find(([method, pattern]) => method === 'GET' && pattern.test('/api/duty-runs'));
+  const route = routes.find(([method, pattern]) => method === 'GET' && pattern.test('/api/tasks/runs'));
   const call = (query) => route[2]([], new URLSearchParams(query), {}, {});
   const [run] = call(new URLSearchParams({ team: team.name, changed_since: '2026-12-03T10:00:00Z' }));
   assert.equal(run.id, old);
   assert.deepEqual(call(new URLSearchParams({ changed_since: '2026-12-03T11:00:00+01:00' })).map((row) => row.id), [old]);
   assert.deepEqual(run.team, { id: team.id, name: team.name });
-  assert.deepEqual(run.duty, { id: duty.id, title: 'Queue', persona: null });
+  assert.deepEqual(run.task, { id: task.id, title: 'Queue', name: null, persona: null, source: 'store' });
   for (const query of ['after=-1', 'after=1.5', 'limit=0', 'limit=501', 'changed_since=tomorrow',
     'changed_since=2026-02-30T10:00:00Z', 'team=']) {
     assert.throws(() => call(query), (err) => err.status === 400, query);
   }
 });
 
-test('API POST /api/duties/:id/wake accumulates reasons and answers 404, 409 and 400', (t) => {
-  const ws = makeRoutineWorkspace();
+test('API POST /api/tasks/:id/wake accumulates reasons and answers 404, 409 and 400', (t) => {
+  const ws = makeTaskWorkspace([]);
   const db = openStore(ws.root);
   t.after(() => db.close());
+  const member = db.createMember({ name: 'Worker' });
   const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
   const call = (url, body = {}) => {
     const route = routes.find(([m, pattern]) => m === 'POST' && pattern.test(url));
     assert.ok(route, url);
     return route[2](route[1].exec(url).slice(1), new URLSearchParams(), body, {});
   };
-  const duty = db.createDuty({ goal: 'Watch queue', title: 'Queue' });
-  const paused = db.createDuty({ goal: 'Paused one', title: 'Paused' });
-  db.setDutyStatus(paused.id, 'paused');
-  assert.deepEqual(call(`/api/duties/${duty.id}/wake`).wake_reasons, []);
-  assert.deepEqual(call(`/api/duties/${duty.id}/wake`, { reason: 'queue grew' }).wake_reasons, ['queue grew']);
-  assert.deepEqual(call(`/api/duties/${duty.id}/wake`, { reason: 'deploy done' }).wake_reasons, ['queue grew', 'deploy done']);
-  assert.throws(() => call('/api/duties/nope/wake'), (err) => err.status === 404 && /duty not found/.test(err.message));
-  assert.throws(() => call(`/api/duties/${paused.id}/wake`), (err) => err.status === 409 && /only active duties/.test(err.message));
-  assert.throws(() => call(`/api/duties/${duty.id}/wake`, { reason: 5 }), (err) => err.status === 400);
+  const task = db.createRecurringTask({ goal: 'Watch queue', title: 'Queue', member_id: member.id });
+  const paused = db.createRecurringTask({ goal: 'Paused one', title: 'Paused', member_id: member.id });
+  db.setRecurringTaskStatus(paused.id, 'paused');
+  assert.deepEqual(call(`/api/tasks/${task.id}/wake`).wake_reasons, []);
+  assert.deepEqual(call(`/api/tasks/${task.id}/wake`, { reason: 'queue grew' }).wake_reasons, ['queue grew']);
+  assert.deepEqual(call(`/api/tasks/${task.id}/wake`, { reason: 'deploy done' }).wake_reasons, ['queue grew', 'deploy done']);
+  assert.throws(() => call('/api/tasks/rt-nope0000/wake'), (err) => err.status === 404 && /task not found/.test(err.message));
+  assert.throws(() => call(`/api/tasks/${paused.id}/wake`), (err) => err.status === 409 && /only active tasks/.test(err.message));
+  assert.throws(() => call(`/api/tasks/${task.id}/wake`, { reason: 5 }), (err) => err.status === 400);
 });
 
-test('API duty creation rejects a missing persona with a client error', (t) => {
-  const ws = makeRoutineWorkspace();
+test('API recurring task creation rejects a missing persona with a client error', async (t) => {
+  const ws = makeTaskWorkspace([]);
   const db = openStore(ws.root);
   t.after(() => db.close());
+  db.createMember({ name: 'Worker' });
   const routes = makeRoutes({ config: loadConfig(ws.configPath), store: db, tracker: () => ({}) });
-  const route = routes.find(([method, pattern]) => method === 'POST' && pattern.test('/api/duties'));
-  assert.throws(() => route[2]([], new URLSearchParams(), { goal: 'Watch queue', persona: 'nobody' }),
-    (err) => err.status === 400 && /duty persona 'nobody': persona file not found/.test(err.message));
-  assert.deepEqual(db.listDuties(), []);
+  const route = routes.find(([method, pattern]) => method === 'POST' && pattern.test('/api/tasks'));
+  await assert.rejects(async () => route[2]([], new URLSearchParams(), { title: 'Queue', goal: 'Watch queue', member: 'Worker', adaptive: true, persona: 'nobody' }),
+    (err) => err.status === 400 && /task persona 'nobody': persona file not found/.test(err.message));
+  assert.deepEqual(db.listRecurringTasks(), []);
 });
 
-test('API PATCH /api/duties/:id updates fields, clears with null, and enforces 404, 400, auth, origin, and content-type', async (t) => {
-  const { srv } = await serve(t, { publicUrl: 'http://api.example.test:4317' });
+test('API PATCH /api/tasks/:id updates recurring task fields, clears with null, and enforces 404, 400, auth, origin, and content-type', async (t) => {
+  const { srv, root } = await serve(t, { publicUrl: 'http://api.example.test:4317' });
+  const db = openStore(root);
+  db.createMember({ name: 'Worker' });
+  db.close();
   const host = { Host: 'api.example.test:4317' };
-  const created = await request(srv, 'POST', '/api/duties', {
+  const created = await request(srv, 'POST', '/api/tasks', {
     headers: host,
-    body: { goal: 'Watch queue', title: 'Queue', persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice' },
+    body: { goal: 'Watch queue', title: 'Queue', member: 'Worker', adaptive: true, persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice' },
   });
   assert.equal(created.status, 201);
   const { id } = created.json;
-  const updated = await request(srv, 'PATCH', `/api/duties/${id}`, {
+  const updated = await request(srv, 'PATCH', `/api/tasks/${id}`, {
     headers: host,
     body: { title: 'Renamed', goal: 'Clear queue', mode: 'write', size: 'large' },
   });
@@ -165,7 +170,7 @@ test('API PATCH /api/duties/:id updates fields, clears with null, and enforces 4
   assert.equal(updated.json.goal, 'Clear queue');
   assert.equal(updated.json.mode, 'write');
   assert.equal(updated.json.size, 'large');
-  const cleared = await request(srv, 'PATCH', `/api/duties/${id}`, {
+  const cleared = await request(srv, 'PATCH', `/api/tasks/${id}`, {
     headers: host,
     body: { persona: null, size: null, project: null, assignee: null },
   });
@@ -174,13 +179,13 @@ test('API PATCH /api/duties/:id updates fields, clears with null, and enforces 4
   assert.equal(cleared.json.size, null);
   assert.equal(cleared.json.project, null);
   assert.equal(cleared.json.assignee, null);
-  assert.equal((await request(srv, 'PATCH', '/api/duties/missing', { headers: host, body: { title: 'X' } })).status, 404);
+  assert.equal((await request(srv, 'PATCH', '/api/tasks/rt-missing0', { headers: host, body: { title: 'X' } })).status, 404);
   for (const body of [{}, { persona: 'nobody' }, { title: ' ' }, { goal: null }, { mode: 'bad' }, { size: 'xl' }, { extra: 1 }]) {
-    assert.equal((await request(srv, 'PATCH', `/api/duties/${id}`, { headers: host, body })).status, 400, JSON.stringify(body));
+    assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { headers: host, body })).status, 400, JSON.stringify(body));
   }
-  assert.equal((await request(srv, 'PATCH', `/api/duties/${id}`, { auth: 'none', headers: host, body: { title: 'No auth' } })).status, 401);
-  assert.equal((await request(srv, 'PATCH', `/api/duties/${id}`, { headers: { ...host, Origin: 'http://evil.example' }, body: { title: 'X' } })).status, 403);
-  assert.equal((await request(srv, 'PATCH', `/api/duties/${id}`, { headers: host, body: '{"title":"X"}', contentType: 'text/plain' })).status, 415);
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { auth: 'none', headers: host, body: { title: 'No auth' } })).status, 401);
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { headers: { ...host, Origin: 'http://evil.example' }, body: { title: 'X' } })).status, 403);
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${id}`, { headers: host, body: '{"title":"X"}', contentType: 'text/plain' })).status, 415);
 });
 
 test('API done_since includes open and recent done tasks with status filters', async (t) => {
@@ -202,7 +207,7 @@ test('API done_since includes open and recent done tasks with status filters', a
   assert.equal((await request(srv, 'GET', '/api/tasks?done_since=2026-02-30')).status, 400);
 });
 
-test('API lists projects and adds project_name to tasks and routines', async (t) => {
+test('API lists projects and adds project_name to one-off and recurring tasks', async (t) => {
   let projectLookups = 0;
   const tracker = {
     async listProjects() { projectLookups += 1; return [{ id: '01m7x20s0mgk68grscr1vtf6ar', name: 'Planning' }]; },
@@ -210,15 +215,15 @@ test('API lists projects and adds project_name to tasks and routines', async (t)
     async getTask() { return null; }, async updateTask() {}, async commentTask() {},
   };
   const projectId = '01m7x20s0mgk68grscr1vtf6ar';
-  const { srv } = await serve(t, { tracker, config: { routines: [{ ...ROUTINE, project: projectId, team: 'Nova' }] } });
+  const { srv } = await serve(t, { tracker, config: { tasks: [{ ...RECURRING_TASK, project: projectId, team: 'Nova' }] } });
   const projects = await request(srv, 'GET', '/api/projects');
   assert.deepEqual(projects.json, [{ id: projectId, name: 'Planning' }]);
   const tasks = await request(srv, 'GET', '/api/tasks');
   assert.equal(tasks.json[0].project_name, 'Planning');
   assert.equal(projectLookups, 2);
-  const routines = await request(srv, 'GET', '/api/routines');
-  assert.equal(routines.json[0].project_name, 'Planning');
-  assert.equal(routines.json[0].team, 'Nova');
+  const recurring = await request(srv, 'GET', '/api/tasks?recurring=1');
+  assert.equal(recurring.json[0].project_name, 'Planning');
+  assert.equal(recurring.json[0].team_name, 'Nova');
   assert.equal(projectLookups, 3);
 });
 
@@ -258,7 +263,7 @@ function makeUi() {
 }
 
 test('serve rejects a configured missing UI directory with a ConfigError', async () => {
-  const { root, configPath } = makeRoutineWorkspace([], { ui: 'missing-ui' });
+  const { root, configPath } = makeTaskWorkspace([], { ui: 'missing-ui' });
   const config = loadConfig(configPath);
   await assert.rejects(startServer(config, { port: 0 }), (err) => err instanceof ConfigError
     && err.message.includes('missing-ui')
@@ -267,7 +272,7 @@ test('serve rejects a configured missing UI directory with a ConfigError', async
 });
 
 test('serve rejects a configured UI file or directory without index.html', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+  const { root, configPath } = makeTaskWorkspace();
   const original = JSON.parse(fs.readFileSync(configPath, 'utf8'));
   fs.writeFileSync(path.join(root, 'file-ui'), 'x');
   fs.mkdirSync(path.join(root, 'empty-ui'));
@@ -333,7 +338,7 @@ test('the API refuses a missing or wrong token and accepts it by cookie or Beare
   assert.deepEqual(missing.json, { error: 'missing or invalid token' });
   const byCookie = await request(srv, 'GET', '/api/status', { auth: 'cookie', headers: host });
   assert.equal(byCookie.status, 200);
-  assert.deepEqual(byCookie.json, { tracker: 'local', routines: 1, fullTextSearch: true });
+  assert.deepEqual(byCookie.json, { tracker: 'local', recurringTasks: 1, fullTextSearch: true });
   assert.equal((await request(srv, 'GET', '/api/status', { headers: host })).status, 200);
 });
 
@@ -466,50 +471,50 @@ test('with the file tracker task endpoints support listing and creation', async 
   assert.equal(res.json[0].id, added.json.id);
 });
 
-test('routines show their last run and run now starts a separate process unless the lock is held', async (t) => {
+test('recurring tasks show their runs and run now starts a separate process unless the lock is held', async (t) => {
   const { srv, root, config, spawned } = await serve(t);
+  const [listed] = (await request(srv, 'GET', '/api/tasks?recurring=1')).json;
+  assert.equal(listed.name, 'audit');
+  assert.equal(listed.running, false);
   const store = openStore(root);
-  const runId = store.startRun({ kind: 'routine', name: 'audit' });
+  const runId = store.startRun({ kind: 'task', taskId: listed.id, name: 'audit' });
   store.finishRun(runId, { status: 'issues', summary: 'Two problems' });
   store.close();
-  const [routine] = (await request(srv, 'GET', '/api/routines')).json;
-  assert.equal(routine.name, 'audit');
-  assert.equal(routine.choice, 'claude:sonnet');
-  assert.equal(routine.running, false);
-  assert.equal(routine.last.status, 'issues');
-  assert.equal(routine.last.summary, 'Two problems');
+  const detail = (await request(srv, 'GET', `/api/tasks/${listed.id}`)).json;
+  assert.equal(detail.runs[0].status, 'issues');
+  assert.equal(detail.runs[0].summary, 'Two problems');
 
-  const started = await request(srv, 'POST', '/api/routines/audit/run', { body: {} });
+  const started = await request(srv, 'POST', `/api/tasks/${listed.id}/run`, { body: {} });
   assert.equal(started.status, 202);
-  assert.deepEqual(started.json, { started: true, routine: 'audit', pid: 4242 });
-  assert.deepEqual(spawned, ['audit']);
+  assert.deepEqual(started.json, { started: true, task: listed.id, pid: 4242 });
+  assert.deepEqual(spawned, [{ id: listed.id, dryRun: false }]);
 
-  const lockFile = path.join(config.logsDir, 'routines', 'audit.lock');
+  const lockFile = path.join(config.logsDir, 'tasks', `${listed.id}.lock`);
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
   fs.writeFileSync(lockFile, `${process.pid}\n`);
-  assert.equal((await request(srv, 'GET', '/api/routines')).json[0].running, true);
-  const busy = await request(srv, 'POST', '/api/routines/audit/run', { body: {} });
+  assert.equal((await request(srv, 'GET', '/api/tasks?recurring=1')).json[0].running, true);
+  const busy = await request(srv, 'POST', `/api/tasks/${listed.id}/run`, { body: {} });
   assert.equal(busy.status, 409);
-  assert.deepEqual(spawned, ['audit']);
-  assert.equal((await request(srv, 'POST', '/api/routines/ghost/run', { body: {} })).status, 404);
+  assert.deepEqual(spawned, [{ id: listed.id, dryRun: false }]);
+  assert.equal((await request(srv, 'POST', '/api/tasks/rt-ghost000/run', { body: {} })).status, 404);
 });
 
 test('changes to crewboss.json show up without restarting, and a broken file keeps the last good config', async (t) => {
   const stderr = sink();
   const { srv, configPath } = await serve(t, { stderr });
-  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit']);
+  assert.deepEqual((await request(srv, 'GET', '/api/tasks?recurring=1')).json.map((r) => r.name), ['audit']);
   const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-  data.routines.push({ ...ROUTINE, name: 'second', enabled: false });
+  data.tasks.push({ ...RECURRING_TASK, name: 'second', enabled: false });
   fs.writeFileSync(configPath, JSON.stringify(data));
   const later = new Date(Date.now() + 5000);
   fs.utimesSync(configPath, later, later);
-  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit', 'second']);
-  assert.equal((await request(srv, 'GET', '/api/status')).json.routines, 2);
+  assert.deepEqual((await request(srv, 'GET', '/api/tasks?recurring=1')).json.map((r) => r.name).sort(), ['audit', 'second']);
+  assert.equal((await request(srv, 'GET', '/api/status')).json.recurringTasks, 2);
 
   fs.writeFileSync(configPath, '{ broken');
   const evenLater = new Date(Date.now() + 10000);
   fs.utimesSync(configPath, evenLater, evenLater);
-  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit', 'second']);
+  assert.deepEqual((await request(srv, 'GET', '/api/tasks?recurring=1')).json.map((r) => r.name).sort(), ['audit', 'second']);
   assert.match(stderr.text(), /keeping the previous configuration/);
 });
 
@@ -520,11 +525,11 @@ test('serve hot reload keeps the last good config when the configured UI disappe
   assert.equal((await request(srv, 'GET', '/', { auth: 'none' })).status, 200);
   fs.rmSync(ui, { recursive: true });
   const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-  data.routines.push({ ...ROUTINE, name: 'second', enabled: false });
+  data.tasks.push({ ...RECURRING_TASK, name: 'second', enabled: false });
   fs.writeFileSync(configPath, JSON.stringify(data));
   const later = new Date(Date.now() + 5000);
   fs.utimesSync(configPath, later, later);
-  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit']);
+  assert.deepEqual((await request(srv, 'GET', '/api/tasks?recurring=1')).json.map((r) => r.name), ['audit']);
   assert.match(stderr.text(), /keeping the previous configuration: ui .* does not exist/);
 });
 
@@ -532,22 +537,16 @@ test('a reloaded crewboss.json that moves the root keeps the last good config', 
   const stderr = sink();
   const { srv, root, configPath } = await serve(t, { stderr });
   const elsewhere = path.join(root, 'elsewhere');
-  fs.mkdirSync(path.join(elsewhere, 'agents/routines'), { recursive: true });
-  fs.writeFileSync(path.join(elsewhere, 'agents/routines/a.md'), 'Audit', 'utf8');
+  fs.mkdirSync(path.join(elsewhere, 'agents/tasks'), { recursive: true });
+  fs.writeFileSync(path.join(elsewhere, 'agents/tasks/a.md'), 'Audit', 'utf8');
   const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
   data.root = 'elsewhere';
-  data.routines.push({ ...ROUTINE, name: 'second', enabled: false });
+  data.tasks.push({ ...RECURRING_TASK, name: 'second', enabled: false });
   fs.writeFileSync(configPath, JSON.stringify(data));
   const later = new Date(Date.now() + 5000);
   fs.utimesSync(configPath, later, later);
-  assert.deepEqual((await request(srv, 'GET', '/api/routines')).json.map((r) => r.name), ['audit']);
+  assert.deepEqual((await request(srv, 'GET', '/api/tasks?recurring=1')).json.map((r) => r.name), ['audit']);
   assert.match(stderr.text(), /root changed .*restart crewboss serve/);
-});
-
-test('run now launches crewboss routines run with the same config', async (t) => {
-  const { config } = await serve(t);
-  assert.deepEqual(routineRunCommand(config, 'audit'),
-    [process.execPath, BIN_PATH, '--config', config.path, 'routines', 'run', 'audit']);
 });
 
 test('agent runs expose preflight status with repository, task, answer, prompt and log', async (t) => {
@@ -594,7 +593,7 @@ test('API say returns remembered metadata and remember:false opts out', async (t
   assert.ok(said.json.memory_id);
   const db = openStore(root);
   assert.deepEqual(db.listMemory({ scopes: ['persona:dev'] }).map((note) => note.text), ['Q: Which branch? A: main']);
-  const second = db.startRun({ kind: 'routine', name: 'audit' });
+  const second = db.startRun({ kind: 'task', name: 'audit' });
   db.close();
   const skipped = await request(srv, 'POST', `/api/runs/${second}/messages`, { body: { message: 'ephemeral', remember: false } });
   assert.equal(skipped.json.remembered, false);
@@ -639,10 +638,10 @@ test('taskFromPrompt takes the text after the last # Task heading, without the a
   assert.equal(taskFromPrompt('no heading'), '');
 });
 
-test('routines show their next run', async (t) => {
+test('recurring tasks show their next run', async (t) => {
   const { srv } = await serve(t);
-  const [routine] = (await request(srv, 'GET', '/api/routines')).json;
-  assert.ok(new Date(routine.next_run) > new Date());
+  const [task] = (await request(srv, 'GET', '/api/tasks?recurring=1')).json;
+  assert.ok(new Date(task.next_run) > new Date());
 });
 
 test('runs and reports with their findings come from the history', async (t) => {
@@ -650,13 +649,13 @@ test('runs and reports with their findings come from the history', async (t) => 
   const store = openStore(root);
   const agentRun = store.startRun({ kind: 'agent', name: 'dev' });
   store.finishRun(agentRun, { status: 'ok', tool: 'claude', model: 'sonnet', exitCode: 0 });
-  const routineRun = store.startRun({ kind: 'routine', name: 'audit' });
+  const taskRun = store.startRun({ kind: 'task', name: 'audit' });
   const reportId = store.recordReport({
-    runId: routineRun, project: 'p', source: 'audit', title: 'audit report', status: 'issues', summary: 's', body: 'b',
+    runId: taskRun, project: 'p', source: 'audit', title: 'audit report', status: 'issues', summary: 's', body: 'b',
     findings: [{ severity: 'high', title: 'Broken', evidence: 'e', proposal: 'p', task: 'abc' }],
   });
   store.close();
-  assert.deepEqual((await request(srv, 'GET', '/api/runs')).json.map((r) => r.kind), ['routine', 'agent']);
+  assert.deepEqual((await request(srv, 'GET', '/api/runs')).json.map((r) => r.kind), ['task', 'agent']);
   assert.deepEqual((await request(srv, 'GET', '/api/runs?kind=agent')).json.map((r) => r.tool), ['claude']);
   assert.equal((await request(srv, 'GET', '/api/runs?limit=1')).json.length, 1);
   assert.equal((await request(srv, 'GET', '/api/runs?kind=other')).status, 400);
@@ -708,7 +707,7 @@ test('with a tracker that cannot list tasks, reports show no task status', async
 
 test('memory can be listed, searched, added and deleted through the API', async (t) => {
   const { srv } = await serve(t);
-  const added = await request(srv, 'POST', '/api/memory', { body: { scope: 'routine:audit', text: 'The API is rate limited' } });
+  const added = await request(srv, 'POST', '/api/memory', { body: { scope: 'task:rt-audit001', text: 'The API is rate limited' } });
   assert.equal(added.status, 201);
   assert.equal(added.json.author, 'web');
   await request(srv, 'POST', '/api/memory', { body: { text: 'Deploy on Tuesdays' } });
@@ -726,7 +725,7 @@ test('unknown API paths are 404 and wrong methods 405', async (t) => {
   const { srv } = await serve(t);
   assert.equal((await request(srv, 'GET', '/api/nope')).status, 404);
   assert.equal((await request(srv, 'PUT', '/api/memory', { body: {} })).status, 405);
-  assert.equal((await request(srv, 'GET', '/api/routines/audit/run')).status, 405);
+  assert.equal((await request(srv, 'GET', '/api/tasks/rt-audit001/run')).status, 405);
 });
 
 test('loopback accepts CREWBOSS_TOKEN when configured and does not generate a required token', async (t) => {
@@ -750,7 +749,7 @@ test('listening beyond loopback prints a warning', () => {
 });
 
 test('crewboss serve prints a plain loopback URL and stops cleanly', async () => {
-  const { root } = makeRoutineWorkspace();
+  const { root } = makeTaskWorkspace();
   const stdout = sink();
   const stderr = sink();
   const code = await main(['serve', '--port', '0'], {
@@ -763,7 +762,7 @@ test('crewboss serve prints a plain loopback URL and stops cleanly', async () =>
 });
 
 test('serve --no-token on an exposed URL prints a plain URL and warns even when CREWBOSS_TOKEN is set', async () => {
-  const { root } = makeRoutineWorkspace();
+  const { root } = makeTaskWorkspace();
   const stdout = sink();
   const stderr = sink();
   const code = await main(['serve', '--port', '0', '--public-url', 'http://api.example.test:4317', '--no-token'], {
@@ -771,12 +770,12 @@ test('serve --no-token on an exposed URL prints a plain URL and warns even when 
   });
   assert.equal(code, 0);
   assert.match(stdout.text(), /^crewboss serve: open http:\/\/api\.example\.test:4317\n/);
-  assert.match(stderr.text(), /without token authentication; anyone who can reach the URL can control agents, tasks and routines/);
+  assert.match(stderr.text(), /without token authentication; anyone who can reach the URL can control agents, teams, and tasks/);
   assert.match(stderr.text(), /disables the configured CREWBOSS_TOKEN/);
 });
 
 test('CREWBOSS_NO_TOKEN=1 disables token auth for an exposed URL and warns at startup', async () => {
-  const { root } = makeRoutineWorkspace();
+  const { root } = makeTaskWorkspace();
   const stdout = sink();
   const stderr = sink();
   const code = await main(['serve', '--port', '0', '--public-url', 'http://api.example.test:4317'], {
@@ -784,7 +783,7 @@ test('CREWBOSS_NO_TOKEN=1 disables token auth for an exposed URL and warns at st
   });
   assert.equal(code, 0);
   assert.match(stdout.text(), /^crewboss serve: open http:\/\/api\.example\.test:4317\n/);
-  assert.match(stderr.text(), /without token authentication; anyone who can reach the URL can control agents, tasks and routines/);
+  assert.match(stderr.text(), /without token authentication; anyone who can reach the URL can control agents, teams, and tasks/);
 });
 
 test('no-token modes allow exposed API requests without accepting a configured token', async (t) => {
@@ -800,7 +799,7 @@ test('no-token modes allow exposed API requests without accepting a configured t
 });
 
 test('serve --ui overrides config ui and resolves relative to the current directory', async () => {
-  const { root } = makeRoutineWorkspace();
+  const { root } = makeTaskWorkspace();
   const configured = makeUi();
   const cwd = tmpDir();
   const override = path.join(cwd, 'own-office');
@@ -821,7 +820,7 @@ test('serve --ui overrides config ui and resolves relative to the current direct
 });
 
 test('serve --ui reports its value and resolved path when invalid', async () => {
-  const { root } = makeRoutineWorkspace();
+  const { root } = makeTaskWorkspace();
   const stderr = sink();
   const code = await main(['serve', '--ui', 'missing-office'], { cwd: root, env: {}, stdout: sink(), stderr });
   assert.equal(code, 1);
@@ -884,7 +883,7 @@ test('an https public URL makes the session cookie Secure', async (t) => {
 });
 
 test('a wildcard host needs a public URL and then accepts only that address', async () => {
-  const { configPath } = makeRoutineWorkspace();
+  const { configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
   for (const host of ['0.0.0.0', '::']) {
     assert.equal(isWildcard(host), true);
@@ -907,7 +906,7 @@ test('public URLs must be plain http or https origins', () => {
 });
 
 test('crewboss serve requires --public-url with a wildcard host and prints it when given', async () => {
-  const { root } = makeRoutineWorkspace();
+  const { root } = makeTaskWorkspace();
   for (const argv of [['serve', '--host', '0.0.0.0'], ['serve', '--host', '::'], ['serve', '--public-url', 'ftp://x'], ['serve', '--public-url', 'http://x/path']]) {
     const stderr = sink();
     assert.equal(await main(argv, { cwd: root, env: {}, stdout: sink(), stderr }), 2, argv.join(' '));
@@ -925,7 +924,7 @@ test('crewboss serve requires --public-url with a wildcard host and prints it wh
 });
 
 test('crewboss serve rejects a bad port or host', async () => {
-  const { root } = makeRoutineWorkspace();
+  const { root } = makeTaskWorkspace();
   for (const argv of [['serve', '--port', 'abc'], ['serve', '--port', '70000'], ['serve', '--host', ' '], ['serve', 'extra']]) {
     const stderr = sink();
     const code = await main(argv, { cwd: root, env: {}, stdout: sink(), stderr });

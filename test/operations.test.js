@@ -71,7 +71,7 @@ test('HTTP agent start reserves the run ID passed to the detached process', asyn
 });
 
 test('HTTP task tidy and task done endpoints use shared task handlers', async () => {
-  const ws = makeWorkspace({ tasks: { stale_after_days: 7 } });
+  const ws = makeWorkspace({ tidy: { stale_after_days: 7 } });
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
   const tracker = makeTracker(config.tracker, config.root, { store });

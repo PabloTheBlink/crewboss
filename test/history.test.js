@@ -6,9 +6,10 @@ import { test } from 'node:test';
 import { runAgent } from '../src/agent.js';
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
-import { runRoutine } from '../src/routines.js';
+import { syncConfigTasks } from '../src/recurring.js';
+import { runRecurringTask } from '../src/round.js';
 import { openStore } from '../src/store.js';
-import { ROUTINE, answerWith, fakeLaunch, fakeTracker, makeRoutineWorkspace, makeWorkspace, sink } from './helpers.js';
+import { RECURRING_TASK, answerWith, fakeLaunch, fakeTracker, makeTaskWorkspace, makeWorkspace, sink } from './helpers.js';
 
 const FINDING = { title: 'Broken', severity: 'high', evidence: 'e', proposal: 'p' };
 const ISSUES = answerWith({ status: 'issues', summary: 'One issue', findings: [FINDING] });
@@ -20,6 +21,13 @@ function withStore(root, fn) {
   } finally {
     store.close();
   }
+}
+
+function syncedTask(config) {
+  return withStore(config.root, (store) => {
+    syncConfigTasks(store, config);
+    return store.getRecurringTask('audit');
+  });
 }
 
 test('an agent run is recorded with candidate, exit code, duration and log dir', async () => {
@@ -60,15 +68,16 @@ test('agent dry runs, failures and unusable tiers are recorded too', async () =>
   });
 });
 
-test('a routine run and its report with findings are kept in the history', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+test('a recurring task run and its report with findings are kept in the history', async () => {
+  const { root, configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
+  const task = syncedTask(config);
   const tracker = fakeTracker();
-  await runRoutine(config, config.routines[0], {
+  await runRecurringTask(config, task, {
     tracker, which: () => '/bin/claude', launch: fakeLaunch({ answer: ISSUES }), stdout: sink(), stderr: sink(),
   });
   withStore(root, (store) => {
-    const [run] = store.listRuns({ kind: 'routine', name: 'audit' });
+    const [run] = store.listRuns({ kind: 'task', taskId: task.id });
     assert.equal(run.status, 'issues');
     assert.equal(run.tool, 'claude');
     assert.equal(run.exit_code, 0);
@@ -81,76 +90,79 @@ test('a routine run and its report with findings are kept in the history', async
   });
 });
 
-test('routine run logs dropped invalid findings and publishes valid findings', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+test('recurring task run logs dropped invalid findings and publishes valid findings', async () => {
+  const { root, configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
+  const task = syncedTask(config);
   const answer = answerWith({ status: 'issues', summary: 'One issue', findings: [FINDING,
     { title: 'Bad', severity: 'urgent', evidence: 'e', proposal: 'p' }] });
-  const code = await runRoutine(config, config.routines[0], {
+  const code = await runRecurringTask(config, task, {
     tracker: fakeTracker(), which: () => '/bin/claude', launch: fakeLaunch({ answer }), stdout: sink(), stderr: sink(),
   });
   assert.equal(code, 0);
   withStore(root, (store) => {
-    const [run] = store.listRuns({ kind: 'routine' });
+    const [run] = store.listRuns({ kind: 'task' });
     assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid findings/);
     assert.deepEqual(store.getReport(store.listReports()[0].id).findings.map((item) => item.title), ['Broken']);
   });
 });
 
 test('the report stays in the local history when the tracker fails', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+  const { root, configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
+  const task = syncedTask(config);
   const tracker = fakeTracker();
   tracker.publishReport = async () => { throw new Error('tracker down'); };
-  const code = await runRoutine(config, config.routines[0], {
+  const code = await runRecurringTask(config, task, {
     tracker, which: () => '/bin/claude', launch: fakeLaunch({ answer: ISSUES }), stdout: sink(), stderr: sink(),
   });
   assert.equal(code, 1);
   withStore(root, (store) => {
     const [report] = store.listReports({ source: 'audit' });
     assert.equal(report.status, 'issues');
-    assert.equal(store.listRuns({ kind: 'routine' })[0].status, 'issues');
+    assert.equal(store.listRuns({ kind: 'task' })[0].status, 'issues');
   });
 });
 
-test('a skipped routine (lock held) is recorded with its report', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+test('a held task lock skips cleanly without creating a duplicate run', async () => {
+  const { root, configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
-  const lockFile = path.join(config.logsDir, 'routines', 'audit.lock');
+  const task = syncedTask(config);
+  const lockFile = path.join(config.logsDir, 'tasks', `${task.id}.lock`);
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
   fs.writeFileSync(lockFile, '999999\n');
-  await runRoutine(config, config.routines[0], {
+  const code = await runRecurringTask(config, task, {
     tracker: fakeTracker(), lock: { isAlive: () => true }, launch: fakeLaunch(), stdout: sink(), stderr: sink(),
   });
+  assert.equal(code, 0);
   withStore(root, (store) => {
-    const [run] = store.listRuns({ kind: 'routine' });
-    assert.equal(run.status, 'skipped');
-    assert.equal(run.log_dir, null);
-    assert.equal(store.listReports()[0].status, 'skipped');
+    assert.equal(store.listRuns({ kind: 'task' }).length, 0);
   });
 });
 
-test('a routine dry run is recorded but its report is not', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+test('a recurring task dry run prints prompt and records neither a run nor a report', async () => {
+  const { root, configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
-  await runRoutine(config, config.routines[0], {
-    dryRun: true, tracker: fakeTracker(), which: () => '/bin/claude', launch: fakeLaunch({ answer: ISSUES }), stdout: sink(), stderr: sink(),
+  const task = syncedTask(config);
+  const stdout = sink();
+  await runRecurringTask(config, task, {
+    dryRun: true, tracker: fakeTracker(), which: () => '/bin/claude', launch: fakeLaunch({ answer: ISSUES }), stdout, stderr: sink(),
   });
+  assert.match(JSON.parse(stdout.text()).prompt, /Audit/);
   withStore(root, (store) => {
-    const [run] = store.listRuns({ kind: 'routine' });
-    assert.equal(run.dry_run, 1);
-    assert.equal(run.status, 'issues');
+    assert.equal(store.listRuns({ kind: 'task' }).length, 0);
     assert.equal(store.listReports().length, 0);
   });
 });
 
 test('with the default local tracker, tasks live in SQLite and each run stores one report', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+  const { root, configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
+  const task = syncedTask(config);
   assert.deepEqual(config.tracker, { type: 'local' });
   const options = { which: () => '/bin/claude', launch: fakeLaunch({ answer: ISSUES }), stdout: sink(), stderr: sink() };
-  assert.equal(await runRoutine(config, config.routines[0], options), 0);
-  assert.equal(await runRoutine(config, config.routines[0], options), 0);
+  assert.equal(await runRecurringTask(config, task, options), 0);
+  assert.equal(await runRecurringTask(config, task, options), 0);
   withStore(root, (store) => {
     const open = store.openTasks('project-20');
     assert.deepEqual(open.map((t) => [t.title, t.assignee]), [['Broken', '12']]);
@@ -161,13 +173,13 @@ test('with the default local tracker, tasks live in SQLite and each run stores o
   assert.ok(!fs.existsSync(path.join(root, 'reports')));
 });
 
-test('the CLI runs a routine with the local tracker by default', async () => {
-  const { root } = makeRoutineWorkspace([ROUTINE]);
+test('the CLI runs a synced recurring task with the local tracker by default', async () => {
+  const { root } = makeTaskWorkspace([RECURRING_TASK]);
   const launch = fakeLaunch({ answer: ISSUES });
-  const code = await main(['routines', 'run', 'audit'], { cwd: root, env: {}, launch, which: () => '/bin/claude', stdout: sink(), stderr: sink() });
+  const code = await main(['task', 'run', 'audit'], { cwd: root, env: {}, launch, which: () => '/bin/claude', stdout: sink(), stderr: sink() });
   assert.equal(code, 0);
   withStore(root, (store) => {
     assert.equal(store.openTasks('project-20').length, 1);
-    assert.equal(store.listRuns({ kind: 'routine' }).length, 1);
+    assert.equal(store.listRuns({ kind: 'task' }).length, 1);
   });
 });

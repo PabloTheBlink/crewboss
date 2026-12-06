@@ -10,7 +10,7 @@ Run a crew of AI coding agents — Claude Code, Codex, opencode, agy — on the 
 
 - **Spend less:** Personas choose a model tier. crewboss tries candidates cheapest first, skips paid models unless you pass `--allow-paid`, skips models your quota plugin marks exhausted, and tries the next candidate if one fails at startup. Use the subscriptions you already pay for and mix in free models for small tasks.
 - **Talk while agents work:** Agents send questions with `notify`; follow them with `events --follow` and reply with `say`, from the terminal or an MCP client.
-- **Schedule routines:** Collect findings on a schedule and turn them into tasks in your own tracker.
+- **Schedule recurring tasks:** Run teams, members, and recurring tasks on a fixed cadence or adaptive schedule, turning findings into tasks in your own tracker.
 - **Keep it local:** Run history, tasks, reports and memory live in one SQLite file. No account or server is required.
 - **Plug in your tools:** Use different agent CLIs, trackers, quota checks, offices (UIs), and mods.
 
@@ -30,7 +30,7 @@ npx crewboss events
 - [Plug anything](#plug-anything) · [Offices](#offices)
 - [Requirements](#requirements) · [Install](#install) · [Manual setup](#manual-setup)
 - [Agents](#agents) · [Talking to your agents](#talking-to-your-agents) · [MCP clients](#use-crewboss-from-claude-code-cursor-or-codex-mcp) · [Main sessions](#main-sessions-presence)
-- [Routines](#routines) · [Dots](#dots) · [Duties](#duties) · [Tasks](#tasks) · [Memory](#memory)
+- [Teams & members](#teams-and-members) · [Tasks & recurring tasks](#tasks) · [Memory](#memory)
 - [Mods](#mods) · [API](#api-and-offices) · [Configuration](#configuration-reference) · [Plugins](#plugins)
 - [Files crewboss writes](#files-crewboss-writes) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Releasing](#releasing) · [License](#license)
 
@@ -47,7 +47,7 @@ npx crewboss events
 | [Task trackers](#tasks) | Local SQLite, files, any tracker through a command (Jira, Linear or your own) | Set `"tracker": {"type": "file", "dir": "reports"}`; see [command trackers](#tracker). |
 | [Quota](#quota) | Any command that tells crewboss to skip a candidate | Set `"quota": {"command": ["tools/check_quota.sh"]}`. |
 | [Clients](#talking-to-your-agents) | CLI, [MCP](#use-crewboss-from-claude-code-cursor-or-codex-mcp), [HTTP API](#api-and-offices) | Run `crewboss mcp` for an MCP client. |
-| [Offices and mods](#mods) | [office-3d](#offices), your own UI, personas and routines from Git | Run `crewboss mod add github:PabloTheBlink/crewboss-office-3d`. |
+| [Offices and mods](#mods) | [office-3d](#offices), your own UI, personas, tasks and services from Git | Run `crewboss mod add github:PabloTheBlink/crewboss-office-3d`. |
 
 ## Offices
 
@@ -61,7 +61,7 @@ Install it with `crewboss mod add github:PabloTheBlink/crewboss-office-3d`, set 
 
 - **Node.js 22.13 or later.** Check with `node --version`.
 - **At least one agent CLI**, installed and signed in: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`), [agy](https://www.npmjs.com/package/agy) (`agy`) or [opencode](https://opencode.ai/docs/) (`opencode`). crewboss runs them for you; it does not replace them.
-- **Linux (systemd) or macOS (launchd)**, only if you want crewboss to schedule routines for you (`crewboss routines install`). Anywhere else you can run routines by hand or from your own scheduler.
+- **Linux (systemd) or macOS (launchd)**, only if you want crewboss to install its background scheduler (`crewboss install`). Anywhere else you can run `crewboss tick` or `crewboss task run <id>` from your own scheduler.
 
 ## Install
 
@@ -248,9 +248,9 @@ Agents are not black boxes: they can tell whoever launched them that they are st
 | `crewboss notify [--kind blocked\|question\|note] "<message>"` | the agent | Tells you something. Fails with a clear message (exit 1) if there is no `CREWBOSS_RUN_ID` and no `--run <id>`. |
 | `crewboss inbox [--json]` | the agent | Prints the messages you sent that it has not read yet and marks them read; prints nothing if there are none. |
 | `crewboss events [--follow] [--since ID] [--run ID] [--session ADDR \| --all-sessions] [--all] [--limit N] [--json]` | you | Lists what the agents launched from your own session sent (the `uds:<socket>` address of the Claude Code session running the command, so two sessions do not see each other's events; inside an agent, or without a session, there is no filter). `--session ADDR` filters by another session, `--all-sessions` removes the filter, and an explicit `--run` ignores the default filter. Output is one line per event: `#<id> <hh:mm:ss> run <id> <persona>@<repo> <kind>: <message>`. With `--follow` it keeps listening (polling every second, starting from now unless you pass `--since`) and stops cleanly on Ctrl+C, SIGTERM or a closed pipe. `--all` also shows your own messages; `--json` prints one JSON object per line. |
-| `crewboss say <run id> "<message>" [--no-remember]` | you | Sends a message to a running run (an error if it does not exist or has finished). By default, crewboss also saves the answer in that agent's persona memory, or that routine's memory. |
+| `crewboss say <run id> "<message>" [--no-remember]` | you | Sends a message to a running run (an error if it does not exist or has finished). By default, crewboss also saves the answer in that agent's persona/member memory, or that recurring task's memory. |
 
-crewboss also records `started` (persona, repository and task) when a run begins and `finished` (status, exit code, duration, path of `answer.md`) when it ends, for agents and routines alike, so you hear about every run even if the agent never calls `notify`. A dry run of an agent launches nothing and records nothing.
+crewboss also records `started` (persona, repository and task) when a run begins and `finished` (status, exit code, duration, path of `answer.md`) when it ends, for agents and recurring tasks alike, so you hear about every run even if the agent never calls `notify`. A dry run of an agent launches nothing and records nothing.
 
 Every prompt gets a `# Communication` section (in the language of your `preamble`) that tells the agent to use `crewboss notify --kind blocked|question` when it is blocked or has a doubt that changes the result, to run `crewboss inbox` between important steps and always before finishing (and treat what arrives as your instructions), and not to report routine progress. With `--notify <session>` (or `$CREWBOSS_NOTIFY`, or, from a Claude Code session, its `uds:<socket>` address; see "Main sessions (presence)") and `claude`, the section also says the agent may write live to that Claude Code session with `SendMessage`, and `SendMessage` and `ListAgents` are added to `--allowedTools`.
 
@@ -268,7 +268,7 @@ Launch agents as usual (add `--notify <this session's name>` if you want them to
 crewboss --config <your crewboss.json> say <run id> "use the staging database"
 ```
 
-Answers are remembered by default as `Q: <latest question or blocked message> A: <answer>` (or `A: <answer>` if the run did not ask anything), with author `say`. Agent answers go to `persona:<name>` and routine answers to `routine:<name>`. Persona memory is added to that persona's future prompts, subject to the `memory_max_bytes` prompt limit. Pass `--no-remember` to skip one CLI answer, send `{"message":"...","remember":false}` to `POST /api/runs/<id>/messages`, or set `"memory":{"remember_answers":false}` to disable answer memory globally. A failed memory write does not prevent delivery of the answer; crewboss reports a warning.
+Answers are remembered by default as `Q: <latest question or blocked message> A: <answer>` (or `A: <answer>` if the run did not ask anything), with author `say`. Agent answers go to `member:<id>` (when launched with `--member`) or `persona:<name>`, and recurring task answers go to `task:<id>`. Memory is added to future prompts, subject to the `memory_max_bytes` prompt limit. Pass `--no-remember` to skip one CLI answer, send `{"message":"...","remember":false}` to `POST /api/runs/<id>/messages`, or set `"memory":{"remember_answers":false}` to disable answer memory globally. A failed memory write does not prevent delivery of the answer; crewboss reports a warning.
 
 The API exposes both event directions in run details and accepts messages while an agent is running.
 
@@ -293,7 +293,7 @@ For clients that use an `mcpServers` configuration:
 }
 ```
 
-Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, `dot_add`, `dot_list`, `dot_show`, `dot_pause`, `dot_resume`, `dot_update`, `dot_remove`, `dot_say`, `dot_messages`, `duty_add`, `duty_update`, `duty_list`, `duty_show`, `duty_messages`, `duty_say`, `duty_pause`, `duty_resume`, `duty_remove`, `duty_run`, and `personas_list`. Dot and duty say tools accept optional `author`; message lists accept optional `after` and `limit`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
+Tools are generated from the shared operation registry (`src/operations/`): `status`, `presence_list`, `personas_list`, `projects_list`, `agent_start`, `run_show`, `runs_list`, `events`, `say`, `reports_list`, `report_show`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `task_tidy`, `task_pause`, `task_resume`, `task_wake`, `task_remove`, `task_messages`, `task_say`, `task_run`, `task_runs`, `team_*`, `member_*`, `watch_*`, and `memory_*`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; `task_run`, `team_run`, and `member_run` start detached runs and return their PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes (syncing configured recurring tasks into the store), except that a changed workspace root requires a restart.
 
 ## Main sessions (presence)
 
@@ -326,158 +326,85 @@ Add hooks to your workspace's `.claude/settings.json` (crewboss does not edit it
 }
 ```
 
-## Routines
+## Teams and members
 
-A routine asks an agent to review something on a schedule and report back. Add it to `crewboss.json`:
+A **team** is a department with a goal, rules, a **lead** member, additional persistent **members**, a conversation thread with you, **recurring tasks** owned by its members, and read-only **watches**.
+
+```bash
+crewboss team add Ops --goal "Keep production healthy" --lead Alice --lead-role dev --brief-at 09:00 \
+  --rules $'allow: update our own docs\nask: post externally\nblock: delete data'
+crewboss member add Bob --team Ops --role dev --size small
+crewboss team say Ops "Keep an eye on open PRs and let me know every morning"
+crewboss member say Bob "Investigate the search latency spike"
+crewboss team show Ops
+crewboss team list
+crewboss team pause Ops
+crewboss team resume Ops
+crewboss team rm Ops               # refuses while active recurring tasks exist; pass --with-tasks to remove them too
+```
+
+- **Immediate conversation:** `team say <name|id> "<text>"` delivers your message and starts a detached `crewboss team run <id>` immediately when active. `member say <name> "<text>"` delivers to the member's inbox so `crewboss tick` spawns their shift detached (`crewboss member run <name>`).
+- **Message routing:** Messages and questions from a non-lead team member (during a shift or a recurring task) go to their team lead's inbox as private `update` notes and wake the team. Messages from a team lead go directly to the team conversation thread (and channel plugin). Messages from a standalone member go to their task thread (and channel).
+- **Daily brief & watches:** Set `--brief-at HH:MM` for a daily summary, and attach read-only shell sensors with `crewboss watch add --team Ops --name Sales --every 15 "cat sales-summary.txt"`.
+- **Single scheduler (`crewboss install`):** `crewboss install` installs a 5-minute `tick` timer (systemd on Linux, launchd on macOS), an optional daily `tidy` timer (when `tidy.stale_after_days` is set), and any activated mod services — removing any leftover per-routine units. On every tick, `crewboss tick` runs due watches, delivers pending channel messages, and spawns due recurring tasks, member shifts, and team rounds in separate detached processes with per-owner locks. `crewboss uninstall` removes all managed units.
+
+## Tasks
+
+Crewboss manages both **one-off tracker tasks** and **recurring tasks** (IDs prefixed `rt-`) under the same `crewboss task` command:
+
+```bash
+# One-off tracker tasks (stored in SQLite by default, or file/command tracker)
+crewboss task projects [--json]
+crewboss task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--member M] [--due-before YYYY-MM-DD] [--done-since DATE]
+crewboss task add "<title>" --project P [--member M] [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD]
+crewboss task show <id>
+crewboss task update <id> [--title T] [--notes N] [--status open|in_progress|done] [--priority P] [--assignee A] [--due YYYY-MM-DD|none]
+crewboss task done <id>
+crewboss task comment <id> "<text>" [--author A]
+crewboss task tidy [--stale-days N] [--dry-run] [--json]
+
+# Recurring tasks (rt-*) — every recurring task belongs to a member
+crewboss task add "<title>" --member M --every 60 [--goal "..."] [--mode read|write] [--size small|medium|large] [--project P]
+crewboss task add "<title>" --member M --schedule "Mon *-*-* 09:00:00" [--prompt agents/tasks/audit.md] [--collect "npm outdated --json || true"]
+crewboss task add "<title>" --member M --adaptive --goal "Keep open issues under 20"
+crewboss task list --recurring [--member M] [--status active|paused|done|retired|all] [--json]
+crewboss task show <rt-id>
+crewboss task update <rt-id> [--title T] [--goal G] [--member M] [--every N | --schedule S | --adaptive] [--persona P|--no-persona] ...
+crewboss task pause <rt-id>
+crewboss task resume <rt-id>
+crewboss task wake <rt-id> [--reason "..."]
+crewboss task run <rt-id|name> [--dry-run] [--json]
+crewboss task say <rt-id> "<text>" [--author NAME]
+crewboss task say --ref <external-message-id> "<text>"
+crewboss task messages <rt-id> [--after ID] [--limit N]
+crewboss task runs [rt-id] [--team NAME|ID] [--member NAME|ID] [--after ID] [--changed-since ISO] [--limit N]
+crewboss task rm <rt-id>
+```
+
+You can also declare recurring tasks in `crewboss.json` under `"tasks"` (synced into the store automatically with `source: "config"`; missing members/teams are created on sync, removed entries are retired without losing history, and the CLI allows pausing/resuming them while keeping edits in config):
 
 ```json
 {
   "tiers": { "small": [{"tool": "claude", "model": "haiku"}], "medium": [], "large": [] },
-  "routines": [
+  "tidy": { "stale_after_days": 14 },
+  "tasks": [
     {
       "name": "deps-audit",
-      "enabled": true,
+      "member": "Ops",
+      "role": "dev",
       "schedule": "Mon *-*-* 09:00:00",
       "size": "small",
-      "prompt": "agents/routines/deps-audit.md",
+      "prompt": "agents/tasks/deps-audit.md",
       "collect": "npm outdated --json || true",
       "timeout_minutes": 20,
       "project": "my-project",
-      "assignee": "me",
-      "dot": "Nova"
+      "assignee": "me"
     }
   ]
 }
 ```
 
-Then write the prompt, `agents/routines/deps-audit.md`. The agent's answer must end with a JSON block in this exact shape:
-
-````markdown
-Review the outdated dependencies in the collected data. Write a short Markdown summary,
-then end with:
-
-```json
-{"status": "ok or issues",
- "summary": "one line",
- "findings": [{"severity": "critical, high, medium or low", "title": "...", "evidence": "...", "proposal": "..."}],
- "memory": [{"scope": "routine:deps-audit", "text": "something worth remembering next time"}]}
-```
-````
-
-`memory` is optional, and may only use `routine:<name>` or `project:<project>` scopes.
-
-`dot` is optional in workspace and mod routines and names the dot (or its ID) responsible for the area. After a non-dry run, the routine sends one message to that dot when `notify.send` is true or any finding is high or critical. The message uses `notify.message` when requested; otherwise it summarizes the urgent findings. A tracker report reference is included when available. The message starts the dot's home round. If the dot is missing or delivery fails, the report remains published and a warning is recorded in the run log.
-
-A finding may also carry an optional `"project": "<project>"`: its task is then deduplicated and created in that project instead of the routine's `project` (a nonempty string without leading or trailing spaces; anything else is ignored). The report itself is always published under the routine's `project`.
-
-```bash
-crewboss routines list                       # every routine with its last run
-crewboss routines list --json                # structured routine list, including dot
-crewboss routines run deps-audit --dry-run   # runs collector and agent (read mode), prints the report, publishes nothing
-crewboss routines run deps-audit             # runs it and publishes the report
-crewboss routines install                    # schedules every enabled routine (systemd or launchd)
-crewboss routines uninstall                  # removes the schedules
-```
-
-What a run does:
-
-1. Takes a lock, so the same routine never runs twice at once.
-2. Picks a model like `crewboss agent` does, but never a paid one. A routine may set `tool` and `model` instead of `size`.
-3. Runs `collect` (if set) in the workspace and gives its output to the agent; output above about 60 KB is passed as a file.
-4. Builds the prompt: preamble, routine prompt, the project's open tasks (so the agent does not report them again), memory notes, collected data, and an instruction: read-only, or, with `"mode": "write"`, allowed to fix things (`write_instructions` is added). `--dry-run` always uses read mode.
-5. Turns `critical`, `high` and `medium` findings into tasks for the routine's `project` and `assignee` (critical tasks use high priority), unless an open task with the same title and assignee already exists.
-6. Publishes **exactly one report** per run, also when something fails (`error`, with the end of the logs) or nothing could run (`skipped`).
-
-Logs of each run are in `logs/crewboss/routines/<name>/<date>/`.
-
-`routines install` schedules the enabled routines and removes the schedules of disabled or deleted ones. Run it again after changing `routines`:
-
-- **Linux:** a systemd user timer per routine (`~/.config/systemd/user/crewboss-<name>.service` and `.timer`), with `schedule` as `OnCalendar`.
-- **macOS:** a launchd agent per routine (`~/Library/LaunchAgents/crewboss-<name>.plist`). `schedule` is translated to launchd's calendar: shorthands (`hourly`, `daily`, `weekly`, `monthly`, `yearly`) and forms like `Mon *-*-* 09:00:00`, `Mon..Fri 08:30`, `Sat,Sun 10:00`, `*-*-* 00/4:00:00` or `*-*-01 06:00` work; a specific year, seconds other than `00`, every minute, or weekdays combined with specific days do not, and `install` says so before changing anything. A run missed while the Mac was asleep starts when it wakes up.
-
-The scheduled job runs with the `PATH` you had when you ran `install`, so the agent CLIs must be found there.
-
-## Dots
-
-A dot is a personal assistant you talk to in natural language. You tell it what you need; it answers right away, decides whether to reply directly, launch an agent, create tasks, remember a preference, or take on an ongoing responsibility (a duty it owns) that keeps working between conversations.
-
-```bash
-crewboss dot add Nova --brief-at 09:00 --rules $'allow: update our own docs\nask: post externally\nblock: delete data'
-crewboss dot say Nova "Keep an eye on open PRs and let me know every morning" --author "Team member"
-crewboss dot messages Nova --after 12 --limit 20 --json
-crewboss dot show Nova
-crewboss dot list
-crewboss dot pause <name|id>
-crewboss dot resume <name|id>
-crewboss dot update Nova --persona dev --size medium --no-brief
-crewboss dot rm Nova               # refuses while active responsibilities exist; pass --with-duties to remove them too
-```
-
-How a dot works:
-
-- **Immediate conversation:** `dot say <name|id> "<text>" [--author NAME]` stores your message on the dot's home conversation and starts a detached turn right away when the dot is active, so replies never wait behind long background responsibilities. If a turn is already in progress, your message stays unread and is picked up as soon as that turn finishes. Omit `--author` to label it as the user; use `dot messages <name|id> [--after ID] [--limit N] [--json]` to read messages newer than an ID.
-- **Pause and resume:** `dot pause <name|id>` stops the dot's scheduled home turns, daily brief, responsibilities, and watches on subsequent ticks. Messages and wake reasons stay stored; each active duty handles its pending work in its next round after `dot resume <name|id>`. A duty paused individually stays paused. Already running agents continue. Both commands accept `--json`.
-- **Ongoing responsibilities:** A dot can create, update, pause, or stop duties attached to it (`crewboss duty add "<goal>" --dot <name|id>`). Those responsibilities inherit the dot's `rules`, its `persona` (when the duty has none), and its `dot:<id>` memory. Their `messages` are private `update` notes in the responsibility activity, not channel messages. Each note wakes the dot, which reads unread notes and decides whether one short message matters to you. The daily brief reads them too. Questions and errors still reach you through the channel with the dot label.
-- **Specialist agents:** A dot's home prompt lists up to 20 available workspace and mod personas with short descriptions. It delegates matching work through `crewboss agent`, tells you briefly, and checks the result in a later round; responsibilities without a persona get the same guidance.
-- **Rules and approvals:** Per-dot `rules` (`allow:`, `ask:`, `block:` lines or plain text) are injected into the dot's prompt and into every responsibility it owns above the generic approval guidance. Granted permissions and refusals are remembered as `APPROVED:` / `DENIED:` notes, and preferences as `PREFERENCE:` notes.
-- **Daily brief:** When `--brief-at HH:MM` (24-hour local time) is set, `crewboss tick` triggers one daily brief at or after that time covering what each responsibility did since the last brief, what is in progress, and what needs your decision.
-- **Watches:** A dot can keep an eye on useful signals with short read-only shell commands. For example, `crewboss watch add --dot Nova --name Sales --every 15 "cat sales-summary.txt"`. The first run sets a baseline; a changed output wakes the dot with a short diff. Use `crewboss watch list --dot Nova`, `watch show|pause|resume|rm <id>`, or `watch run <id>` to inspect a signal now without waking the dot. Commands should print stable summaries without a changing timestamp. Dots can create and remove their own watches, and check deadlines within about 48 hours on every round.
-- **Idle help:** When nothing is pending, a dot may schedule an optional read-only check (`next_check_in_minutes`, 15 minutes to 7 days) to look for useful ways to help toward your goals and propose them; omitting it leaves the home conversation unscheduled until you message it or the next brief is due.
-- **Chat style:** Each dot message is at most 200 characters and 1–2 sentences, with no lists and at most one number unless you asked for numbers. The dot keeps details in its activity and shares them when asked.
-- **Conversation memory:** A dot keeps a rolling `digest` of decisions, approvals, open requests, and pending questions. Each new digest replaces the old one; the next round sees it with the 10 most recent messages and every unread user message.
-- **Activity view:** `crewboss dot show <name|id>` displays when the dot was paused, if applicable, along with its rules, brief schedule, recent conversation, and every responsibility with its status, next check, latest run summary, and waiting questions.
-- **Thread status:** `dot list --json`, `dot show --json`, MCP, and `/api/dots` expose `status` (the latest finished home round summary, one line and at most 200 characters), `status_at`, `paused_at` (ISO time when paused, or `null` when active), and `last_message_id`. A client can show one thread per dot and use the message ID to check for newer conversation messages.
-- **Other dots:** Each home round sees a short directory of other dots and their status lines. Conversations stay separate; a dot opens another dot's activity or messages only when the user's request needs it, and can send work or a question with `dot say`.
-- **Event routing:** JSON events from CLI, MCP, and `/api/events` include the run's `notify` address (or `null`) and `dot` (`{id, name}` or `null`) when a `duty:<id>` launcher belongs to a dot.
-
-## Duties
-
-A duty is an ongoing goal. Crewboss checks it when it is due, lets an agent choose the next useful actions, and records when to check again. Create one in plain language (optionally attached to a dot with `--dot <name|id>`):
-
-```bash
-crewboss duty add "Keep the open issues of this repo under 20; triage new ones daily" --mode write --size medium
-crewboss duty update <id> --title "Issue triage" --mode read --no-persona --dot Nova
-crewboss duty list [--dot Nova] --json
-crewboss duty show <id>
-crewboss duty pause <id>
-crewboss duty resume <id>
-crewboss duty run <id> --dry-run
-crewboss duty messages <id> --after 12 --limit 20
-crewboss duty runs --dot <name|id> --changed-since 2026-12-03T10:00:00Z --json
-crewboss duty say <id> "Yes, you may proceed" --author "Team member"
-crewboss duty say --ref <external-message-id> "No, stop there" --author "Team member"
-```
-
-`--author NAME` identifies the sender in the duty prompt; without it, the sender is `User`. `duty messages --after ID` lists only newer messages in ID order, up to `--limit N` (default 50). Both message commands support `--json`.
-
-`duty runs` lists rounds across all duties, including dots' home conversations and responsibilities. It returns the latest 100 rounds in ID order, oldest first; `--limit N` accepts 1–500. `--after ID` selects newer IDs, while `--dot NAME|ID` limits the feed to a dot. `--changed-since ISO` selects rounds started or finished at or after a timestamp with timezone, so polling also catches a previously seen running round when it finishes. Filters combine; use `--changed-since` without `--after` to see updates to older IDs. `--json` includes each run's duty (`id`, `title`, `role`, `persona`) and dot (`id`, `name`, or `null`). MCP exposes the same feed as `duty_runs` with `after`, `dot`, `limit`, and `changed_since`.
-
-New duties are due immediately. Use `duty update <id>` (with `--title`, `--goal`, `--persona`/`--no-persona`, `--size`/`--no-size`, `--mode`, `--project`/`--no-project`, `--assignee`/`--no-assignee`) to edit a duty in place without deleting it. A persona given with `--persona` must exist and be valid when the duty is created or updated, including through MCP and HTTP. An explicit `--size` takes precedence over the persona's size; without it, the duty stores `null` and uses the persona's size, or `medium` if there is no persona. `duty show` displays the goal, settings, next check, last run, and recent outcomes in local time; add `--json` for structured output. `crewboss tick` runs due active duties in sequence; `routines install` also installs a tick timer every five minutes. Each run reviews a compact history: the latest finished outcome with shortened summary and actions, plus one line for each of up to four older outcomes. The full history is available through `duty show <id>`. It also sees scoped memory, the conversation digest and 10 recent messages, every unread message, and open project tasks when `--project` is set. Report summaries are limited by the prompt to 600 characters, with details in actions; the full returned summary remains stored. Its answer chooses a next check between 15 minutes and seven days. Without a valid choice, crewboss uses 24 hours. An error is retried in one hour. `status: done` stops future checks. A duty can save durable notes in `duty:<id>` memory and publishes findings and one report per run when it has a project. Read mode investigates and proposes; write mode may act. `duty run` ignores the next check time; `--dry-run` prints its candidate and full prompt without launching an agent or recording a run. Logs are in `logs/crewboss/duties/<id>/<date>/`.
-
-A duty can send `messages` and one `question` in its JSON report. For a dot responsibility, `messages` are short private notes for the dot; standalone duties still send their messages directly. After any run where it did something or learned something new, the prompt asks it to send one short update covering what it did, what it found (with numbers when available), and what it will do next, staying silent only when nothing happened; user reporting preferences override this and are stored in memory as `PREFERENCE:` notes. Questions suspend scheduled checks until you answer. `duty list` and `duty show` show **waiting for reply**; `duty show` also includes recent messages. Your answer wakes the duty immediately and can reopen a completed duty. Answers are limited to 10,000 characters. The prompt includes unread answers and asks the agent to seek permission before unapproved actions that leave your own systems or cannot be undone (sending to third parties or posting on external platforms, spending money, deleting data), then remember your decision as an `APPROVED:` or `DENIED:` note without ever treating silence as approval. Errors produce one outgoing message at the start of an error streak. Without a channel plugin, outgoing messages remain in the local store for CLI, MCP, or API readers.
-
-## Tasks
-
-Tasks are kept by the configured tracker: the local database by default.
-
-Use `crewboss task projects [--json]` to list project IDs and display names. Local and file trackers use each distinct project value as both ID and name. A command tracker can provide names with its optional `list_projects` operation; older plugins fall back to project IDs.
-
-```bash
-crewboss task projects [--json]
-crewboss task list [--project P] [--status open|in_progress|done|all] [--assignee A] [--due-before YYYY-MM-DD] [--done-since DATE]   # default: not done
-crewboss task show <id>
-crewboss task add <project> "<title>" [--notes N] [--priority high|medium|low] [--assignee A] [--due YYYY-MM-DD]
-crewboss task update <id> [--title T] [--notes N] [--status open|in_progress|done] [--priority P] [--assignee A] [--due YYYY-MM-DD|none]
-crewboss task done <id>
-crewboss task comment <id> "<text>" [--author A]   # author defaults to $USER
-crewboss task tidy [--stale-days N] [--dry-run] [--json]
-```
-
-Agents can use these commands too: add `--json` for machine-readable output. Tasks have a `due` date (`YYYY-MM-DD`) or `null`; `--due none` clears it. `--due-before` includes tasks with a due date on or before that day.
-
-Tasks also have `updated_at` (ISO 8601 with an offset) and `done_at` (`null` until done). Changes and comments refresh `updated_at`; marking a task done sets `done_at`, and reopening clears it. `--done-since 2026-11-01` includes open and in-progress tasks plus done tasks completed since local midnight on that date. An ISO datetime also works; one without an offset uses local time. Status filters still apply. Done tasks from a command plugin without `done_at` are excluded under this filter.
-
-`crewboss task tidy --stale-days 14 --dry-run` previews in-progress tasks older than 14 days. Without `--dry-run`, tidy moves them back to open and comments with the last update date. Tasks without `updated_at` are skipped and reported. Set `tasks.stale_after_days` in the config to omit the flag and install a daily 07:00 local tidy schedule with `crewboss routines install`.
+When a recurring task has `project` set, `critical`, `high`, and `medium` findings create deduplicated tracker tasks and publish one report per run (also on error or skipped). Adaptive tasks choose `next_check_in_minutes` (15 minutes to 7 days) in their fenced JSON report; fixed-cadence tasks run according to `schedule` (`OnCalendar`) or `every_minutes`. Claude rounds resume their session within 3 hours (up to 24 hours old). Logs live in `logs/crewboss/tasks/<id>/<date>/`.
 
 ## Memory
 
@@ -486,11 +413,11 @@ Short notes that crewboss adds to prompts, so agents remember things between run
 | Scope | Added to |
 |---|---|
 | `global` | every prompt |
-| `persona:<name>` | that persona's agent runs |
-| `routine:<name>` | that routine's runs |
-| `duty:<id>` | that duty's runs |
-| `dot:<id>` | that dot's turns and the responsibilities it owns |
-| `project:<id>` | routines and duties of that project |
+| `persona:<name>` | that persona's agent runs, shifts, and recurring tasks |
+| `member:<id>` | that member's runs (`agent --member`, shifts, recurring tasks, and team rounds if lead) |
+| `task:<id>` | that recurring task's runs |
+| `team:<id>` | that team's rounds and its members' shifts and recurring tasks |
+| `project:<id>` | recurring tasks of that project |
 
 ```bash
 crewboss memory add "Integration tests need the VPN" --scope persona:dev   # scope defaults to global
@@ -501,11 +428,11 @@ crewboss memory rm <id>
 
 The newest notes go first, up to `memory_max_bytes` per prompt (8 KB by default; 0 turns memory off). Search is full-text when your Node.js includes SQLite FTS5 (Node 22.23 and 24 do, 22.13 does not); otherwise it matches every word.
 
-By default, `say` also saves each answer in the run's own scope: `persona:<name>` for agent runs and `routine:<name>` for routine runs. It includes the latest preceding question or blocked message as `Q: … A: …`; if there is no such message, it saves `A: …`. Persona answers appear in that persona's future prompts under `# Memory`, within the same `memory_max_bytes` limit. Disable this for one CLI reply with `--no-remember`, for one API or MCP call with `remember: false`, or globally with `"memory":{"remember_answers":false}`. The global setting defaults to `true`.
+By default, `say` also saves each answer in the run's own scope (`member:<id>` or `persona:<name>` for agent runs, `task:<id>` for recurring task runs). Disable this for one CLI reply with `--no-remember`, for one API or MCP call with `remember: false`, or globally with `"memory":{"remember_answers":false}`.
 
 ## Mods
 
-A mod is an installed folder at `<root>/.crewboss/mods/<name>/` containing `crewboss-mod.json`. It can provide persona Markdown files, routine definitions and prompts, long running services, a static UI, or any combination of them. The manifest name must match the folder name. Mod, routine, and service names use lowercase letters, digits, `-` and `_`, starting with a letter.
+A mod is an installed folder at `<root>/.crewboss/mods/<name>/` containing `crewboss-mod.json`. It can provide persona Markdown files, recurring task definitions and prompts, long running services, a static UI, or any combination of them. The manifest name must match the folder name. Mod, task, and service names use lowercase letters, digits, `-` and `_`, starting with a letter.
 
 ### Finding mods
 
@@ -522,9 +449,10 @@ For example, `.crewboss/mods/office-3d/crewboss-mod.json` can contain:
   "name": "office-3d",
   "description": "An office UI with review helpers",
   "personas": "agents",
-  "routines": [
+  "tasks": [
     {
       "name": "review",
+      "member": "Ops",
       "enabled": true,
       "schedule": "Mon *-*-* 09:00:00",
       "size": "small",
@@ -542,7 +470,7 @@ For example, `.crewboss/mods/office-3d/crewboss-mod.json` can contain:
 }
 ```
 
-`personas` and `ui` are optional folders inside the mod; `ui` must contain `index.html`. Routine prompts, persona skills, and service command arguments starting with `./` stay inside the mod folder, including through symlinks. Other command arguments pass through unchanged. Service definitions accept only `name`, optional `description`, and a nonempty `command` argv. A mod persona's working `dir` is relative to the workspace root. Only the routines and services selected in the workspace config become active. Add this to `crewboss.json`:
+`personas` and `ui` are optional folders inside the mod; `ui` must contain `index.html`. Task prompts, persona skills, and service command arguments starting with `./` stay inside the mod folder, including through symlinks. Other command arguments pass through unchanged. Service definitions accept only `name`, optional `description`, and a nonempty `command` argv. A mod persona's working `dir` is relative to the workspace root. Only the tasks and services selected in the workspace config become active. Add this to `crewboss.json`:
 
 ```json
 {
@@ -550,7 +478,7 @@ For example, `.crewboss/mods/office-3d/crewboss-mod.json` can contain:
     "office-3d": {
       "source": "https://example.com/office-3d.git",
       "commit": "0123456789abcdef",
-      "routines": ["review"],
+      "tasks": ["review"],
       "services": ["listen"]
     }
   },
@@ -558,7 +486,7 @@ For example, `.crewboss/mods/office-3d/crewboss-mod.json` can contain:
 }
 ```
 
-Merge these keys into your existing config, including its required `tiers`. The selected routine is named `office-3d-review` for `routines list`, `routines run`, scheduling, and the API. A collector runs from the workspace root and receives `CREWBOSS_MOD_DIR` pointing to the mod folder. Run `crewboss routines install` to install the selected service as `<unit_prefix>service-office-3d-listen`. On Linux it is a user service with automatic restart and no timer; on macOS it is a LaunchAgent kept alive from login. It receives `CREWBOSS_CONFIG` and `CREWBOSS_MOD_DIR`; reinstall after code changes to restart it. Deactivating a service and rerunning install stops and removes it. `routines uninstall` removes all managed services and schedules. The `ui: "mod:office-3d"` selector serves the mod's `web/` folder; a plain UI path still works.
+Merge these keys into your existing config, including its required `tiers`. The selected recurring task is synced into the store as `office-3d-review` (`source: "mod:office-3d"`). A collector runs from the workspace root and receives `CREWBOSS_MOD_DIR` pointing to the mod folder. Run `crewboss install` to install the `tick` timer and the selected service as `<unit_prefix>service-office-3d-listen`. On Linux it is a user service with automatic restart and no timer; on macOS it is a LaunchAgent kept alive from login. It receives `CREWBOSS_CONFIG` and `CREWBOSS_MOD_DIR`; reinstall after code changes to restart it. Deactivating a service and rerunning install stops and removes it. `crewboss uninstall` removes all managed services and schedules. The `ui: "mod:office-3d"` selector serves the mod's `web/` folder; a plain UI path still works.
 
 ### Installing and updating mods
 
@@ -573,11 +501,11 @@ crewboss mod install                 # after cloning a workspace
 
 `mod add` accepts `github:owner/repo`, an HTTPS or SSH Git URL, or a path to a local Git repository. It checks out the selected ref (the remote default branch by default), validates the manifest, and shows the description, personas, routines, exact collector and service commands, and UI before asking `Install? [y/N]`. `mod update` fetches and shows commits, manifest changes, and service commands before confirmation. Use `--yes` for non-interactive add, update, and remove; otherwise a TTY is required. Add and update support `--ref REF`; add, list, update, and install support `--json`.
 
-The config records the source as typed and the full commit SHA. `mod install` recreates missing folders and checks out those pinned commits after a workspace clone. A dirty mod folder is left alone. Routines and services stay disabled on add: list the desired names in `mods.<name>.routines` or `mods.<name>.services`, then run `crewboss routines install`. Before removing a mod, remove its enabled routines and services and change any `ui: "mod:<name>"` selection. Config writes preserve other keys and their order, but normalize formatting to two-space indentation with a final newline. `crewboss.json` must be strict JSON; comments are not supported.
+The config records the source as typed and the full commit SHA. `mod install` recreates missing folders and checks out those pinned commits after a workspace clone. A dirty mod folder is left alone. Tasks and services stay disabled on add: list the desired names in `mods.<name>.tasks` or `mods.<name>.services`, then run `crewboss install`. Before removing a mod, remove its enabled tasks and services and change any `ui: "mod:<name>"` selection. Config writes preserve other keys and their order, but normalize formatting to two-space indentation with a final newline. `crewboss.json` must be strict JSON; comments are not supported.
 
 Review the displayed commands and code before confirming. Pinning protects a workspace from silently taking newer upstream changes; updating requires another review because mod prompts can affect agents and collectors run commands.
 
-Only enable mods you trust: their persona and routine prompts are injected into agents, and their routine collectors run commands. Keep `.crewboss/` gitignored; commit the `mods` entry in `crewboss.json` to share which mods and routines the workspace uses.
+Only enable mods you trust: their persona and task prompts are injected into agents, and their collectors run commands. Keep `.crewboss/` gitignored; commit the `mods` entry in `crewboss.json` to share which mods, tasks, and services the workspace uses.
 
 ## API and offices
 
@@ -595,46 +523,28 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 
 | Method | Path | Query or JSON body | Response |
 |---|---|---|---|
-| GET | `/status` | — | `{tracker, routines, fullTextSearch}` |
+| GET | `/status` | — | `{tracker, recurringTasks, fullTextSearch}` |
 | GET | `/projects` | — | Project array: `[{id, name}]`. |
-| GET | `/tasks` | `project?`, `status?` (`open`, `in_progress`, `done`, `all`), `assignee?` | Task array with `project_name`; default excludes done tasks. Requires a task-capable tracker. |
-| POST | `/tasks` | `{project, title, notes?, priority?, assignee?, due?}`; priority defaults to `medium`, due is `YYYY-MM-DD` or null | 201 `{id}`. |
-| GET | `/tasks/:id` | — | Task object with `project_name`, or 404. |
-| PATCH | `/tasks/:id` | One or more of `{title?, notes?, status?, priority?, assignee?, due?}` | Updated task with `project_name`. Status: `open`, `in_progress`, `done`; priority: `high`, `medium`, `low`. |
-| POST | `/tasks/:id/comments` | `{body, author?}`; author defaults to `web` | 201 comment object. |
-| GET | `/routines` | — | Array of `{name, mod, enabled, schedule, mode, dot, project, project_name, choice, running, last, next_run}` (`mod` is null for workspace routines). |
-| GET | `/personas` | — | Array of `{name, mod, mode, size, dir, description}` like `crewboss personas list --json`; a persona that fails to load has an `error` field. |
-| GET | `/dots` | — | Dot array. |
-| POST | `/dots` | `{name, persona?, size?, mode?, brief_at?, rules?}` | 201 dot object (creates its home duty); 409 if name exists. |
-| GET | `/dots/:id` | — | Activity view: dot with responsibilities (latest run, waiting question) and recent messages. |
-| POST | `/dots/:id/pause` or `/dots/:id/resume` | `{}` | Updated dot with `paused_at`; 404 if missing. |
-| PATCH | `/dots/:id` | One or more of `{name?, persona?, size?, mode?, brief_at?, rules?}` (`null` clears persona, size, brief_at, or rules) | Updated dot. |
-| DELETE | `/dots/:id` | `with_duties?` query or `{with_duties?}` body | `{id, name, removed:true}`; 409 if active responsibilities exist without `with_duties`. |
-| GET | `/dots/:id/messages` | `limit?` (1–500), `after?` (positive message ID) | Home conversation messages, oldest first; `after` returns only newer messages. |
-| POST | `/dots/:id/messages` | `{text, author?}` (text nonempty, at most 10,000 characters; author at most 80 characters) | 201 incoming message; starts a detached dot turn immediately when active. |
-| GET | `/duties` | `status?` (`active`, `paused`, `done`, `all`), `dot?` | Duty array. |
-| GET | `/duty-runs` | `after?` (non-negative ID), `dot?` (name or ID), `limit?` (1–500, default 100), `changed_since?` (ISO datetime with timezone) | Duty rounds with duty and dot metadata, oldest first; without `after`, the latest matching rounds. Invalid values return 400. |
-| POST | `/duties` | `{goal, title?, persona?, size?, mode?, project?, assignee?, dot?}` | 201 duty object. |
-| GET | `/duties/:id` | — | Duty with its five recent runs and messages. |
-| PATCH | `/duties/:id` | One or more of `{title?, goal?, persona?, size?, mode?, project?, assignee?, dot?}` (`null` clears persona, size, project, assignee, or dot) | Updated duty. |
-| GET | `/duties/:id/messages` | `limit?` (1–500), `after?` (positive message ID) | Duty messages, oldest first; `after` returns only newer messages. |
-| POST | `/duties/:id/messages` | `{text, author?}` (text nonempty, at most 10,000 characters; author at most 80 characters) | 201 incoming message; wakes the duty. |
-| POST | `/duties/:id/pause` or `/duties/:id/resume` | `{}` | Updated duty. |
-| DELETE | `/duties/:id` | `{}` | `{id, removed:true}`. |
-| POST | `/duties/:id/run` | `{dry_run?}` | 202 detached run PID; 409 if locked. |
-| POST | `/routines/:name/run` | `{}` | 202 `{started:true, routine, pid}`; 409 if locked. |
-| GET | `/runs` | `kind?` (`agent` or `routine`), `name?`, `limit?` (default 50) | Run array, newest first; `task` is shortened to 300 characters. |
-| GET | `/runs/:id` | — | Run with full `task`, `answer_path`, `answer`, `answer_truncated`, `prompt`, `log_tail`, `events`. Missing files return null. |
-| POST | `/runs/:id/messages` | `{message}` (nonempty, at most 10,000 characters) | 201 reply event with `run_name` and `repo`; 409 if run finished. |
-| GET | `/events` | `since?` (event ID, default 0), `run?` (run ID), `direction?` (`in` or `out`), `limit?` (default 100) | Event array with `run_name` and `repo`. |
-| GET | `/presence` | — | Array of live `{session, label, state, cwd, started_at, updated_at, agent_count, agents, events}`. |
-| GET | `/reports` | `source?`, `limit?` (default 50) | Report summaries with `tasks_total` and `tasks_done`, without findings. |
-| GET | `/reports/:id` | — | Report with findings; each finding has `task_status`, plus report `tasks_total` and `tasks_done`. |
-| GET | `/memory` | `scope?`, `q?` (search), `limit?` (default 50) | Memory note array. Scopes: `global`, `persona:<name>`, `project:<name>`, `routine:<name>`. |
-| POST | `/memory` | `{text, scope?, author?}`; defaults `global` and `web` | 201 memory note. |
-| DELETE | `/memory/:id` | `{}` | `{id, removed:true}`; 404 if missing. |
-
-`POST /routines/:name/run` and `POST /duties/:id/run` start their respective CLI runs in the background.
+| GET | `/tasks` | `recurring?` (`1` for recurring tasks), `project?`, `status?`, `assignee?`, `member?`, `done_since?`, `due_before?` | One-off or recurring task array with `project_name`. |
+| GET | `/tasks/runs` | `id?`, `after?`, `team?`, `member?`, `limit?`, `changed_since?` | Recurring task, team, and member rounds, oldest first. |
+| POST | `/tasks` | One-off `{project, title, ...}` or recurring `{title, member, every_minutes\|schedule\|adaptive, ...}` | 201 task object or `{id}`. |
+| GET | `/tasks/:id` | — | One-off task, or recurring task (`rt-*`) with recent runs and messages. |
+| PATCH | `/tasks/:id` | One-off fields or store-owned recurring task fields | Updated task. |
+| DELETE | `/tasks/:id` | `{}` | Remove a store-owned recurring task (`{id, removed:true}`). |
+| POST | `/tasks/:id/comments` | `{body, author?}` | 201 comment object (one-off tasks). |
+| POST | `/tasks/:id/pause`, `/resume`, `/wake`, `/run` | `{}` or `{reason?}` or `{dry_run?}` | Manage or trigger a recurring task (`run` returns 202 with PID; 409 if locked). |
+| GET/POST | `/tasks/:id/messages` | `limit?`, `after?` / `{text, author?}` | Recurring task conversation. |
+| GET | `/personas` | — | Array of `{name, mod, mode, size, dir, description}` like `crewboss personas list --json`. |
+| GET/POST/PATCH/DELETE | `/teams`, `/teams/:id`, `/teams/:id/pause\|resume\|run\|messages` | Team management and conversation | Teams, activity views (with members, recurring tasks, messages, watches), detached runs. |
+| GET/POST/PATCH/DELETE | `/members`, `/members/:id`, `/members/:id/pause\|resume\|run\|messages` | Member management and inbox | Members, shifts, and inboxes. |
+| GET/POST/DELETE | `/watches`, `/watches/:id`, `/watches/:id/pause\|resume\|run` | Watch sensors | Team watches. |
+| GET | `/runs` | `kind?` (`agent`, `task`, `team`, `member`), `name?`, `limit?` (default 50) | Run array, newest first; `task` is shortened to 300 characters. |
+| GET | `/runs/:id` | — | Run with full `task`, `answer_path`, `answer`, `answer_truncated`, `prompt`, `log_tail`, `events`. |
+| POST | `/runs/:id/messages` | `{message, remember?}` | 201 reply event with `run_name` and `repo`; 409 if run finished. |
+| GET | `/events` | `since?`, `run?`, `direction?`, `limit?` | Event array with `run_name`, `repo`, `notify`, `team`. |
+| GET | `/presence` | — | Live main sessions with running agents and latest events. |
+| GET | `/reports`, `/reports/:id` | `source?`, `limit?` | Report summaries and detail with finding task statuses. |
+| GET/POST/DELETE | `/memory`, `/memory/:id` | `scope?`, `q?`, `limit?` / `{text, scope?, author?}` | Scoped memory (`global`, `persona:<name>`, `member:<id>`, `task:<id>`, `team:<id>`, `project:<id>`). |
 
 ## Configuration reference
 
@@ -650,29 +560,31 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | `preamble` | `""` | Text added at the start of every prompt (rules of your workspace). |
 | `write_instructions` | `""` | Added to routines that run in write mode. |
 | `tracker` | `{"type": "local"}` | Where tasks go: `local` (the database), `{"type": "file", "dir": "reports"}` (JSON and Markdown files) or a `command` plugin (see below). |
-| `tasks` | unset | Optional `{"stale_after_days": 14}`; integer 1–365. Enables `task tidy` without a flag and a daily 07:00 local tidy schedule when routines are installed. |
+| `tidy` | unset | Optional `{"stale_after_days": 14}`; integer 1–365. Enables `task tidy` without a flag and a daily 07:00 local tidy schedule when `crewboss install` runs. |
 | `quota` | `null` | `{"command": [...]}`: a plugin that can skip candidates. |
-| `channel` | `null` | `{"command": [...], "options": {}, "timeout_seconds": 30}`: delivers duty messages. |
+| `channel` | `null` | `{"command": [...], "options": {}, "timeout_seconds": 30}`: delivers outgoing team and standalone task messages. |
 | `memory_max_bytes` | `8192` | Size limit of the memory section of each prompt; 0 turns it off. |
 | `memory` | `{"remember_answers":true}` | Set `remember_answers` to `false` to stop `say` from saving answers by default. |
 | `unit_prefix` | `crewboss-` | Prefix of the systemd unit and launchd agent names. |
-| `routines` | `[]` | List of routines. |
+| `tasks` | `[]` | List of config-managed recurring tasks synced into the store. |
 
-Routine keys:
+Config recurring task keys (`tasks[]`):
 
 | Key | Meaning |
 |---|---|
-| `name` | Lowercase name. |
-| `enabled` | `true` or `false`. |
-| `schedule` | systemd `OnCalendar` expression, e.g. `Mon *-*-* 09:00:00` or `hourly` (on macOS, the subset described in [Routines](#routines)). |
-| `size`, or `tool` + `model` (+ `effort`) | Which models may run it. |
-| `prompt` | Markdown file inside the workspace. |
+| `name` | Lowercase name (unique). |
+| `member` | Required owner member name (auto-created on sync if missing). |
+| `role`, `team` | Optional role and team for auto-created member. |
+| `enabled` | `true` (default) or `false`. |
+| `schedule` or `every_minutes` | `OnCalendar` expression (e.g. `Mon *-*-* 09:00:00`, `hourly`) or integer interval in minutes; omit both for adaptive scheduling. |
+| `prompt` or `goal` | Markdown prompt file inside the workspace, or natural-language goal. |
+| `size`, or `tool` + `model` (+ `effort`) | Which models may run it (defaults to member/persona size). |
 | `timeout_minutes` | 1 to 1440. |
-| `project`, `assignee` | Where new tasks go and who gets them (any text your tracker understands). |
+| `project`, `assignee` | Where new tasks and reports go (any text your tracker understands). |
 | `mode` | `read` (default) or `write`. |
 | `collect`, `collect_timeout_minutes` | Shell command whose output the agent receives, and its time limit (default 10, less than `timeout_minutes`). |
-| `allowed_tools` | Claude Code tools allowed without asking (`--allowedTools`, both modes). |
-| `disallowed_tools` | Claude Code tools the agent may never use (`--disallowedTools`, both modes). |
+| `allowed_tools`, `disallowed_tools` | Claude Code tool allow/disallow lists. |
+| `deep_size`, `deep_allow_paid`, `deep_max_per_hour` | Optional deep round escalation settings. |
 | `options` | Free-form object for your own collectors; crewboss ignores it. |
 
 ## Plugins
@@ -681,13 +593,13 @@ Plugins let crewboss talk to your own systems. A plugin is any executable: crewb
 
 ### Channel
 
-An optional `channel` plugin delivers a duty's outgoing messages. It runs once for each pending message and returns an external `ref` that can be used with `duty say --ref`. Its default timeout is 30 seconds; failed deliveries stay pending and `tick` retries them, even when no duty is due.
+An optional `channel` plugin delivers outgoing team and standalone recurring task messages. It runs once for each pending message and returns an external `ref` that can be used with `task say --ref`. Its default timeout is 30 seconds; failed deliveries stay pending and `tick` retries them.
 
 ```json
-"channel": {"command": ["python3", "tools/channel.py"], "options": {"file": "duty-outbox.jsonl"}, "timeout_seconds": 30}
+"channel": {"command": ["python3", "tools/channel.py"], "options": {"file": "outbox.jsonl"}, "timeout_seconds": 30}
 ```
 
-The contract is `stdin: {"op":"send","options":{...},"args":{"duty":{"id":"...","title":"..."},"dot":{"id":"...","name":"..."}|null,"kind":"message|question|error","text":"...","message_id":1}}` and `stdout: {"result":{"ref":"external-id"}}` (or `{"result":{"ref":null}}` / `{"error":"reason"}`). A minimal file channel is:
+The contract is `stdin: {"op":"send","options":{...},"args":{"task":{"id":"...","title":"..."}|null,"team":{"id":"...","name":"..."}|null,"kind":"message|question|error","text":"...","message_id":1}}` and `stdout: {"result":{"ref":"external-id"}}` (or `{"result":{"ref":null}}` / `{"error":"reason"}`). A minimal file channel is:
 
 ```python
 import json, sys
@@ -697,7 +609,7 @@ with open(request["options"]["file"], "a", encoding="utf-8") as out:
 print(json.dumps({"result": {"ref": str(request["args"]["message_id"])}}))
 ```
 
-The file is relative to the workspace root. A separate channel plugin can deliver the same payload elsewhere, route replies to a specific message through `duty say --ref`, and send plain text with no reply target to `crewboss dot say <default dot>`.
+The file is relative to the workspace root. A separate channel plugin can deliver the same payload elsewhere, route replies to a specific message through `task say --ref`, and send plain text with no reply target to `crewboss team say <default team>`.
 
 ### Tracker
 
@@ -741,13 +653,14 @@ stdin `{"candidate": {"tool", "model", "effort"?, "paid"}}`, stdout `{"skip": nu
 |---|---|
 | `.crewboss/crewboss.db` | SQLite database: tasks (local tracker), run history, run events, reports, memory. |
 | `logs/crewboss/agents/<persona>/<date>/` | `prompt.txt`, `agent.log`, `answer.md`, `choice.json` of each agent run. |
-| `logs/crewboss/routines/<routine>/<date>/` | `prompt.txt`, `agent.log`, `answer.md`, `collect.txt`, `status.json` of each routine run. |
+| `logs/crewboss/tasks/<id>/<date>/` | `prompt.txt`, `agent.log`, `answer.md`, `collect.txt`, `status.json` of each recurring task run. |
+| `logs/crewboss/teams/<id>/<date>/` | Logs of each team round (`members/<id>/<date>/` for member shifts). |
 | `reports/` | Tasks and reports, only with the `file` tracker. |
 
 ## Troubleshooting
 
 - **Exit codes:** 0 success, 1 error, 2 wrong usage (or a tracker operation the plugin does not support). `crewboss --help` lists every command.
-- **"Required binary 'claude' not found in PATH":** install the agent CLI, or make sure it is in the `PATH` of the shell (scheduled routines use the `PATH` you had when you ran `routines install`; run it again after fixing it).
+- **"Required binary 'claude' not found in PATH":** install the agent CLI, or make sure it is in the `PATH` of the shell (scheduled jobs use the `PATH` you had when you ran `crewboss install`; run it again after fixing it).
 - **The API says "missing or invalid token":** on an exposed server, open the full link printed by `crewboss serve` or send a Bearer token; the token changes on every start unless you set `CREWBOSS_TOKEN`.
 - **"database schema version N is newer than this crewboss supports":** the workspace was used by a newer crewboss. Upgrade with `npm install -g crewboss`.
 

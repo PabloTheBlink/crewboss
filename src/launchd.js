@@ -1,7 +1,7 @@
 /**
- * macOS scheduling: one launchd agent (~/Library/LaunchAgents/<label>.plist) per enabled
- * routine. The routine `schedule` keeps the systemd OnCalendar syntax and is translated
- * to StartCalendarInterval; forms launchd cannot express are refused before anything is written.
+ * macOS scheduling and OnCalendar parsing: launchd agents (~/Library/LaunchAgents/<label>.plist)
+ * for tick, optional task tidy, and activated mod services, plus OnCalendar parsing and next-run
+ * computation used by tick for recurring tasks.
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -153,17 +153,19 @@ export function nextRunAt(schedule, from = new Date()) {
 
 const xml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
-/** The plist of one routine. */
-export function renderPlist(config, routine, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
-  const label = unitName(config, routine.name);
-  const logFile = path.join(config.logsDir, routine.service ? 'services' : 'routines', `${routine.name}.log`);
-  const args = routine.service ? serviceCommand(routine, { env, nodeCommand }) : [...nodeCommand, binPath, '--config', config.path,
-    ...(routine.tick ? ['tick'] : routine.tidy ? ['task', 'tidy'] : ['routines', 'run', routine.name])];
-  // AbandonProcessGroup would also preserve ordinary service children; detached duty
-  // runs already use a separate group, so stopping tick or a service does not target them.
-  const intervals = (routine.service || routine.tick ? [] : onCalendarToLaunchd(routine.schedule)).map((entry) => [
+/** The plist of tick, tidy, or an activated mod service. */
+export function renderPlist(config, entry, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
+  const label = unitName(config, entry.name);
+  const logFile = entry.service
+    ? path.join(config.logsDir, 'services', `${entry.name}.log`)
+    : path.join(config.logsDir, `${entry.name}.log`);
+  const args = entry.service
+    ? serviceCommand(entry, { env, nodeCommand })
+    : [...nodeCommand, binPath, '--config', config.path, ...(entry.tick ? ['tick'] : ['task', 'tidy'])];
+  // Detached task/member/team runs already use a separate process group, so stopping tick or a service does not target them.
+  const intervals = (entry.service || entry.tick ? [] : onCalendarToLaunchd(entry.schedule)).map((item) => [
     '      <dict>',
-    ...Object.entries(entry).map(([key, value]) => `        <key>${key}</key><integer>${value}</integer>`),
+    ...Object.entries(item).map(([key, value]) => `        <key>${key}</key><integer>${value}</integer>`),
     '      </dict>',
   ].join('\n'));
   return [
@@ -181,16 +183,16 @@ export function renderPlist(config, routine, { env = process.env, nodeCommand = 
     '  <dict>',
     `    <key>PATH</key><string>${xml(env.PATH ?? '')}</string>`,
     `    <key>HOME</key><string>${xml(env.HOME ?? os.homedir())}</string>`,
-    ...(routine.service ? [
+    ...(entry.service ? [
       `    <key>CREWBOSS_CONFIG</key><string>${xml(config.path)}</string>`,
-      `    <key>CREWBOSS_MOD_DIR</key><string>${xml(routine.modDir)}</string>`,
+      `    <key>CREWBOSS_MOD_DIR</key><string>${xml(entry.modDir)}</string>`,
     ] : []),
     '  </dict>',
     `  <key>StandardOutPath</key><string>${xml(logFile)}</string>`,
     `  <key>StandardErrorPath</key><string>${xml(logFile)}</string>`,
-    ...(routine.service ? ['  <key>KeepAlive</key><true/>'] : routine.tick ? ['  <key>StartInterval</key><integer>300</integer>'] : [
+    ...(entry.service ? ['  <key>KeepAlive</key><true/>'] : entry.tick ? ['  <key>StartInterval</key><integer>300</integer>'] : [
       '  <key>StartCalendarInterval</key>', '  <array>', ...intervals, '  </array>']),
-    `  <key>RunAtLoad</key><${routine.service ? 'true' : 'false'}/>`,
+    `  <key>RunAtLoad</key><${entry.service ? 'true' : 'false'}/>`,
     '</dict>',
     '</plist>',
     '',
@@ -208,9 +210,9 @@ export function runLaunchctl(args, { check = true } = {}) {
 }
 
 /**
- * Install a launchd agent per enabled routine and remove those of disabled or deleted
- * ones (every plist with the configured prefix). With uninstall, remove them all.
- * Every schedule is translated before anything is written.
+ * Install launchd agents for tick, optional tidy, and activated mod services, and remove
+ * any leftover plists with the configured prefix (including old per-routine plists).
+ * With uninstall, remove them all.
  */
 export function manageLaunchd(config, {
   uninstall = false,
@@ -224,12 +226,12 @@ export function manageLaunchd(config, {
   const prefix = config.unitPrefix;
   const domain = `gui/${uid}`;
   const desired = uninstall ? [] : [...scheduledEntries(config), ...serviceEntries(config)];
-  const plists = desired.map((routine) => [routine, renderPlist(config, routine, { env, nodeCommand, binPath })]);
+  const plists = desired.map((entry) => [entry, renderPlist(config, entry, { env, nodeCommand, binPath })]);
   fs.mkdirSync(agentsDir, { recursive: true });
-  fs.mkdirSync(path.join(config.logsDir, 'routines'), { recursive: true });
+  fs.mkdirSync(config.logsDir, { recursive: true });
   if (!uninstall && config.services?.length) fs.mkdirSync(path.join(config.logsDir, 'services'), { recursive: true });
 
-  const desiredNames = new Set(desired.map((routine) => routine.name));
+  const desiredNames = new Set(desired.map((entry) => entry.name));
   const existing = fs.readdirSync(agentsDir)
     .filter((file) => file.startsWith(prefix) && file.endsWith('.plist'))
     .map((file) => file.slice(prefix.length, -'.plist'.length));
@@ -238,8 +240,8 @@ export function manageLaunchd(config, {
     launchctl(['bootout', `${domain}/${prefix}${name}`], { check: false });
     fs.rmSync(path.join(agentsDir, `${prefix}${name}.plist`), { force: true });
   }
-  for (const [routine, plist] of plists) {
-    const label = unitName(config, routine.name);
+  for (const [entry, plist] of plists) {
+    const label = unitName(config, entry.name);
     const file = path.join(agentsDir, `${label}.plist`);
     fs.writeFileSync(file, plist, 'utf8');
     launchctl(['bootout', `${domain}/${label}`], { check: false });

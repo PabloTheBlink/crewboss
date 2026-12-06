@@ -17,7 +17,7 @@ export const id = num('Positive run or memory note ID.', { minimum: 1 });
 export const limit = num('Maximum results, from 1 to 500.', { minimum: 1, maximum: 500 });
 export const text = str('Nonempty text.');
 export const taskId = str('Task ID.');
-export const scope = str('Memory scope: global, persona:<name>, project:<id>, routine:<name>, duty:<id>, team:<id>, or member:<id>.');
+export const scope = str('Memory scope: global, persona:<name>, project:<id>, task:<id>, team:<id>, or member:<id>.');
 export const status = str('Task status.', { enum: TASK_STATUSES });
 export const priority = str('Task priority.', { enum: TASK_PRIORITIES });
 export const due = str('Due date as YYYY-MM-DD.');
@@ -53,8 +53,8 @@ export const notFound = (message) => new OperationError(404, message);
 export const conflict = (message) => new OperationError(409, message);
 export const unsupported = (message) => new OperationError(501, message);
 
-const NONEMPTY_KEYS = ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal', 'team', 'member', 'role', 'lead', 'lead_role'];
-const UPDATE_TOOLS = new Set(['task_update', 'duty_update', 'team_update', 'watch_update', 'member_update']);
+const NONEMPTY_KEYS = ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal', 'team', 'member', 'role', 'lead', 'lead_role', 'collect', 'prompt_file', 'schedule'];
+const UPDATE_TOOLS = new Set(['task_update', 'team_update', 'watch_update', 'member_update']);
 
 /** Validate an operation's input against its JSON-schema subset and optional extra validator. */
 export function validateInput(input, inputSchema, toolName, extraValidate = null) {
@@ -89,9 +89,6 @@ export function validateInput(input, inputSchema, toolName, extraValidate = null
       throw new ParamsError(`${key} must not be empty`);
     }
   }
-  if ((toolName === 'duty_add' || toolName === 'duty_update') && typeof input.assignee === 'string' && !input.assignee.trim()) {
-    throw new ParamsError('assignee must not be empty');
-  }
   if (input.message?.length > 10_000) throw new ParamsError('message is longer than 10000 characters');
   if (input.scope !== undefined && !isValidScope(input.scope)) throw new ParamsError('invalid memory scope');
   if (input.due !== undefined && (input.due === 'none' ? toolName !== 'task_update' : !isDueDate(input.due))) {
@@ -108,10 +105,10 @@ export function validateInput(input, inputSchema, toolName, extraValidate = null
 export function typedOperationError(error) {
   if (error instanceof OperationError || error instanceof UnsupportedError || error instanceof TrackerError) return error;
   const msg = error?.message ?? '';
-  if (/^(?:run|task|memory note|team|member|watch|duty|report|duty message ref|message ref) not found|unknown routine/i.test(msg)) {
+  if (/^(?:run|task|memory note|team|member|watch|report|message ref) not found/i.test(msg)) {
     return notFound(msg);
   }
-  if (/(?:already |only active|owns active|cannot remove)/i.test(msg)) return conflict(msg);
+  if (/(?:already |only active|owns |is managed by |cannot remove)/i.test(msg)) return conflict(msg);
   if (/(?:invalid |must |needs |required|cannot be empty|out of range|persona file not found|working directory not found)/i.test(msg)) {
     return badRequest(msg);
   }

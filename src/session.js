@@ -9,14 +9,14 @@ import { NOTIFY_ENV, RUN_ID_ENV } from './events.js';
 export const MESSAGING_SOCKET_ENV = 'CLAUDE_CODE_MESSAGING_SOCKET';
 export const MESSAGING_TOKEN_ENV = 'CLAUDE_CODE_MESSAGING_TOKEN';
 export const UDS_PREFIX = 'uds:';
-export const DUTY_PREFIX = 'duty:';
+export const TASK_PREFIX = 'task:';
 export const TEAM_PREFIX = 'team:';
 export const MEMBER_PREFIX = 'member:';
 
-/** The mailbox owner in a `duty:<id>`, `team:<id>`, or `member:<id>` notify address, or null for any other address. */
+/** The mailbox owner in a `task:<id>`, `team:<id>`, or `member:<id>` notify address, or null for any other address. */
 export function ownerFromAddress(address) {
   if (typeof address !== 'string') return null;
-  for (const [prefix, kind] of [[DUTY_PREFIX, 'duty'], [TEAM_PREFIX, 'team'], [MEMBER_PREFIX, 'member']]) {
+  for (const [prefix, kind] of [[TASK_PREFIX, 'task'], [TEAM_PREFIX, 'team'], [MEMBER_PREFIX, 'member']]) {
     if (address.startsWith(prefix)) {
       const id = address.slice(prefix.length).trim();
       return id ? { kind, id } : null;

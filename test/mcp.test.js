@@ -8,10 +8,10 @@ import { loadConfig } from '../src/config.js';
 import { startMcpServer } from '../src/mcp.js';
 import { OPERATIONS } from '../src/operations.js';
 import { openStore } from '../src/store.js';
-import { fakeLaunch, makeRoutineWorkspace, runCli, sink } from './helpers.js';
+import { fakeLaunch, makeTaskWorkspace, runCli, sink } from './helpers.js';
 
 function fixture() {
-  const ws = makeRoutineWorkspace();
+  const ws = makeTaskWorkspace();
   const calls = [];
   const spawn = (command, args, options) => {
     calls.push({ command, args, options });
@@ -78,19 +78,20 @@ test('MCP exposes HTTP report, status, and presence reads', async () => {
   assert.equal(results[3].result.structuredContent.id, reportId);
 });
 
-test('MCP duty tools cover add list show pause resume remove and detached run', async () => {
+test('MCP recurring task tools cover add list show pause resume remove and detached run', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const duty = db.createDuty({ goal: 'Watch queue', title: 'Queue' });
+  const member = db.createMember({ name: 'Worker' });
+  const task = db.createRecurringTask({ title: 'Queue', goal: 'Watch queue', member_id: member.id });
   db.close();
   const results = await f.ask([
-    f.call('duty_add', { goal: 'Watch backlog' }, 1),
-    f.call('duty_list', {}, 2),
-    f.call('duty_show', { id: duty.id }, 3),
-    f.call('duty_pause', { id: duty.id }, 4),
-    f.call('duty_resume', { id: duty.id }, 5),
-    f.call('duty_run', { id: duty.id }, 6),
-    f.call('duty_remove', { id: duty.id }, 7),
+    f.call('task_add', { title: 'Backlog', goal: 'Watch backlog', member: 'Worker', adaptive: true }, 1),
+    f.call('task_list', { recurring: true, member: 'Worker' }, 2),
+    f.call('task_show', { id: task.id }, 3),
+    f.call('task_pause', { id: task.id }, 4),
+    f.call('task_resume', { id: task.id }, 5),
+    f.call('task_run', { id: task.id }, 6),
+    f.call('task_remove', { id: task.id }, 7),
   ]);
   assert.equal(results[0].result.structuredContent.status, 'active');
   assert.equal(results[1].result.structuredContent.items.length, 2);
@@ -98,79 +99,84 @@ test('MCP duty tools cover add list show pause resume remove and detached run', 
   assert.equal(results[3].result.structuredContent.status, 'paused');
   assert.equal(results[4].result.structuredContent.status, 'active');
   assert.equal(results[5].result.structuredContent.pid, 4343);
-  assert.deepEqual(f.calls[0].args.slice(-3), ['duty', 'run', duty.id]);
+  assert.deepEqual(f.calls[0].args.slice(-3), ['task', 'run', task.id]);
   assert.equal(results[6].result.structuredContent.removed, true);
 });
 
-test('MCP duty_runs filters team rounds and includes a previously started run when it finishes', async () => {
+test('MCP task_runs filters team rounds and includes a previously started run when it finishes', async () => {
   const f = fixture();
   const db = openStore(f.root);
   const team = db.createTeam({ name: 'Test team' });
-  const duty = db.createDuty({ goal: 'Review queue', title: 'Queue', member_id: team.lead.id });
-  const old = db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
-  db.startRun({ kind: 'duty', dutyId: duty.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
+  const task = db.createRecurringTask({ goal: 'Review queue', title: 'Queue', member_id: team.lead.id });
+  const old = db.startRun({ kind: 'task', taskId: task.id, memberId: team.lead.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:00:00.000Z' });
+  db.startRun({ kind: 'task', taskId: task.id, memberId: team.lead.id, name: 'Queue', logDir: null, startedAt: '2026-12-03T09:05:00.000Z' });
   db.db.prepare('UPDATE runs SET status = ?, ended_at = ? WHERE id = ?')
     .run('ok', '2026-12-03T10:05:00.000Z', old);
   db.close();
   const [res, invalid] = await f.ask([
-    f.call('duty_runs', { team: team.id, changed_since: '2026-12-03T10:00:00Z' }, 1),
-    f.call('duty_runs', { limit: 501 }, 2),
+    f.call('task_runs', { team: team.id, changed_since: '2026-12-03T10:00:00Z' }, 1),
+    f.call('task_runs', { limit: 501 }, 2),
   ]);
   assert.deepEqual(res.result.structuredContent.items.map((run) => run.id), [old]);
   assert.deepEqual(res.result.structuredContent.items[0].team, { id: team.id, name: team.name });
   assert.ok(invalid.error || invalid.result.isError);
 });
 
-test('MCP duty_wake wakes an active duty, accumulates reasons and rejects missing or paused duties', async () => {
+test('MCP task_wake wakes an active recurring task, accumulates reasons and rejects missing or paused tasks', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const duty = db.createDuty({ goal: 'Watch queue', title: 'Queue' });
-  const paused = db.createDuty({ goal: 'Paused one', title: 'Paused' });
-  db.setDutyStatus(paused.id, 'paused');
+  const member = db.createMember({ name: 'Worker' });
+  const task = db.createRecurringTask({ goal: 'Watch queue', title: 'Queue', member_id: member.id });
+  const paused = db.createRecurringTask({ goal: 'Paused one', title: 'Paused', member_id: member.id });
+  db.setRecurringTaskStatus(paused.id, 'paused');
   db.close();
   const results = await f.ask([
-    f.call('duty_wake', { id: duty.id }, 1),
-    f.call('duty_wake', { id: duty.id, reason: 'queue grew' }, 2),
-    f.call('duty_wake', { id: duty.id, reason: 'deploy done' }, 3),
-    f.call('duty_wake', { id: 'nope' }, 4),
-    f.call('duty_wake', { id: paused.id, reason: 'x' }, 5),
-    f.call('duty_wake', { id: duty.id, reason: 5 }, 6),
+    f.call('task_wake', { id: task.id }, 1),
+    f.call('task_wake', { id: task.id, reason: 'queue grew' }, 2),
+    f.call('task_wake', { id: task.id, reason: 'deploy done' }, 3),
+    f.call('task_wake', { id: 'rt-nope0000' }, 4),
+    f.call('task_wake', { id: paused.id, reason: 'x' }, 5),
+    f.call('task_wake', { id: task.id, reason: 5 }, 6),
   ]);
   assert.deepEqual(results[0].result.structuredContent.wake_reasons, []);
   assert.deepEqual(results[1].result.structuredContent.wake_reasons, ['queue grew']);
   assert.deepEqual(results[2].result.structuredContent.wake_reasons, ['queue grew', 'deploy done']);
   assert.equal(results[3].result.isError, true);
-  assert.match(results[3].result.structuredContent.error, /duty not found: nope/);
+  assert.match(results[3].result.structuredContent.error, /task not found: rt-nope0000/);
   assert.equal(results[4].result.isError, true);
-  assert.match(results[4].result.structuredContent.error, /only active duties can be woken/);
+  assert.match(results[4].result.structuredContent.error, /only active tasks can be woken/);
   assert.ok(results[5].error || results[5].result.isError);
 });
 
-test('MCP duty_add rejects a missing persona before creation', async () => {
+test('MCP task_add rejects a missing persona before creation', async () => {
   const f = fixture();
-  const [res] = await f.ask([f.call('duty_add', { goal: 'Watch queue', persona: 'nobody' })]);
-  assert.equal(res.result.isError, true);
-  assert.match(res.result.structuredContent.error, /duty persona 'nobody': persona file not found/);
   const db = openStore(f.root);
-  assert.deepEqual(db.listDuties(), []);
+  db.createMember({ name: 'Worker' });
   db.close();
+  const [res] = await f.ask([f.call('task_add', { title: 'Queue', goal: 'Watch queue', member: 'Worker', adaptive: true, persona: 'nobody' })]);
+  assert.equal(res.result.isError, true);
+  assert.match(res.result.structuredContent.error, /task persona 'nobody': persona file not found/);
+  const db2 = openStore(f.root);
+  assert.deepEqual(db2.listRecurringTasks({ source: 'store' }), []);
+  db2.close();
 });
 
-test('MCP duty_update edits fields, clears with null, and validates inputs and persona', async () => {
+test('MCP task_update edits recurring task fields, clears with null, and validates inputs and persona', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const duty = db.createDuty({
-    goal: 'Watch queue', title: 'Queue', persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice',
+  const member = db.createMember({ name: 'Worker' });
+  const task = db.createRecurringTask({
+    goal: 'Watch queue', title: 'Queue', member_id: member.id, persona: 'dev', size: 'small', mode: 'read', project: 'p1', assignee: 'alice',
   });
   db.close();
   const results = await f.ask([
-    f.call('duty_update', { id: duty.id, title: 'New queue', goal: 'Clear queue', mode: 'write', size: 'large' }, 1),
-    f.call('duty_update', { id: duty.id, persona: null, size: null, project: null, assignee: null }, 2),
-    f.call('duty_update', { id: duty.id }, 3),
-    f.call('duty_update', { id: duty.id, persona: 'nobody' }, 4),
-    f.call('duty_update', { id: 'missing', title: 'X' }, 5),
-    f.call('duty_update', { id: duty.id, title: null }, 6),
-    f.call('duty_update', { id: duty.id, assignee: '  ' }, 7),
+    f.call('task_update', { id: task.id, title: 'New queue', goal: 'Clear queue', mode: 'write', size: 'large' }, 1),
+    f.call('task_update', { id: task.id, persona: null, size: null, project: null, assignee: null }, 2),
+    f.call('task_update', { id: task.id }, 3),
+    f.call('task_update', { id: task.id, persona: 'nobody' }, 4),
+    f.call('task_update', { id: 'rt-missing0', title: 'X' }, 5),
+    f.call('task_update', { id: task.id, title: null }, 6),
+    f.call('task_update', { id: task.id, assignee: '  ' }, 7),
   ]);
   assert.equal(results[0].result.structuredContent.title, 'New queue');
   assert.equal(results[0].result.structuredContent.goal, 'Clear queue');
@@ -182,9 +188,9 @@ test('MCP duty_update edits fields, clears with null, and validates inputs and p
   assert.equal(results[1].result.structuredContent.assignee, null);
   assert.equal(results[2].error.code, -32602);
   assert.equal(results[3].result.isError, true);
-  assert.match(results[3].result.structuredContent.error, /duty persona 'nobody': persona file not found/);
+  assert.match(results[3].result.structuredContent.error, /task persona 'nobody': persona file not found/);
   assert.equal(results[4].result.isError, true);
-  assert.match(results[4].result.structuredContent.error, /duty not found: missing/);
+  assert.match(results[4].result.structuredContent.error, /task not found: rt-missing0/);
   assert.equal(results[5].error.code, -32602);
   assert.equal(results[6].error.code, -32602);
 });
@@ -298,7 +304,7 @@ test('MCP events include launcher notify and owning team', async () => {
 test('MCP say remember:false opts out of answer memory', async () => {
   const f = fixture();
   const db = openStore(f.root);
-  const id = db.startRun({ kind: 'routine', name: 'audit' });
+  const id = db.startRun({ kind: 'task', name: 'audit' });
   db.close();
   const [res] = await f.ask([f.call('say', { run_id: id, message: 'skip this', remember: false })]);
   assert.equal(res.result.structuredContent.remembered, false);
@@ -339,15 +345,16 @@ test('MCP task tools cover list, show, add, update, done, and comment', async ()
   assert.equal(rows[5].result.structuredContent.status, 'done');
 });
 
-test('MCP projects_list and routines_list expose tracker projects and display names', async () => {
+test('MCP projects_list and recurring task_list expose tracker projects and synced config tasks', async () => {
   const f = fixture();
   const db = openStore(f.root);
   db.createTask({ project: 'project-20', title: 'One' });
   db.createTask({ project: 'project-20', title: 'Two' });
   db.close();
-  const [projects, routines] = await f.ask([f.call('projects_list', {}, 1), f.call('routines_list', {}, 2)]);
+  const [projects, tasks] = await f.ask([f.call('projects_list', {}, 1), f.call('task_list', { recurring: true }, 2)]);
   assert.deepEqual(projects.result.structuredContent.items, [{ id: 'project-20', name: 'project-20' }]);
-  assert.equal(routines.result.structuredContent.items[0].project_name, 'project-20');
+  assert.equal(tasks.result.structuredContent.items[0].project, 'project-20');
+  assert.equal(tasks.result.structuredContent.items[0].name, 'audit');
 });
 
 test('MCP memory tools cover add, list, search, and remove', async () => {
@@ -365,10 +372,10 @@ test('MCP memory tools cover add, list, search, and remove', async () => {
   assert.equal(rows[3].result.structuredContent.removed, true);
 });
 
-test('MCP routines_list, routine_run, and personas_list return configured entries', async () => {
+test('MCP recurring task_list, task_run, and personas_list return configured entries', async () => {
   const f = fixture();
   const rows = await f.ask([
-    f.call('routines_list', {}, 1), f.call('routine_run', { name: 'audit', dry_run: true }, 2),
+    f.call('task_list', { recurring: true }, 1), f.call('task_run', { id: 'audit', dry_run: true }, 2),
     f.call('personas_list', {}, 3),
   ]);
   assert.equal(rows[0].result.structuredContent.items[0].name, 'audit');
@@ -406,11 +413,11 @@ test('MCP unknown method, parse error, and notifications obey JSON-RPC response 
   assert.ok(f.stdout.text().split('\n').filter(Boolean).every((line) => JSON.parse(line).jsonrpc === '2.0'));
 });
 
-test('MCP reloads changed config while retaining its workspace store', async () => {
+test('MCP reloads changed config and retires removed config tasks while retaining its workspace store', async () => {
   const f = fixture();
   const data = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
-  data.routines = [];
+  data.tasks = [];
   fs.writeFileSync(f.configPath, JSON.stringify(data) + ' ', 'utf8');
-  const [res] = await f.ask([f.call('routines_list')]);
+  const [res] = await f.ask([f.call('task_list', { recurring: true })]);
   assert.deepEqual(res.result.structuredContent, { items: [] });
 });

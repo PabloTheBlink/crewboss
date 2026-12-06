@@ -7,7 +7,9 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { runAgent } from '../src/agent.js';
 import { loadConfig } from '../src/config.js';
-import { runDuty, runMember, runTeam, sayToMember, tick, validateMemberName } from '../src/duties.js';
+import { sayToMember, validateMemberName } from '../src/recurring.js';
+import { runMember, runRecurringTask, runTeam } from '../src/round.js';
+import { tick } from '../src/tick.js';
 import { sayToRun } from '../src/events.js';
 import { startMcpServer } from '../src/mcp.js';
 import { isValidScope } from '../src/memory.js';
@@ -58,7 +60,7 @@ test('migration 23 migrates teams to lead members, moves duty ownership, attribu
   db.prepare(`INSERT INTO memory (scope, text, author, created_at, updated_at)
     VALUES ('team:aa11bb22', 'PREFERENCE: concise summaries', 'team:aa11bb22', ?, ?)`).run(t1, t1);
 
-  assert.equal(migrate(db), 23);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 23)), 23);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
 
   // teams dropped persona/size/mode; duties replaced team_id with member_id.
@@ -204,36 +206,41 @@ test('team round is lead-driven, uses lead role/tier/mode and member memory, and
   f.db.close();
 });
 
-test('duty owned by a member uses member role, tier, and memory, respects member pause, and reports updates to the team lead', async () => {
+test('recurring task owned by a member uses member role, tier, and memory, respects member pause, and reports updates to the team lead', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Ops', lead: 'Alice' }, at);
   const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev', size: 'small' }, at);
   f.db.addMemory({ scope: `member:${bob.id}`, text: 'Bob note: restart workers softly' });
-  const duty = f.db.createDuty({ title: 'Workers', goal: 'Keep workers healthy', member_id: bob.id }, at);
-  assert.equal(duty.member_id, bob.id);
-  assert.equal(duty.team_id, team.id);
+  const task = f.db.createRecurringTask({ title: 'Workers', goal: 'Keep workers healthy', member_id: bob.id }, at);
+  assert.equal(task.member_id, bob.id);
+  assert.equal(task.team_id, team.id);
 
-  // Pausing Bob skips the duty in both tick and runDuty.
+  // Pausing Bob skips the task in both tick and runRecurringTask.
   f.db.setMemberPaused(bob.id, true, at);
   const skippedLaunch = fakeLaunch({ answer: answerWith({ summary: 'Should not run', status: 'active', next_check_in_minutes: 60 }) });
-  assert.equal(await tick(f.config, { store: f.db, clock, launch: skippedLaunch, spawn: fakeDetachedSpawn(), stdout: sink() }), 0);
-  assert.equal(skippedLaunch.calls.length, 0);
-  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: skippedLaunch, stdout: sink() }), 0);
+  const skippedSpawn = fakeDetachedSpawn();
+  assert.equal(await tick(f.config, { store: f.db, clock, launch: skippedLaunch, spawn: skippedSpawn, stdout: sink() }), 0);
+  assert.equal(skippedSpawn.calls.length, 0);
+  assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch: skippedLaunch, stdout: sink() }), 0);
   assert.equal(skippedLaunch.calls.length, 0);
 
-  // Resuming Bob runs the duty with Bob's role, tier (small -> haiku), and member memory.
+  // Resuming Bob runs the task with Bob's role, tier (small -> haiku), and member memory.
   f.db.setMemberPaused(bob.id, false, at);
   const launch = fakeLaunch({
     answer: answerWith({ summary: 'Workers healthy', messages: ['Restarted 1 stale worker.'], status: 'active', next_check_in_minutes: 60 }),
   });
-  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch, stdout: sink() }), 0);
+  assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch, stdout: sink() }), 0);
   assert.equal(launch.calls[0].candidate.model, 'haiku');
   assert.match(launch.calls[0].prompt, /Executing dev soul\./);
   assert.match(launch.calls[0].prompt, /Bob note: restart workers softly/);
 
-  // Run carries member_id = bob.id and update wakes the team lead.
-  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].member_id, bob.id);
-  assert.deepEqual(f.db.unreadTeamUpdates(team.id).map((m) => m.text), ['Restarted 1 stale worker.']);
+  // Run carries member_id = bob.id and update lands in lead's inbox and wakes the team lead.
+  assert.equal(f.db.listRuns({ kind: 'task', taskId: task.id })[0].member_id, bob.id);
+  const leadInbox = f.db.unreadMessages('member', team.lead.id);
+  assert.equal(leadInbox.length, 1);
+  assert.equal(leadInbox[0].kind, 'update');
+  assert.equal(leadInbox[0].author, 'Bob');
+  assert.equal(leadInbox[0].text, 'Workers: Restarted 1 stale worker.');
   assert.deepEqual(f.db.pendingWakeReasons('team', team.id), ['update from Workers']);
   f.db.close();
 });

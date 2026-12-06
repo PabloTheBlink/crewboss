@@ -2,9 +2,9 @@
 import path from 'node:path';
 
 import {
-  resolveTeam, sayToTeam, teamView, validateDutyMessage, validateDutyMessageAfter, validateDutyMessageAuthor,
-  validateMemberRole, validateTeam, validateTeamUpdate,
-} from '../duties.js';
+  resolveTeam, sayToTeam, teamView, validateMemberRole, validateMessage, validateMessageAfter,
+  validateMessageAuthor, validateTeam, validateTeamUpdate,
+} from '../recurring.js';
 import { isLockHeld } from '../lock.js';
 import {
   badRequest, bool, conflict, detached, limit, notFound, nullableStr, num, schema, str, text,
@@ -30,9 +30,9 @@ function formatTeam(view) {
     const last = m.last_run ? `[${m.last_run.status}] ${m.last_run.summary || '(no summary)'}` : 'no runs';
     lines.push(`  ${m.id} ${m.name} [${tags.join(', ')}] (last: ${last})`);
   }
-  lines.push('Responsibilities:');
-  if (!view.responsibilities.length) lines.push('  none');
-  for (const r of view.responsibilities) {
+  lines.push('Recurring tasks:');
+  if (!view.tasks.length) lines.push('  none');
+  for (const r of view.tasks) {
     const state = r.awaiting_reply ? 'waiting for reply' : r.status;
     const last = r.last_run ? `[${r.last_run.status}] ${r.last_run.summary || '(no summary)'}` : 'no runs';
     lines.push(`  ${r.id} [${state}] ${r.title} (next: ${local(r.next_check_at)}, last: ${last})`);
@@ -108,7 +108,7 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.show',
     mcp: 'team_show',
-    description: 'Show a team activity view with members, responsibilities, and recent messages.',
+    description: 'Show a team activity view with members, recurring tasks, and recent messages.',
     inputSchema: schema({ id: teamId }, ['id']),
     http: { method: 'GET', path: '/api/teams/:id', input: ([id]) => ({ id }) },
     cli: { words: 'team show', positionals: ['id'], format: formatTeam },
@@ -173,17 +173,17 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.remove',
     mcp: 'team_remove',
-    description: 'Remove a team (refuses while it owns active responsibilities unless with_duties is true).',
+    description: 'Remove a team (refuses while it owns active recurring tasks unless with_tasks is true).',
     inputSchema: schema({
       id: teamId,
-      with_duties: bool('Also remove all responsibilities owned by this team.'),
+      with_tasks: bool('Also remove all recurring tasks owned by members of this team.'),
     }, ['id']),
     http: {
       method: 'DELETE',
       path: '/api/teams/:id',
       input: ([id], query, body) => ({
         id,
-        with_duties: query.get('with_duties') === 'true' || query.get('with_duties') === '1' || body.with_duties === true,
+        with_tasks: query.get('with_tasks') === 'true' || query.get('with_tasks') === '1' || body.with_tasks === true,
       }),
     },
     cli: {
@@ -193,7 +193,7 @@ export const TEAM_OPERATIONS = [
     },
     handler(ctx, a) {
       let removed;
-      try { removed = ctx.store.removeTeam(a.id, { withDuties: a.with_duties === true }); }
+      try { removed = ctx.store.removeTeam(a.id, { withTasks: a.with_tasks === true }); }
       catch (err) { throw conflict(err.message); }
       if (!removed) throw notFound(`team not found: ${a.id}`);
       return { id: removed.id, name: removed.name, removed: true };
@@ -209,8 +209,8 @@ export const TEAM_OPERATIONS = [
       author: str('Message author, at most 80 characters.'),
     }, ['id', 'text']),
     validate(a) {
-      validateDutyMessage(a.text);
-      validateDutyMessageAuthor(a.author);
+      validateMessage(a.text);
+      validateMessageAuthor(a.author);
     },
     http: {
       method: 'POST',
@@ -243,7 +243,7 @@ export const TEAM_OPERATIONS = [
       limit,
     }, ['id']),
     validate(a) {
-      if (a.after !== undefined) validateDutyMessageAfter(a.after);
+      if (a.after !== undefined) validateMessageAfter(a.after);
     },
     http: {
       method: 'GET',
@@ -259,7 +259,7 @@ export const TEAM_OPERATIONS = [
       const team = needTeam(ctx.store, a.id);
       return ctx.store.listMessages('team', team.id, {
         limit: a.limit ?? 50,
-        after: validateDutyMessageAfter(a.after),
+        after: validateMessageAfter(a.after),
         conversationOnly: true,
       });
     },

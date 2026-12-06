@@ -127,13 +127,13 @@ test('runs: start and finish with duration, tool, model and status', () => {
   assert.equal(run.log_dir, '/logs/x');
   assert.ok(run.duration_ms >= 0);
   assert.match(run.ended_at, /T/);
-  assert.deepEqual(s.listRuns({ kind: 'routine' }), []);
+  assert.deepEqual(s.listRuns({ kind: 'task' }), []);
   s.close();
 });
 
 test('reports keep their findings with task ids and delete them in cascade', () => {
   const s = store();
-  const runId = s.startRun({ kind: 'routine', name: 'audit' });
+  const runId = s.startRun({ kind: 'task', name: 'audit' });
   const reportId = s.recordReport({
     runId, project: 'p', source: 'audit', title: 'audit 2026-11-23 10:00', status: 'issues', summary: 'S', body: 'B',
     findings: [
@@ -211,7 +211,7 @@ test('migration 21 moves duty rounds into runs and preserves run references', ()
 test('runs record the pid of the process that started them', () => {
   const root = tmpDir();
   const s = openStore(root, { pid: 4321 });
-  s.startRun({ kind: 'routine', name: 'audit' });
+  s.startRun({ kind: 'agent', name: 'audit' });
   assert.equal(s.listRuns()[0].pid, 4321);
   s.close();
   const real = openStore(tmpDir());
@@ -223,7 +223,7 @@ test('runs record the pid of the process that started them', () => {
 test('opening the store marks running runs of dead processes as errors', () => {
   const root = tmpDir();
   const dead = openStore(root, { pid: 1111 });
-  const orphan = dead.startRun({ kind: 'routine', name: 'audit' });
+  const orphan = dead.startRun({ kind: 'agent', name: 'audit' });
   dead.close();
   const alive = openStore(root, { pid: 2222, isAlive: () => true });
   const live = alive.startRun({ kind: 'agent', name: 'dev' });

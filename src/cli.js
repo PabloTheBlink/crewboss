@@ -6,7 +6,6 @@ import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
-import { dutyView, memberView, runDuty, runMember, runTeam, teamView, tick } from './duties.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { resolveRunId, runEventsCommand } from './events.js';
 import { initWorkspace } from './init.js';
@@ -15,13 +14,15 @@ import { runModCommand } from './mods.js';
 import { executeOperation, OPERATION_BY_MCP, operationUsage, ParamsError, parseCliOperation } from './operations.js';
 import { PERSONA_MODES } from './personas.js';
 import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from './presence.js';
-import { runRoutine } from './routines.js';
+import { memberView, recurringTaskView, syncConfigTasks, teamView } from './recurring.js';
+import { runMember, runRecurringTask, runTeam } from './round.js';
 import { manageSchedules } from './schedule.js';
 import {
   DEFAULT_HOST, DEFAULT_PORT, exposureWarning, isLoopback, isWildcard, noTokenWarning, parsePublicUrl, startServer,
 } from './server.js';
 import { resolveNotify } from './session.js';
 import { NOTIFY_KINDS, openStore } from './store.js';
+import { tick } from './tick.js';
 import { makeTracker } from './trackers/index.js';
 
 export const USAGE = `usage: crewboss [--config PATH] <command> ...
@@ -38,9 +39,8 @@ commands:
   events [--follow] [--since ID] [--run ID] [--session ADDR | --all-sessions] [--all] [--limit N] [--json]
                                                                               (for the launcher: watch the agents of this session)
   presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for main session hooks)
-  routines run <name> [--dry-run]
-  routines install | uninstall
-  duty run <id> [--dry-run] [--json]
+  install | uninstall                                                         (tick timer, optional tidy unit, mod services)
+  task run <id> [--dry-run] [--json]
   team run <id> [--dry-run] [--json]
   member run <id> [--dry-run] [--json]
   tick
@@ -57,7 +57,8 @@ commands:
 operations (shared with MCP and HTTP; generated from src/operations.js):
 ${operationUsage()}
 
-Memory scopes: global (default for add), persona:<name>, project:<id>, routine:<name>, duty:<id>, team:<id>, member:<id>.
+Recurring tasks use rt-<8-hex> IDs (config/mod tasks also match by name); one-off tracker tasks use tracker IDs.
+Memory scopes: global (default for add), persona:<name>, project:<id>, task:<id>, team:<id>, member:<id>.
 presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
 uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
 the main session label is --label, else <cwd folder>·<short id>; with $CREWBOSS_RUN_ID it does nothing.
@@ -87,8 +88,7 @@ const EVENTS_SPECS = {
   events: { positionals: [], options: ['since', 'run', 'limit', 'session'], flags: ['follow', 'all', 'all-sessions', 'json'] },
 };
 const EXTRA_GROUP_ACTIONS = {
-  routines: ['run', 'install', 'uninstall'],
-  duty: ['run'],
+  task: ['run'],
   team: ['run'],
   member: ['run'],
   presence: PRESENCE_ACTIONS,
@@ -140,19 +140,18 @@ function parseInit(rest) {
   return { initArgs: { dir: values.dir, force: values.force, json: values.json } };
 }
 
-function parseRoutines(rest) {
-  const [action, ...args] = rest;
-  const options = action === 'run'
-    ? { 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } }
-    : { help: { type: 'boolean', short: 'h' } };
-  const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
+function parseInstall(command, rest) {
+  const { values, positionals } = parseArgs({
+    args: rest,
+    options: { help: { type: 'boolean', short: 'h' } },
+    allowPositionals: true, strict: true,
+  });
   if (values.help) return { help: true };
-  if (action === 'run' && positionals.length !== 1) throw new UsageError('routines run needs <name>');
-  if (action !== 'run' && positionals.length) throw new UsageError(`routines ${action} takes no arguments`);
-  return { action, name: positionals[0], dryRun: values['dry-run'] ?? false };
+  if (positionals.length) throw new UsageError(`${command} takes no arguments`);
+  return { uninstall: command === 'uninstall' };
 }
 
-function parseDutyRun(rest) {
+function parseTaskRun(rest) {
   const [, ...args] = rest;
   const { values, positionals } = parseArgs({
     args,
@@ -160,8 +159,8 @@ function parseDutyRun(rest) {
     allowPositionals: true, strict: true,
   });
   if (values.help) return { help: true };
-  if (positionals.length !== 1) throw new UsageError('duty run needs <id>');
-  return { dutyId: positionals[0], dryRun: Boolean(values['dry-run']), json: Boolean(values.json) };
+  if (positionals.length !== 1) throw new UsageError('task run needs <id>');
+  return { taskId: positionals[0], dryRun: Boolean(values['dry-run']), json: Boolean(values.json) };
 }
 
 function parseTeamRun(rest) {
@@ -299,8 +298,10 @@ function parseCommand(argv) {
   if (op) return { ...global, ...op };
   if (global.command === 'init') return { ...global, ...parseInit(global.rest) };
   if (global.command === 'agent') return { ...global, ...parseAgent(global.rest) };
-  if (global.command === 'routines') return { ...global, ...parseRoutines(global.rest) };
-  if (global.command === 'duty') return { ...global, ...parseDutyRun(global.rest) };
+  if (global.command === 'install' || global.command === 'uninstall') {
+    return { ...global, ...parseInstall(global.command, global.rest) };
+  }
+  if (global.command === 'task') return { ...global, ...parseTaskRun(global.rest) };
   if (global.command === 'team') return { ...global, ...parseTeamRun(global.rest) };
   if (global.command === 'member') return { ...global, ...parseMemberRun(global.rest) };
   if (global.command === 'tick') {
@@ -320,9 +321,10 @@ function parseCommand(argv) {
 
 async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
   const { operation, operationInput, operationRef, operationJson } = parsed;
-  const openLocalStore = operation.needsStore === false
+  const needMode = typeof operation.needsStore === 'function' ? operation.needsStore(operationInput) : operation.needsStore;
+  const openLocalStore = needMode === false
     ? false
-    : operation.needsStore === 'local-tracker'
+    : needMode === 'local-tracker'
       ? (!deps.tracker && deps.store === undefined && config.tracker.type === 'local')
       : deps.store === undefined;
   const db = openLocalStore ? openStore(config.root, { reap: !env.CREWBOSS_RUN_ID }) : deps.store;
@@ -348,14 +350,15 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
       return value instanceof Date ? value : new Date(value);
     };
     const now = currentDate();
+    if (db) syncConfigTasks(db, config, now);
     let activeOperation = operation;
     let input = operationInput;
     if (operationRef !== null) {
       const target = db.ownerForRef(operationRef);
-      if (!target || (target.owner_kind !== 'duty' && target.owner_kind !== 'team')) {
+      if (!target || (target.owner_kind !== 'task' && target.owner_kind !== 'team')) {
         throw new Error(`message ref not found: ${operationRef}`);
       }
-      activeOperation = OPERATION_BY_MCP.get(target.owner_kind === 'team' ? 'team_say' : 'duty_say');
+      activeOperation = OPERATION_BY_MCP.get(target.owner_kind === 'team' ? 'team_say' : 'task_say');
       input = { ...input, id: target.owner_id };
     }
     const opCtx = {
@@ -365,7 +368,7 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
       listProjects,
       spawn: deps.spawn ?? nodeSpawn,
       spawnTeam: deps.spawnTeam,
-      spawnDuty: deps.spawnDuty,
+      spawnTask: deps.spawnTask,
       spawnMember: deps.spawnMember,
       lock: deps.lock,
       env,
@@ -383,18 +386,10 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
   }
 }
 
-async function runRoutinesCommand(config, parsed, deps) {
+function runInstallCommand(config, uninstall, deps) {
   const { stdout } = deps;
-  if (parsed.action === 'run') {
-    const routine = config.routines.find((r) => r.name === parsed.name);
-    if (!routine) throw new UsageError(`unknown routine: ${parsed.name}`);
-    return runRoutine(config, routine, {
-      dryRun: parsed.dryRun, tracker: deps.tracker, launch: deps.launch, collect: deps.collect,
-      which: deps.which, stdout, stderr: deps.stderr,
-    });
-  }
   const { scheduler, installed, removed } = manageSchedules(config, {
-    uninstall: parsed.action === 'uninstall',
+    uninstall,
     platform: deps.platform, unitDir: deps.unitDir, systemctl: deps.systemctl,
     agentsDir: deps.agentsDir, launchctl: deps.launchctl, uid: deps.uid,
   });
@@ -468,18 +463,19 @@ export async function main(argv, {
         ...(follow ? { stopped: (deps.untilStopped ?? untilStopped)(), pollMs: deps.pollMs } : {}),
       });
     }
-    if (parsed.command === 'routines') {
-      return await runRoutinesCommand(config, parsed, { ...deps, stdout, stderr });
+    if (parsed.command === 'install' || parsed.command === 'uninstall') {
+      return runInstallCommand(config, parsed.uninstall, { ...deps, stdout, stderr });
     }
     if (parsed.command === 'tick') return await tick(config, { ...deps, env, stdout, stderr });
-    if (parsed.command === 'duty') {
+    if (parsed.command === 'task') {
       const db = deps.store ?? openStore(config.root);
       try {
-        const duty = db.getDuty(parsed.dutyId);
-        if (!duty) throw new Error(`duty not found: ${parsed.dutyId}`);
-        if (parsed.dryRun) return await runDuty(config, duty, { ...deps, store: db, dryRun: true, stdout, stderr });
-        const code = await runDuty(config, duty, { ...deps, store: db, stdout: parsed.json ? { write() {} } : stdout, stderr });
-        if (parsed.json) stdout.write(`${JSON.stringify(dutyView(db, duty.id), null, 2)}\n`);
+        syncConfigTasks(db, config);
+        const task = db.getRecurringTask(parsed.taskId);
+        if (!task) throw new Error(`task not found: ${parsed.taskId}`);
+        if (parsed.dryRun) return await runRecurringTask(config, task, { ...deps, store: db, dryRun: true, stdout, stderr });
+        const code = await runRecurringTask(config, task, { ...deps, store: db, stdout: parsed.json ? { write() {} } : stdout, stderr });
+        if (parsed.json) stdout.write(`${JSON.stringify(recurringTaskView(db, task.id, { logsDir: config.logsDir }), null, 2)}\n`);
         return code;
       } finally { if (!deps.store) db.close(); }
     }

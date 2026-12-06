@@ -4,22 +4,24 @@ import path from 'node:path';
 
 import { ConfigError } from './errors.js';
 import { isDir, isFile } from './fsutil.js';
+import { onCalendarToLaunchd } from './launchd.js';
 import { TOOLS } from './runners/index.js';
 
 export const TIER_SIZES = ['small', 'medium', 'large'];
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const NAME_RE = /^[a-z][a-z0-9_-]*$/;
+export const MEMBER_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N}_-]*(?: [\p{L}\p{N}_-]+)*$/u;
 export const CONFIG_ENV = 'CREWBOSS_CONFIG';
 export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'tracker', 'quota', 'channel', 'routines', 'memory', 'memory_max_bytes', 'ui', 'mods', 'tasks',
+  'tiers', 'tracker', 'quota', 'channel', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
-const MOD_KEYS = new Set(['name', 'description', 'personas', 'routines', 'services', 'ui']);
-const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'routines', 'services']);
+const MOD_KEYS = new Set(['name', 'description', 'personas', 'tasks', 'services', 'ui']);
+const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'tasks', 'services']);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v === undefined ? 'undefined' : JSON.stringify(v));
@@ -152,79 +154,127 @@ export function loadChannel(data) {
     timeout_seconds: validateTimeout(data.timeout_seconds, 30, 'channel') };
 }
 
-const ROUTINE_KEYS = new Set([
-  'name', 'enabled', 'schedule', 'mode', 'size', 'tool', 'model', 'effort', 'prompt', 'collect',
-  'collect_timeout_minutes', 'timeout_minutes', 'project', 'assignee', 'team', 'allowed_tools', 'disallowed_tools', 'options',
+const CONFIG_TASK_KEYS = new Set([
+  'name', 'title', 'enabled', 'member', 'role', 'team', 'schedule', 'every_minutes',
+  'goal', 'prompt', 'collect', 'collect_timeout_minutes', 'timeout_minutes', 'mode',
+  'size', 'tool', 'model', 'effort', 'project', 'assignee',
+  'allowed_tools', 'disallowed_tools', 'options',
+  'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
 ]);
-export const ROUTINE_MODES = ['read', 'write'];
+export const TASK_MODES = ['read', 'write'];
 const MAX_MINUTES = 1440;
+const MAX_EVERY_MINUTES = 7 * 24 * 60;
 
 const nonEmptyString = (v) => typeof v === 'string' && v.trim() !== '';
 const validMinutes = (v) => Number.isInteger(v) && v >= 1 && v <= MAX_MINUTES;
 
-function validateRoutine(routine, seen, root) {
-  if (!isObject(routine)) throw new ConfigError('each routine must be an object');
-  const { name } = routine;
+function validateConfigTask(task, seen, root) {
+  if (!isObject(task)) throw new ConfigError('each task must be an object');
+  const { name } = task;
   if (typeof name !== 'string' || !NAME_RE.test(name) || seen.has(name)) {
-    throw new ConfigError(`invalid or duplicate routine name: ${show(name)}`);
+    throw new ConfigError(`invalid or duplicate task name: ${show(name)}`);
   }
   seen.add(name);
-  const where = `routine '${name}'`;
-  const unknown = unknownKeys(routine, ROUTINE_KEYS);
+  const where = `task '${name}'`;
+  const unknown = unknownKeys(task, CONFIG_TASK_KEYS);
   if (unknown.length) throw new ConfigError(`${where}: unknown keys: ${unknown.join(', ')}`);
-  if (typeof routine.enabled !== 'boolean') throw new ConfigError(`${where}: enabled must be a boolean`);
-  if (!validModel(routine.schedule)) throw new ConfigError(`${where}: invalid schedule`);
-  const mode = routine.mode ?? 'read';
-  if (!ROUTINE_MODES.includes(mode)) throw new ConfigError(`${where}: mode must be read or write`);
 
-  if ('size' in routine) {
-    if ('tool' in routine || 'model' in routine || 'effort' in routine) {
+  if (!nonEmptyString(task.member) || task.member.trim().length > 80 || !MEMBER_NAME_RE.test(task.member.trim())) {
+    throw new ConfigError(`${where}: member must be a valid member name`);
+  }
+  if ('title' in task && !nonEmptyString(task.title)) throw new ConfigError(`${where}: title must be a nonempty string`);
+  if ('role' in task && !nonEmptyString(task.role)) throw new ConfigError(`${where}: role must be a nonempty string`);
+  if ('team' in task && !nonEmptyString(task.team)) throw new ConfigError(`${where}: team must be a nonempty string`);
+  const enabled = 'enabled' in task ? task.enabled : true;
+  if (typeof enabled !== 'boolean') throw new ConfigError(`${where}: enabled must be a boolean`);
+
+  if ('schedule' in task && 'every_minutes' in task) {
+    throw new ConfigError(`${where}: use either schedule or every_minutes, not both`);
+  }
+  if ('schedule' in task) {
+    if (!validModel(task.schedule)) throw new ConfigError(`${where}: invalid schedule`);
+    try { onCalendarToLaunchd(task.schedule); }
+    catch (err) { throw new ConfigError(`${where}: invalid schedule: ${err.message}`); }
+  }
+  if ('every_minutes' in task) {
+    if (!Number.isInteger(task.every_minutes) || task.every_minutes < 1 || task.every_minutes > MAX_EVERY_MINUTES) {
+      throw new ConfigError(`${where}: every_minutes must be an integer from 1 to ${MAX_EVERY_MINUTES}`);
+    }
+  }
+
+  const mode = task.mode ?? 'read';
+  if (!TASK_MODES.includes(mode)) throw new ConfigError(`${where}: mode must be read or write`);
+
+  if ('size' in task) {
+    if ('tool' in task || 'model' in task || 'effort' in task) {
       throw new ConfigError(`${where}: use either size or tool + model, not both`);
     }
-    if (!TIER_SIZES.includes(routine.size)) throw new ConfigError(`${where}: invalid size ${show(routine.size)}`);
-  } else {
-    if (!TOOLS.has(routine.tool)) throw new ConfigError(`${where}: invalid tool ${show(routine.tool)}`);
-    if (!validModel(routine.model)) throw new ConfigError(`${where}: invalid model ${show(routine.model)}`);
-    if ('effort' in routine && !EFFORTS.includes(routine.effort)) {
-      throw new ConfigError(`${where}: invalid effort ${show(routine.effort)}`);
+    if (!TIER_SIZES.includes(task.size)) throw new ConfigError(`${where}: invalid size ${show(task.size)}`);
+  } else if ('tool' in task || 'model' in task || 'effort' in task) {
+    if (!TOOLS.has(task.tool)) throw new ConfigError(`${where}: invalid tool ${show(task.tool)}`);
+    if (!validModel(task.model)) throw new ConfigError(`${where}: invalid model ${show(task.model)}`);
+    if ('effort' in task && !EFFORTS.includes(task.effort)) {
+      throw new ConfigError(`${where}: invalid effort ${show(task.effort)}`);
     }
   }
 
-  if (!nonEmptyString(routine.prompt)) throw new ConfigError(`${where}: missing prompt`);
-  const promptPath = path.resolve(root, routine.prompt);
-  const inside = path.relative(root, promptPath);
-  if (!inside || inside === '..' || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside) || !isFile(promptPath)) {
-    throw new ConfigError(`${where}: prompt must be an existing file inside ${root}`);
+  if (!('prompt' in task) && !('goal' in task)) {
+    throw new ConfigError(`${where}: missing prompt or goal`);
   }
-  if ('collect' in routine && !nonEmptyString(routine.collect)) throw new ConfigError(`${where}: invalid collect command`);
-  if (!validMinutes(routine.timeout_minutes)) throw new ConfigError(`${where}: timeout_minutes must be 1..${MAX_MINUTES}`);
-  if ('collect_timeout_minutes' in routine) {
-    if (!validMinutes(routine.collect_timeout_minutes)) {
+  if ('goal' in task && !nonEmptyString(task.goal)) throw new ConfigError(`${where}: goal must be a nonempty string`);
+  if ('prompt' in task) {
+    if (!nonEmptyString(task.prompt)) throw new ConfigError(`${where}: missing prompt`);
+    const promptPath = path.resolve(root, task.prompt);
+    const inside = path.relative(root, promptPath);
+    if (!inside || inside === '..' || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside) || !isFile(promptPath)) {
+      throw new ConfigError(`${where}: prompt must be an existing file inside ${root}`);
+    }
+  }
+  if ('collect' in task && !nonEmptyString(task.collect)) throw new ConfigError(`${where}: invalid collect command`);
+  if ('timeout_minutes' in task && !validMinutes(task.timeout_minutes)) {
+    throw new ConfigError(`${where}: timeout_minutes must be 1..${MAX_MINUTES}`);
+  }
+  if ('collect_timeout_minutes' in task) {
+    if (!validMinutes(task.collect_timeout_minutes)) {
       throw new ConfigError(`${where}: collect_timeout_minutes must be 1..${MAX_MINUTES}`);
     }
-    if (routine.collect_timeout_minutes >= routine.timeout_minutes) {
+    const effectiveTimeout = task.timeout_minutes ?? 60;
+    if (task.collect_timeout_minutes >= effectiveTimeout) {
       throw new ConfigError(`${where}: collect_timeout_minutes must be less than timeout_minutes`);
     }
   }
-  if (!nonEmptyString(routine.project)) throw new ConfigError(`${where}: project must be a nonempty string`);
-  if (!nonEmptyString(routine.assignee)) throw new ConfigError(`${where}: assignee must be a nonempty string`);
-  if ('team' in routine && !nonEmptyString(routine.team)) throw new ConfigError(`${where}: team must be a nonempty string`);
+  if ('project' in task && !nonEmptyString(task.project)) throw new ConfigError(`${where}: project must be a nonempty string`);
+  if ('assignee' in task && !nonEmptyString(task.assignee)) throw new ConfigError(`${where}: assignee must be a nonempty string`);
+  if ('deep_size' in task && !TIER_SIZES.includes(task.deep_size)) throw new ConfigError(`${where}: invalid deep_size ${show(task.deep_size)}`);
+  if ('deep_allow_paid' in task && typeof task.deep_allow_paid !== 'boolean') {
+    throw new ConfigError(`${where}: deep_allow_paid must be a boolean`);
+  }
+  if ('deep_max_per_hour' in task && (!Number.isInteger(task.deep_max_per_hour) || task.deep_max_per_hour < 0 || task.deep_max_per_hour > 100)) {
+    throw new ConfigError(`${where}: deep_max_per_hour must be an integer from 0 to 100`);
+  }
   const toolList = (key) => {
-    const list = routine[key] ?? [];
+    const list = task[key] ?? [];
     if (!Array.isArray(list) || !list.every(nonEmptyString)) throw new ConfigError(`${where}: ${key} must be a list of names`);
     return list;
   };
   const allowedTools = toolList('allowed_tools');
   const disallowedTools = toolList('disallowed_tools');
-  if ('options' in routine && !isObject(routine.options)) throw new ConfigError(`${where}: options must be an object`);
-  return { ...routine, mode, allowed_tools: allowedTools, disallowed_tools: disallowedTools };
+  if ('options' in task && !isObject(task.options)) throw new ConfigError(`${where}: options must be an object`);
+  return {
+    ...task,
+    member: task.member.trim(),
+    enabled,
+    mode,
+    allowed_tools: allowedTools,
+    disallowed_tools: disallowedTools,
+  };
 }
 
-/** Validate the routines list; prompts must be files inside the root. */
-export function loadRoutines(data, root) {
-  if (!Array.isArray(data)) throw new ConfigError('routines must be a list');
+/** Validate the tasks list; any prompt must be a file inside the root. */
+export function loadTasks(data, root) {
+  if (!Array.isArray(data)) throw new ConfigError('tasks must be a list');
   const seen = new Set();
-  return data.map((routine) => validateRoutine(routine, seen, root));
+  return data.map((task) => validateConfigTask(task, seen, root));
 }
 
 function insideMod(modDir, value, where, { directory = false } = {}) {
@@ -243,14 +293,14 @@ function insideMod(modDir, value, where, { directory = false } = {}) {
   return resolved;
 }
 
-/** Load installed mods and activate only the routines named in crewboss.json. */
-export function loadMods(data, root, workspaceRoutines, { skipMods = false } = {}) {
+/** Load installed mods and activate only the tasks and services named in crewboss.json. */
+export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) {
   if (!isObject(data)) throw new ConfigError('mods must be an object');
   const mods = {};
-  const routines = [...workspaceRoutines];
+  const tasks = [...workspaceTasks];
   const services = [];
   const serviceUnits = new Set();
-  const names = new Set(routines.map((routine) => routine.name));
+  const names = new Set(tasks.map((task) => task.name));
   for (const [name, settings] of Object.entries(data)) {
     if (!NAME_RE.test(name)) throw new ConfigError(`invalid mod name: ${show(name)}`);
     if (!isObject(settings)) throw new ConfigError(`mod ${name}: settings must be an object`);
@@ -262,11 +312,11 @@ export function loadMods(data, root, workspaceRoutines, { skipMods = false } = {
     const selection = (key) => {
       const selected = key in settings ? settings[key] : [];
       if (!Array.isArray(selected) || !selected.every((item) => typeof item === 'string' && NAME_RE.test(item)) || new Set(selected).size !== selected.length) {
-        throw new ConfigError(`mod ${name}: ${key} must be a list of unique ${key === 'routines' ? 'routine' : 'service'} names`);
+        throw new ConfigError(`mod ${name}: ${key} must be a list of unique ${key === 'tasks' ? 'task' : 'service'} names`);
       }
       return selected;
     };
-    const selected = selection('routines');
+    const selected = selection('tasks');
     const selectedServices = selection('services');
     if (skipMods) continue;
     const dir = path.join(root, '.crewboss', 'mods', name);
@@ -276,12 +326,18 @@ export function loadMods(data, root, workspaceRoutines, { skipMods = false } = {
     }
     const { manifest, personasDir, uiDir, declared, declaredServices } = validateModManifest(dir, name);
     for (const item of selected) {
-      const routine = declared.find((entry) => entry.name === item);
-      if (!routine) throw new ConfigError(`mod ${name}: unknown routine ${show(item)}`);
+      const task = declared.find((entry) => entry.name === item);
+      if (!task) throw new ConfigError(`mod ${name}: unknown task ${show(item)}`);
       const qualified = `${name}-${item}`;
-      if (!NAME_RE.test(qualified) || names.has(qualified)) throw new ConfigError(`mod ${name}: routine name clash: ${qualified}`);
+      if (!NAME_RE.test(qualified) || names.has(qualified)) throw new ConfigError(`mod ${name}: task name clash: ${qualified}`);
       names.add(qualified);
-      routines.push({ ...routine, name: qualified, mod: name, modDir: dir, promptPath: path.resolve(dir, routine.prompt) });
+      tasks.push({
+        ...task,
+        name: qualified,
+        mod: name,
+        modDir: dir,
+        ...(task.prompt ? { promptPath: path.resolve(dir, task.prompt) } : {}),
+      });
     }
     for (const item of selectedServices) {
       const service = declaredServices.find((entry) => entry.name === item);
@@ -291,51 +347,53 @@ export function loadMods(data, root, workspaceRoutines, { skipMods = false } = {
       serviceUnits.add(qualified);
       services.push({ ...service, name: qualified, mod: name, modDir: dir });
     }
-    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, uiDir, routines: declared,
+    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, uiDir, tasks: declared,
       services: declaredServices, source: settings.source ?? null, commit: settings.commit ?? null };
   }
-  return { mods, routines, services };
+  return { mods, tasks, services };
 }
 
 /** Validate one installed checkout with the same rules used by loadConfig. */
 export function validateModManifest(dir, name) {
-    const manifestPath = path.join(dir, 'crewboss-mod.json');
-    let manifest;
-    try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); }
-    catch (err) { throw new ConfigError(`mod ${name}: invalid manifest JSON: ${err.message}`); }
-    if (!isObject(manifest)) throw new ConfigError(`mod ${name}: manifest must be an object`);
-    const unknown = unknownKeys(manifest, MOD_KEYS);
-    if (unknown.length) throw new ConfigError(`mod ${name}: unknown manifest keys: ${unknown.join(', ')}`);
-    if (typeof manifest.name !== 'string' || !NAME_RE.test(manifest.name)) throw new ConfigError(`mod ${name}: invalid manifest name: ${show(manifest.name)}`);
-    if (manifest.name !== name) throw new ConfigError(`mod ${name}: manifest name must match installed name`);
-    if ('description' in manifest && typeof manifest.description !== 'string') throw new ConfigError(`mod ${name}: description must be a string`);
-    const personasDir = 'personas' in manifest ? insideMod(dir, manifest.personas, `mod ${name}: personas`, { directory: true }) : null;
-    const uiDir = 'ui' in manifest ? insideMod(dir, manifest.ui, `mod ${name}: ui`, { directory: true }) : null;
-    if (uiDir) {
-      const index = path.join(uiDir, 'index.html');
-      if (!isFile(index) || !fs.realpathSync(index).startsWith(`${fs.realpathSync(uiDir)}${path.sep}`)) {
-        throw new ConfigError(`mod ${name}: ui has no index.html inside its folder: ${uiDir}`);
-      }
+  const manifestPath = path.join(dir, 'crewboss-mod.json');
+  let manifest;
+  try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); }
+  catch (err) { throw new ConfigError(`mod ${name}: invalid manifest JSON: ${err.message}`); }
+  if (!isObject(manifest)) throw new ConfigError(`mod ${name}: manifest must be an object`);
+  const unknown = unknownKeys(manifest, MOD_KEYS);
+  if (unknown.length) throw new ConfigError(`mod ${name}: unknown manifest keys: ${unknown.join(', ')}`);
+  if (typeof manifest.name !== 'string' || !NAME_RE.test(manifest.name)) throw new ConfigError(`mod ${name}: invalid manifest name: ${show(manifest.name)}`);
+  if (manifest.name !== name) throw new ConfigError(`mod ${name}: manifest name must match installed name`);
+  if ('description' in manifest && typeof manifest.description !== 'string') throw new ConfigError(`mod ${name}: description must be a string`);
+  const personasDir = 'personas' in manifest ? insideMod(dir, manifest.personas, `mod ${name}: personas`, { directory: true }) : null;
+  const uiDir = 'ui' in manifest ? insideMod(dir, manifest.ui, `mod ${name}: ui`, { directory: true }) : null;
+  if (uiDir) {
+    const index = path.join(uiDir, 'index.html');
+    if (!isFile(index) || !fs.realpathSync(index).startsWith(`${fs.realpathSync(uiDir)}${path.sep}`)) {
+      throw new ConfigError(`mod ${name}: ui has no index.html inside its folder: ${uiDir}`);
     }
-    const declared = loadRoutines('routines' in manifest ? manifest.routines : [], dir);
-    for (const routine of declared) insideMod(dir, routine.prompt, `mod ${name}: routine '${routine.name}' prompt`);
-    const rawServices = 'services' in manifest ? manifest.services : [];
-    if (!Array.isArray(rawServices)) throw new ConfigError(`mod ${name}: services must be a list`);
-    const serviceNames = new Set();
-    const declaredServices = rawServices.map((service) => {
-      if (!isObject(service)) throw new ConfigError(`mod ${name}: service must be an object`);
-      const unknownService = unknownKeys(service, new Set(['name', 'description', 'command']));
-      if (unknownService.length) throw new ConfigError(`mod ${name}: unknown service keys: ${unknownService.join(', ')}`);
-      if (typeof service.name !== 'string' || !NAME_RE.test(service.name) || serviceNames.has(service.name)) {
-        throw new ConfigError(`mod ${name}: invalid or duplicate service name: ${show(service.name)}`);
-      }
-      serviceNames.add(service.name);
-      if ('description' in service && typeof service.description !== 'string') throw new ConfigError(`mod ${name}: service ${service.name}: description must be a string`);
-      const command = validateCommand(service.command, `mod ${name}: service ${service.name}`).map((arg) =>
-        arg.startsWith('./') ? insideMod(dir, arg, `mod ${name}: service ${service.name} command`) : arg);
-      return { ...service, command };
-    });
-    return { manifest, personasDir, uiDir, declared, declaredServices };
+  }
+  const declared = loadTasks('tasks' in manifest ? manifest.tasks : [], dir);
+  for (const task of declared) {
+    if (task.prompt) insideMod(dir, task.prompt, `mod ${name}: task '${task.name}' prompt`);
+  }
+  const rawServices = 'services' in manifest ? manifest.services : [];
+  if (!Array.isArray(rawServices)) throw new ConfigError(`mod ${name}: services must be a list`);
+  const serviceNames = new Set();
+  const declaredServices = rawServices.map((service) => {
+    if (!isObject(service)) throw new ConfigError(`mod ${name}: service must be an object`);
+    const unknownService = unknownKeys(service, new Set(['name', 'description', 'command']));
+    if (unknownService.length) throw new ConfigError(`mod ${name}: unknown service keys: ${unknownService.join(', ')}`);
+    if (typeof service.name !== 'string' || !NAME_RE.test(service.name) || serviceNames.has(service.name)) {
+      throw new ConfigError(`mod ${name}: invalid or duplicate service name: ${show(service.name)}`);
+    }
+    serviceNames.add(service.name);
+    if ('description' in service && typeof service.description !== 'string') throw new ConfigError(`mod ${name}: service ${service.name}: description must be a string`);
+    const command = validateCommand(service.command, `mod ${name}: service ${service.name}`).map((arg) =>
+      arg.startsWith('./') ? insideMod(dir, arg, `mod ${name}: service ${service.name} command`) : arg);
+    return { ...service, command };
+  });
+  return { manifest, personasDir, uiDir, declared, declaredServices };
 }
 
 /**
@@ -395,11 +453,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
   const root = resolveRoot(data, configPath);
   const unitPrefix = optionalString(data, 'unit_prefix', 'crewboss-');
   if (!/^[A-Za-z0-9_.-]+$/.test(unitPrefix)) throw new ConfigError(`unit_prefix has invalid characters: ${show(unitPrefix)}`);
-  const { mods, routines, services } = loadMods(data.mods ?? {}, root, loadRoutines(data.routines ?? [], root), { skipMods });
-  const routineNames = new Set(routines.map((routine) => routine.name));
-  for (const service of services) {
-    if (routineNames.has(`service-${service.name}`)) throw new ConfigError(`service unit name clash: service-${service.name}`);
-  }
+  const { mods, tasks, services } = loadMods(data.mods ?? {}, root, loadTasks(data.tasks ?? [], root), { skipMods });
   const memoryMaxBytes = data.memory_max_bytes ?? 8192;
   if (!Number.isInteger(memoryMaxBytes) || memoryMaxBytes < 0 || memoryMaxBytes > MAX_MEMORY_BYTES) {
     throw new ConfigError(`memory_max_bytes must be an integer between 0 and ${MAX_MEMORY_BYTES}`);
@@ -408,13 +462,10 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     || data.memory.remember_answers !== undefined && typeof data.memory.remember_answers !== 'boolean')) {
     throw new ConfigError('memory must be an object with optional boolean remember_answers');
   }
-  if (data.tasks !== undefined && (!isObject(data.tasks) || unknownKeys(data.tasks, new Set(['stale_after_days'])).length
-    || !Number.isInteger(data.tasks.stale_after_days)
-    || data.tasks.stale_after_days < 1 || data.tasks.stale_after_days > 365)) {
-    throw new ConfigError('tasks must be an object with stale_after_days integer from 1 to 365');
-  }
-  if (data.tasks?.stale_after_days !== undefined && routines.some((routine) => routine.name === 'tidy')) {
-    throw new ConfigError('routine name tidy is reserved when tasks.stale_after_days is configured');
+  if (data.tidy !== undefined && (!isObject(data.tidy) || unknownKeys(data.tidy, new Set(['stale_after_days'])).length
+    || !Number.isInteger(data.tidy.stale_after_days)
+    || data.tidy.stale_after_days < 1 || data.tidy.stale_after_days > 365)) {
+    throw new ConfigError('tidy must be an object with stale_after_days integer from 1 to 365');
   }
 
   return {
@@ -430,10 +481,10 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     unitPrefix,
     tiers: loadTiers(data.tiers),
     tracker: loadTracker(data.tracker ?? { type: 'local' }),
-    tasks: data.tasks ?? {},
+    tasks,
+    tidy: data.tidy ?? {},
     quota: loadQuota(data.quota),
     channel: loadChannel(data.channel),
-    routines,
     services,
     mods,
     memoryMaxBytes,

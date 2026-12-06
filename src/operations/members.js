@@ -3,9 +3,9 @@ import path from 'node:path';
 
 import { TIER_SIZES } from '../config.js';
 import {
-  memberView, resolveMember, resolveTeam, sayToMember, validateDutyMessage, validateDutyMessageAfter,
-  validateDutyMessageAuthor, validateMember, validateMemberRole, validateMemberUpdate,
-} from '../duties.js';
+  memberView, resolveMember, resolveTeam, sayToMember, validateMember, validateMemberRole,
+  validateMemberUpdate, validateMessage, validateMessageAfter, validateMessageAuthor,
+} from '../recurring.js';
 import { isLockHeld } from '../lock.js';
 import { PERSONA_MODES } from '../personas.js';
 import {
@@ -33,11 +33,11 @@ function formatMember(view) {
     `Role: ${view.role ?? 'none'}`,
     `Size: ${view.size ?? 'automatic'}`,
     `Mode: ${view.mode ?? 'automatic'}`,
-    'Duties:',
+    'Recurring tasks:',
   ];
-  if (!view.duties.length) lines.push('  none');
-  for (const d of view.duties) {
-    lines.push(`  ${d.id} [${d.awaiting_reply ? 'waiting for reply' : d.status}] ${d.title}`);
+  if (!view.tasks.length) lines.push('  none');
+  for (const t of view.tasks) {
+    lines.push(`  ${t.id} [${t.awaiting_reply ? 'waiting for reply' : t.status}] ${t.title}`);
   }
   lines.push('Recent runs:');
   if (!view.runs.length) lines.push('  none');
@@ -123,7 +123,7 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.show',
     mcp: 'member_show',
-    description: 'Show a member with duties, recent runs, and recent messages.',
+    description: 'Show a member with recurring tasks, recent runs, and recent messages.',
     inputSchema: schema({ id: memberId }, ['id']),
     http: { method: 'GET', path: '/api/members/:id', input: ([id]) => ({ id }) },
     cli: { words: 'member show', positionals: ['id'], format: formatMember },
@@ -198,7 +198,7 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.pause',
     mcp: 'member_pause',
-    description: 'Pause a member and its automatic shifts and duties.',
+    description: 'Pause a member and its automatic shifts and recurring tasks.',
     inputSchema: schema({ id: memberId }, ['id']),
     http: { method: 'POST', path: '/api/members/:id/pause', input: ([id]) => ({ id }) },
     cli: { words: 'member pause', positionals: ['id'], format: formatMemberLine },
@@ -223,8 +223,8 @@ export const MEMBER_OPERATIONS = [
       author: str('Message author, at most 80 characters.'),
     }, ['id', 'text']),
     validate(a) {
-      validateDutyMessage(a.text);
-      validateDutyMessageAuthor(a.author);
+      validateMessage(a.text);
+      validateMessageAuthor(a.author);
     },
     http: {
       method: 'POST',
@@ -255,7 +255,7 @@ export const MEMBER_OPERATIONS = [
       limit,
     }, ['id']),
     validate(a) {
-      if (a.after !== undefined) validateDutyMessageAfter(a.after);
+      if (a.after !== undefined) validateMessageAfter(a.after);
     },
     http: { method: 'GET', path: '/api/members/:id/messages', pathParams: ['id'] },
     cli: { words: 'member messages', positionals: ['id'], format: formatMessages },
@@ -263,7 +263,7 @@ export const MEMBER_OPERATIONS = [
       const member = needMember(ctx.store, a.id);
       return ctx.store.listMessages('member', member.id, {
         limit: a.limit ?? 50,
-        after: validateDutyMessageAfter(a.after),
+        after: validateMessageAfter(a.after),
         conversationOnly: true,
       });
     },

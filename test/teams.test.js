@@ -7,7 +7,10 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 import { loadConfig } from '../src/config.js';
-import { buildDutyPrompt, buildTeamPrompt, runDuty, runTeam, sayToDuty, sayToTeam, tick } from '../src/duties.js';
+import { buildTaskPrompt, buildTeamPrompt } from '../src/prompts.js';
+import { isTaskDue, sayToTask, sayToTeam } from '../src/recurring.js';
+import { runRecurringTask, runTeam } from '../src/round.js';
+import { tick } from '../src/tick.js';
 import { deliverToOwner } from '../src/events.js';
 import { startMcpServer } from '../src/mcp.js';
 import { isValidScope } from '../src/memory.js';
@@ -271,19 +274,19 @@ test('migration 22 migrates dots, home duties, messages, runs, wake_reasons, run
   db.close();
 });
 
-test('waking teams and duties via the mailbox makes them due, delivers to prompt, and marks read only after a real round', async () => {
+test('waking teams and recurring tasks via the mailbox makes them due, delivers to prompt, and marks read only after a real round', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Ops', goal: 'Keep latency low' }, at);
-  const duty = f.db.createDuty({ title: 'Queue', goal: 'Drain queue', member_id: team.lead.id, next_check_at: '2026-12-05T00:00:00.000Z' }, at);
-  // Neither is due initially (team has next_check_at = NULL, duty is in the future).
+  const task = f.db.createRecurringTask({ title: 'Queue', goal: 'Drain queue', member_id: team.lead.id, next_check_at: '2026-12-05T00:00:00.000Z' }, at);
+  // Neither is due initially (team has next_check_at = NULL, task is in the future).
   assert.deepEqual(f.db.listDueTeams(at), []);
-  assert.deepEqual(f.db.listDuties({ status: 'active', due: at }), []);
+  assert.equal(isTaskDue(f.db.getRecurringTask(task.id), new Date(at)), false);
 
   // Deliver an `in` wake message via the mailbox to both.
   f.db.deliver('team', team.id, { direction: 'in', kind: 'wake', text: 'latency spiked', at });
-  f.db.deliver('duty', duty.id, { direction: 'in', kind: 'wake', text: 'backlog grew', at });
+  f.db.deliver('task', task.id, { direction: 'in', kind: 'wake', text: 'backlog grew', at });
   assert.deepEqual(f.db.listDueTeams(at).map((t) => t.id), [team.id]);
-  assert.deepEqual(f.db.listDuties({ status: 'active', due: at }).map((d) => d.id), [duty.id]);
+  assert.equal(isTaskDue(f.db.getRecurringTask(task.id), new Date(at)), true);
 
   // Dry run shows the wake message in the prompt without marking it read.
   const dryTeam = sink();
@@ -330,7 +333,7 @@ test('team goal appears at the top of the team frame, supports --goal and --no-g
   assert.equal(runs.length, 1);
   assert.equal(runs[0].kind, 'team');
   assert.equal(runs[0].team_id, created.id);
-  assert.equal(runs[0].duty_id, null);
+  assert.equal(runs[0].task_id, null);
   db.close();
 
   const updated = JSON.parse((await call(['team', 'update', 'Growth', '--goal', 'Reach 200 customers', '--json'])).out);
@@ -367,18 +370,18 @@ test('team say author appears in the team prompt while unlabelled messages remai
   f.db.close();
 });
 
-test('team and duty CLI reject invalid message authors', async () => {
+test('team and task CLI reject invalid message authors', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Helper' }, at);
-  const duty = f.db.createDuty({ title: 'Queue', goal: 'Watch queue', member_id: team.lead.id }, at);
-  const commands = [['team', 'say', 'Helper', 'Hello'], ['duty', 'say', duty.id, 'Hello']];
+  const task = f.db.createRecurringTask({ title: 'Queue', goal: 'Watch queue', member_id: team.lead.id }, at);
+  const commands = [['team', 'say', 'Helper', 'Hello'], ['task', 'say', task.id, 'Hello']];
   for (const command of commands) for (const author of ['Line\nbreak', '  ', 'x'.repeat(81)]) {
     const stderr = sink();
     assert.equal(await runCli([...command, '--author', author], { cwd: f.root, store: f.db, stdout: sink(), stderr }), 2);
     assert.match(stderr.text(), /author/);
   }
   assert.deepEqual(f.db.listMessages('team', team.id), []);
-  assert.deepEqual(f.db.listMessages('duty', duty.id), []);
+  assert.deepEqual(f.db.listMessages('task', task.id), []);
   f.db.close();
 });
 
@@ -421,7 +424,7 @@ test('team add creates a team directly without any home duty and validates team 
   assert.equal(team.lead.name, 'Nova');
   assert.equal(team.goal, 'Ship weekly');
   assert.equal(team.next_check_at, null);
-  assert.equal(f.db.listDuties().length, 0);
+  assert.equal(f.db.listRecurringTasks().length, 0);
   assert.throws(() => f.db.createTeam({ name: 'Nova' }, at), /team already exists: Nova/);
   assert.equal(isValidScope(`team:${team.id}`), true);
   assert.equal(isValidScope('team:not-hex'), false);
@@ -429,10 +432,10 @@ test('team add creates a team directly without any home duty and validates team 
   f.db.close();
 });
 
-test('team say and duty say --ref to a team store message and spawn detached team run', async () => {
+test('team say and task say --ref to a team store message and spawn detached team run', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Watch queue', title: 'Queue', member_id: team.lead.id }, at);
+  const resp = f.db.createRecurringTask({ goal: 'Watch queue', title: 'Queue', member_id: team.lead.id }, at);
   f.db.close();
 
   const spawn = fakeDetachedSpawn();
@@ -450,18 +453,18 @@ test('team say and duty say --ref to a team store message and spawn detached tea
   assert.equal(spawn.calls[0].options.detached, true);
   assert.equal(spawn.calls[0].options.stdio, 'ignore');
 
-  // duty say via --ref pointing to a team message routes to the team and spawns; duty say to a responsibility does not spawn.
+  // task say via --ref pointing to a team message routes to the team and spawns; task say to a recurring task does not spawn.
   const db = openStore(f.root);
   const out = db.deliver('team', team.id, { direction: 'out', kind: 'message', text: 'Working on it', at });
   db.markMessageDelivered(out.id, 'team-ref-1', at);
   db.close();
 
-  assert.equal(await runCli(['duty', 'say', '--ref', 'team-ref-1', 'Thanks', '--json'],
+  assert.equal(await runCli(['task', 'say', '--ref', 'team-ref-1', 'Thanks', '--json'],
     { cwd: f.root, stdout: sink(), stderr: sink(), now: clock, spawn }), 0);
   assert.equal(spawn.calls.length, 2);
   assert.deepEqual(spawn.calls[1].args.slice(-3), ['team', 'run', team.id]);
 
-  assert.equal(await runCli(['duty', 'say', resp.id, 'Keep going', '--json'],
+  assert.equal(await runCli(['task', 'say', resp.id, 'Keep going', '--json'],
     { cwd: f.root, stdout: sink(), stderr: sink(), now: clock, spawn }), 0);
   assert.equal(spawn.calls.length, 2);
 });
@@ -501,39 +504,27 @@ test('locked team keeps incoming message unread and picks it up after the curren
   f.db.close();
 });
 
-test('tick runs due teams in their own process before responsibilities and never queues a team turn behind them', async () => {
+test('tick spawns due teams and recurring tasks detached in their own processes', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Long audit', title: 'Audit', member_id: team.lead.id }, at);
+  const task = f.db.createRecurringTask({ goal: 'Long audit', title: 'Audit', member_id: team.lead.id }, at);
   f.db.deliver('team', team.id, { direction: 'in', kind: 'message', text: 'Quick question', at });
 
-  const order = [];
+  const spawned = [];
   const spawn = (command, args) => {
-    order.push(`spawn:${args.at(-1)}`);
-    return { pid: 6161, on() {}, unref() {} };
-  };
-  const launch = async (candidate, prompt, dir) => {
-    order.push('launch:responsibility');
-    // The team round was already spawned BEFORE this responsibility began.
-    assert.deepEqual(order, [`spawn:${team.id}`, 'launch:responsibility']);
-    // Even while tick.lock is held by tick, a team turn can run independently via runTeam.
-    const teamLaunch = fakeLaunch({ answer: teamResponse({ messages: ['Immediate reply'] }) });
-    assert.equal(await runTeam(f.config, f.db.getTeam(team.id), { store: f.db, clock, launch: teamLaunch, stdout: sink() }), 0);
-    assert.equal(teamLaunch.calls.length, 1);
-    fs.writeFileSync(path.join(dir, 'answer.md'), answerWith({
-      summary: 'Audit complete', next_check_in_minutes: 60, status: 'active',
-    }));
-    return { returncode: 0, duration: 1 };
+    spawned.push(args.slice(-3));
+    return { pid: 6161 + spawned.length, on() {}, unref() {} };
   };
 
-  assert.equal(await tick(f.config, { store: f.db, clock, spawn, launch, stdout: sink() }), 0);
-  assert.deepEqual(order, [`spawn:${team.id}`, 'launch:responsibility']);
-  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: resp.id }).length, 1);
-  assert.equal(f.db.listRuns({ kind: 'team', teamId: team.id }).length, 1);
+  assert.equal(await tick(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
+  assert.deepEqual(spawned, [
+    ['task', 'run', task.id],
+    ['team', 'run', team.id],
+  ]);
   f.db.close();
 });
 
-test('team frame includes goal, responsibilities, rules, unread messages, CLI instructions, and optional next_check', async () => {
+test('team frame includes goal, recurring tasks, rules, unread messages, CLI instructions, and optional next_check', async () => {
   const f = fixture();
   const team = f.db.createTeam({
     name: 'Nova',
@@ -541,11 +532,11 @@ test('team frame includes goal, responsibilities, rules, unread messages, CLI in
     lead_role: 'dev',
     rules: 'allow: publish to our own websites\nask: post on external platforms\nblock: delete data',
   }, at);
-  const resp = f.db.createDuty({ goal: 'Track releases', title: 'Releases', member_id: team.lead.id }, at);
-  const rId = f.db.startRun({ kind: 'duty', dutyId: resp.id, name: 'Queue', logDir: '/tmp/r1', startedAt: at });
+  const resp = f.db.createRecurringTask({ goal: 'Track releases', title: 'Releases', member_id: team.lead.id }, at);
+  const rId = f.db.startRun({ kind: 'task', taskId: resp.id, name: 'Queue', logDir: '/tmp/r1', startedAt: at });
   f.db.finishRun(rId, { status: 'ok', summary: 'All 3 packages green', actions: ['Checked npm'], nextCheckAt: at, endedAt: at });
-  f.db.deliver('duty', resp.id, { direction: 'out', kind: 'question', text: 'May I tag v1.4?', at });
-  f.db.setDutyAwaitingReply(resp.id, true, at);
+  f.db.deliver('task', resp.id, { direction: 'out', kind: 'question', text: 'May I tag v1.4?', at });
+  f.db.setRecurringTaskAwaitingReply(resp.id, true, at);
   f.db.addMemory({ scope: `team:${team.id}`, text: 'PREFERENCE: concise bullet points' });
   f.db.deliver('team', team.id, { direction: 'in', kind: 'message', text: 'How are releases looking?', at });
 
@@ -566,11 +557,11 @@ test('team frame includes goal, responsibilities, rules, unread messages, CLI in
     'allow: publish to our own websites',
     'ask: post on external platforms',
     'block: delete data',
-    'crewboss duty add "<goal>" --member "Nova"',
-    'crewboss duty list --member "Nova"',
+    'crewboss task add "<title>" --member "Nova"',
+    'crewboss task list --recurring --member "Nova"',
     'crewboss member say <name>',
-    'crewboss duty show|update|pause|resume|rm <id>',
-    'crewboss duty say <id>',
+    'crewboss task show|update|pause|resume|rm <id>',
+    'crewboss task say <id>',
     'crewboss agent <persona>',
     'crewboss task',
     `crewboss memory add "<text>" --scope team:${team.id}`,
@@ -634,7 +625,7 @@ test('team rounds schedule an omitted interval and show heartbeat guidance only 
   assert.equal(await runTeam(f.config, team, { store: f.db, clock, launch, stdout: sink() }), 0);
   assert.equal(f.db.getTeam(team.id).next_check_at, new Date(clock() + 180 * 60_000).toISOString());
   assert.match(launch.calls[0].prompt, /# Heartbeat round/);
-  assert.match(launch.calls[0].prompt, /Review your responsibilities and the user's goals/);
+  assert.match(launch.calls[0].prompt, /Review your team's recurring tasks and goals/);
   assert.match(launch.calls[0].prompt, /Relay every concrete result to the user/);
 
   const options = { now: new Date(at) };
@@ -677,22 +668,22 @@ test('team prompt omits Agents section when no personas are configured', () => {
   assert.doesNotMatch(prompt, /# Agents\n/);
 });
 
-test('responsibility without a persona gets the Agents section', () => {
+test('recurring task without a persona gets the Agents section', () => {
   const f = fixture();
   const team = { id: 'team1', name: 'Nova' };
-  const duty = { goal: 'Keep docs accurate', mode: 'write', persona: null };
-  const prompt = buildDutyPrompt(f.config, duty, { team, now: new Date(at) });
+  const task = { goal: 'Keep docs accurate', mode: 'write', persona: null };
+  const prompt = buildTaskPrompt(f.config, task, { team, now: new Date(at) }).prompt;
   assert.match(prompt, /# Agents\n\n- dev: Executing dev soul\./);
   assert.match(prompt, /crewboss agent <name> "<task with all context it needs>"/);
   f.db.close();
 });
 
-test('responsibility with its own or inherited persona omits Agents section', () => {
+test('recurring task with its own or inherited persona omits Agents section', () => {
   const f = fixture();
-  const duty = { goal: 'Keep docs accurate', mode: 'write', persona: null };
+  const task = { goal: 'Keep docs accurate', mode: 'write', persona: null };
   const team = { id: 'team1', name: 'Nova' };
-  assert.doesNotMatch(buildDutyPrompt(f.config, { ...duty, persona: 'dev' }, { team, now: new Date(at) }), /# Agents\n/);
-  assert.doesNotMatch(buildDutyPrompt(f.config, duty, { team, member: { id: 'm1', name: 'Nova', role: 'dev' }, now: new Date(at) }), /# Agents\n/);
+  assert.doesNotMatch(buildTaskPrompt(f.config, { ...task, persona: 'dev' }, { team, now: new Date(at) }).prompt, /# Agents\n/);
+  assert.doesNotMatch(buildTaskPrompt(f.config, task, { team, member: { id: 'm1', name: 'Nova', role: 'dev' }, now: new Date(at) }).prompt, /# Agents\n/);
   f.db.close();
 });
 
@@ -718,7 +709,7 @@ test('team prompt limits the Agents directory to 20 names', () => {
   assert.doesNotMatch(section, /- dev:/);
 });
 
-test('responsibility prompts include team rules above approval guidance, inherit persona, and read team memory', async () => {
+test('recurring task prompts include team rules above approval guidance, inherit persona, and read team memory', async () => {
   const f = fixture();
   const team = f.db.createTeam({
     name: 'Nova',
@@ -726,11 +717,11 @@ test('responsibility prompts include team rules above approval guidance, inherit
     rules: 'allow: update staging docs\nblock: touch billing',
   }, at);
   f.db.addMemory({ scope: `team:${team.id}`, text: 'APPROVED: update staging docs' });
-  const resp = f.db.createDuty({ goal: 'Keep docs accurate', title: 'Docs', member_id: team.lead.id }, at);
+  const resp = f.db.createRecurringTask({ goal: 'Keep docs accurate', title: 'Docs', member_id: team.lead.id }, at);
   assert.equal(resp.persona, null);
 
   const launch = fakeLaunch({ answer: answerWith({ summary: 'Checked docs', next_check_in_minutes: 60, status: 'active' }) });
-  assert.equal(await runDuty(f.config, resp, { store: f.db, clock, launch, stdout: sink() }), 0);
+  assert.equal(await runRecurringTask(f.config, resp, { store: f.db, clock, launch, stdout: sink() }), 0);
 
   const prompt = launch.calls[0].prompt;
   assert.match(prompt, /Executing dev soul\./);
@@ -742,77 +733,75 @@ test('responsibility prompts include team rules above approval guidance, inherit
   f.db.close();
 });
 
-test('outgoing messages carry team info for teams and responsibilities and route replies by ref', async () => {
+test('outgoing messages carry team info for teams and standalone tasks and route replies by ref', async () => {
   const f = fixture({ channel: { command: ['channel'], options: { room: 'main' } } });
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Watch uptime', title: 'Uptime', member_id: team.lead.id }, at);
-  const standalone = f.db.createDuty({ goal: 'Standalone task', title: 'Solo' }, at);
+  const soloMember = f.db.createMember({ name: 'SoloBot' }, at);
+  const standalone = f.db.createRecurringTask({ goal: 'Standalone task', title: 'Solo', member_id: soloMember.id }, at);
 
   const mTeam = f.db.deliver('team', team.id, { direction: 'out', kind: 'message', text: 'Hello from Nova', at });
-  const mResp = f.db.deliver('duty', resp.id, { direction: 'out', kind: 'question', text: 'Restart worker?', at });
-  const mSolo = f.db.deliver('duty', standalone.id, { direction: 'out', kind: 'message', text: 'Solo update', at });
+  const mSolo = f.db.deliver('task', standalone.id, { direction: 'out', kind: 'message', text: 'Solo update', at });
 
   const channelSpawn = pluginSpawn(({ args }) => json({ result: { ref: `ext-${args.message_id}` } }));
   await tick(f.config, {
-    store: f.db, clock, channelSpawn, spawn: fakeDetachedSpawn(),
-    launch: fakeLaunch({ answer: answerWith({ summary: 'ok', next_check_in_minutes: 60, status: 'active' }) }),
-    stdout: sink(),
+    store: f.db, clock, channelSpawn, spawn: fakeDetachedSpawn(), stdout: sink(),
   });
 
   const sent = channelSpawn.calls.map((c) => JSON.parse(c.input).args);
-  assert.deepEqual(sent[0], { duty: null, team: { id: team.id, name: 'Nova' }, kind: 'message', text: 'Hello from Nova', message_id: mTeam.id });
-  assert.deepEqual(sent[1], { duty: { id: resp.id, title: 'Uptime' }, team: { id: team.id, name: 'Nova' }, kind: 'question', text: 'Restart worker?', message_id: mResp.id });
-  assert.deepEqual(sent[2], { duty: { id: standalone.id, title: 'Solo' }, team: null, kind: 'message', text: 'Solo update', message_id: mSolo.id });
+  assert.deepEqual(sent[0], { task: null, team: { id: team.id, name: 'Nova' }, kind: 'message', text: 'Hello from Nova', message_id: mTeam.id });
+  assert.deepEqual(sent[1], { task: { id: standalone.id, title: 'Solo' }, team: null, kind: 'message', text: 'Solo update', message_id: mSolo.id });
 
-  // Reply to responsibility ref goes to the responsibility; team ref goes to the team.
-  assert.deepEqual(f.db.ownerForRef(`ext-${mResp.id}`), { owner_kind: 'duty', owner_id: resp.id });
+  // Reply to task ref goes to the task; team ref goes to the team.
+  assert.deepEqual(f.db.ownerForRef(`ext-${mSolo.id}`), { owner_kind: 'task', owner_id: standalone.id });
   assert.deepEqual(f.db.ownerForRef(`ext-${mTeam.id}`), { owner_kind: 'team', owner_id: team.id });
   f.db.close();
 });
 
-test('responsibility updates stay private, wake the team via mailbox, and are read only after its real round', async () => {
+test('non-lead recurring task messages stay private as lead updates, wake the team, and are read only after its real round', async () => {
   const f = fixture({ channel: { command: ['channel'] } });
-  const team = f.db.createTeam({ name: 'Nova' }, at);
-  const a = f.db.createDuty({ goal: 'Watch traffic', title: 'Traffic', member_id: team.lead.id }, at);
-  const b = f.db.createDuty({ goal: 'Watch releases', title: 'Releases', member_id: team.lead.id }, at);
-  const solo = f.db.createDuty({ goal: 'Watch queue', title: 'Queue' }, at);
+  const team = f.db.createTeam({ name: 'Nova', lead: 'Alice' }, at);
+  const bob = f.db.createMember({ name: 'Bob', team_id: team.id }, at);
+  const soloMember = f.db.createMember({ name: 'SoloBot' }, at);
+  const a = f.db.createRecurringTask({ goal: 'Watch traffic', title: 'Traffic', member_id: bob.id }, at);
+  const b = f.db.createRecurringTask({ goal: 'Watch releases', title: 'Releases', member_id: bob.id }, at);
+  const solo = f.db.createRecurringTask({ goal: 'Watch queue', title: 'Queue', member_id: soloMember.id }, at);
   const sent = pluginSpawn(({ args }) => json({ result: { ref: `ref-${args.message_id}` } }));
-  for (const [duty, note] of [[a, 'Traffic changed enough to review.'], [b, 'Release shipped.']]) {
-    const responsibilityLaunch = fakeLaunch({ answer: answerWith({ summary: note, messages: [note], status: 'active', next_check_in_minutes: 60 }) });
-    await runDuty(f.config, duty, { store: f.db, clock, channelSpawn: sent,
-      launch: responsibilityLaunch, stdout: sink() });
-    assert.match(responsibilityLaunch.calls[0].prompt, /Your messages go to your team, not directly to the user/);
+  for (const [task, note] of [[a, 'Traffic changed enough to review.'], [b, 'Release shipped.']]) {
+    const taskLaunch = fakeLaunch({ answer: answerWith({ summary: note, messages: [note], status: 'active', next_check_in_minutes: 60 }) });
+    await runRecurringTask(f.config, task, { store: f.db, clock, channelSpawn: sent, launch: taskLaunch, stdout: sink() });
+    assert.match(taskLaunch.calls[0].prompt, /Your messages go to your team lead/);
   }
-  await runDuty(f.config, solo, { store: f.db, clock, channelSpawn: sent,
+  await runRecurringTask(f.config, solo, { store: f.db, clock, channelSpawn: sent,
     launch: fakeLaunch({ answer: answerWith({ summary: 'Queue checked', messages: ['Queue checked.'], status: 'active', next_check_in_minutes: 60 }) }), stdout: sink() });
-  const updates = f.db.unreadTeamUpdates(team.id);
-  assert.deepEqual(updates.map((m) => [m.kind, m.duty_title, m.text]), [
-    ['update', 'Traffic', 'Traffic changed enough to review.'], ['update', 'Releases', 'Release shipped.'],
+  const leadUpdates = f.db.unreadMessages('member', team.lead.id);
+  assert.deepEqual(leadUpdates.map((m) => [m.kind, m.author, m.text]), [
+    ['update', 'Bob', 'Traffic: Traffic changed enough to review.'],
+    ['update', 'Bob', 'Releases: Release shipped.'],
   ]);
-  assert.equal(f.db.listMessages('duty', a.id)[0].delivered_at, null);
+  assert.equal(f.db.listMessages('task', a.id)[0].delivered_at, null);
   assert.deepEqual(sent.calls.map((c) => JSON.parse(c.input).args.text), ['Queue checked.']);
   assert.deepEqual(f.db.pendingWakeReasons('team', team.id), ['update from Traffic', 'update from Releases']);
   const dry = sink();
   await runTeam(f.config, f.db.getTeam(team.id), { store: f.db, clock, dryRun: true, stdout: dry });
-  assert.match(dry.text(), /Unread responsibility updates.*Traffic changed enough to review.*Release shipped/s);
-  assert.equal(f.db.unreadTeamUpdates(team.id).length, 2);
+  assert.match(dry.text(), /Unread member updates.*Traffic changed enough to review.*Release shipped/s);
+  assert.equal(f.db.unreadMessages('member', team.lead.id).length, 2);
   const launch = fakeLaunch({ answer: teamResponse({ messages: ['The release shipped, and I’m reviewing traffic.'] }) });
   await runTeam(f.config, f.db.getTeam(team.id), { store: f.db, clock, launch, channelSpawn: sent, stdout: sink() });
   assert.match(launch.calls[0].prompt, /Traffic changed enough to review.*Release shipped/s);
-  assert.equal(f.db.unreadTeamUpdates(team.id).length, 0);
+  assert.equal(f.db.unreadMessages('member', team.lead.id).length, 0);
   assert.deepEqual(sent.calls.map((c) => JSON.parse(c.input).args.text), ['Queue checked.', 'The release shipped, and I’m reviewing traffic.']);
-  assert.ok(f.db.listMessages('duty', a.id).some((m) => m.kind === 'update'));
+  assert.ok(f.db.listMessages('task', a.id).some((m) => m.kind === 'update'));
   f.db.close();
 });
 
-test('responsibility questions and errors still reach the channel with the team label', async () => {
+test('lead recurring task messages, questions, and errors reach the team thread and channel with the team label', async () => {
   const f = fixture({ channel: { command: ['channel'] } });
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Watch traffic', title: 'Traffic', member_id: team.lead.id }, at);
+  const resp = f.db.createRecurringTask({ goal: 'Watch traffic', title: 'Traffic', member_id: team.lead.id }, at);
   const sent = pluginSpawn(({ args }) => json({ result: { ref: `ref-${args.message_id}` } }));
-  await runDuty(f.config, resp, { store: f.db, clock, channelSpawn: sent,
+  await runRecurringTask(f.config, resp, { store: f.db, clock, channelSpawn: sent,
     launch: fakeLaunch({ answer: answerWith({ summary: 'Need approval', question: 'May I publish?', status: 'active', next_check_in_minutes: 60 }) }), stdout: sink() });
-  await runDuty(f.config, resp, { store: f.db, clock, channelSpawn: sent,
+  await runRecurringTask(f.config, resp, { store: f.db, clock, channelSpawn: sent,
     launch: fakeLaunch({ error: new Error('Runner broke') }), stdout: sink(), stderr: sink() });
   const delivered = sent.calls.map((c) => JSON.parse(c.input).args);
   assert.deepEqual(delivered.map((m) => m.kind), ['question', 'error']);
@@ -823,8 +812,8 @@ test('responsibility questions and errors still reach the channel with the team 
 test('daily brief runs once per local day at or after brief_at and not before', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova', brief_at: '09:00' }, at);
-  const resp = f.db.createDuty({ goal: 'Check metrics', title: 'Metrics', member_id: team.lead.id }, at);
-  const rId = f.db.startRun({ kind: 'duty', dutyId: resp.id, name: 'Queue', logDir: '/tmp/m1', startedAt: at });
+  const resp = f.db.createRecurringTask({ goal: 'Check metrics', title: 'Metrics', member_id: team.lead.id, next_check_at: '2026-12-05T00:00:00.000Z' }, at);
+  const rId = f.db.startRun({ kind: 'task', taskId: resp.id, name: 'Queue', logDir: '/tmp/m1', startedAt: at });
   f.db.finishRun(rId, { status: 'ok', summary: 'Traffic up 12%', actions: ['Checked analytics'], nextCheckAt: '2026-12-05T00:00:00.000Z', endedAt: at });
 
   const beforeBrief = () => new Date(2026, 11, 3, 8, 59).getTime();
@@ -844,8 +833,8 @@ test('daily brief runs once per local day at or after brief_at and not before', 
   assert.equal(spawnAt.calls.length, 1);
   assert.deepEqual(spawnAt.calls[0].args.slice(-3), ['team', 'run', team.id]);
 
-  // Execute the team turn at 09:00 local: prompt carries daily brief instruction & responsibility summary, updates last_brief_on.
-  f.db.deliver('duty', resp.id, { direction: 'out', kind: 'update', text: 'Conversion completed; traffic rose.', at });
+  // Execute the team turn at 09:00 local: prompt carries daily brief instruction & task summary, updates last_brief_on.
+  f.db.deliver('task', resp.id, { direction: 'out', kind: 'update', text: 'Conversion completed; traffic rose.', at });
   const briefLaunch = fakeLaunch({ answer: teamResponse({ messages: ['Daily brief: Traffic up 12%.'] }) });
   assert.equal(await runTeam(f.config, f.db.getTeam(team.id), { store: f.db, clock: atBrief, launch: briefLaunch, stdout: sink() }), 0);
   assert.match(briefLaunch.calls[0].prompt, /# Daily brief/);
@@ -867,39 +856,39 @@ test('daily brief runs once per local day at or after brief_at and not before', 
   f.db.close();
 });
 
-test('team rm refuses while owning active responsibilities unless --with-duties is passed', async () => {
+test('team rm refuses while owning active recurring tasks unless --with-tasks is passed', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova' }, at);
-  const resp = f.db.createDuty({ goal: 'Active work', title: 'Work', member_id: team.lead.id }, at);
+  const resp = f.db.createRecurringTask({ goal: 'Active work', title: 'Work', member_id: team.lead.id }, at);
   f.db.close();
 
   const err = sink();
   assert.equal(await runCli(['team', 'rm', 'Nova'], { cwd: f.root, stdout: sink(), stderr: err }), 1);
-  assert.match(err.text(), /owns 1 active responsibility/);
+  assert.match(err.text(), /owns 1 active recurring task/);
 
-  // Pausing allows removing the team while leaving the paused duty unowned (team_id = null).
-  assert.equal(await runCli(['duty', 'pause', resp.id], { cwd: f.root, stdout: sink(), stderr: sink() }), 0);
+  // Pausing allows removing the team while leaving the paused task owned by the detached former lead member (team_id = null).
+  assert.equal(await runCli(['task', 'pause', resp.id], { cwd: f.root, stdout: sink(), stderr: sink() }), 0);
   const out = sink();
   assert.equal(await runCli(['team', 'rm', 'Nova', '--json'], { cwd: f.root, stdout: out, stderr: sink() }), 0);
   assert.equal(JSON.parse(out.text()).removed, true);
 
   const db = openStore(f.root);
   assert.equal(db.getTeam('Nova'), null);
-  assert.equal(db.getDuty(resp.id).team_id, null);
+  assert.equal(db.getRecurringTask(resp.id).team_id, null);
 
-  // With --with-duties, active responsibilities are deleted together with the team.
+  // With --with-tasks, active recurring tasks are deleted together with the team.
   const team2 = db.createTeam({ name: 'Aria' }, at);
-  const active2 = db.createDuty({ goal: 'Still active', title: 'Active2', member_id: team2.lead.id }, at);
+  const active2 = db.createRecurringTask({ goal: 'Still active', title: 'Active2', member_id: team2.lead.id }, at);
   db.close();
 
-  assert.equal(await runCli(['team', 'rm', 'Aria', '--with-duties', '--json'], { cwd: f.root, stdout: sink(), stderr: sink() }), 0);
+  assert.equal(await runCli(['team', 'rm', 'Aria', '--with-tasks', '--json'], { cwd: f.root, stdout: sink(), stderr: sink() }), 0);
   const db2 = openStore(f.root);
   assert.equal(db2.getTeam('Aria'), null);
-  assert.equal(db2.getDuty(active2.id), null);
+  assert.equal(db2.getRecurringTask(active2.id), null);
   db2.close();
 });
 
-test('team CLI and duty --member commands work end to end against a real store', async () => {
+test('team CLI and recurring task --member commands work end to end against a real store', async () => {
   const f = fixture(); f.db.close();
   const call = async (argv, expected = 0, extra = {}) => {
     const stdout = sink(); const stderr = sink();
@@ -921,23 +910,25 @@ test('team CLI and duty --member commands work end to end against a real store',
 
   assert.equal(JSON.parse((await call(['team', 'list', '--json'])).out).length, 1);
 
-  // duty add/list/update --member and --no-member
-  const d1 = JSON.parse((await call(['duty', 'add', 'Check logs', '--title', 'Logs', '--member', 'Alice', '--json'])).out);
-  const d2 = JSON.parse((await call(['duty', 'add', 'Other task', '--title', 'Other', '--json'])).out);
+  const bob = JSON.parse((await call(['member', 'add', 'Bob', '--json'])).out);
+
+  // task add/list/update --member (recurring tasks always require a member)
+  const d1 = JSON.parse((await call(['task', 'add', 'Logs', '--goal', 'Check logs', '--member', 'Alice', '--adaptive', '--json'])).out);
+  const d2 = JSON.parse((await call(['task', 'add', 'Other', '--goal', 'Other task', '--member', 'Bob', '--every', '30', '--json'])).out);
   assert.equal(d1.member_id, created.lead.id);
   assert.equal(d1.team_id, created.id);
-  assert.equal(d2.member_id, null);
+  assert.equal(d2.member_id, bob.id);
   assert.equal(d2.team_id, null);
 
-  const filtered = JSON.parse((await call(['duty', 'list', '--member', 'Alice', '--json'])).out);
+  const filtered = JSON.parse((await call(['task', 'list', '--recurring', '--member', 'Alice', '--json'])).out);
   assert.deepEqual(filtered.map((d) => d.id), [d1.id]);
 
-  const reassigned = JSON.parse((await call(['duty', 'update', d2.id, '--member', created.lead.id, '--json'])).out);
+  const reassigned = JSON.parse((await call(['task', 'update', d2.id, '--member', created.lead.id, '--json'])).out);
   assert.equal(reassigned.member_id, created.lead.id);
   assert.equal(reassigned.team_id, created.id);
-  const detached = JSON.parse((await call(['duty', 'update', d2.id, '--no-member', '--json'])).out);
-  assert.equal(detached.member_id, null);
-  assert.equal(detached.team_id, null);
+  const reassignedBack = JSON.parse((await call(['task', 'update', d2.id, '--member', 'Bob', '--json'])).out);
+  assert.equal(reassignedBack.member_id, bob.id);
+  assert.equal(reassignedBack.team_id, null);
 
   // team show human activity view and JSON
   const spawn = fakeDetachedSpawn();
@@ -951,7 +942,7 @@ test('team CLI and duty --member commands work end to end against a real store',
   const shownJson = JSON.parse((await call(['team', 'show', created.id, '--json'])).out);
   assert.equal(shownJson.members.length, 1);
   assert.equal(shownJson.members[0].name, 'Alice');
-  assert.equal(shownJson.responsibilities.length, 1);
+  assert.equal(shownJson.tasks.length, 1);
   assert.equal(shownJson.messages.length, 1);
 
   // team update + --no-goal + --no-brief + --no-rules
@@ -1018,8 +1009,8 @@ test('team prompts list other teams with status and lookup rules only when anoth
     'crewboss team say <name> "<text>" --author "<your name>"', "Never copy another team's conversation into yours."]) {
     assert.ok(prompt.includes(phrase), phrase);
   }
-  const responsibility = f.db.createDuty({ title: 'Queue', goal: 'Check the queue', member_id: alpha.lead.id }, at);
-  const responsibilityPrompt = buildDutyPrompt(f.config, responsibility, { team: alpha });
+  const responsibility = f.db.createRecurringTask({ title: 'Queue', goal: 'Check the queue', member_id: alpha.lead.id }, at);
+  const responsibilityPrompt = buildTaskPrompt(f.config, responsibility, { team: alpha }).prompt;
   assert.ok(!responsibilityPrompt.includes('# Other teams'));
   const crowded = Array.from({ length: 14 }, (_, i) => ({ id: `other-${i}`, name: `Peer ${String(i).padStart(2, '0')}`,
     status: 'Long update '.repeat(30) }));
@@ -1073,7 +1064,7 @@ test('MCP team list and show expose team status, pause time and message cursor',
   }
 });
 
-test('MCP team tools and duty team parameter work end to end', async () => {
+test('MCP team tools and recurring task member parameter work end to end', async () => {
   const f = fixture(); f.db.close();
   const spawn = fakeDetachedSpawn();
   const stdin = new PassThrough(); const stdout = sink();
@@ -1082,13 +1073,13 @@ test('MCP team tools and duty team parameter work end to end', async () => {
 
   send(1, 'team_add', { name: 'Nova', goal: 'Ship safely', lead_role: 'dev', brief_at: '09:00', rules: 'allow: local' });
   send(2, 'team_list', {});
-  send(3, 'duty_add', { goal: 'Check deploys', title: 'Deploys', member: 'Nova' });
-  send(4, 'duty_list', { member: 'Nova' });
+  send(3, 'task_add', { title: 'Deploys', goal: 'Check deploys', member: 'Nova', adaptive: true });
+  send(4, 'task_list', { recurring: true, member: 'Nova' });
   send(5, 'team_say', { id: 'Nova', text: 'Hi Nova' });
   send(6, 'team_show', { id: 'Nova' });
   send(7, 'team_update', { id: 'Nova', goal: 'Ship fast', brief_at: null, rules: 'ask: external' });
   send(8, 'team_remove', { id: 'Nova' });
-  send(9, 'team_remove', { id: 'Nova', with_duties: true });
+  send(9, 'team_remove', { id: 'Nova', with_tasks: true });
   stdin.end();
   await done;
 
@@ -1097,23 +1088,23 @@ test('MCP team tools and duty team parameter work end to end', async () => {
   assert.equal(team.name, 'Nova');
   assert.equal(team.goal, 'Ship safely');
   assert.equal(responses[1].result.structuredContent.items.length, 1);
-  const duty = responses[2].result.structuredContent;
-  assert.equal(duty.team_id, team.id);
-  assert.deepEqual(responses[3].result.structuredContent.items.map((d) => d.id), [duty.id]);
+  const task = responses[2].result.structuredContent;
+  assert.equal(task.team_id, team.id);
+  assert.deepEqual(responses[3].result.structuredContent.items.map((d) => d.id), [task.id]);
   assert.equal(responses[4].result.structuredContent.text, 'Hi Nova');
   assert.equal(spawn.calls.length, 1);
   assert.deepEqual(spawn.calls[0].args.slice(-3), ['team', 'run', team.id]);
-  assert.equal(responses[5].result.structuredContent.responsibilities.length, 1);
+  assert.equal(responses[5].result.structuredContent.tasks.length, 1);
   assert.equal(responses[5].result.structuredContent.messages.length, 1);
   assert.equal(responses[6].result.structuredContent.goal, 'Ship fast');
   assert.equal(responses[6].result.structuredContent.brief_at, null);
   assert.equal(responses[6].result.structuredContent.rules, 'ask: external');
   assert.equal(responses[7].result.isError, true);
-  assert.match(responses[7].result.structuredContent.error, /active responsibility/);
+  assert.match(responses[7].result.structuredContent.error, /active recurring task/);
   assert.equal(responses[8].result.structuredContent.removed, true);
 });
 
-test('HTTP API /api/teams and /api/duties team routes enforce auth, origin, content-type, and spawn on team messages', async (t) => {
+test('HTTP API /api/teams and /api/tasks team routes enforce auth, origin, content-type, and spawn on team messages', async (t) => {
   const f = fixture(); f.db.close();
   const spawned = [];
   const srv = await startServer(f.config, {
@@ -1147,12 +1138,12 @@ test('HTTP API /api/teams and /api/duties team routes enforce auth, origin, cont
   assert.equal(list.status, 200);
   assert.equal(list.json.length, 1);
 
-  // Create duty attached to team lead member and filter /api/duties?member=Nova
-  const dRes = await httpRequest(srv, 'POST', '/api/duties', { headers: host, body: { goal: 'Check API', member: 'Nova' } });
+  // Create recurring task attached to team lead member and filter /api/tasks?recurring=1&member=Nova
+  const dRes = await httpRequest(srv, 'POST', '/api/tasks', { headers: host, body: { title: 'API', goal: 'Check API', member: 'Nova', adaptive: true } });
   assert.equal(dRes.status, 201);
   assert.equal(dRes.json.member_id, team.lead.id);
   assert.equal(dRes.json.team_id, team.id);
-  const dList = await httpRequest(srv, 'GET', '/api/duties?member=Nova', { headers: host });
+  const dList = await httpRequest(srv, 'GET', '/api/tasks?recurring=1&member=Nova', { headers: host });
   assert.equal(dList.status, 200);
   assert.deepEqual(dList.json.map((d) => d.id), [dRes.json.id]);
 
@@ -1174,7 +1165,7 @@ test('HTTP API /api/teams and /api/duties team routes enforce auth, origin, cont
   // GET /api/teams/:id activity view
   const shown = await httpRequest(srv, 'GET', `/api/teams/${team.id}`, { headers: host });
   assert.equal(shown.status, 200);
-  assert.equal(shown.json.responsibilities.length, 1);
+  assert.equal(shown.json.tasks.length, 1);
   assert.equal(shown.json.messages.length, 1);
 
   // PATCH /api/teams/:id
@@ -1186,9 +1177,9 @@ test('HTTP API /api/teams and /api/duties team routes enforce auth, origin, cont
   assert.equal(patched.json.rules, 'block: delete');
   assert.equal(patched.json.goal, '');
 
-  // DELETE /api/teams/:id refused with 409 while active responsibility exists, allowed with with_duties=true
+  // DELETE /api/teams/:id refused with 409 while active recurring task exists, allowed with with_tasks=true
   assert.equal((await httpRequest(srv, 'DELETE', `/api/teams/${team.id}`, { headers: host, body: {} })).status, 409);
-  const del = await httpRequest(srv, 'DELETE', `/api/teams/${team.id}?with_duties=true`, { headers: host, body: {} });
+  const del = await httpRequest(srv, 'DELETE', `/api/teams/${team.id}?with_tasks=true`, { headers: host, body: {} });
   assert.equal(del.status, 200);
   assert.equal(del.json.removed, true);
   assert.equal((await httpRequest(srv, 'GET', `/api/teams/${team.id}`, { headers: host })).status, 404);
@@ -1212,13 +1203,13 @@ test('migration 20 adds nullable paused_at to existing and new dots', () => {
   db.close();
 });
 
-test('team CLI pause and resume show pause time by name or ID without changing duty status', async () => {
+test('team CLI pause and resume show pause time by name or ID without changing recurring task status', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Helper' }, at);
-  const duty = f.db.createDuty({ title: 'Review', goal: 'Review notes', member_id: team.lead.id }, at);
+  const task = f.db.createRecurringTask({ title: 'Review', goal: 'Review notes', member_id: team.lead.id }, at);
   const run = f.db.startRun({ kind: 'team', teamId: team.id, name: 'Helper', logDir: '/tmp/team-cli-pause', startedAt: at });
   f.db.finishRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at, endedAt: at });
-  f.db.setDutyStatus(duty.id, 'paused', at);
+  f.db.setRecurringTaskStatus(task.id, 'paused', at);
   const call = async (args) => {
     const stdout = sink(); const stderr = sink();
     assert.equal(await runCli(['team', ...args], { cwd: f.root, store: f.db, stdout, stderr, now: clock }), 0, stderr.text());
@@ -1231,55 +1222,59 @@ test('team CLI pause and resume show pause time by name or ID without changing d
   for (const view of [JSON.parse(await call(['list', '--json']))[0], JSON.parse(await call(['show', 'Helper', '--json']))]) {
     assert.deepEqual([view.status, view.paused_at], ['Queue checked', at]);
   }
-  assert.equal(f.db.getDuty(duty.id).status, 'paused');
+  assert.equal(f.db.getRecurringTask(task.id).status, 'paused');
   const resumed = JSON.parse(await call(['resume', team.id, '--json']));
   assert.deepEqual([resumed.status, resumed.paused_at], ['Queue checked', null]);
   assert.doesNotMatch(await call(['show', team.id]), /paused since/);
-  assert.equal(f.db.getDuty(duty.id).status, 'paused');
+  assert.equal(f.db.getRecurringTask(task.id).status, 'paused');
   f.db.close();
 });
 
 test('paused team retains messages and wakes while tick skips rounds, briefs and watches until resume', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Helper', brief_at: '00:00' }, at);
-  const active = f.db.createDuty({ title: 'Active work', goal: 'Review queue', member_id: team.lead.id }, at);
-  const paused = f.db.createDuty({ title: 'Held work', goal: 'Review later', member_id: team.lead.id }, at);
-  f.db.setDutyStatus(paused.id, 'paused', at);
+  const active = f.db.createRecurringTask({ title: 'Active work', goal: 'Review queue', member_id: team.lead.id }, at);
+  const paused = f.db.createRecurringTask({ title: 'Held work', goal: 'Review later', member_id: team.lead.id }, at);
+  f.db.setRecurringTaskStatus(paused.id, 'paused', at);
   const watch = f.db.createWatch({ team_id: team.id, name: 'Queue', command: 'printf stable' }, at);
   f.db.setTeamPaused(team.id, true, at);
   const saySpawn = fakeDetachedSpawn();
   sayToTeam(f.config, f.db, team.id, 'First request', { now: at, spawn: saySpawn });
   sayToTeam(f.config, f.db, team.id, 'Second request', { now: at, spawn: saySpawn });
-  sayToDuty(f.config, f.db, active.id, 'Duty request', { now: at });
-  sayToDuty(f.config, f.db, paused.id, 'Held request', { now: at });
+  sayToTask(f.config, f.db, active.id, 'Task request', { now: at });
+  sayToTask(f.config, f.db, paused.id, 'Held request', { now: at });
   assert.equal(saySpawn.calls.length, 0);
   assert.equal(deliverToOwner(f.db, { notify: `team:${team.id}` }, 'agent finished').delivered, true);
   assert.equal(deliverToOwner(f.db, { notify: `team:${team.id}` }, 'agent blocked').delivered, true);
-  assert.equal(deliverToOwner(f.db, { notify: `duty:${active.id}` }, 'agent failed').delivered, true);
+  assert.equal(deliverToOwner(f.db, { notify: `task:${active.id}` }, 'agent failed').delivered, true);
   f.db.deliver('team', team.id, { direction: 'in', kind: 'wake', text: '', at });
-  f.db.wakeDuty(active.id, null, at);
+  f.db.wakeRecurringTask(active.id, null, at);
   const tickSpawn = fakeDetachedSpawn();
-  const launch = fakeLaunch({ answer: answerWith({ summary: 'Reviewed queue', status: 'active', next_check_in_minutes: 60 }) });
-  const tickOptions = { store: f.db, clock, spawn: tickSpawn, launch, stdout: sink(), stderr: sink() };
+  const tickOptions = { store: f.db, clock, spawn: tickSpawn, stdout: sink(), stderr: sink() };
   assert.equal(await tick(f.config, tickOptions), 0);
   assert.equal(tickSpawn.calls.length, 0);
-  assert.equal(launch.calls.length, 0);
   assert.equal(f.db.getWatch(watch.id).last_run_at, null);
   assert.equal(f.db.getTeam(team.id).last_brief_on, null);
   assert.equal(f.db.unreadMessages('team', team.id, { excludeKind: 'wake' }).length, 2);
   assert.deepEqual(f.db.pendingWakeReasons('team', team.id), ['agent finished', 'agent blocked']);
-  assert.deepEqual(f.db.pendingWakeReasons('duty', active.id), ['agent failed']);
-  assert.equal(f.db.getDuty(paused.id).status, 'paused');
+  assert.deepEqual(f.db.pendingWakeReasons('task', active.id), ['agent failed']);
+  assert.equal(f.db.getRecurringTask(paused.id).status, 'paused');
 
   f.db.setTeamPaused(team.id, false, at);
   assert.equal(await tick(f.config, tickOptions), 0);
-  assert.equal(tickSpawn.calls.length, 1);
-  assert.equal(launch.calls.length, 1);
-  assert.match(launch.calls[0].prompt, /agent failed/);
-  assert.match(launch.calls[0].prompt, /Duty request/);
+  assert.deepEqual(tickSpawn.calls.map((c) => c.args.slice(-3)), [
+    ['task', 'run', active.id],
+    ['team', 'run', team.id],
+  ]);
   assert.ok(f.db.getWatch(watch.id).last_run_at);
-  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: paused.id }).length, 0);
-  assert.equal(f.db.getDuty(paused.id).status, 'paused');
+  assert.equal(f.db.listRuns({ kind: 'task', taskId: paused.id }).length, 0);
+  assert.equal(f.db.getRecurringTask(paused.id).status, 'paused');
+
+  // Execute the spawned recurring task round.
+  const taskLaunch = fakeLaunch({ answer: answerWith({ summary: 'Reviewed queue', status: 'active', next_check_in_minutes: 60 }) });
+  assert.equal(await runRecurringTask(f.config, f.db.getRecurringTask(active.id), { store: f.db, clock, launch: taskLaunch, stdout: sink() }), 0);
+  assert.match(taskLaunch.calls[0].prompt, /agent failed/);
+  assert.match(taskLaunch.calls[0].prompt, /Task request/);
 
   const teamLaunch = fakeLaunch({ answer: teamResponse({ next_check_in_minutes: 180 }) });
   assert.equal(await runTeam(f.config, f.db.getTeam(team.id), { store: f.db, clock, launch: teamLaunch, stdout: sink() }), 0);
@@ -1291,28 +1286,28 @@ test('paused team retains messages and wakes while tick skips rounds, briefs and
   assert.deepEqual(f.db.pendingWakeReasons('team', team.id), []);
   assert.equal(f.db.unreadMessages('team', team.id).length, 0);
   assert.equal(await tick(f.config, tickOptions), 0);
-  assert.equal(tickSpawn.calls.length, 2);
-  assert.equal(launch.calls.length, 1);
+  assert.equal(tickSpawn.calls.length, 3);
+  assert.deepEqual(tickSpawn.calls[2].args.slice(-3), ['team', 'run', team.id]);
   const briefLaunch = fakeLaunch({ answer: teamResponse() });
   assert.equal(await runTeam(f.config, f.db.getTeam(team.id), { store: f.db, clock, launch: briefLaunch, stdout: sink() }), 0);
   assert.match(briefLaunch.calls[0].prompt, /# Daily brief/);
   assert.doesNotMatch(briefLaunch.calls[0].prompt, /agent finished|agent blocked/);
   assert.equal(f.db.getTeam(team.id).last_brief_on, '2026-12-03');
   assert.equal(await tick(f.config, tickOptions), 0);
-  assert.equal(tickSpawn.calls.length, 2);
+  assert.equal(tickSpawn.calls.length, 3);
   f.db.close();
 });
 
-test('a queued team or duty round skips after pause while an already running round can finish', async () => {
+test('a queued team or recurring task round skips after pause while an already running round can finish', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Helper' }, at);
-  const duty = f.db.createDuty({ title: 'Review', goal: 'Review queue', member_id: team.lead.id }, at);
-  f.db.wakeDuty(duty.id, 'queued work', at);
+  const task = f.db.createRecurringTask({ title: 'Review', goal: 'Review queue', member_id: team.lead.id }, at);
+  f.db.wakeRecurringTask(task.id, 'queued work', at);
   f.db.setTeamPaused(team.id, true, at);
   const skippedLaunch = fakeLaunch({ answer: teamResponse() });
-  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: skippedLaunch, stdout: sink() }), 0);
+  assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch: skippedLaunch, stdout: sink() }), 0);
   assert.equal(skippedLaunch.calls.length, 0);
-  assert.deepEqual(f.db.getDuty(duty.id).wake_reasons, ['queued work']);
+  assert.deepEqual(f.db.getRecurringTask(task.id).wake_reasons, ['queued work']);
   assert.equal(await runTeam(f.config, team, { store: f.db, clock, launch: skippedLaunch, stdout: sink() }), 0);
   assert.equal(skippedLaunch.calls.length, 0);
   f.db.setTeamPaused(team.id, false, at);
@@ -1321,8 +1316,8 @@ test('a queued team or duty round skips after pause while an already running rou
     fs.writeFileSync(path.join(dir, 'answer.md'), answerWith({ summary: 'Finished current work', status: 'active', next_check_in_minutes: 60 }));
     return { returncode: 0, duration: 1 };
   };
-  assert.equal(await runDuty(f.config, f.db.getDuty(duty.id), { store: f.db, clock, launch: runningLaunch, stdout: sink() }), 0);
-  assert.equal(f.db.listRuns({ kind: 'duty', dutyId: duty.id })[0].summary, 'Finished current work');
+  assert.equal(await runRecurringTask(f.config, f.db.getRecurringTask(task.id), { store: f.db, clock, launch: runningLaunch, stdout: sink() }), 0);
+  assert.equal(f.db.listRuns({ kind: 'task', taskId: task.id })[0].summary, 'Finished current work');
   assert.equal(f.db.getTeam(team.id).paused_at, at);
   f.db.close();
 });

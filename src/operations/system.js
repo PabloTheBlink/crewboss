@@ -1,13 +1,9 @@
-/** Routines, personas, status, presence, and report operations. */
-import path from 'node:path';
-
+/** Personas, status, presence, and report operations. */
 import { eventView } from '../events.js';
-import { nextRunAt } from '../launchd.js';
-import { isLockHeld } from '../lock.js';
 import { describeConfiguredPersonas } from '../personas.js';
 import { livePresence, presenceLabel } from '../presence.js';
 import { runView } from '../rundir.js';
-import { bool, conflict, detached, id, limit, notFound, parseIntParam, schema, str } from './schema.js';
+import { id, limit, notFound, parseIntParam, schema, str } from './schema.js';
 
 async function reportTaskStatuses(ctx, ids) {
   const unique = [...new Set(ids.filter(Boolean))];
@@ -45,25 +41,6 @@ function formatPersonas(personas) {
   }).join('\n')}\n`;
 }
 
-function formatRoutines(routines, _input, ctx) {
-  const lines = [];
-  if (ctx?.config?.tasks?.stale_after_days !== undefined) {
-    lines.push('tidy             on  task tidy  *-*-* 07:00:00  -  -');
-  }
-  for (const r of routines) {
-    const choice = r.choice.startsWith('size ')
-      ? `size=${r.choice.slice(5)}`
-      : `tool=${r.choice.split(':', 1)[0]} model=${r.choice.slice(r.choice.indexOf(':') + 1)}`;
-    const lastTime = r.last?.started_at ?? '-';
-    const lastStatus = r.last?.status ?? '-';
-    lines.push(
-      `${r.name.padEnd(16)} ${(r.enabled ? 'on' : 'off').padEnd(3)} ${choice}  `
-      + `${r.mod ? `mod=${r.mod}  ` : ''}${r.team ? `team=${r.team}  ` : ''}${r.schedule}  ${lastTime}  ${lastStatus}`,
-    );
-  }
-  return lines.length ? `${lines.join('\n')}\n` : '';
-}
-
 function formatReport(report) {
   const lines = [
     `#${report.id} [${report.status}] ${report.title} (${report.source}, project ${report.project})`,
@@ -80,72 +57,6 @@ function formatReport(report) {
 }
 
 export const SYSTEM_OPERATIONS = [
-  {
-    name: 'routines.list',
-    mcp: 'routines_list',
-    description: 'List configured routines.',
-    inputSchema: schema({}),
-    http: { method: 'GET', path: '/api/routines' },
-    cli: {
-      words: 'routines list',
-      positionals: [],
-      format: formatRoutines,
-    },
-    async handler(ctx) {
-      const { config, store } = ctx;
-      let projects = [];
-      try { projects = await ctx.listProjects(); } catch { /* Routines remain available without project names. */ }
-      const projectNames = new Map(projects.map((project) => [String(project.id), String(project.name)]));
-      return config.routines.map((r) => {
-        let nextRun = null;
-        if (r.enabled) {
-          try { nextRun = nextRunAt(r.schedule, new Date())?.toISOString() ?? null; } catch { /* Unsupported schedule on platform. */ }
-        }
-        return {
-          name: r.name,
-          mod: r.mod ?? null,
-          enabled: r.enabled,
-          schedule: r.schedule,
-          mode: r.mode,
-          team: r.team ?? null,
-          project: r.project,
-          project_name: projectNames.get(String(r.project)) ?? String(r.project),
-          choice: 'size' in r ? `size ${r.size}` : `${r.tool}:${r.model}`,
-          running: isLockHeld(path.join(config.logsDir, 'routines', `${r.name}.lock`)),
-          last: store.listRuns({ kind: 'routine', name: r.name, limit: 1 })[0] ?? null,
-          next_run: nextRun,
-        };
-      });
-    },
-  },
-  {
-    name: 'routine.run',
-    mcp: 'routine_run',
-    description: 'Start a detached routine run.',
-    needsStore: false,
-    inputSchema: schema({
-      name: str('Routine name.'),
-      dry_run: bool('Run without tracker writes.'),
-    }, ['name']),
-    http: {
-      method: 'POST',
-      path: '/api/routines/:name/run',
-      status: 202,
-      input: ([name], _, body) => ({ ...body, name }),
-    },
-    cli: { words: 'routines run', surfaceOnly: true },
-    handler(ctx, a) {
-      const { config, spawn, env } = ctx;
-      if (!config.routines.some((r) => r.name === a.name)) throw notFound(`unknown routine: ${a.name}`);
-      if (isLockHeld(path.join(config.logsDir, 'routines', `${a.name}.lock`))) {
-        throw conflict(`routine ${a.name} is already running`);
-      }
-      const pid = ctx.spawnRoutine
-        ? ctx.spawnRoutine(config, a.name, a.dry_run === true)
-        : detached(spawn, ['routines', 'run', a.name, ...(a.dry_run ? ['--dry-run'] : [])], config, env);
-      return { started: true, routine: a.name, pid };
-    },
-  },
   {
     name: 'personas.list',
     mcp: 'personas_list',
@@ -169,11 +80,11 @@ export const SYSTEM_OPERATIONS = [
     cli: {
       words: 'status',
       positionals: [],
-      format: (s) => `tracker: ${s.tracker}\nroutines: ${s.routines}\nfull-text search: ${s.fullTextSearch ? 'yes' : 'no'}\n`,
+      format: (s) => `tracker: ${s.tracker}\nrecurring tasks: ${s.recurringTasks}\nfull-text search: ${s.fullTextSearch ? 'yes' : 'no'}\n`,
     },
     handler: (ctx) => ({
       tracker: ctx.config.tracker.type,
-      routines: ctx.config.routines.length,
+      recurringTasks: ctx.store.listRecurringTasks({ status: 'all', includeRetired: false }).length,
       fullTextSearch: ctx.store.fts,
     }),
   },

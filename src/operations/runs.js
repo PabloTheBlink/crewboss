@@ -147,8 +147,8 @@ export const RUN_OPERATIONS = [
     mcp: 'runs_list',
     description: 'List recent runs.',
     inputSchema: schema({
-      kind: str('Run kind.', { enum: ['agent', 'routine', 'duty', 'team', 'member'] }),
-      name: str('Persona or routine name.'),
+      kind: str('Run kind.', { enum: ['agent', 'task', 'team', 'member'] }),
+      name: str('Persona, member, team, or task name.'),
       status: str('Run status.', { enum: ['running', 'ok', 'issues', 'error', 'skipped'] }),
       limit,
     }),
@@ -200,7 +200,7 @@ export const RUN_OPERATIONS = [
   {
     name: 'run.say',
     mcp: 'say',
-    description: 'Reply to a running agent or routine; remember the answer by default.',
+    description: 'Reply to a running agent or task; remember the answer by default.',
     inputSchema: schema({
       run_id: id,
       message: text,

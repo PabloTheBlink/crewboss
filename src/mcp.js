@@ -5,6 +5,7 @@ import readline from 'node:readline';
 
 import { loadConfig } from './config.js';
 import { OPERATION_BY_MCP, ParamsError, TOOLS, validateInput } from './operations.js';
+import { syncConfigTasks } from './recurring.js';
 import { openStore } from './store.js';
 import { makeTracker } from './trackers/index.js';
 
@@ -32,6 +33,7 @@ export async function startMcpServer(config, {
   let current = config;
   let configStamp = stamp(config.path);
   let activeTracker = tracker ?? null;
+  syncConfigTasks(db, current);
   const refresh = () => {
     const nextStamp = stamp(config.path);
     if (nextStamp === configStamp) return;
@@ -40,6 +42,7 @@ export async function startMcpServer(config, {
       const next = loadConfig(config.path);
       if (next.root !== current.root) throw new Error(`root changed from ${current.root} to ${next.root}; restart crewboss mcp to use it`);
       current = next;
+      syncConfigTasks(db, current);
       if (!tracker) activeTracker = null;
     } catch (err) { stderr.write(`crewboss mcp: keeping the previous configuration: ${err.message}\n`); }
   };
@@ -77,7 +80,7 @@ export async function startMcpServer(config, {
             protocolVersion: PROTOCOLS.includes(request.params.protocolVersion) ? request.params.protocolVersion : PROTOCOLS[0],
             capabilities: { tools: {} },
             serverInfo: { name: 'crewboss', version: VERSION },
-            instructions: 'Crewboss runs coding agents, routines, tasks, and memory. Agent runs are asynchronous: start one, then poll events and run_show.',
+            instructions: 'Crewboss runs coding agents, teams, members, recurring and one-off tasks, and memory. Agent runs are asynchronous: start one, then poll events and run_show.',
           };
         } else if (request.method === 'ping') result = {};
         else if (request.method === 'tools/list') result = { tools: TOOLS };

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
-import { ROUTINE, answerWith, fakeLaunch, makeRoutineWorkspace, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { RECURRING_TASK, answerWith, fakeLaunch, makeTaskWorkspace, makeWorkspace, sink, tmpDir } from './helpers.js';
 
 async function run(argv, opts = {}) {
   const stdout = sink();
@@ -63,61 +63,66 @@ test('--help prints usage', async () => {
   assert.match(out, /usage: crewboss/);
 });
 
-test('routines list prints the configured routines', async () => {
-  const { root } = makeRoutineWorkspace();
-  const { code, out } = await run(['routines', 'list'], { cwd: root });
+test('task list --recurring prints synced config tasks', async () => {
+  const { root } = makeTaskWorkspace();
+  const { code, out } = await run(['task', 'list', '--recurring'], { cwd: root });
   assert.equal(code, 0);
-  assert.match(out, /^audit\s+on\s+tool=claude model=sonnet {2}hourly {2}- {2}-$/m);
+  assert.match(out, /rt-[a-f0-9]{8}\s+active\s+hourly\s+Ops\s+\[config\] audit/);
 });
 
-test('routines list shows team in text and JSON', async () => {
-  const { root } = makeRoutineWorkspace([{ ...ROUTINE, team: 'Nova' }]);
-  const textResult = await run(['routines', 'list'], { cwd: root });
-  assert.equal(textResult.code, 0);
-  assert.match(textResult.out, /team=Nova/);
-  const jsonResult = await run(['routines', 'list', '--json'], { cwd: root });
+test('task list --recurring shows team in JSON when config task specifies team', async () => {
+  const { root } = makeTaskWorkspace([{ ...RECURRING_TASK, team: 'Nova' }]);
+  const jsonResult = await run(['task', 'list', '--recurring', '--json'], { cwd: root });
   assert.equal(jsonResult.code, 0);
-  assert.equal(JSON.parse(jsonResult.out)[0].team, 'Nova');
+  const [task] = JSON.parse(jsonResult.out);
+  assert.equal(task.team_name, 'Nova');
+  assert.equal(task.member_name, 'Ops');
 });
 
-test('routines run --dry-run prints the report and writes nothing to the file tracker', async () => {
-  const { root } = makeRoutineWorkspace();
+test('task run --dry-run prints candidate and prompt without launching or writing to the file tracker', async () => {
+  const { root } = makeTaskWorkspace();
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Fine', findings: [] }) });
-  const { code, out } = await run(['routines', 'run', 'audit', '--dry-run'], { cwd: root, launch, which: () => '/bin/claude' });
+  const { code, out } = await run(['task', 'run', 'audit', '--dry-run'], { cwd: root, launch, which: () => '/bin/claude' });
   assert.equal(code, 0);
-  assert.match(out, /DRY RUN report audit: audit .* \[ok\]/);
+  assert.equal(launch.calls.length, 0);
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.candidate.model, 'sonnet');
+  assert.match(parsed.prompt, /Audit/);
   assert.ok(!fs.existsSync(path.join(root, 'reports')));
 });
 
-test('routines run publishes to the configured file tracker', async () => {
-  const { root } = makeRoutineWorkspace([ROUTINE], { tracker: { type: 'file', dir: 'out' } });
+test('task run publishes to the configured file tracker', async () => {
+  const { root } = makeTaskWorkspace([RECURRING_TASK], { tracker: { type: 'file', dir: 'out' } });
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Fine', findings: [] }) });
-  const { code, out } = await run(['routines', 'run', 'audit'], { cwd: root, launch, which: () => '/bin/claude' });
+  const { code } = await run(['task', 'run', 'audit'], { cwd: root, launch, which: () => '/bin/claude' });
   assert.equal(code, 0);
-  assert.match(out, /POSTED report audit/);
   assert.equal(fs.readdirSync(path.join(root, 'out', 'audit')).length, 2);
 });
 
-test('routines install and uninstall manage units without calling systemctl for real', async () => {
-  const { root } = makeRoutineWorkspace();
+test('install and uninstall manage only tick (plus tidy/services) and remove leftover routine units', async () => {
+  const { root } = makeTaskWorkspace();
   const unitDir = tmpDir();
+  fs.writeFileSync(path.join(unitDir, 'crewboss-audit.service'), 'legacy');
+  fs.writeFileSync(path.join(unitDir, 'crewboss-audit.timer'), 'legacy');
   const calls = [];
   const systemctl = (args) => { calls.push(args.join(' ')); return 0; };
-  const installed = await run(['routines', 'install'], { cwd: root, unitDir, systemctl, platform: 'linux' });
+  const installed = await run(['install'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(installed.code, 0);
-  assert.match(installed.out, /installed crewboss-audit \(systemd\)/);
-  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-audit.service', 'crewboss-audit.timer', 'crewboss-tick.service', 'crewboss-tick.timer']);
-  const removed = await run(['routines', 'uninstall'], { cwd: root, unitDir, systemctl, platform: 'linux' });
+  assert.match(installed.out, /removed crewboss-audit \(systemd\)/);
+  assert.match(installed.out, /installed crewboss-tick \(systemd\)/);
+  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-tick.service', 'crewboss-tick.timer']);
+  const removed = await run(['uninstall'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(removed.code, 0);
-  assert.match(removed.out, /removed crewboss-audit/);
+  assert.match(removed.out, /removed crewboss-tick/);
   assert.deepEqual(fs.readdirSync(unitDir), []);
-  assert.ok(calls.includes('--user enable --now crewboss-audit.timer'));
   assert.ok(calls.includes('--user disable --now crewboss-audit.timer'));
+  assert.ok(calls.includes('--user enable --now crewboss-tick.timer'));
+  assert.ok(calls.includes('--user disable --now crewboss-tick.timer'));
 });
 
-test('routines usage errors exit 2', async () => {
-  const { root } = makeRoutineWorkspace();
-  for (const argv of [['routines'], ['routines', 'run'], ['routines', 'list', 'extra'], ['routines', 'run', 'ghost'], ['routines', 'install', '--dry-run']]) {
+test('removed routines and duty commands exit 2', async () => {
+  const { root } = makeTaskWorkspace();
+  for (const argv of [['routines', 'list'], ['duty', 'list'], ['install', 'extra'], ['uninstall', '--dry-run'], ['task', 'run']]) {
     const { code, err } = await run(argv, { cwd: root });
     assert.equal(code, 2, argv.join(' '));
     assert.match(err, /^crewboss: error: .+\nRun crewboss --help for usage\.\n$/);
@@ -135,7 +140,7 @@ test('bin/crewboss.js exits 0 and silently when stdout is closed early (EPIPE)',
   const { root, configPath } = makeWorkspace();
   // Enough output (about 600 KB) to overflow the pipe buffer, so the writes really hit a closed pipe.
   for (let i = 0; i < 200; i++) {
-    const { code } = await run(['--config', configPath, 'task', 'add', 'web', `${i} ${'x'.repeat(3000)}`], { cwd: root });
+    const { code } = await run(['--config', configPath, 'task', 'add', `${i} ${'x'.repeat(3000)}`, '--project', 'web'], { cwd: root });
     assert.equal(code, 0);
   }
   const child = spawn(process.execPath, [bin, '--config', configPath, 'task', 'list'], { stdio: ['ignore', 'pipe', 'pipe'] });

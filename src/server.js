@@ -14,13 +14,12 @@ import http from 'node:http';
 import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
-import { spawnDutyRun, spawnMemberRun, spawnTeamRun } from './duties.js';
 import { TrackerError, UnsupportedError } from './errors.js';
 import { buildHttpRoutes, OperationError, ParamsError } from './operations.js';
+import { spawnMemberRun, spawnTaskRun, spawnTeamRun, syncConfigTasks } from './recurring.js';
 import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './rundir.js';
 import { openStore } from './store.js';
 import { makeTracker } from './trackers/index.js';
-import { BIN_PATH } from './units.js';
 
 export { MAX_ANSWER_BYTES, readCapped, taskFromPrompt };
 
@@ -64,11 +63,11 @@ export function isLoopback(host) {
 export function exposureWarning(host) {
   if (isLoopback(host)) return null;
   return `warning: crewboss serve listens on ${host} and is reachable from the network; `
-    + 'anyone with the token can read and change tasks and memory and run routines';
+    + 'anyone with the token can read and change tasks and memory and run agents';
 }
 
 export function noTokenWarning() {
-  return 'warning: crewboss serve is running without token authentication; anyone who can reach the URL can control agents, tasks and routines';
+  return 'warning: crewboss serve is running without token authentication; anyone who can reach the URL can control agents, teams, and tasks';
 }
 
 /** 0.0.0.0 and :: listen on every interface: no Host can be derived from them. */
@@ -145,22 +144,8 @@ function cookieValue(header, name) {
   return null;
 }
 
-/** The command that "run now" launches: the same crewboss, `routines run <name>`. */
-export function routineRunCommand(config, name) {
-  return [process.execPath, BIN_PATH, '--config', config.path, 'routines', 'run', name];
-}
-
-/** Start `routines run <name>` as a separate, detached process; the server does not wait for it. */
-function spawnRoutineProcess(config, name) {
-  const [command, ...args] = routineRunCommand(config, name);
-  const child = nodeSpawn(command, args, { cwd: config.root, detached: true, stdio: 'ignore' });
-  child.on('error', () => {});
-  child.unref();
-  return child.pid ?? null;
-}
-
-function spawnDutyProcess(config, id, dryRun = false) {
-  return spawnDutyRun(config, id, { dryRun });
+function spawnTaskProcess(config, id, dryRun = false) {
+  return spawnTaskRun(config, id, { dryRun });
 }
 
 function spawnTeamProcess(config, id, dryRun = false) {
@@ -231,8 +216,7 @@ export function makeRoutes(ctx) {
     listProjects,
     taskCache,
     spawn: ctx.spawn ?? nodeSpawn,
-    spawnRoutine: ctx.spawnRoutine,
-    spawnDuty: ctx.spawnDuty,
+    spawnTask: ctx.spawnTask,
     spawnTeam: ctx.spawnTeam,
     spawnMember: ctx.spawnMember,
     env: ctx.env ?? process.env,
@@ -368,8 +352,7 @@ export async function startServer(config, {
   env = process.env,
   store = undefined,
   tracker = undefined,
-  spawnRoutine = spawnRoutineProcess,
-  spawnDuty = spawnDutyProcess,
+  spawnTask = spawnTaskProcess,
   spawnTeam = spawnTeamProcess,
   spawnMember = spawnMemberProcess,
   spawn = nodeSpawn,
@@ -387,6 +370,7 @@ export async function startServer(config, {
     throw new Error(`listening on ${host} needs a public URL (the address people will open)`);
   }
   const db = store ?? openStore(config.root);
+  syncConfigTasks(db, config);
   let activeTracker = tracker ?? null;
   let configStamp = configMtime(config.path);
   const ctx = {
@@ -397,8 +381,7 @@ export async function startServer(config, {
     token: secret,
     tokenRequired,
     env,
-    spawnRoutine,
-    spawnDuty,
+    spawnTask,
     spawnTeam,
     spawnMember,
     spawn,
@@ -408,7 +391,7 @@ export async function startServer(config, {
       return activeTracker;
     },
     /**
-     * Reload crewboss.json when it changed on disk, so new routines or a new tracker show up
+     * Reload crewboss.json when it changed on disk, so new recurring tasks or a new tracker show up
      * without restarting. An invalid file keeps the last good config and is reported once.
      */
     refreshConfig: () => {
@@ -423,6 +406,7 @@ export async function startServer(config, {
         const nextUiPath = ui === undefined ? validateUi(next.uiValue, next.root, next.mods) : validateUi(ui, uiBase, next.mods);
         const nextUiRealPath = nextUiPath ? fs.realpathSync(nextUiPath) : null;
         ctx.config = next;
+        syncConfigTasks(db, next);
         if (ui === undefined) {
           ctx.uiPath = nextUiPath;
           ctx.uiRealPath = nextUiRealPath;

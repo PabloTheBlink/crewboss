@@ -1,5 +1,5 @@
 /** Read-only shell watch operations for teams. */
-import { resolveTeam } from '../duties.js';
+import { resolveTeam } from '../recurring.js';
 import { runWatch, validateWatch } from '../watches.js';
 import { notFound, num, schema, str, text } from './schema.js';
 

@@ -5,7 +5,7 @@ export { TASK_PRIORITIES, TASK_STATUSES };
 
 /** Return stale in-progress tasks to open and describe every change or skipped row. */
 export async function tidyTasks(tracker, days, { dryRun = false, now = () => new Date() } = {}) {
-  if (days === undefined) throw new Error('task tidy needs --stale-days or tasks.stale_after_days in config');
+  if (days === undefined) throw new Error('task tidy needs --stale-days or tidy.stale_after_days in config');
   const cutoff = now().getTime() - days * 86400000;
   const tasks = await tracker.listTasks({ status: 'in_progress' });
   const changed = [];

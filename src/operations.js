@@ -2,7 +2,6 @@
 import { parseArgs } from 'node:util';
 
 import { TEAM_OPERATIONS } from './operations/teams.js';
-import { DUTY_OPERATIONS } from './operations/duties.js';
 import { MEMBER_OPERATIONS } from './operations/members.js';
 import { MEMORY_OPERATIONS } from './operations/memory.js';
 import { RUN_OPERATIONS } from './operations/runs.js';
@@ -23,7 +22,6 @@ export const OPERATIONS = [
   ...TEAM_OPERATIONS,
   ...MEMBER_OPERATIONS,
   ...WATCH_OPERATIONS,
-  ...DUTY_OPERATIONS,
 ];
 
 export const TOOLS = OPERATIONS.map(({ mcp: name, description, inputSchema }) => ({ name, description, inputSchema }));
@@ -136,8 +134,10 @@ function formatCliSignature(op) {
   const { cli, inputSchema } = op;
   const parts = [cli.words];
   const positionals = cli.positionals ?? [];
-  const positionalSet = new Set(positionals);
+  const optionalPositionals = cli.optionalPositionals ?? [];
+  const positionalSet = new Set([...positionals, ...optionalPositionals]);
   for (const key of positionals) parts.push(`<${key.replaceAll('_', '-')}>`);
+  for (const key of optionalPositionals) parts.push(`[${key.replaceAll('_', '-')}]`);
   const clearByField = new Map(Object.entries(cli.clearFlags ?? {}).map(([flag, field]) => [field, flag]));
   const negatedByField = new Map(Object.entries(cli.negatedBooleans ?? {}).map(([flag, field]) => [field, flag]));
   for (const [key, rule] of Object.entries(inputSchema.properties)) {
@@ -196,7 +196,9 @@ export function parseCliOperation(command, rest, { extraGroupActions = {} } = {}
   }
   const args = twoWords ? rest.slice(1) : rest;
   const { cli, inputSchema } = operation;
-  const positionalsSpec = cli.positionals ?? [];
+  const requiredPosSpec = cli.positionals ?? [];
+  const optionalPosSpec = cli.optionalPositionals ?? [];
+  const positionalsSpec = [...requiredPosSpec, ...optionalPosSpec];
   const positionalSet = new Set(positionalsSpec);
   const options = { json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } };
   const clearFlags = cli.clearFlags ?? {};
@@ -224,16 +226,18 @@ export function parseCliOperation(command, rest, { extraGroupActions = {} } = {}
   if (values.help) return { help: true };
 
   const usingRef = Boolean(cli.refFlag && values.ref !== undefined);
-  const expectedPos = usingRef ? positionalsSpec.filter((k) => k !== 'id') : positionalsSpec;
-  if (positionals.length !== expectedPos.length) {
-    throw new ParamsError(`${cli.words} needs ${expectedPos.map((k) => `<${k.replaceAll('_', '-')}>`).join(' ') || 'no arguments'}`);
+  const expectedRequired = usingRef ? requiredPosSpec.filter((k) => k !== 'id') : requiredPosSpec;
+  const expectedAll = usingRef ? positionalsSpec.filter((k) => k !== 'id') : positionalsSpec;
+  if (positionals.length < expectedRequired.length || positionals.length > expectedAll.length) {
+    throw new ParamsError(`${cli.words} needs ${expectedRequired.map((k) => `<${k.replaceAll('_', '-')}>`).join(' ') || 'no arguments'}`);
   }
   if (usingRef && !values.ref.trim()) throw new ParamsError('--ref must not be empty');
 
   const input = {};
-  expectedPos.forEach((key, index) => {
+  positionals.forEach((rawValue, index) => {
+    const key = expectedAll[index];
     const rule = inputSchema.properties[key];
-    input[key] = isIntegerRule(rule) ? parseIntParam(positionals[index], key) : positionals[index];
+    input[key] = isIntegerRule(rule) ? parseIntParam(rawValue, key) : rawValue;
   });
   for (const [key, rule] of Object.entries(inputSchema.properties)) {
     if (positionalSet.has(key) || pairFields.has(key) || negatedFields.has(key)) continue;

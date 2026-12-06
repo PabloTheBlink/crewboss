@@ -1,6 +1,6 @@
 /**
- * Memory notes with a scope: `global`, `persona:<name>`, `project:<id>` or
- * `routine:<name>`. Prompts get the newest notes of their scopes under "# Memory".
+ * Memory notes with a scope: `global`, `persona:<name>`, `project:<id>`,
+ * `task:<id>`, `team:<id>`, or `member:<id>`. Prompts get the newest notes of their scopes under "# Memory".
  */
 import { NAME_RE } from './config.js';
 
@@ -17,8 +17,7 @@ export function isValidScope(scope) {
   const kind = scope.slice(0, colon);
   const value = scope.slice(colon + 1);
   if (kind === 'persona') return NAME_RE.test(value) || value.split('/').length === 2 && value.split('/').every((part) => NAME_RE.test(part));
-  if (kind === 'routine') return NAME_RE.test(value);
-  if (kind === 'duty') return /^[a-f0-9]{8}$/.test(value);
+  if (kind === 'task') return /^rt-[a-zA-Z0-9_-]+$/.test(value);
   if (kind === 'team') return /^[a-f0-9]{8}$/.test(value);
   if (kind === 'member') return /^[a-f0-9]{8}$/.test(value);
   if (kind === 'project') return value.trim() !== '' && !/[\r\n]/.test(value);
@@ -26,9 +25,19 @@ export function isValidScope(scope) {
 }
 
 export const agentScopes = (personaName) => ['global', `persona:${personaName}`];
-export const routineScopes = (routine) => ['global', `routine:${routine.name}`, `project:${routine.project}`];
-/** Scopes a routine report may write to: its own routine and its project. */
-export const routineReportScopes = (routine) => [`routine:${routine.name}`, `project:${routine.project}`];
+export const taskMemoryScopes = (task, { member = null, team = null, personaName = null } = {}) => [
+  'global',
+  `task:${task.id}`,
+  ...(member ? [`member:${member.id}`] : []),
+  ...(team ? [`team:${team.id}`] : []),
+  ...(personaName ? [`persona:${personaName}`] : []),
+  ...(task.project ? [`project:${task.project}`] : []),
+];
+/** Scopes a recurring task report may write to: its own task and its project (if any). */
+export const taskReportScopes = (task) => [
+  `task:${task.id}`,
+  ...(task.project ? [`project:${task.project}`] : []),
+];
 
 /**
  * The "# Memory" section with the newest notes of `scopes` whose lines fit in

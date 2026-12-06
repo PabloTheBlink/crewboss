@@ -36,7 +36,7 @@ test('loadConfig resolves relative paths against the config folder and applies d
   assert.equal(config.unitPrefix, 'crewboss-');
   assert.deepEqual(config.tracker, { type: 'local' });
   assert.equal(config.quota, null);
-  assert.deepEqual(config.routines, []);
+  assert.deepEqual(config.tasks, []);
 });
 
 test('loadConfig rejects unknown keys, invalid JSON and a missing tiers block', () => {

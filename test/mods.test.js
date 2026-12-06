@@ -4,17 +4,18 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 
-import { loadConfig } from '../src/config.js';
 import { runAgent } from '../src/agent.js';
-import { buildPrompt, listConfiguredPersonas, loadConfiguredPersona } from '../src/personas.js';
-import { buildRoutinePrompt, listRoutines, runRoutine } from '../src/routines.js';
-import { manageUnits } from '../src/units.js';
-import { renderPlist } from '../src/launchd.js';
+import { loadConfig, validateUi } from '../src/config.js';
 import { startMcpServer } from '../src/mcp.js';
-import { validateUi } from '../src/config.js';
-import { ROUTINE, answerWith, fakeLaunch, fakeTracker, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { buildPrompt, listConfiguredPersonas, loadConfiguredPersona } from '../src/personas.js';
+import { buildTaskPrompt } from '../src/prompts.js';
+import { syncConfigTasks } from '../src/recurring.js';
+import { runRecurringTask } from '../src/round.js';
+import { openStore } from '../src/store.js';
+import { manageUnits } from '../src/units.js';
+import { RECURRING_TASK, answerWith, fakeLaunch, fakeTracker, makeWorkspace, sink, tmpDir } from './helpers.js';
 
-function fixture(configMods = { alpha: { routines: ['audit'] } }) {
+function fixture(configMods = { alpha: { tasks: ['audit'] } }) {
   const ws = makeWorkspace({ mods: configMods });
   const modDir = path.join(ws.root, '.crewboss/mods/alpha');
   fs.mkdirSync(path.join(modDir, 'agents'), { recursive: true });
@@ -24,7 +25,7 @@ function fixture(configMods = { alpha: { routines: ['audit'] } }) {
   fs.writeFileSync(path.join(modDir, 'skill.md'), 'Mod skill');
   fs.writeFileSync(path.join(modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\nskills: [skill.md]\ndir: work\n---\nMod dev');
   fs.mkdirSync(path.join(ws.root, 'work'));
-  const manifest = { name: 'alpha', description: 'Example', personas: 'agents', routines: [{ ...ROUTINE, prompt: 'prompt.md' }], ui: 'web' };
+  const manifest = { name: 'alpha', description: 'Example', personas: 'agents', tasks: [{ ...RECURRING_TASK, prompt: 'prompt.md' }], ui: 'web' };
   const saveManifest = (value = manifest) => fs.writeFileSync(path.join(modDir, 'crewboss-mod.json'), JSON.stringify(value));
   const saveConfig = (changes) => {
     const data = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
@@ -66,8 +67,6 @@ test('mod services activate only by selection and reject unknown names', () => {
   const config = loadConfig(f.configPath);
   assert.equal(config.services[0].name, 'alpha-listen');
   assert.equal(config.services[0].modDir, f.modDir);
-  f.saveConfig({ mods: { alpha: { services: ['listen'] } }, routines: [{ ...ROUTINE, name: 'service-alpha-listen', prompt: 'agents/dev.md' }] });
-  assert.throws(() => loadConfig(f.configPath), /service unit name clash/);
   f.saveConfig({ mods: { alpha: { services: ['missing'] } } });
   assert.throws(() => loadConfig(f.configPath), /unknown service "missing"/);
   f.saveConfig({ mods: { alpha: { services: null } } });
@@ -90,7 +89,7 @@ test('mod manifest rejects missing and invalid names, mismatch, and unknown keys
 test('mod manifest rejects prompts escaping the mod and UI without index.html', () => {
   const f = fixture();
   fs.writeFileSync(path.join(f.root, 'outside.md'), 'outside');
-  f.saveManifest({ ...f.manifest, routines: [{ ...f.manifest.routines[0], prompt: '../../../outside.md' }] });
+  f.saveManifest({ ...f.manifest, tasks: [{ ...f.manifest.tasks[0], prompt: '../../../outside.md' }] });
   assert.throws(() => loadConfig(f.configPath), /prompt must be an existing file inside/);
   fs.writeFileSync(path.join(f.modDir, 'web/index.html'), '');
   fs.rmSync(path.join(f.modDir, 'web/index.html'));
@@ -98,15 +97,15 @@ test('mod manifest rejects prompts escaping the mod and UI without index.html', 
   assert.throws(() => loadConfig(f.configPath), /ui has no index.html/);
 });
 
-test('mods config validates names, settings, source, commit, and routine selection', () => {
+test('mods config validates names, settings, source, commit, and task selection', () => {
   const f = fixture();
   for (const mods of [[], { Bad: {} }, { alpha: null }, { alpha: { typo: 1 } },
-    { alpha: { source: '' } }, { alpha: { commit: 4 } }, { alpha: { routines: 'audit' } },
-    { alpha: { routines: ['audit', 'audit'] } }]) {
+    { alpha: { source: '' } }, { alpha: { commit: 4 } }, { alpha: { tasks: 'audit' } },
+    { alpha: { tasks: ['audit', 'audit'] } }]) {
     f.saveConfig({ mods });
     assert.throws(() => loadConfig(f.configPath), /mods|mod /);
   }
-  f.saveConfig({ mods: { alpha: { source: 'git://example', commit: 'abc', routines: ['audit'] } } });
+  f.saveConfig({ mods: { alpha: { source: 'git://example', commit: 'abc', tasks: ['audit'] } } });
   assert.equal(loadConfig(f.configPath).mods.alpha.commit, 'abc');
 });
 
@@ -116,7 +115,7 @@ test('missing mod folder or manifest reports install command; skipMods bypasses 
   assert.throws(() => loadConfig(f.configPath), /mod alpha is not installed at .*; run `crewboss mod install`/);
   const skipped = loadConfig(f.configPath, { skipMods: true });
   assert.deepEqual(skipped.mods, {});
-  assert.deepEqual(skipped.routines, []);
+  assert.deepEqual(skipped.tasks, []);
   fs.mkdirSync(f.modDir, { recursive: true });
   assert.throws(() => loadConfig(f.configPath), /mod alpha is not installed at/);
 });
@@ -168,60 +167,61 @@ test('qualified mod agent runs in workspace dir with mod skill in its prompt', a
   assert.match(launch.calls[0].prompt, /Mod skill/);
 });
 
-test('mod routines activate by selection, use qualified names and mod prompts', () => {
+test('mod tasks activate by selection, use qualified names, sync with source mod:<name>, and read mod prompts', () => {
   const f = fixture();
   let config = loadConfig(f.configPath);
-  assert.equal(config.routines[0].name, 'alpha-audit');
-  assert.equal(config.routines[0].mod, 'alpha');
-  assert.match(buildRoutinePrompt(config, config.routines[0]).prompt, /Mod prompt/);
+  assert.equal(config.tasks[0].name, 'alpha-audit');
+  assert.equal(config.tasks[0].mod, 'alpha');
+  const store = openStore(f.root);
+  syncConfigTasks(store, config);
+  const synced = store.getRecurringTask('alpha-audit');
+  assert.equal(synced.source, 'mod:alpha');
+  assert.match(buildTaskPrompt(config, synced).prompt, /Mod prompt/);
+  store.close();
   f.saveConfig({ mods: { alpha: {} } });
   config = loadConfig(f.configPath);
-  assert.deepEqual(config.routines, []);
+  assert.deepEqual(config.tasks, []);
 });
 
-test('mod routine team is validated and retained when selected', () => {
+test('mod task team is validated and retained when selected', () => {
   const f = fixture();
-  f.saveManifest({ ...f.manifest, routines: [{ ...f.manifest.routines[0], team: 'Nova' }] });
-  assert.equal(loadConfig(f.configPath).routines[0].team, 'Nova');
-  f.saveManifest({ ...f.manifest, routines: [{ ...f.manifest.routines[0], team: '' }] });
+  f.saveManifest({ ...f.manifest, tasks: [{ ...f.manifest.tasks[0], team: 'Nova' }] });
+  assert.equal(loadConfig(f.configPath).tasks[0].team, 'Nova');
+  f.saveManifest({ ...f.manifest, tasks: [{ ...f.manifest.tasks[0], team: '' }] });
   assert.throws(() => loadConfig(f.configPath), /team must be a nonempty string/);
 });
 
-test('mod routine selection rejects unknown names and workspace naming clashes', () => {
+test('mod task selection rejects unknown names and workspace naming clashes', () => {
   const f = fixture();
-  f.saveConfig({ mods: { alpha: { routines: ['unknown'] } } });
-  assert.throws(() => loadConfig(f.configPath), /unknown routine "unknown"/);
-  f.saveConfig({ mods: { alpha: { routines: ['audit'] } }, routines: [{ ...ROUTINE, name: 'alpha-audit', prompt: 'agents/dev.md' }] });
-  assert.throws(() => loadConfig(f.configPath), /routine name clash: alpha-audit/);
+  f.saveConfig({ mods: { alpha: { tasks: ['unknown'] } } });
+  assert.throws(() => loadConfig(f.configPath), /unknown task "unknown"/);
+  f.saveConfig({ mods: { alpha: { tasks: ['audit'] } }, tasks: [{ ...RECURRING_TASK, name: 'alpha-audit', prompt: 'agents/dev.md' }] });
+  assert.throws(() => loadConfig(f.configPath), /task name clash: alpha-audit/);
 });
 
-test('mod routine collector receives workspace cwd and CREWBOSS_MOD_DIR', async () => {
+test('mod task collector receives workspace cwd and CREWBOSS_MOD_DIR', async () => {
   const f = fixture();
-  f.saveManifest({ ...f.manifest, routines: [{ ...f.manifest.routines[0], collect: 'echo example' }] });
+  f.saveManifest({ ...f.manifest, tasks: [{ ...f.manifest.tasks[0], collect: 'echo example' }] });
   const config = loadConfig(f.configPath);
+  const store = openStore(f.root);
+  syncConfigTasks(store, config);
+  const task = store.getRecurringTask('alpha-audit');
   const calls = [];
   const collect = async (command, timeout, options) => { calls.push({ command, timeout, options }); return 'data'; };
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'Done', findings: [] }) });
-  await runRoutine(config, config.routines[0], { collect, launch, tracker: fakeTracker(), which: () => '/bin/claude', stdout: sink(), stderr: sink() });
+  await runRecurringTask(config, task, { store, collect, launch, tracker: fakeTracker(), which: () => '/bin/claude', stdout: sink(), stderr: sink() });
+  store.close();
   assert.equal(calls[0].options.cwd, f.root);
   assert.equal(calls[0].options.env.CREWBOSS_MOD_DIR, f.modDir);
 });
 
-test('active mod routine generates a systemd unit', () => {
+test('active mod task runs via tick (no per-task systemd unit is generated)', () => {
   const f = fixture();
   const config = loadConfig(f.configPath);
   const unitDir = tmpDir();
   const result = manageUnits(config, { unitDir, systemctl: () => 0, env: { PATH: '/bin', HOME: '/tmp' }, nodeCommand: ['node'], binPath: '/bin/crewboss' });
-  assert.deepEqual(result.installed, ['alpha-audit', 'tick']);
-  assert.match(fs.readFileSync(path.join(unitDir, 'crewboss-alpha-audit.service'), 'utf8'), /routines run alpha-audit/);
-});
-
-test('active mod routine generates a launchd agent', () => {
-  const f = fixture();
-  const config = loadConfig(f.configPath);
-  const plist = renderPlist(config, config.routines[0], { env: { PATH: '/bin', HOME: '/tmp' }, nodeCommand: ['node'], binPath: '/bin/crewboss' });
-  assert.match(plist, /<string>crewboss-alpha-audit<\/string>/);
-  assert.match(plist, /<string>alpha-audit<\/string>/);
+  assert.deepEqual(result.installed, ['tick']);
+  assert.equal(fs.existsSync(path.join(unitDir, 'crewboss-alpha-audit.service')), false);
 });
 
 test('mod UI selector resolves its folder and reports missing mod UI', () => {
@@ -236,23 +236,19 @@ test('mod UI selector resolves its folder and reports missing mod UI', () => {
   assert.throws(() => loadConfig(f.configPath), /is not configured/);
 });
 
-test('persona and routine listings expose their mod names', async () => {
+test('persona and recurring task listings expose mod origin via MCP', async () => {
   const f = fixture();
   const config = loadConfig(f.configPath);
   const personas = listConfiguredPersonas(config);
   assert.deepEqual(personas.map((p) => [p.name, p.mod]), [['dev', null], ['alpha/dev', 'alpha']]);
-  const output = sink();
-  listRoutines(config, { stdout: output });
-  assert.match(output.text(), /mod=alpha/);
   const stdin = new PassThrough();
   const stdout = sink();
   const done = startMcpServer(config, { stdin, stdout, stderr: sink() });
-  for (const [id, name] of [[1, 'personas_list'], [2, 'routines_list']]) {
-    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: {} } })}\n`);
-  }
+  stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'personas_list', arguments: {} } })}\n`);
+  stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'task_list', arguments: { recurring: true } } })}\n`);
   stdin.end();
   await done;
-  const [personaResult, routineResult] = stdout.text().trim().split('\n').map(JSON.parse);
+  const [personaResult, taskResult] = stdout.text().trim().split('\n').map(JSON.parse);
   assert.deepEqual(personaResult.result.structuredContent.items.map((p) => [p.name, p.mod]), [['alpha/dev', 'alpha'], ['dev', null]]);
-  assert.equal(routineResult.result.structuredContent.items[0].mod, 'alpha');
+  assert.equal(taskResult.result.structuredContent.items[0].source, 'mod:alpha');
 });

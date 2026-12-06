@@ -3,35 +3,96 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { beginRound, finishRound, launchRound, selectRoundCandidates, writeRoundPrompt } from '../src/round.js';
+import { runAgent } from '../src/agent.js';
+import { loadConfig } from '../src/config.js';
+import { runMember, runRecurringTask, runTeam } from '../src/round.js';
 import { openStore } from '../src/store.js';
-import { fakeLaunch, sink, tmpDir } from './helpers.js';
+import { answerWith, fakeLaunch, makeWorkspace, sink } from './helpers.js';
 
-test('shared round pipeline records agent routine and duty launches', async () => {
-  const root = tmpDir();
-  const store = openStore(root);
-  const duty = store.createDuty({ title: 'Queue', goal: 'Review queue' });
-  const candidate = { tool: 'codex', model: 'gpt-test', paid: false };
-  const selected = await selectRoundCandidates({}, { fixed: candidate, which: () => '/bin/codex' });
-  assert.deepEqual(selected.usable, [candidate]);
-  for (const [kind, name, dutyId] of [['agent', 'dev', null], ['routine', 'audit', null], ['duty', duty.title, duty.id]]) {
-    const { id, runDir } = beginRound(store, { kind, name, dutyId, base: path.join(root, 'logs', kind) });
-    writeRoundPrompt(runDir, `${kind} prompt`);
-    const launch = fakeLaunch({ answer: `${kind} answer` });
-    const result = await launchRound({ candidates: selected.usable, prompt: `${kind} prompt`, runDir, workDir: root,
-      options: { launcher: launch, stdout: sink(), stderr: sink() } });
-    assert.equal(result.answer, `${kind} answer`);
-    assert.equal(launch.calls.length, 1);
-    assert.equal(fs.readFileSync(path.join(runDir, 'prompt.txt'), 'utf8'), `${kind} prompt`);
-    finishRound(store, id, { status: 'ok', tool: result.chosen.tool, model: result.chosen.model, exitCode: 0,
-      ...(dutyId ? { actions: ['Reviewed'], nextCheckAt: new Date().toISOString() } : {}) });
-    const recorded = store.getRun(id);
-    assert.equal(recorded.kind, kind);
-    assert.equal(recorded.tool, 'codex');
-    assert.equal(recorded.model, 'gpt-test');
-    assert.equal(recorded.exit_code, 0);
-    assert.equal(recorded.log_dir, runDir);
-    if (dutyId) assert.deepEqual(recorded.actions, ['Reviewed']);
+test('single round pipeline executes agent, recurring task, member shift, and team round', async () => {
+  const ws = makeWorkspace();
+  const config = loadConfig(ws.configPath);
+  const store = openStore(ws.root);
+  try {
+    const team = store.createTeam({ name: 'Ops', goal: 'Keep services up', lead: 'Alice', lead_role: 'dev' });
+    const bob = store.createMember({ name: 'Bob', team_id: team.id, role: 'dev' });
+    const task = store.createRecurringTask({
+      title: 'Check queue',
+      goal: 'Keep queue short',
+      member_id: bob.id,
+      every_minutes: 30,
+      mode: 'read',
+    });
+
+    // 1. Agent run
+    const agentLaunch = fakeLaunch({ answer: 'Agent finished.' });
+    assert.equal(await runAgent(config, 'dev', 'Fix typo', { store, launch: agentLaunch, stdout: sink(), stderr: sink() }), 0);
+    assert.equal(agentLaunch.calls.length, 1);
+
+    // 2. Recurring task round (non-lead member -> routes message to lead as update & wakes team)
+    const taskLaunch = fakeLaunch({
+      answer: answerWith({
+        status: 'active',
+        summary: 'Queue healthy',
+        actions: ['Checked depth'],
+        messages: ['Queue has 2 items'],
+        memory: ['Depth normally < 10'],
+      }),
+    });
+    assert.equal(await runRecurringTask(config, task, { store, launch: taskLaunch, stdout: sink(), stderr: sink() }), 0);
+    assert.equal(taskLaunch.calls.length, 1);
+
+    // Non-lead recurring task message landed in lead's inbox as 'update' and woke the team.
+    const leadInbox = store.unreadMessages('member', team.lead.id, { kind: 'update' });
+    assert.equal(leadInbox.length, 1);
+    assert.equal(leadInbox[0].author, 'Bob');
+    assert.match(leadInbox[0].text, /Queue has 2 items/);
+    assert.equal(store.pendingWakeReasons('team', team.id).length, 1);
+
+    // 3. Member shift (non-lead member -> routes message to lead as update)
+    store.deliver('member', bob.id, { direction: 'in', kind: 'message', text: 'Check logs' });
+    const memberLaunch = fakeLaunch({
+      answer: answerWith({
+        status: 'active',
+        summary: 'Checked logs',
+        messages: ['No errors in logs'],
+        memory: ['Log path is /var/log'],
+      }),
+    });
+    assert.equal(await runMember(config, bob, { store, launch: memberLaunch, stdout: sink(), stderr: sink() }), 0);
+    assert.equal(memberLaunch.calls.length, 1);
+    assert.equal(store.unreadMessages('member', team.lead.id, { kind: 'update' }).length, 2);
+
+    // 4. Team (lead) round consumes lead updates and replies to team thread
+    const teamLaunch = fakeLaunch({
+      answer: answerWith({
+        status: 'active',
+        summary: 'Relayed team status',
+        messages: ['All green across Ops.'],
+        memory: ['Daily checks running'],
+      }),
+    });
+    assert.equal(await runTeam(config, team, { store, launch: teamLaunch, stdout: sink(), stderr: sink() }), 0);
+    assert.equal(teamLaunch.calls.length, 1);
+    assert.match(teamLaunch.calls[0].prompt, /Queue has 2 items/);
+    assert.match(teamLaunch.calls[0].prompt, /No errors in logs/);
+
+    // All four run kinds recorded in one unified `runs` table with prompt.txt written for each.
+    const allRuns = store.listRuns({ limit: 20 });
+    assert.deepEqual(allRuns.map((r) => r.kind).sort(), ['agent', 'member', 'task', 'team']);
+    for (const r of allRuns) {
+      assert.equal(r.status, 'ok');
+      assert.ok(fs.existsSync(path.join(r.log_dir, 'prompt.txt')));
+    }
+    // Lead's recurring task messages go straight to the team thread.
+    const leadTask = store.createRecurringTask({ title: 'Lead check', goal: 'Review KPIs', member_id: team.lead.id });
+    const leadTaskLaunch = fakeLaunch({
+      answer: answerWith({ status: 'active', summary: 'KPIs up', messages: ['Signups up 12%'], next_check_in_minutes: 60 }),
+    });
+    assert.equal(await runRecurringTask(config, leadTask, { store, launch: leadTaskLaunch, stdout: sink(), stderr: sink() }), 0);
+    const teamMsgs = store.listMessages('team', team.id, { conversationOnly: true });
+    assert.ok(teamMsgs.some((m) => m.direction === 'out' && m.text === 'Signups up 12%' && m.author === 'Alice'));
+  } finally {
+    store.close();
   }
-  store.close();
 });

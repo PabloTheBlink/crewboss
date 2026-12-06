@@ -12,14 +12,15 @@ import { ConfigError } from '../src/errors.js';
 import {
   claudeAllowedTools, communicationSection, detectLanguage, formatEventLine, runEventsCommand,
 } from '../src/events.js';
-import { runRoutine } from '../src/routines.js';
+import { syncConfigTasks } from '../src/recurring.js';
+import { runRecurringTask } from '../src/round.js';
 import { buildCommand, launch } from '../src/runners/index.js';
 import { withoutSessionCredentials } from '../src/session.js';
 import { makeRoutes, startServer } from '../src/server.js';
 import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
 import { BIN_PATH } from '../src/units.js';
 import {
-  ROUTINE, answerWith, fakeLaunch, fakeSpawn, fakeTracker, makeRoutineWorkspace, makeWorkspace, sink, tmpDir,
+  RECURRING_TASK, answerWith, fakeLaunch, fakeSpawn, fakeTracker, makeTaskWorkspace, makeWorkspace, sink, tmpDir,
 } from './helpers.js';
 
 const COMM = ['Bash(crewboss notify:*)', 'Bash(crewboss inbox:*)'];
@@ -207,15 +208,17 @@ test('say stores Q/A in persona scope for agent runs', async () => {
   store.close();
 });
 
-test('say stores Q/A in routine scope for routine runs', async () => {
+test('say stores Q/A in task scope for recurring task runs', async () => {
   const ws = makeWorkspace();
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
-  const runId = store.startRun({ kind: 'routine', name: 'audit' });
+  const member = store.createMember({ name: 'Auditor', role: 'dev' });
+  const task = store.createRecurringTask({ title: 'Audit', goal: 'Audit repo', member_id: member.id, every_minutes: 60 });
+  const runId = store.startRun({ kind: 'task', name: 'Audit', taskId: task.id, memberId: member.id });
   store.deliver('run', runId, { direction: 'out', kind: 'blocked', text: 'Need credentials' });
   const out = sink();
   await runEventsCommand(config, 'say', { run: String(runId), message: 'Use the test account' }, { store, stdout: out, stderr: sink() });
-  assert.deepEqual(store.listMemory({ scopes: ['routine:audit'] }).map((note) => note.text), ['Q: Need credentials A: Use the test account']);
+  assert.deepEqual(store.listMemory({ scopes: [`task:${task.id}`] }).map((note) => note.text), ['Q: Need credentials A: Use the test account']);
   store.close();
 });
 
@@ -499,16 +502,18 @@ test('a dry run launches nothing and records no events', async () => {
   store.close();
 });
 
-test('a routine records started and finished and runs its agent with the run identity', async () => {
-  const ws = makeRoutineWorkspace([ROUTINE]);
+test('a recurring task records started and finished and runs its agent with the run identity', async () => {
+  const ws = makeTaskWorkspace([RECURRING_TASK]);
   const config = loadConfig(ws.configPath);
+  const store = openStore(ws.root);
+  syncConfigTasks(store, config);
+  const [task] = store.listRecurringTasks();
   const launcher = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'fine', findings: [] }) });
-  const code = await runRoutine(config, config.routines[0], {
-    tracker: fakeTracker(), launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
+  const code = await runRecurringTask(config, task, {
+    store, tracker: fakeTracker(), launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
   });
   assert.equal(code, 0);
-  const store = openStore(ws.root);
-  const [run] = store.listRuns({ kind: 'routine' });
+  const [run] = store.listRuns({ kind: 'task', taskId: task.id });
   const list = events(store, { runId: run.id });
   assert.deepEqual(list.map((e) => e.kind), ['started', 'finished']);
   assert.match(list[0].message, /^audit: read mode, project project-20$/);
@@ -621,18 +626,22 @@ test('a persona that forbids notify or inbox is a clear configuration error for 
   assert.throws(() => buildCommand({ tool: 'claude', model: 'm' }, 'P', { mode: 'read', disallowedTools: [COMM[1]] }), /forbids Bash\(crewboss inbox:\*\)/);
 });
 
-test('a routine that forbids the commands reports an error instead of launching', async () => {
-  const routine = { ...ROUTINE, disallowed_tools: [COMM[0]] };
-  const ws = makeRoutineWorkspace([routine]);
+test('a recurring task that forbids the commands reports an error instead of launching', async () => {
+  const taskCfg = { ...RECURRING_TASK, disallowed_tools: [COMM[0]] };
+  const ws = makeTaskWorkspace([taskCfg]);
   const config = loadConfig(ws.configPath);
+  const store = openStore(ws.root);
+  syncConfigTasks(store, config);
+  const [task] = store.listRecurringTasks();
   const launcher = fakeLaunch();
   const tracker = fakeTracker();
-  const code = await runRoutine(config, config.routines[0], {
-    tracker, launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
+  const code = await runRecurringTask(config, task, {
+    store, tracker, launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
   });
   assert.equal(code, 1);
   assert.equal(launcher.calls.length, 0);
   assert.match(tracker.reports()[0].summary, /forbids Bash\(crewboss notify:\*\)/);
+  store.close();
 });
 
 test('runners that cannot run the commands say so in agent.log', async () => {
@@ -697,9 +706,9 @@ function request(srv, method, pathname, { headers = {}, body, auth = true, conte
 }
 
 async function serve(t, options = {}) {
-  const ws = makeRoutineWorkspace([ROUTINE]);
+  const ws = makeTaskWorkspace([RECURRING_TASK]);
   const config = loadConfig(ws.configPath);
-  const srv = await startServer(config, { port: 0, token: TOKEN, stderr: sink(), spawnRoutine: () => 1, ...options });
+  const srv = await startServer(config, { port: 0, token: TOKEN, stderr: sink(), spawnTask: () => 1, ...options });
   t.after(() => srv.close());
   const store = openStore(ws.root);
   t.after(() => store.close());

@@ -7,11 +7,12 @@ import { runAgent } from '../src/agent.js';
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import { isValidScope, memorySection } from '../src/memory.js';
+import { syncConfigTasks } from '../src/recurring.js';
 import { parseReport } from '../src/report-parser.js';
-import { runRoutine } from '../src/routines.js';
+import { runRecurringTask } from '../src/round.js';
 import { openStore } from '../src/store.js';
 import {
-  answerWith, fakeLaunch, fakeTracker, makeRoutineWorkspace, makeWorkspace, sink, tmpDir,
+  answerWith, fakeLaunch, fakeTracker, makeTaskWorkspace, makeWorkspace, sink, tmpDir,
 } from './helpers.js';
 
 const objects = (db, type) => db.prepare('SELECT name FROM sqlite_master WHERE type = ?').all(type).map((r) => r.name);
@@ -39,8 +40,8 @@ test('migration 3 adds the memory table and an FTS5 index when SQLite has FTS5',
 test('memory notes can be added, listed by scope, searched and removed', () => {
   withStore(tmpDir(), {}, (s) => {
     const a = s.addMemory({ scope: 'global', text: 'Deploys happen on Tuesdays', author: 'ana' });
-    const b = s.addMemory({ scope: 'routine:audit', text: 'The staging server is slow on Mondays' });
-    s.addMemory({ scope: 'routine:audit', text: 'Ignore the legacy folder' });
+    const b = s.addMemory({ scope: 'task:rt-a1b2c3d4', text: 'The staging server is slow on Mondays' });
+    s.addMemory({ scope: 'task:rt-a1b2c3d4', text: 'Ignore the legacy folder' });
     assert.equal(a.author, 'ana');
     assert.match(a.created_at, /T/);
     assert.deepEqual(s.listMemory().map((n) => n.id), [3, 2, 1]);
@@ -93,11 +94,11 @@ test('reopening with FTS5 after a session without it rebuilds the index', () => 
   });
 });
 
-test('scopes are global, persona:<name>, project:<id>, routine:<name>, duty:<id>, team:<id> or member:<id>', () => {
-  for (const scope of ['global', 'persona:dev', 'routine:deps-audit', 'project:PROJ-1', 'project:Sales Web', 'duty:a1b2c3d4', 'team:a1b2c3d4', 'member:a1b2c3d4']) {
+test('scopes are global, persona:<name>, project:<id>, task:<id>, team:<id> or member:<id>', () => {
+  for (const scope of ['global', 'persona:dev', 'task:rt-a1b2c3d4', 'project:PROJ-1', 'project:Sales Web', 'team:a1b2c3d4', 'member:a1b2c3d4']) {
     assert.equal(isValidScope(scope), true, scope);
   }
-  for (const scope of ['', 'Global', 'persona:', 'persona:Bad Name', 'routine:../x', 'project:', 'project:a\nb', 'team:x', 'member:x', 7]) {
+  for (const scope of ['', 'Global', 'persona:', 'persona:Bad Name', 'routine:audit', 'duty:a1b2c3d4', 'task:../x', 'task:nope', 'project:', 'project:a\nb', 'team:x', 'member:x', 7]) {
     assert.equal(isValidScope(scope), false, String(scope));
   }
 });
@@ -155,14 +156,14 @@ test('an agent prompt gets global and persona notes before the task, and nothing
     s.addMemory({ scope: 'global', text: 'Global rule' });
     s.addMemory({ scope: 'persona:dev', text: 'Dev habit' });
     s.addMemory({ scope: 'persona:other', text: 'Other habit' });
-    s.addMemory({ scope: 'routine:audit', text: 'Routine fact' });
+    s.addMemory({ scope: 'task:rt-a1b2c3d4', text: 'Task fact' });
   });
   const launch = fakeLaunch();
   await runAgent(config, 'dev', 'Do it', { launch, stdout: sink(), stderr: sink() });
   const { prompt } = launch.calls[0];
   assert.match(prompt, /# Memory\n\n- \[persona:dev\] Dev habit\n- \[global\] Global rule\n\n# Communication\n[\s\S]*\n# Task\n\nDo it/);
   assert.ok(!prompt.includes('Other habit'));
-  assert.ok(!prompt.includes('Routine fact'));
+  assert.ok(!prompt.includes('Task fact'));
 });
 
 test('without notes, or with memory_max_bytes 0, there is no memory section', async () => {
@@ -176,65 +177,68 @@ test('without notes, or with memory_max_bytes 0, there is no memory section', as
   assert.ok(!launch.calls[1].prompt.includes('# Memory'));
 });
 
-test('a routine prompt gets global, routine and project notes', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+test('a recurring task prompt gets global, task, member, and project notes', async () => {
+  const { root, configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
-  withStore(root, {}, (s) => {
+  const task = withStore(root, {}, (s) => {
+    syncConfigTasks(s, config);
+    const t = s.getRecurringTask('audit');
     s.addMemory({ scope: 'global', text: 'Global rule' });
-    s.addMemory({ scope: 'routine:audit', text: 'Audit fact' });
+    s.addMemory({ scope: `task:${t.id}`, text: 'Audit fact' });
     s.addMemory({ scope: 'project:project-20', text: 'Project fact' });
-    s.addMemory({ scope: 'routine:other', text: 'Other routine' });
+    s.addMemory({ scope: 'task:rt-deadbeef', text: 'Other task' });
     s.addMemory({ scope: 'persona:dev', text: 'Persona habit' });
+    return t;
   });
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'fine', findings: [] }) });
-  await runRoutine(config, config.routines[0], { tracker: fakeTracker(), which: () => '/bin/claude', launch, stdout: sink(), stderr: sink() });
+  await runRecurringTask(config, task, { tracker: fakeTracker(), which: () => '/bin/claude', launch, stdout: sink(), stderr: sink() });
   const { prompt } = launch.calls[0];
-  assert.match(prompt, /# Memory\n\n- \[project:project-20\] Project fact\n- \[routine:audit\] Audit fact\n- \[global\] Global rule\n/);
-  assert.ok(!prompt.includes('Other routine'));
+  assert.match(prompt, new RegExp(`# Memory\\n\\n- \\[project:project-20\\] Project fact\\n- \\[task:${task.id}\\] Audit fact\\n- \\[global\\] Global rule\\n`));
+  assert.ok(!prompt.includes('Other task'));
   assert.ok(!prompt.includes('Persona habit'));
 });
 
 test('parseReport drops invalid scoped memory and keeps allowed entries', () => {
-  const scopes = ['routine:audit', 'project:project-20'];
+  const scopes = ['task:rt-a1b2c3d4', 'project:project-20'];
   const answer = (memory) => answerWith({ status: 'ok', summary: 's', findings: [], memory });
-  assert.deepEqual(parseReport(answer([{ scope: 'routine:audit', text: 'Learned' }]), { memoryScopes: scopes }).memory,
-    [{ scope: 'routine:audit', text: 'Learned' }]);
-  const parsed = parseReport(answer([{ scope: 'global', text: 'x' }, { scope: 'routine:audit', text: 'Keep' },
-    { scope: 'routine:other', text: 'x' }, { scope: 'routine:audit', text: ' ' }]), { memoryScopes: scopes });
-  assert.deepEqual(parsed.memory, [{ scope: 'routine:audit', text: 'Keep' }]);
+  assert.deepEqual(parseReport(answer([{ scope: 'task:rt-a1b2c3d4', text: 'Learned' }]), { memoryScopes: scopes }).memory,
+    [{ scope: 'task:rt-a1b2c3d4', text: 'Learned' }]);
+  const parsed = parseReport(answer([{ scope: 'global', text: 'x' }, { scope: 'task:rt-a1b2c3d4', text: 'Keep' },
+    { scope: 'task:rt-deadbeef', text: 'x' }, { scope: 'task:rt-a1b2c3d4', text: ' ' }]), { memoryScopes: scopes });
+  assert.deepEqual(parsed.memory, [{ scope: 'task:rt-a1b2c3d4', text: 'Keep' }]);
   assert.match(parsed.warning, /dropped 3 invalid memory entries/);
   assert.match(parseReport(answer('notes'), { memoryScopes: scopes }).warning, /dropped 1 invalid memory entries/);
 });
 
-test('memory from a routine report is saved, and only printed on a dry run', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+test('memory from a recurring task report is saved, and dry run writes nothing', async () => {
+  const { root, configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
-  const memory = [{ scope: 'routine:audit', text: 'The API is rate limited' }, { scope: 'project:project-20', text: 'Uses PHP 8' }];
+  const task = withStore(root, {}, (s) => { syncConfigTasks(s, config); return s.getRecurringTask('audit'); });
+  const memory = [{ scope: `task:${task.id}`, text: 'The API is rate limited' }, { scope: 'project:project-20', text: 'Uses PHP 8' }];
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'fine', findings: [], memory }) });
-  const dry = sink();
-  await runRoutine(config, config.routines[0], { dryRun: true, tracker: fakeTracker(), which: () => '/bin/claude', launch, stdout: dry, stderr: sink() });
-  assert.match(dry.text(), /DRY RUN memory \[routine:audit\] The API is rate limited/);
+  await runRecurringTask(config, task, { dryRun: true, tracker: fakeTracker(), which: () => '/bin/claude', launch, stdout: sink(), stderr: sink() });
   withStore(root, {}, (s) => assert.deepEqual(s.listMemory(), []));
-  await runRoutine(config, config.routines[0], { tracker: fakeTracker(), which: () => '/bin/claude', launch, stdout: sink(), stderr: sink() });
+  await runRecurringTask(config, task, { tracker: fakeTracker(), which: () => '/bin/claude', launch, stdout: sink(), stderr: sink() });
   withStore(root, {}, (s) => {
     const notes = s.listMemory();
     assert.deepEqual(notes.map((n) => [n.scope, n.text, n.author]).reverse(), [
-      ['routine:audit', 'The API is rate limited', 'routine:audit'],
-      ['project:project-20', 'Uses PHP 8', 'routine:audit'],
+      [`task:${task.id}`, 'The API is rate limited', `task:${task.id}`],
+      ['project:project-20', 'Uses PHP 8', `task:${task.id}`],
     ]);
   });
 });
 
 test('a report with a disallowed memory scope logs a warning and saves no memory', async () => {
-  const { root, configPath } = makeRoutineWorkspace();
+  const { root, configPath } = makeTaskWorkspace();
   const config = loadConfig(configPath);
+  const task = withStore(root, {}, (s) => { syncConfigTasks(s, config); return s.getRecurringTask('audit'); });
   const tracker = fakeTracker();
   const launch = fakeLaunch({ answer: answerWith({ status: 'ok', summary: 'fine', findings: [], memory: [{ scope: 'global', text: 'x' }] }) });
-  assert.equal(await runRoutine(config, config.routines[0], { tracker, which: () => '/bin/claude', launch, stdout: sink(), stderr: sink() }), 0);
+  assert.equal(await runRecurringTask(config, task, { tracker, which: () => '/bin/claude', launch, stdout: sink(), stderr: sink() }), 0);
   assert.equal(tracker.reports()[0].status, 'ok');
   withStore(root, {}, (s) => {
     assert.deepEqual(s.listMemory(), []);
-    assert.match(fs.readFileSync(path.join(s.listRuns({ kind: 'routine' })[0].log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid memory entries/);
+    assert.match(fs.readFileSync(path.join(s.listRuns({ kind: 'task' })[0].log_dir, 'agent.log'), 'utf8'), /dropped 1 invalid memory entries/);
   });
 });
 
@@ -249,9 +253,9 @@ test('memory add, list, search and rm work from the CLI with --scope and --json'
   const { root } = makeWorkspace();
   const id = (await cli(root, 'add', 'Tests need the tunnel')).out.trim();
   assert.match(id, /^\d+$/);
-  await cli(root, 'add', 'Audit runs weekly', '--scope', 'routine:audit', '--author', 'ana');
+  await cli(root, 'add', 'Audit runs weekly', '--scope', 'task:rt-a1b2c3d4', '--author', 'ana');
   const all = JSON.parse((await cli(root, 'list', '--json')).out);
-  assert.deepEqual(all.map((n) => [n.scope, n.author]), [['routine:audit', 'ana'], ['global', 'tester']]);
+  assert.deepEqual(all.map((n) => [n.scope, n.author]), [['task:rt-a1b2c3d4', 'ana'], ['global', 'tester']]);
   assert.match((await cli(root, 'list', '--scope', 'global')).out, new RegExp(`^#${id} \\[global\\] Tests need the tunnel \\(tester, `));
   assert.equal((await cli(root, 'list', '--limit', '1', '--json')).out.includes('Tests need'), false);
   const found = JSON.parse((await cli(root, 'search', 'tunnel', '--json')).out);

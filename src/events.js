@@ -39,15 +39,15 @@ function runEvent(message) {
   };
 }
 
-/** Enrich a stored event with its launcher and the team owning a duty or team launcher. */
+/** Enrich a stored event with its launcher and the team owning a task, member, or team launcher. */
 export function eventView(db, event, run = db.getRun(event.run_id)) {
   const notify = run?.notify ?? null;
   const owner = ownerFromAddress(notify);
   let team = null;
   if (owner?.kind === 'team') team = db.getTeam(owner.id);
-  else if (owner?.kind === 'duty') {
-    const duty = db.getDuty(owner.id);
-    if (duty?.team_id) team = db.getTeam(duty.team_id);
+  else if (owner?.kind === 'task') {
+    const task = db.getRecurringTask(owner.id);
+    if (task?.team_id) team = db.getTeam(task.team_id);
   } else if (owner?.kind === 'member') {
     const member = db.getMember(owner.id);
     if (member?.team_id) team = db.getTeam(member.team_id);
@@ -56,14 +56,14 @@ export function eventView(db, event, run = db.getRun(event.run_id)) {
     notify, team: team ? { id: team.id, name: team.name } : null };
 }
 
-/** Reply to a run and retain the answer in that run's persona or routine memory. */
+/** Reply to a run and retain the answer in that run's task, member, or persona memory. */
 export function sayToRun(store, run, message, { remember = true, memoryMaxBytes = 8192, warn = () => {} } = {}) {
   const event = runEvent(store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: message }));
   let remembered = false;
   let memoryId;
   if (remember && memoryMaxBytes > 0) {
     try {
-      const scope = run.member_id ? `member:${run.member_id}` : run.kind === 'routine' ? `routine:${run.name}` : `persona:${run.name}`;
+      const scope = run.task_id ? `task:${run.task_id}` : run.member_id ? `member:${run.member_id}` : `persona:${run.name}`;
       if (!isValidScope(scope)) throw new Error(`invalid memory scope '${scope}'`);
       const previous = store.listRunEvents({ runId: run.id, direction: 'out' })
         .reverse().find((item) => item.kind === 'question' || item.kind === 'blocked');
@@ -89,7 +89,7 @@ export function runEnv(runId, config) {
 
 const BARE_BASH = new Set(['Bash', 'Bash(*)', 'Bash(*:*)']);
 
-/** Fail with a clear config error when the persona or routine forbids the two commands. */
+/** Fail with a clear config error when the persona or task forbids the two commands. */
 export function assertCommunicationAllowed(disallowedTools = [], where = 'disallowed_tools') {
   const blocked = COMMUNICATION_TOOLS.filter((tool) => disallowedTools.includes(tool));
   if (blocked.length) {
@@ -146,12 +146,12 @@ export function communicationSection(preamble = '', { notify = null, claude = fa
   return `${lines.join('\n')}\n`;
 }
 
-// ---- Delivery to a duty or team (`duty:<id>` / `team:<id>` addresses) ---------------------
+// ---- Delivery to a task, team, or member (`task:<id>` / `team:<id>` / `member:<id>`) ----
 
 const MAX_REASON_CHARS = 1000;
 
 /**
- * Deliver an event of `run` to its notify address when that address is `duty:<id>` or `team:<id>`:
+ * Deliver an event of `run` to its notify address when that address is `task:<id>`, `team:<id>`, or `member:<id>`:
  * the owner is woken via the mailbox with `text` as the wake message. A missing or inactive owner
  * is not an error for the agent: the failure is written to the run's agent.log and returned.
  * Returns {delivered, error?}; for any other address (a live session reads events itself) it does nothing.
@@ -176,7 +176,7 @@ export function deliverToOwner(store, run, text) {
 
 // ---- Automatic events -------------------------------------------------------------------
 
-/** "persona@repo" for an agent run, just the name for a routine. */
+/** "persona@repo" for an agent run, just the name for a recurring task. */
 export function runLabel(run) {
   return run.work_dir ? `${run.name}@${path.basename(run.work_dir)}` : run.name;
 }
@@ -212,7 +212,7 @@ export function recordFinished(store, runId, { answerPath = null } = {}) {
     if (duration) parts.push(duration);
     if (answerPath) parts.push(`answer: ${answerPath}`);
     store.deliver('run', runId, { direction: 'out', kind: 'finished', text: parts.join(', ') });
-    // A duty or team that launched this run hears about the end; a success and a failure read differently.
+    // A task, team, or member that launched this run hears about the end; a success and a failure read differently.
     const outcome = run.status === 'ok' ? 'agent finished OK' : `agent FAILED (${run.status})`;
     deliverToOwner(store, run, `${outcome}: ${runLabel(run)}, ${parts.join(', ')}`);
   } catch {

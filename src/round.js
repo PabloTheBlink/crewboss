@@ -1,22 +1,49 @@
-/** Shared steps for an agent, routine, or duty round. */
+/** Single round pipeline shared by agent runs, recurring tasks, member shifts, and team rounds. */
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { formatCandidateLabel, selectCandidates } from './candidates.js';
-import { assertCommunicationAllowed, recordFinished, recordStarted } from './events.js';
-import { quotaReason } from './quota.js';
-import { newRunDir } from './rundir.js';
+import { formatCandidateLabel } from './candidates.js';
+import { collectData } from './collect.js';
+import {
+  assertCommunicationAllowed, communicationSection, detectLanguage, recordFinished, recordStarted,
+} from './events.js';
+import { findBinary, isDir, writeJson } from './fsutil.js';
+import { acquireLock } from './lock.js';
+import { memorySection, taskMemoryScopes, taskReportScopes } from './memory.js';
+import { loadConfiguredPersona } from './personas.js';
+import {
+  buildMemberPrompt, buildTaskPrompt, buildTeamPrompt, isBriefDue, localDateString, RECENT_MESSAGE_LIMIT,
+} from './prompts.js';
+import { makeQuotaChecker } from './quota.js';
+import {
+  computeNextCheckAt, DEFAULT_ROUND_TIMEOUT_MINUTES, deliverMessages, planRound, planSession,
+} from './recurring.js';
+import { parseReport } from './report-parser.js';
+import { agentMarkdown, publishTaskReport, reportBody, taskAlert } from './reports.js';
+import { humanStamp, newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
+import { openStore, storePath } from './store.js';
+import { makeTracker } from './trackers/index.js';
+
+const MINUTES = 60_000;
+const ERROR_TAIL_CHARS = 4000;
 
 export async function selectRoundCandidates(config, { tier = null, forced = null, fixed = null,
-  allowPaid = false, quota = null, which = null, warn = () => {} } = {}) {
+  allowPaid = false, quota = null, which = findBinary, warn = () => {} } = {}) {
   if (fixed) {
     if (!which(fixed.tool)) throw new Error(`Required binary '${fixed.tool}' not found in PATH: ${process.env.PATH ?? ''}`);
     const candidate = { ...fixed, paid: false };
-    const reason = await quotaReason(quota, candidate);
+    const reason = await quotaReasonSafe(quota, candidate);
     return { usable: reason ? [] : [candidate], skipped: reason ? [{ candidate, reason }] : [] };
   }
+  const { selectCandidates } = await import('./candidates.js');
   return selectCandidates(tier, config.tiers, { allowPaid, forced, quota, warn });
+}
+
+async function quotaReasonSafe(quota, candidate) {
+  const { quotaReason } = await import('./quota.js');
+  return quotaReason(quota, candidate);
 }
 
 export function beginRound(store, { kind, name, base = null, when = undefined,
@@ -51,4 +78,886 @@ export function finishRound(store, id, fields, { answerPath = null, event = fals
 
 export function skippedReasons(skipped) {
   return skipped.map((item) => `${formatCandidateLabel(item.candidate)}: ${item.reason}`).join('; ');
+}
+
+function tail(file, chars) {
+  try { return fs.readFileSync(file, 'utf8').slice(-chars); }
+  catch { return ''; }
+}
+
+async function loadOpenTasksSafe(tracker, filters = {}) {
+  if (!tracker || typeof tracker.listTasks !== 'function') return [];
+  try { return await tracker.listTasks(filters); }
+  catch { return []; }
+}
+
+async function launchWithSession({
+  usable, prompt, runDir, workDir, mode, attachment, allowedTools, disallowedTools, notify = null,
+  config, env, timeoutSeconds, checkStartup, session, setSession, launch,
+  stdout, stderr, runnerClock, nowMs, ownerLabel,
+}) {
+  const attempt = (candidates, sess) => launchRound({
+    candidates,
+    prompt,
+    runDir,
+    workDir,
+    options: {
+      mode,
+      attachment,
+      allowedTools,
+      disallowedTools,
+      notify,
+      storeDir: path.dirname(storePath(config.root)),
+      env,
+      timeoutSeconds,
+      session: sess,
+      checkStartup,
+      launcher: launch,
+      clock: runnerClock,
+      stdout,
+      stderr,
+    },
+  });
+  const failed = (r) => !r.chosen || r.error || r.proc?.returncode;
+  let activeSession = session ?? null;
+  let result;
+  if (activeSession?.resume) {
+    // Resuming only makes sense on claude: no fallback to other tools on this attempt.
+    result = await attempt([usable[0]], activeSession);
+    if (failed(result)) {
+      const note = `Resuming session ${activeSession.id} failed; retrying once with a new session`;
+      fs.appendFileSync(path.join(runDir, 'agent.log'), `\n${note}\n`);
+      stderr.write(`${ownerLabel}: ${note}\n`);
+      activeSession = { id: randomUUID(), resume: false, startedAt: new Date(nowMs()).toISOString() };
+      result = await attempt(usable, activeSession);
+    }
+  } else {
+    result = await attempt(usable, activeSession);
+  }
+  if (setSession && result.chosen) {
+    if (result.chosen.tool === 'claude' && activeSession) setSession(activeSession.id, activeSession.startedAt);
+    else setSession(null, null);
+  }
+  return result;
+}
+
+/**
+ * Route outgoing messages, questions, and error notices for task, member, and team rounds:
+ * - non-lead team member -> lead's mailbox as `in`/`update`, waking the team
+ * - team lead (or team round) -> team conversation thread (`out`/`message` or `question`)
+ * - standalone member (no team) -> owner's own mailbox (`task` or `member`)
+ */
+function routeOutgoingMessages(db, target, {
+  messages = [], question = null, status, previousStatus, endedIso, runDir,
+}) {
+  const { kind, ownerId, title, member, team, lead, languageHint } = target;
+  const isNonLead = Boolean(team && member && !member.lead && lead);
+  const isLead = Boolean(team && member?.lead);
+  const outgoing = [];
+
+  if (kind === 'team') {
+    for (const text of messages) {
+      outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'message', text, at: endedIso }));
+    }
+    if (question) {
+      outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'question', text: question, at: endedIso }));
+    }
+    if (status === 'error' && previousStatus !== 'error') {
+      const latestIn = db.listMessages('team', team.id, { conversationOnly: true }).reverse().find((m) => m.direction === 'in');
+      const retryNotice = detectLanguage(latestIn?.text ?? languageHint) === 'es'
+        ? 'No he podido terminarlo; lo reintento en un rato.'
+        : "I couldn't finish that; I'll retry shortly.";
+      outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso }));
+    }
+  } else if (kind === 'member') {
+    if (isLead) {
+      for (const text of messages) {
+        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'message', text, author: member.name, at: endedIso }));
+      }
+      if (question) {
+        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'question', text: question, author: member.name, at: endedIso }));
+      }
+    } else if (isNonLead) {
+      for (const text of messages) {
+        outgoing.push(db.deliver('member', member.id, { direction: 'out', kind: 'update', text, at: endedIso }));
+        db.deliver('member', lead.id, { direction: 'in', kind: 'update', text, author: member.name, at: endedIso });
+      }
+      if (question) {
+        outgoing.push(db.deliver('member', member.id, { direction: 'out', kind: 'question', text: question, at: endedIso }));
+        db.deliver('member', lead.id, { direction: 'in', kind: 'update', text: `Question: ${question}`, author: member.name, at: endedIso });
+      }
+      if (outgoing.length) {
+        db.deliver('team', team.id, { direction: 'in', kind: 'wake', text: `update from ${member.name}`, at: endedIso });
+      }
+    } else {
+      for (const text of messages) {
+        outgoing.push(db.deliver('member', member.id, { direction: 'out', kind: 'message', text, at: endedIso }));
+      }
+      if (question) {
+        outgoing.push(db.deliver('member', member.id, { direction: 'out', kind: 'question', text: question, at: endedIso }));
+      }
+    }
+  } else if (kind === 'task') {
+    if (isLead) {
+      for (const text of messages) {
+        db.deliver('task', ownerId, { direction: 'out', kind: 'message', text, author: member.name, at: endedIso, readAt: endedIso });
+        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'message', text, author: member.name, at: endedIso }));
+      }
+      if (question) {
+        db.deliver('task', ownerId, { direction: 'out', kind: 'question', text: question, author: member.name, at: endedIso, readAt: endedIso });
+        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'question', text: question, author: member.name, at: endedIso }));
+      }
+    } else if (isNonLead) {
+      for (const text of messages) {
+        outgoing.push(db.deliver('task', ownerId, { direction: 'out', kind: 'update', text, at: endedIso, readAt: endedIso }));
+        db.deliver('member', lead.id, { direction: 'in', kind: 'update', text: `${title}: ${text}`, author: member.name, at: endedIso });
+      }
+      if (question) {
+        outgoing.push(db.deliver('task', ownerId, { direction: 'out', kind: 'question', text: question, at: endedIso, readAt: endedIso }));
+        db.deliver('member', lead.id, { direction: 'in', kind: 'update', text: `${title} question: ${question}`, author: member.name, at: endedIso });
+      }
+      if (outgoing.length) {
+        db.deliver('team', team.id, { direction: 'in', kind: 'wake', text: `update from ${title}`, at: endedIso });
+      }
+    } else {
+      for (const text of messages) {
+        outgoing.push(db.deliver('task', ownerId, { direction: 'out', kind: 'message', text, at: endedIso }));
+      }
+      if (question) {
+        outgoing.push(db.deliver('task', ownerId, { direction: 'out', kind: 'question', text: question, at: endedIso }));
+      }
+    }
+
+    if (status === 'error' && previousStatus !== 'error') {
+      const latestIn = db.listMessages('task', ownerId, { conversationOnly: true }).reverse().find((m) => m.direction === 'in');
+      const retryNotice = detectLanguage(latestIn?.text ?? languageHint) === 'es'
+        ? 'No he podido terminarlo; lo reintento en un rato.'
+        : "I couldn't finish that; I'll retry shortly.";
+      if (isLead) {
+        db.deliver('task', ownerId, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso, readAt: endedIso });
+        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'error', text: `${title}: ${retryNotice}`, author: member.name, at: endedIso }));
+      } else if (isNonLead) {
+        outgoing.push(db.deliver('task', ownerId, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso, readAt: endedIso }));
+        db.deliver('member', lead.id, { direction: 'in', kind: 'update', text: `${title} error: ${retryNotice}`, author: member.name, at: endedIso });
+        db.deliver('team', team.id, { direction: 'in', kind: 'wake', text: `error from ${title}`, at: endedIso });
+      } else {
+        outgoing.push(db.deliver('task', ownerId, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso }));
+      }
+    }
+  }
+
+  for (const message of outgoing) {
+    if (message.text.length > 300) {
+      fs.appendFileSync(path.join(runDir, 'agent.log'), `long message: ${message.text.length} chars\n`);
+    }
+  }
+  return outgoing;
+}
+
+/**
+ * The single round pipeline shared by agent runs, recurring-task rounds, member shifts, and team rounds.
+ * Owns: locking, candidate selection (tier/forced/fixed/deep/quota/paid), run dir, prompt.txt,
+ * communication permission check, launch with fallback & session resume, answer reading, shared report
+ * parsing, memory notes, findings -> tracker tasks + report, run recording, outgoing message routing,
+ * error streak notices, and channel delivery.
+ */
+export async function executeRound(config, spec, options = {}) {
+  const {
+    store = undefined,
+    tracker = undefined,
+    launch = runners.launch,
+    collect = collectData,
+    which = findBinary,
+    quota = undefined,
+    clock = undefined,
+    lock = {},
+    dryRun = false,
+    stdout = process.stdout,
+    stderr = process.stderr,
+    channelSpawn = undefined,
+  } = options;
+
+  const nowMs = typeof clock === 'function' ? clock : Date.now;
+  const runnerClock = typeof clock === 'function' ? undefined : clock;
+  const db = store ?? openStore(config.root);
+  const release = !dryRun && spec.lockPath ? acquireLock(spec.lockPath, lock) : null;
+
+  try {
+    if (!dryRun && spec.lockPath && !release) return 0;
+
+    // 1. Candidate selection (tier / forced / fixed, quota, paid filter, plus optional deep escalation).
+    const check = quota === undefined ? makeQuotaChecker(config.quota, config.root) : quota;
+    const isAgent = spec.kind === 'agent';
+
+    if (isAgent) {
+      // Agent path: select candidates first, create run (including dryRun), no structured JSON parse.
+      const { usable, skipped } = await selectRoundCandidates(config, {
+        tier: spec.selection.tier,
+        forced: spec.selection.forced ?? null,
+        fixed: spec.selection.fixed ?? null,
+        allowPaid: spec.selection.allowPaid ?? false,
+        quota: check,
+        which,
+        warn: (message) => stderr.write(`${message}\n`),
+      });
+      if (!usable.length) {
+        const { id } = beginRound(db, {
+          kind: 'agent', name: spec.name, memberId: spec.ownerIds?.memberId ?? null,
+          runId: spec.runId ?? null, dryRun, workDir: spec.workDir,
+          notify: spec.notify ?? null, preflightRequired: spec.preflightRequired ?? false,
+        });
+        finishRound(db, id, {
+          status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${skippedReasons(skipped)}`,
+        }, { event: true });
+        spec.onNoCandidates?.(skipped, stderr);
+        return 1;
+      }
+
+      const { id, runDir } = beginRound(db, {
+        kind: 'agent', name: spec.name, memberId: spec.ownerIds?.memberId ?? null,
+        base: spec.logBase, runId: spec.runId ?? null, dryRun, workDir: spec.workDir,
+        notify: spec.notify ?? null, preflightRequired: spec.preflightRequired ?? false,
+      });
+      const prepared = await spec.prepare({ db, runId: id, runDir, usable, skipped, now: new Date(nowMs()) });
+      const { prompt, attachment = null } = prepared;
+      try {
+        assertRoundCommunication(usable, spec.disallowedTools ?? [], spec.toolsWhere ?? '');
+        writeRoundPrompt(runDir, prompt);
+      } catch (err) {
+        finishRound(db, id, { status: 'error', exitCode: 1, summary: err.message });
+        throw err;
+      }
+
+      if (dryRun) {
+        return spec.onDryRun({ db, runId: id, runDir, usable, skipped, prompt, attachment, stdout });
+      }
+
+      if (spec.startedMessage !== undefined && spec.startedMessage !== null) {
+        recordStarted(db, id, spec.startedMessage);
+      }
+      spec.beforeLaunch?.({ skipped, stderr });
+      let result;
+      try {
+        result = await launchWithSession({
+          usable, prompt, runDir, workDir: spec.workDir, mode: spec.mode, attachment,
+          allowedTools: spec.allowedTools ?? [], disallowedTools: spec.disallowedTools ?? [], notify: spec.notify ?? null,
+          config, env: spec.env(id), timeoutSeconds: spec.timeoutSeconds,
+          checkStartup: spec.checkStartup ?? true, session: null, setSession: null,
+          launch, stdout, stderr, runnerClock, nowMs, ownerLabel: spec.ownerLabel,
+        });
+      } catch (err) {
+        finishRound(db, id, { status: 'error', exitCode: 1, summary: err.message }, { event: true });
+        throw err;
+      }
+      return spec.afterAgentRun({ db, runId: id, runDir, result, skipped, stdout, stderr });
+    }
+
+    // 2. Structured round path (recurring task, member shift, team round).
+    const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: db });
+    const startedDate = new Date(nowMs());
+    const round = dryRun ? null : beginRound(db, {
+      kind: spec.kind,
+      name: spec.name,
+      taskId: spec.ownerIds?.taskId ?? null,
+      teamId: spec.ownerIds?.teamId ?? null,
+      memberId: spec.ownerIds?.memberId ?? null,
+      base: spec.logBase,
+      when: startedDate,
+      startedAt: startedDate.toISOString(),
+    });
+    const runDir = round?.runDir ?? null;
+    const runId = round?.id ?? null;
+    if (runDir) {
+      fs.writeFileSync(path.join(runDir, 'prompt.txt'), '');
+      fs.writeFileSync(path.join(runDir, 'agent.log'), '');
+      fs.writeFileSync(path.join(runDir, 'answer.md'), '');
+    }
+
+    let status = 'error';
+    let summary = '';
+    let actions = [];
+    let nextCheckAt = spec.defaultErrorNextCheckAt ? spec.defaultErrorNextCheckAt(nowMs()) : null;
+    let chosen = null;
+    let agentExit = null;
+    let report = { findings: [], memory: [], messages: [] };
+    let body = '';
+    let warning = null;
+    let unreadIds = [];
+    let readUpdateIds = [];
+    let readLeadUpdateIds = [];
+    let collected = '';
+    let collectPath = null;
+    let publishedReference = null;
+    let promptResult = null;
+
+    try {
+      let { usable, skipped } = await selectRoundCandidates(config, {
+        tier: spec.selection.fixed ? null : spec.selection.tier,
+        fixed: spec.selection.fixed ?? null,
+        allowPaid: spec.selection.allowPaid ?? false,
+        quota: check,
+        which,
+      });
+
+      let deepCandidates = [];
+      let deepNote = null;
+      if (spec.selection.deep) {
+        const plan = spec.selection.deep.plan({ db, runId, now: new Date(nowMs()) });
+        if (plan.deep) {
+          const deepSel = await selectRoundCandidates(config, {
+            tier: spec.selection.deep.size,
+            allowPaid: spec.selection.deep.allowPaid === true,
+            quota: check,
+            which,
+          });
+          if (deepSel.usable.length) {
+            deepCandidates = deepSel.usable;
+            usable = [...deepSel.usable, ...usable];
+          } else {
+            deepNote = `Deep round wanted (${spec.selection.deep.size}) but no usable candidate (${skippedReasons(deepSel.skipped)}); running as ${spec.selection.tier}`;
+          }
+        } else if (plan.capped) {
+          deepNote = `Deep round skipped: ${spec.selection.deep.maxPerHour} deep rounds already in the last hour; running as ${spec.selection.tier}`;
+        }
+      }
+
+      promptResult = await spec.prepare({
+        db, runId, runDir, usable, skipped, deepCandidates, deepNote,
+        activeTracker, now: new Date(nowMs()), collect,
+      });
+      const { prompt, attachment = null, session = null, extraDryRun = {} } = promptResult;
+      unreadIds = promptResult.unreadIds ?? [];
+      readUpdateIds = promptResult.readUpdateIds ?? [];
+      readLeadUpdateIds = promptResult.readLeadUpdateIds ?? [];
+      collected = promptResult.collected ?? '';
+      collectPath = promptResult.collectPath ?? null;
+
+      if (dryRun) {
+        const dryOut = {
+          candidate: usable[0] ?? null,
+          ...(spec.selection.deep ? { deep: deepCandidates.length > 0, deep_note: deepNote } : {}),
+          skipped,
+          ...(session !== undefined && spec.session ? { session: session && { id: session.id, resume: session.resume } } : {}),
+          ...extraDryRun,
+          prompt,
+        };
+        stdout.write(`${JSON.stringify(dryOut, null, 2)}\n`);
+        return 0;
+      }
+
+      writeRoundPrompt(runDir, prompt);
+      if (deepNote) fs.appendFileSync(path.join(runDir, 'agent.log'), `${deepNote}\n`);
+
+      const recordPlan = (candidate) => {
+        const deepChosen = candidate ? deepCandidates.includes(candidate) : deepCandidates.length > 0;
+        const planTier = spec.selection.fixed
+          ? null
+          : deepChosen ? spec.selection.deep.size : spec.selection.tier;
+        db.setRunPlan(runId, {
+          deep: deepChosen,
+          tier: planTier,
+          model: candidate ? formatCandidateLabel(candidate) : null,
+        });
+      };
+      recordPlan(usable[0] ?? null);
+
+      if (!usable.length) {
+        status = 'skipped';
+        summary = `No usable candidate: ${skippedReasons(skipped)}`;
+      } else {
+        if (!isDir(spec.workDir)) throw new Error(`working directory not found: ${spec.workDir}`);
+        if ((spec.disallowedTools?.length ?? 0) > 0) {
+          assertRoundCommunication(usable, spec.disallowedTools, spec.toolsWhere ?? '');
+        }
+        if (spec.startedMessage !== undefined && spec.startedMessage !== null) {
+          recordStarted(db, runId, spec.startedMessage);
+        }
+        const result = await launchWithSession({
+          usable,
+          prompt,
+          runDir,
+          workDir: spec.workDir,
+          mode: spec.mode,
+          attachment,
+          allowedTools: spec.allowedTools ?? [],
+          disallowedTools: spec.disallowedTools ?? [],
+          notify: spec.notify ?? null,
+          config,
+          env: spec.env(runId),
+          timeoutSeconds: spec.timeoutSeconds,
+          checkStartup: true,
+          session,
+          setSession: spec.session?.set ?? null,
+          launch,
+          stdout,
+          stderr,
+          runnerClock,
+          nowMs,
+          ownerLabel: spec.ownerLabel,
+        });
+        chosen = result.chosen;
+        agentExit = result.proc?.returncode ?? null;
+        if (result.chosen) recordPlan(result.chosen);
+        if (!result.chosen) throw new Error(`all candidates failed at startup${result.skipped.length ? `: ${skippedReasons(result.skipped)}` : ''}`);
+        if (result.error) throw result.error;
+        if (result.proc.returncode) throw new Error(`agent exited ${result.proc.returncode}`);
+        const parsed = parseReport(result.answer, { ...spec.parse, now: new Date(nowMs()) });
+        if (parsed.status === 'done') status = 'done';
+        else if (parsed.status === 'ok' || parsed.status === 'issues') status = parsed.status;
+        else status = parsed.findings.length ? 'issues' : 'ok';
+        summary = parsed.summary;
+        actions = parsed.actions;
+        if (parsed.nextCheckAt !== null) nextCheckAt = parsed.nextCheckAt;
+        warning = parsed.warning;
+        report = parsed;
+        body = agentMarkdown(result.answer);
+      }
+    } catch (err) {
+      if (dryRun) throw err;
+      summary = err.message;
+    }
+
+    if (warning) fs.appendFileSync(path.join(runDir, 'agent.log'), `\nWarning: ${warning}\n`);
+    if (status === 'error') fs.appendFileSync(path.join(runDir, 'agent.log'), `\nError: ${summary}\n`);
+
+    const endedDate = new Date(nowMs());
+    const endedIso = endedDate.toISOString();
+    const runStatus = status === 'done' ? 'ok' : status;
+
+    // 3. Findings -> tracker tasks + report when a project is configured.
+    let reportPublished = true;
+    if (spec.project) {
+      let finalBody;
+      if (status === 'error' || status === 'skipped') {
+        let tails = '';
+        for (const file of [path.join(runDir, 'agent.log'), path.join(runDir, 'answer.md'), collectPath].filter(Boolean)) {
+          if (fs.existsSync(file)) tails += `\n\n--- ${path.basename(file)} tail ---\n${tail(file, ERROR_TAIL_CHARS)}`;
+        }
+        finalBody = `${status[0].toUpperCase()}${status.slice(1)}: ${summary}${tails}`;
+      } else {
+        finalBody = reportBody(body || summary, collected, report.notify ?? null);
+      }
+      const reportTitle = spec.project.title(endedDate);
+      let recordedFindings = report.findings ?? [];
+      try {
+        const output = await publishTaskReport(
+          activeTracker,
+          { name: spec.project.source, project: spec.project.project, assignee: spec.project.assignee },
+          { findings: report.findings ?? [], summary },
+          { title: reportTitle, body: finalBody || summary, status: runStatus },
+        );
+        recordedFindings = output.findings;
+        publishedReference = output.reference ?? null;
+      } catch (err) {
+        reportPublished = false;
+        stderr.write(`${spec.ownerLabel}: reporting error: ${err.message}\n`);
+      }
+      db.recordReport({
+        runId,
+        project: spec.project.project,
+        source: spec.project.source,
+        title: reportTitle,
+        status: runStatus,
+        summary,
+        body: finalBody || summary,
+        findings: recordedFindings.map((f) => (f.severity === 'critical' ? { ...f, severity: 'high' } : f)),
+      });
+    }
+
+    // 4. Memory notes.
+    if (spec.memory) {
+      for (const note of report.memory ?? []) {
+        const entry = typeof note === 'string' ? { scope: spec.memory.defaultScope, text: note } : note;
+        db.addMemory({ scope: entry.scope, text: entry.text, author: spec.memory.author });
+      }
+    }
+
+    // 5. Post-step nextCheckAt override (e.g. schedule / every_minutes recurring tasks).
+    const finalNextCheckAt = spec.computeNextCheckAt
+      ? spec.computeNextCheckAt({ status, parsed: report, currentNextCheckAt: nextCheckAt, endedDate })
+      : nextCheckAt;
+
+    const previousRun = spec.previousRun?.(db, runId) ?? null;
+
+    // 6. Finish run (atomically updates owner last_run_at, digest, next_check_at, read messages).
+    const answerPath = path.join(runDir, 'answer.md');
+    finishRound(db, runId, {
+      status: runStatus,
+      summary,
+      actions,
+      digest: report.digest,
+      nextCheckAt: finalNextCheckAt,
+      tool: chosen?.tool ?? null,
+      model: chosen ? formatCandidateLabel(chosen) : undefined,
+      exitCode: agentExit,
+      readMessageIds: unreadIds,
+      readUpdateIds,
+      readLeadUpdateIds,
+      endedAt: endedIso,
+    }, { event: Boolean(spec.recordEvents), answerPath: fs.existsSync(answerPath) ? answerPath : null });
+
+    // 7. Outgoing messages, alerts, error streak notice, and channel delivery.
+    const outgoingTexts = [...(report.messages ?? [])];
+    if (spec.kind === 'task' && !outgoingTexts.length && status !== 'error' && status !== 'skipped') {
+      const alert = taskAlert(report, publishedReference);
+      if (alert !== null) outgoingTexts.push(alert);
+    }
+    if (spec.messageTarget) {
+      routeOutgoingMessages(db, spec.messageTarget, {
+        messages: outgoingTexts,
+        question: report.question ?? null,
+        status,
+        previousStatus: previousRun?.status ?? null,
+        endedIso,
+        runDir,
+      });
+    }
+
+    // 8. Kind-specific post-step (awaiting_reply, done status, last_brief_on, status.json).
+    await spec.afterRun?.({
+      db, runId, runDir, status, runStatus, summary, actions, report, warning,
+      endedDate, endedIso, publishedReference, promptResult,
+    });
+
+    await deliverMessages(config, db, { clock: nowMs, stderr, channelSpawn });
+    return status === 'error' || !reportPublished ? 1 : 0;
+  } finally {
+    release?.();
+    if (!store) db.close();
+  }
+}
+
+// ---- Recurring task, member shift, and team round runners -------------------------------
+
+/** Execute one recurring task round via the shared pipeline. */
+export async function runRecurringTask(config, task, options = {}) {
+  const db = options.store ?? openStore(config.root);
+  const ownedStore = !options.store;
+  try {
+    const current = db.getRecurringTask(task.id ?? task) ?? task;
+    if (!current) throw new Error(`task not found: ${task.id ?? task}`);
+    const member = current.member_id ? db.getMember(current.member_id) : null;
+    if (!member) throw new Error(`recurring task ${current.id} has no member`);
+    const team = member.team_id ? db.getTeam(member.team_id) : null;
+    if (!options.dryRun && (member.paused_at || team?.paused_at)) return 0;
+    const lead = team ? db.getTeamLead(team.id) : null;
+
+    const effectivePersonaName = current.persona ?? member.role ?? null;
+    const persona = effectivePersonaName ? loadConfiguredPersona(config, effectivePersonaName, { runMode: current.mode }) : null;
+    const mode = options.dryRun ? 'read' : current.mode;
+    const fixed = current.tool && current.model
+      ? { tool: current.tool, model: current.model, ...(current.effort ? { effort: current.effort } : {}) }
+      : null;
+    const size = fixed ? null : (current.size ?? member.size ?? persona?.size ?? 'medium');
+    const adaptive = !current.schedule && !current.every_minutes;
+    const allowedTools = [...new Set([...(persona?.allowedTools ?? []), ...(current.allowed_tools ?? [])])];
+    const disallowedTools = [...new Set([...(persona?.disallowedTools ?? []), ...(current.disallowed_tools ?? [])])];
+    const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
+    const allUnread = db.unreadMessages('task', current.id);
+    const unread = allUnread.filter((m) => m.kind !== 'wake');
+    const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
+    const planWakes = [...wakeReasons, ...unread.map((m) => m.text.trim()).filter(Boolean)];
+    const reportScopes = taskReportScopes(current);
+
+    return await executeRound(config, {
+      kind: 'task',
+      name: current.name ?? current.title,
+      ownerLabel: `task ${current.id}`,
+      lockPath: path.join(config.logsDir, 'tasks', `${current.id}.lock`),
+      logBase: path.join(config.logsDir, 'tasks', current.id),
+      ownerIds: { taskId: current.id, memberId: member.id },
+      workDir,
+      mode,
+      selection: {
+        tier: size,
+        fixed,
+        allowPaid: false,
+        deep: current.deep_size ? {
+          size: current.deep_size,
+          allowPaid: current.deep_allow_paid === true,
+          maxPerHour: current.deep_max_per_hour ?? 4,
+          plan: ({ db: storeRef, runId, now }) => planRound(storeRef, current, { wakeReasons: planWakes, runId, now }),
+        } : null,
+      },
+      allowedTools,
+      disallowedTools,
+      toolsWhere: persona ? `persona '${persona.name}' disallowed_tools` : `task '${current.name ?? current.id}' disallowed_tools`,
+      notify: `task:${current.id}`,
+      startedMessage: `${mode} mode${current.project ? `, project ${current.project}` : ''}`,
+      recordEvents: true,
+      env: (runId) => ({ CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `task:${current.id}` }),
+      timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
+      parse: { kind: 'task', adaptive, memoryScopes: reportScopes },
+      memory: { defaultScope: `task:${current.id}`, author: `task:${current.id}` },
+      project: current.project ? {
+        source: current.name ?? `task:${current.id}`,
+        project: current.project,
+        assignee: current.assignee ?? member.name,
+        title: (date) => `${current.title} ${humanStamp(date)}`,
+      } : null,
+      session: {
+        set: (sid, startedAt) => db.setRecurringTaskSession(current.id, sid, startedAt),
+      },
+      messageTarget: {
+        kind: 'task',
+        ownerId: current.id,
+        title: current.title,
+        member,
+        team,
+        lead,
+        languageHint: current.goal || current.title,
+      },
+      defaultErrorNextCheckAt: (nowTimestamp) => new Date(nowTimestamp + 60 * MINUTES).toISOString(),
+      computeNextCheckAt: ({ status, currentNextCheckAt, endedDate }) => {
+        if (!adaptive) return computeNextCheckAt(current, endedDate);
+        if (status === 'error') return new Date(endedDate.getTime() + 60 * MINUTES).toISOString();
+        return currentNextCheckAt;
+      },
+      previousRun: (storeRef, runId) => storeRef.listRuns({ kind: 'task', taskId: current.id, limit: 2 }).find((r) => r.id !== runId),
+      prepare: async ({ db: storeRef, runId, runDir, usable, deepCandidates, activeTracker, now, collect }) => {
+        let collected = '';
+        let collectPath = null;
+        if (current.collect) {
+          const modDir = current.source?.startsWith('mod:') ? config.mods?.[current.source.slice(4)]?.dir : null;
+          const collectTimeout = (current.collect_timeout_minutes ?? 10) * 60;
+          collected = await collect(current.collect, collectTimeout, {
+            cwd: config.root,
+            env: modDir ? { ...process.env, CREWBOSS_MOD_DIR: modDir } : process.env,
+          });
+          if (runDir) {
+            collectPath = path.join(runDir, 'collect.txt');
+            fs.writeFileSync(collectPath, collected, 'utf8');
+          }
+        }
+        const openTasks = current.project ? await activeTracker.openTasks(current.project) : [];
+        const scopes = taskMemoryScopes(current, { member, team, personaName: effectivePersonaName });
+        const memory = memorySection(storeRef, scopes, config.memoryMaxBytes);
+        const communication = current.prompt_file
+          ? communicationSection(config.preamble, { claude: usable[0]?.tool === 'claude' })
+          : '';
+        const roundKind = !current.deep_size ? null : deepCandidates.length ? 'deep' : 'sweep';
+        const { prompt, attachment } = buildTaskPrompt(config, current, {
+          persona, member, team, lead, mode, memory, communication,
+          runs: storeRef.listRuns({ kind: 'task', taskId: current.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
+          openTasks,
+          messages: storeRef.listMessages('task', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
+          unread, wakeReasons, roundKind, collected, collectPath, now,
+        });
+        const lastRun = storeRef.listRuns({ kind: 'task', taskId: current.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
+        const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
+        return { prompt, attachment, session, unreadIds: allUnread.map((m) => m.id), collected, collectPath };
+      },
+      afterRun: ({ db: storeRef, runDir, status, runStatus, summary, actions, report, warning, endedIso }) => {
+        const pendingReply = storeRef.unreadMessages('task', current.id).length > 0;
+        if (report.question && !pendingReply) storeRef.setRecurringTaskAwaitingReply(current.id, true, endedIso);
+        if (status === 'done' && current.source === 'store' && !pendingReply) {
+          storeRef.setRecurringTaskStatus(current.id, 'done', endedIso);
+        }
+        writeJson(path.join(runDir, 'status.json'), {
+          status: runStatus,
+          summary,
+          actions,
+          next_check_at: storeRef.getRecurringTask(current.id).next_check_at,
+          warning,
+        });
+      },
+    }, { ...options, store: db });
+  } finally {
+    if (ownedStore) db.close();
+  }
+}
+
+/** Execute one member shift via the shared pipeline. */
+export async function runMember(config, member, options = {}) {
+  const db = options.store ?? openStore(config.root);
+  const ownedStore = !options.store;
+  try {
+    const current = db.getMember(member.id ?? member) ?? member;
+    if (!current) throw new Error(`member not found: ${member.id ?? member}`);
+    const team = current.team_id ? db.getTeam(current.team_id) : null;
+    if (!options.dryRun && (current.paused_at || team?.paused_at)) return 0;
+    const lead = team ? db.getTeamLead(team.id) : null;
+    const persona = current.role ? loadConfiguredPersona(config, current.role, { runMode: current.mode ?? null }) : null;
+    const mode = current.mode ?? persona?.mode ?? 'write';
+    const size = current.size ?? persona?.size ?? 'medium';
+    const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
+    const allUnread = db.unreadMessages('member', current.id);
+    const unread = allUnread.filter((m) => m.kind !== 'wake');
+    const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
+
+    return await executeRound(config, {
+      kind: 'member',
+      name: current.name,
+      ownerLabel: `member ${current.name}`,
+      lockPath: path.join(config.logsDir, 'members', `${current.id}.lock`),
+      logBase: path.join(config.logsDir, 'members', current.id),
+      ownerIds: { memberId: current.id },
+      workDir,
+      mode,
+      selection: { tier: size, allowPaid: false },
+      allowedTools: persona?.allowedTools ?? [],
+      disallowedTools: persona?.disallowedTools ?? [],
+      toolsWhere: persona ? `persona '${persona.name}' disallowed_tools` : '',
+      notify: `member:${current.id}`,
+      env: () => ({ CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `member:${current.id}` }),
+      timeoutSeconds: DEFAULT_ROUND_TIMEOUT_MINUTES * 60,
+      parse: { kind: 'member', memoryScopes: [`member:${current.id}`] },
+      memory: { defaultScope: `member:${current.id}`, author: `member:${current.id}` },
+      messageTarget: {
+        kind: 'member',
+        ownerId: current.id,
+        title: current.name,
+        member: current,
+        team,
+        lead,
+        languageHint: current.name,
+      },
+      prepare: async ({ db: storeRef, runId, activeTracker, now }) => {
+        const scopes = [
+          'global', `member:${current.id}`,
+          ...(team ? [`team:${team.id}`] : []),
+          ...(current.role ? [`persona:${current.role}`] : []),
+        ];
+        const openTasks = await loadOpenTasksSafe(activeTracker, { assignee: current.name });
+        const prompt = buildMemberPrompt(config, current, {
+          persona, team, lead, mode,
+          memory: memorySection(storeRef, scopes, config.memoryMaxBytes),
+          runs: storeRef.listRuns({ memberId: current.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
+          openTasks,
+          messages: storeRef.listMessages('member', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
+          unread, wakeReasons, now,
+        });
+        return { prompt, unreadIds: allUnread.map((m) => m.id) };
+      },
+      afterRun: ({ runDir, status, summary, actions, warning }) => {
+        writeJson(path.join(runDir, 'status.json'), { status, summary, actions, warning });
+      },
+    }, { ...options, store: db });
+  } finally {
+    if (ownedStore) db.close();
+  }
+}
+
+/** Execute one team round (the team lead's work) via the shared pipeline. */
+export async function runTeam(config, team, options = {}) {
+  const db = options.store ?? openStore(config.root);
+  const ownedStore = !options.store;
+  try {
+    const current = db.getTeam(team.id ?? team) ?? team;
+    if (!current) throw new Error(`team not found: ${team.id ?? team}`);
+    if (!options.dryRun && current.paused_at) return 0;
+    const lead = db.getTeamLead(current.id);
+    const persona = lead?.role ? loadConfiguredPersona(config, lead.role, { runMode: lead.mode ?? null }) : null;
+    const mode = lead?.mode ?? persona?.mode ?? 'write';
+    const size = lead?.size ?? persona?.size ?? 'medium';
+    const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
+    const allUnread = db.unreadMessages('team', current.id);
+    const unread = allUnread.filter((m) => m.kind !== 'wake');
+    const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
+    let isBrief = false;
+
+    return await executeRound(config, {
+      kind: 'team',
+      name: current.name,
+      ownerLabel: `team ${current.id}`,
+      lockPath: path.join(config.logsDir, 'teams', `${current.id}.lock`),
+      logBase: path.join(config.logsDir, 'teams', current.id),
+      ownerIds: { teamId: current.id, memberId: lead?.id ?? null },
+      workDir,
+      mode,
+      selection: { tier: size, allowPaid: false },
+      allowedTools: persona?.allowedTools ?? [],
+      disallowedTools: persona?.disallowedTools ?? [],
+      toolsWhere: persona ? `persona '${persona.name}' disallowed_tools` : '',
+      notify: `team:${current.id}`,
+      env: () => ({ CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `team:${current.id}` }),
+      timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
+      parse: { kind: 'team', memoryScopes: [`team:${current.id}`] },
+      memory: { defaultScope: `team:${current.id}`, author: `team:${current.id}` },
+      session: {
+        set: (sid, startedAt) => db.setTeamSession(current.id, sid, startedAt),
+      },
+      messageTarget: {
+        kind: 'team',
+        ownerId: current.id,
+        title: current.name,
+        member: lead,
+        team: current,
+        lead,
+        languageHint: current.goal || current.name,
+      },
+      defaultErrorNextCheckAt: (nowTimestamp) => new Date(nowTimestamp + 60 * MINUTES).toISOString(),
+      previousRun: (storeRef, runId) => storeRef.listRuns({ kind: 'team', teamId: current.id, limit: 2 }).find((r) => r.id !== runId),
+      prepare: async ({ db: storeRef, runId, usable, activeTracker, now }) => {
+        const fullTeam = { ...current, watches: storeRef.listWatches({ teamId: current.id }) };
+        const scopes = [
+          'global', `team:${current.id}`,
+          ...(lead ? [`member:${lead.id}`] : []),
+          ...(lead?.role ? [`persona:${lead.role}`] : []),
+        ];
+        const updates = storeRef.unreadTeamUpdates(current.id);
+        const memberUpdates = lead ? storeRef.unreadMessages('member', lead.id, { kind: 'update' }) : [];
+        isBrief = Boolean(options.brief || (unread.length === 0 && isBriefDue(current, now)));
+        const teamMembers = storeRef.listMembers({ teamId: current.id });
+        const memberLatestRuns = storeRef.listLatestRunsByMember(teamMembers.map((m) => m.id));
+        const allOpenTasks = teamMembers.length ? await loadOpenTasksSafe(activeTracker, {}) : [];
+        const tasksByAssignee = new Map();
+        for (const t of allOpenTasks) {
+          if (!t.assignee) continue;
+          const list = tasksByAssignee.get(t.assignee) ?? [];
+          list.push(t);
+          tasksByAssignee.set(t.assignee, list);
+        }
+        const members = teamMembers.map((m) => ({
+          ...m,
+          open_tasks: tasksByAssignee.get(m.name) ?? [],
+          last_run: memberLatestRuns.get(m.id) ?? null,
+        }));
+        const owned = storeRef.listRecurringTasks({ status: 'all', teamId: current.id, includeRetired: false });
+        const ownedIds = owned.map((t) => t.id);
+        const latestRuns = storeRef.listLatestRunsByTask(ownedIds);
+        const briefRuns = isBrief
+          ? storeRef.listRunsByTaskBatch(ownedIds, { since: current.last_brief_on ? `${current.last_brief_on}T00:00:00` : null, limitPerTask: 5 })
+          : new Map();
+        const waitingQuestions = storeRef.listWaitingTaskQuestions(ownedIds);
+        const tasks = owned.map((t) => ({
+          ...t,
+          last_run: latestRuns.get(t.id) ?? null,
+          recent_runs: isBrief ? (briefRuns.get(t.id) ?? []) : [],
+          waiting_question: t.awaiting_reply ? (waitingQuestions.get(t.id) ?? null) : null,
+        }));
+        const prompt = buildTeamPrompt(config, fullTeam, {
+          lead, persona, mode, members, otherTeams: storeRef.listTeams(), tasks, brief: isBrief,
+          memory: memorySection(storeRef, scopes, config.memoryMaxBytes),
+          messages: storeRef.listMessages('team', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
+          unread, updates, memberUpdates, wakeReasons, now,
+        });
+        const lastRun = storeRef.listRuns({ kind: 'team', teamId: current.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
+        const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now) : null;
+        return {
+          prompt,
+          session,
+          unreadIds: allUnread.map((m) => m.id),
+          readUpdateIds: updates.map((m) => m.id),
+          readLeadUpdateIds: memberUpdates.map((m) => m.id),
+        };
+      },
+      afterRun: ({ db: storeRef, runDir, status, summary, actions, report, warning, endedDate, endedIso }) => {
+        if (isBrief && (status === 'ok' || status === 'issues')) {
+          storeRef.setTeamLastBrief(current.id, localDateString(endedDate), endedIso);
+        }
+        const pendingReply = storeRef.unreadMessages('team', current.id).length > 0;
+        if (report.question && !pendingReply) storeRef.clearTeamNextCheck(current.id, endedIso);
+        writeJson(path.join(runDir, 'status.json'), {
+          status,
+          summary,
+          actions,
+          next_check_at: storeRef.getTeam(current.id).next_check_at,
+          warning,
+        });
+      },
+    }, { ...options, store: db });
+  } finally {
+    if (ownedStore) db.close();
+  }
 }

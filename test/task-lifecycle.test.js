@@ -11,7 +11,6 @@ import { FileTracker } from '../src/trackers/file.js';
 import { renderUnits, manageUnits } from '../src/units.js';
 import { renderPlist, manageLaunchd } from '../src/launchd.js';
 import { isoNow } from '../src/rundir.js';
-import { listRoutines } from '../src/routines.js';
 import { parseDoneSince } from '../src/task-time.js';
 import { makeWorkspace, sink, tmpDir } from './helpers.js';
 
@@ -97,7 +96,7 @@ test('done_since filters store and CLI while combining status filters', async ()
 });
 
 test('tidy selects by age, comments, dry runs, and skips missing updated_at', async () => {
-  const { root } = makeWorkspace({ tasks: { stale_after_days: 7 } });
+  const { root } = makeWorkspace({ tidy: { stale_after_days: 7 } });
   const changed = [];
   const comments = [];
   const tasks = [
@@ -128,25 +127,22 @@ test('tidy errors without stale days and validates explicit days', async () => {
   assert.equal((await run(root, ['tidy', '--stale-days', '366'])).code, 2);
 });
 
-test('tasks config validates stale_after_days and unknown keys', () => {
-  for (const tasks of [null, {}, { stale_after_days: 0 }, { stale_after_days: 366 }, { stale_after_days: 1.5 }, { extra: 1 }]) {
-    const { configPath } = makeWorkspace({ tasks });
-    assert.throws(() => loadConfig(configPath), /tasks must be an object/);
+test('tidy config validates stale_after_days and unknown keys', () => {
+  for (const tidy of [null, {}, { stale_after_days: 0 }, { stale_after_days: 366 }, { stale_after_days: 1.5 }, { extra: 1 }]) {
+    const { configPath } = makeWorkspace({ tidy });
+    assert.throws(() => loadConfig(configPath), /tidy must be an object/);
   }
-  const { configPath } = makeWorkspace({ tasks: { stale_after_days: 30 } });
-  assert.equal(loadConfig(configPath).tasks.stale_after_days, 30);
+  const { configPath } = makeWorkspace({ tidy: { stale_after_days: 30 } });
+  assert.equal(loadConfig(configPath).tidy.stale_after_days, 30);
 });
 
 test('tidy systemd and launchd units install at 07:00 and uninstall', () => {
-  const { configPath } = makeWorkspace({ tasks: { stale_after_days: 14 } });
+  const { configPath } = makeWorkspace({ tidy: { stale_after_days: 14 } });
   const config = loadConfig(configPath);
   const tidy = { name: 'tidy', schedule: '*-*-* 07:00:00', tidy: true };
   assert.match(renderUnits(config, tidy).service, /task tidy/);
   assert.match(renderUnits(config, tidy).timer, /OnCalendar=\*-\*-\* 07:00:00/);
   assert.match(renderPlist(config, tidy), /<key>Hour<\/key><integer>7<\/integer>/);
-  const listing = sink();
-  listRoutines(config, { stdout: listing });
-  assert.match(listing.text(), /tidy\s+on\s+task tidy\s+\*-\*-\* 07:00:00/);
   const unitDir = tmpDir();
   const agentsDir = tmpDir();
   const systemctl = () => 0;

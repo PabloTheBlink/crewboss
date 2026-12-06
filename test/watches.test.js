@@ -7,10 +7,11 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 import { loadConfig } from '../src/config.js';
-import { buildTeamPrompt, tick } from '../src/duties.js';
 import { startMcpServer } from '../src/mcp.js';
+import { buildTeamPrompt } from '../src/prompts.js';
 import { makeRoutes } from '../src/server.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
+import { tick } from '../src/tick.js';
 import { collectWatch, runWatch } from '../src/watches.js';
 import { makeWorkspace, runCli, sink, tmpDir } from './helpers.js';
 
