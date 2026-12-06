@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Dots can be paused and resumed (migration 20) through CLI, HTTP, and MCP. A paused dot retains messages and wake reasons while ticks skip its rounds, briefs, and watches; individually paused duties keep their status.
+- Dot views expose `paused_at` while `status` continues to show the latest home round summary.
 - Tier candidates accept `network: true` to enable network access for Codex write-mode runs; it defaults to `false` and has no effect in read mode or with other runners.
 - Duty and dot rounds keep a rolling conversation digest on each duty (migration 19) and warn when scoped memory notes exceed the prompt limit.
 - Duty round feed across CLI (`duty runs`), HTTP (`GET /api/duty-runs`) and MCP (`duty_runs`), with dot filtering, ID cursor and started/finished time polling.

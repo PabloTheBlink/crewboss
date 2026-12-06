@@ -72,6 +72,8 @@ const TOOLS = [
   }, ['name'])],
   ['dot_list', 'List dots.', schema({})],
   ['dot_show', 'Show a dot activity view with responsibilities and recent messages.', schema({ id: str('Dot ID or name.') }, ['id'])],
+  ['dot_pause', 'Pause a dot and its automatic work.', schema({ id: str('Dot ID or name.') }, ['id'])],
+  ['dot_resume', 'Resume a dot and its automatic work.', schema({ id: str('Dot ID or name.') }, ['id'])],
   ['dot_update', 'Update dot fields; pass null to clear persona, size, brief_at, or rules.', schema({
     id: str('Dot ID or name.'), name: text,
     persona: nullableStr('Persona name, or null to clear.'),
@@ -334,6 +336,11 @@ export async function startMcpServer(config, {
         const dot = dotView(db, a.id);
         if (!dot) throw new Error(`dot not found: ${a.id}`);
         return dot;
+      }
+      case 'dot_pause':
+      case 'dot_resume': {
+        const dot = resolveDot(db, a.id);
+        return db.setDotPaused(dot.id, name === 'dot_pause');
       }
       case 'dot_update': {
         const existing = resolveDot(db, a.id);

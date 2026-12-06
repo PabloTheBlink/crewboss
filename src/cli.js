@@ -55,6 +55,7 @@ commands:
   dot add <name> [--persona P] [--size small|medium|large] [--mode read|write] [--brief-at HH:MM] [--rules TEXT] [--json]
   dot list [--json]
   dot show <name|id> [--json]
+  dot pause|resume <name|id> [--json]
   dot update <name|id> [--name N] [--persona P|--no-persona] [--size S|--no-size] [--mode read|write] [--brief-at HH:MM|--no-brief] [--rules TEXT|--no-rules] [--json]
   dot rm <name|id> [--with-duties] [--json]
   dot say <name|id> "<text>" [--author NAME] [--json]
@@ -142,6 +143,8 @@ const DOT_SPECS = {
   add: { positions: ['name'], options: ['persona', 'size', 'mode', 'brief-at', 'rules'] },
   list: { positions: [], options: [] },
   show: { positions: ['target'], options: [] },
+  pause: { positions: ['target'], options: [] },
+  resume: { positions: ['target'], options: [] },
   update: {
     positions: ['target'],
     options: ['name', 'persona', 'size', 'mode', 'brief-at', 'rules'],
@@ -156,6 +159,7 @@ function formatDot(view) {
   const local = (value) => value ? new Date(value).toLocaleString() : 'never';
   const lines = [
     `${view.name} (${view.id})`,
+    ...(view.paused_at ? [`paused since ${view.paused_at}`] : []),
     `Mode: ${view.mode}`,
     `Size: ${view.size ?? 'automatic'}`,
     `Persona: ${view.persona ?? 'none'}`,
@@ -792,16 +796,21 @@ export async function main(argv, {
         const { action, dotArgs: args } = parsed;
         const nowIso = new Date((deps.now ?? Date.now)()).toISOString();
         const print = (value) => stdout.write(`${args.json ? JSON.stringify(value, null, 2)
-          : Array.isArray(value) ? value.map((d) => `${d.id} ${d.name} (${d.mode}${d.brief_at ? `, brief ${d.brief_at}` : ''})`).join('\n')
+          : Array.isArray(value) ? value.map((d) => `${d.id} ${d.name} (${d.mode}${d.brief_at ? `, brief ${d.brief_at}` : ''})${d.paused_at ? ` paused since ${d.paused_at}` : ''}`).join('\n')
           : action === 'show' ? formatDot(value)
           : action === 'rm' ? `${value.id} removed`
-          : `${value.id} ${value.name} (${value.mode})`}\n`);
+          : `${value.id} ${value.name} (${value.mode})${value.paused_at ? ` paused since ${value.paused_at}` : ''}`}\n`);
         if (action === 'add') {
           validateDotPersona(config, args.dot);
           print(db.createDot(args.dot, nowIso));
           return 0;
         }
         if (action === 'list') { print(db.listDots()); return 0; }
+        if (action === 'pause' || action === 'resume') {
+          const dot = resolveDot(db, args.target);
+          print(db.setDotPaused(dot.id, action === 'pause', nowIso));
+          return 0;
+        }
         if (action === 'show') {
           const view = dotView(db, args.target);
           if (!view) throw new Error(`dot not found: ${args.target}`);

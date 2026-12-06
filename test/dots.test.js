@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { loadConfig } from '../src/config.js';
 import { buildDutyPrompt, parseDutyReport, runDuty, sayToDuty, tick } from '../src/duties.js';
+import { deliverToDuty } from '../src/events.js';
 import { startMcpServer } from '../src/mcp.js';
 import { isValidScope } from '../src/memory.js';
 import { makeRoutes, startServer } from '../src/server.js';
@@ -745,7 +746,7 @@ test('dot CLI and duty --dot commands work end to end against a real store', asy
   assert.match((await call(['dot', 'update', 'Nova2', '--brief-at', '09:00', '--no-brief'], 2)).err, /cannot be combined/);
 });
 
-test('dot CLI list and show expose the latest finished home status and message cursor', async () => {
+test('dot CLI list and show expose the latest finished home status, pause time and message cursor', async () => {
   const f = fixture();
   const dot = f.db.createDot({ name: 'Alpha' }, at);
   const call = async (args) => {
@@ -754,7 +755,7 @@ test('dot CLI list and show expose the latest finished home status and message c
     return JSON.parse(stdout.text());
   };
   const empty = (await call(['list']))[0];
-  assert.deepEqual([empty.status, empty.status_at, empty.last_message_id], [null, null, null]);
+  assert.deepEqual([empty.status, empty.status_at, empty.paused_at, empty.last_message_id], [null, null, null, null]);
   const first = f.db.startDutyRun(dot.home_duty_id, '/tmp/home-first', at);
   f.db.finishDutyRun(first, { status: 'ok', summary: 'Earlier result', nextCheckAt: at }, at);
   const finishedAt = '2026-12-03T11:00:00.000Z';
@@ -762,9 +763,9 @@ test('dot CLI list and show expose the latest finished home status and message c
   f.db.finishDutyRun(latest, { status: 'ok', summary: `  ${'Summary '.repeat(30)}\ncomplete  `, nextCheckAt: at }, finishedAt);
   f.db.startDutyRun(dot.home_duty_id, '/tmp/home-running', '2026-12-03T12:00:00.000Z');
   const message = f.db.addDutyMessage(dot.home_duty_id, 'out', 'message', 'Ready', finishedAt);
-  const expected = { status: `${'Summary '.repeat(30)} complete`.slice(0, 200), status_at: finishedAt, last_message_id: message.id };
+  const expected = { status: `${'Summary '.repeat(30)} complete`.slice(0, 200), status_at: finishedAt, paused_at: null, last_message_id: message.id };
   for (const view of [(await call(['list']))[0], await call(['show', 'Alpha'])]) {
-    assert.deepEqual({ status: view.status, status_at: view.status_at, last_message_id: view.last_message_id }, expected);
+    assert.deepEqual({ status: view.status, status_at: view.status_at, paused_at: view.paused_at, last_message_id: view.last_message_id }, expected);
     assert.equal(view.status.length, 200);
     assert.ok(!view.status.includes('\n'));
   }
@@ -784,6 +785,10 @@ test('home prompts list other dots with status and lookup rules only when anothe
   const peers = f.db.listDots();
   const prompt = buildDutyPrompt(f.config, home, { dot: alpha, otherDots: peers });
   assert.match(prompt, /# Other dots\n\n- Beta: Checked the queue\n- Gamma: no recent activity/);
+  f.db.setDotPaused(beta.id, true, at);
+  const withPausedPeer = buildDutyPrompt(f.config, home, { dot: alpha, otherDots: f.db.listDots() });
+  assert.match(withPausedPeer, /- Beta \[paused\]: Checked the queue/);
+  f.db.setDotPaused(beta.id, false, at);
   assert.ok(!prompt.includes('- Alpha:'));
   for (const phrase of ['conversations are separate', 'not in your context', "only when the user's request needs it",
     'crewboss dot show <name>', 'crewboss dot messages <name> --limit 20',
@@ -806,7 +811,7 @@ test('home prompts list other dots with status and lookup rules only when anothe
   f.db.close();
 });
 
-test('dot API list and show expose status and message cursor', () => {
+test('dot API list and show expose home status, pause time and message cursor', () => {
   const f = fixture();
   const dot = f.db.createDot({ name: 'Alpha' }, at);
   const routes = makeRoutes({ config: f.config, store: f.db });
@@ -814,18 +819,18 @@ test('dot API list and show expose status and message cursor', () => {
     const route = routes.find(([method, pattern]) => method === 'GET' && pattern.test(url));
     return route[2](route[1].exec(url).slice(1), new URLSearchParams(), {}, {});
   };
-  assert.deepEqual([get('/api/dots')[0].status, get(`/api/dots/${dot.id}`).status_at,
+  assert.deepEqual([get('/api/dots')[0].status, get(`/api/dots/${dot.id}`).paused_at,
     get(`/api/dots/${dot.id}`).last_message_id], [null, null, null]);
   const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home', at);
   f.db.finishDutyRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at }, at);
   const message = f.db.addDutyMessage(dot.home_duty_id, 'out', 'message', 'Ready', at);
   for (const view of [get('/api/dots')[0], get(`/api/dots/${dot.id}`)]) {
-    assert.deepEqual([view.status, view.status_at, view.last_message_id], ['Queue checked', at, message.id]);
+    assert.deepEqual([view.status, view.status_at, view.paused_at, view.last_message_id], ['Queue checked', at, null, message.id]);
   }
   f.db.close();
 });
 
-test('MCP dot list and show expose status and message cursor', async () => {
+test('MCP dot list and show expose home status, pause time and message cursor', async () => {
   const f = fixture();
   const dot = f.db.createDot({ name: 'Alpha' }, at);
   const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home', at);
@@ -841,7 +846,7 @@ test('MCP dot list and show expose status and message cursor', async () => {
   await done;
   const responses = stdout.text().trim().split('\n').map(JSON.parse);
   for (const view of [responses[0].result.structuredContent.items[0], responses[1].result.structuredContent]) {
-    assert.deepEqual([view.status, view.status_at, view.last_message_id], ['Queue checked', at, message.id]);
+    assert.deepEqual([view.status, view.status_at, view.paused_at, view.last_message_id], ['Queue checked', at, null, message.id]);
   }
 });
 
@@ -954,4 +959,182 @@ test('HTTP API /api/dots and /api/duties dot routes enforce auth, origin, conten
   assert.equal(del.status, 200);
   assert.equal(del.json.removed, true);
   assert.equal((await httpRequest(srv, 'GET', `/api/dots/${dot.id}`, { headers: host })).status, 404);
+});
+
+test('migration 20 adds nullable paused_at to existing and new dots', () => {
+  const db = new DatabaseSync(path.join(tmpDir(), 'dot-paused-at.db'));
+  db.exec('PRAGMA foreign_keys = ON');
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 19)), 19);
+  db.prepare("INSERT INTO dots (id, name, created_at, updated_at) VALUES ('old-dot', 'Helper', ?, ?)").run(at, at);
+  assert.equal(migrate(db), 20);
+  const dotColumns = db.prepare('PRAGMA table_info(dots)').all();
+  assert.deepEqual(dotColumns.filter((column) => column.name === 'paused_at').map((column) => column.notnull), [0]);
+  assert.equal(dotColumns.some((column) => column.name === 'status'), false);
+  assert.equal(db.prepare("SELECT paused_at FROM dots WHERE id = 'old-dot'").get().paused_at, null);
+  db.prepare("INSERT INTO dots (id, name, created_at, updated_at) VALUES ('new-dot', 'Other', ?, ?)").run(at, at);
+  assert.equal(db.prepare("SELECT paused_at FROM dots WHERE id = 'new-dot'").get().paused_at, null);
+  db.prepare("UPDATE dots SET paused_at = ? WHERE id = 'old-dot'").run(at);
+  assert.equal(db.prepare("SELECT paused_at FROM dots WHERE id = 'old-dot'").get().paused_at, at);
+  assert.equal(migrate(db), 20);
+  db.close();
+});
+
+test('dot CLI pause and resume show pause time by name or ID without changing duty status', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Helper' }, at);
+  const duty = f.db.createDuty({ title: 'Review', goal: 'Review notes', dot_id: dot.id }, at);
+  const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home-cli-pause', at);
+  f.db.finishDutyRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at }, at);
+  f.db.setDutyStatus(duty.id, 'paused', at);
+  const call = async (args) => {
+    const stdout = sink(); const stderr = sink();
+    assert.equal(await runCli(['dot', ...args], { cwd: f.root, store: f.db, stdout, stderr, now: clock }), 0, stderr.text());
+    return stdout.text();
+  };
+  const paused = JSON.parse(await call(['pause', 'Helper', '--json']));
+  assert.deepEqual([paused.status, paused.paused_at], ['Queue checked', at]);
+  assert.match(await call(['list']), /Helper .*paused since 2026-12-03T10:00:00.000Z/);
+  assert.match(await call(['show', dot.id]), /paused since 2026-12-03T10:00:00.000Z/);
+  for (const view of [JSON.parse(await call(['list', '--json']))[0], JSON.parse(await call(['show', 'Helper', '--json']))]) {
+    assert.deepEqual([view.status, view.paused_at], ['Queue checked', at]);
+  }
+  assert.deepEqual([f.db.getDuty(duty.id).status, f.db.getDuty(dot.home_duty_id).status], ['paused', 'active']);
+  const resumed = JSON.parse(await call(['resume', dot.id, '--json']));
+  assert.deepEqual([resumed.status, resumed.paused_at], ['Queue checked', null]);
+  assert.doesNotMatch(await call(['show', dot.id]), /paused since/);
+  assert.equal(f.db.getDuty(duty.id).status, 'paused');
+  f.db.close();
+});
+
+test('paused dot retains messages and wakes while tick skips rounds, briefs and watches until resume', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Helper', brief_at: '00:00' }, at);
+  const active = f.db.createDuty({ title: 'Active work', goal: 'Review queue', dot_id: dot.id }, at);
+  const paused = f.db.createDuty({ title: 'Held work', goal: 'Review later', dot_id: dot.id }, at);
+  f.db.setDutyStatus(paused.id, 'paused', at);
+  const watch = f.db.createWatch({ dot_id: dot.id, name: 'Queue', command: 'printf stable' }, at);
+  f.db.setDotPaused(dot.id, true, at);
+  const saySpawn = fakeDetachedSpawn();
+  sayToDuty(f.config, f.db, dot.home_duty_id, 'First request', { now: at, spawn: saySpawn });
+  sayToDuty(f.config, f.db, dot.home_duty_id, 'Second request', { now: at, spawn: saySpawn });
+  sayToDuty(f.config, f.db, active.id, 'Duty request', { now: at, spawn: saySpawn });
+  sayToDuty(f.config, f.db, paused.id, 'Held request', { now: at, spawn: saySpawn });
+  assert.equal(saySpawn.calls.length, 0);
+  assert.equal(deliverToDuty(f.db, { notify: `duty:${dot.home_duty_id}` }, 'agent finished').delivered, true);
+  assert.equal(deliverToDuty(f.db, { notify: `duty:${dot.home_duty_id}` }, 'agent blocked').delivered, true);
+  assert.equal(deliverToDuty(f.db, { notify: `duty:${active.id}` }, 'agent failed').delivered, true);
+  f.db.wakeDuty(dot.home_duty_id, null, at);
+  f.db.wakeDuty(active.id, null, at);
+  const tickSpawn = fakeDetachedSpawn();
+  const launch = fakeLaunch({ answer: answerWith({ summary: 'Reviewed queue', status: 'active', next_check_in_minutes: 60 }) });
+  const tickOptions = { store: f.db, clock, spawn: tickSpawn, launch, stdout: sink(), stderr: sink() };
+  assert.equal(await tick(f.config, tickOptions), 0);
+  assert.equal(tickSpawn.calls.length, 0);
+  assert.equal(launch.calls.length, 0);
+  assert.equal(f.db.getWatch(watch.id).last_run_at, null);
+  assert.equal(f.db.getDot(dot.id).last_brief_on, null);
+  assert.equal(f.db.unreadDutyMessages(dot.home_duty_id).length, 2);
+  assert.deepEqual(f.db.getDuty(dot.home_duty_id).wake_reasons, ['agent finished', 'agent blocked']);
+  assert.deepEqual(f.db.getDuty(active.id).wake_reasons, ['Duty request', 'agent failed']);
+  assert.equal(f.db.getDuty(paused.id).status, 'paused');
+
+  f.db.setDotPaused(dot.id, false, at);
+  assert.equal(await tick(f.config, tickOptions), 0);
+  assert.equal(tickSpawn.calls.length, 1);
+  assert.equal(launch.calls.length, 1);
+  assert.match(launch.calls[0].prompt, /agent failed/);
+  assert.match(launch.calls[0].prompt, /Duty request/);
+  assert.ok(f.db.getWatch(watch.id).last_run_at);
+  assert.equal(f.db.listDutyRuns(paused.id).length, 0);
+  assert.equal(f.db.getDuty(paused.id).status, 'paused');
+
+  const homeLaunch = fakeLaunch({ answer: dotResponse({ next_check_in_minutes: 180 }) });
+  assert.equal(await runDuty(f.config, f.db.getDuty(dot.home_duty_id), { store: f.db, clock, launch: homeLaunch, stdout: sink() }), 0);
+  assert.equal(homeLaunch.calls.length, 1);
+  for (const text of ['First request', 'Second request', 'agent finished', 'agent blocked']) {
+    assert.ok(homeLaunch.calls[0].prompt.includes(text), text);
+  }
+  assert.doesNotMatch(homeLaunch.calls[0].prompt, /# Daily brief/);
+  assert.deepEqual(f.db.getDuty(dot.home_duty_id).wake_reasons, []);
+  assert.equal(f.db.unreadDutyMessages(dot.home_duty_id).length, 0);
+  assert.equal(await tick(f.config, tickOptions), 0);
+  assert.equal(tickSpawn.calls.length, 2);
+  assert.equal(launch.calls.length, 1);
+  const briefLaunch = fakeLaunch({ answer: dotResponse() });
+  assert.equal(await runDuty(f.config, f.db.getDuty(dot.home_duty_id), { store: f.db, clock, launch: briefLaunch, stdout: sink() }), 0);
+  assert.match(briefLaunch.calls[0].prompt, /# Daily brief/);
+  assert.doesNotMatch(briefLaunch.calls[0].prompt, /agent finished|agent blocked/);
+  assert.equal(f.db.getDot(dot.id).last_brief_on, '2026-12-03');
+  assert.equal(await tick(f.config, tickOptions), 0);
+  assert.equal(tickSpawn.calls.length, 2);
+  f.db.close();
+});
+
+test('a queued dot round skips after pause while an already running round can finish', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Helper' }, at);
+  const duty = f.db.createDuty({ title: 'Review', goal: 'Review queue', dot_id: dot.id }, at);
+  f.db.wakeDuty(duty.id, 'queued work', at);
+  f.db.setDotPaused(dot.id, true, at);
+  const skippedLaunch = fakeLaunch({ answer: dotResponse() });
+  assert.equal(await runDuty(f.config, duty, { store: f.db, clock, launch: skippedLaunch, stdout: sink() }), 0);
+  assert.equal(skippedLaunch.calls.length, 0);
+  assert.deepEqual(f.db.getDuty(duty.id).wake_reasons, ['queued work']);
+  f.db.setDotPaused(dot.id, false, at);
+  const runningLaunch = async (_candidate, _prompt, dir) => {
+    f.db.setDotPaused(dot.id, true, at);
+    fs.writeFileSync(path.join(dir, 'answer.md'), answerWith({ summary: 'Finished current work', status: 'active', next_check_in_minutes: 60 }));
+    return { returncode: 0, duration: 1 };
+  };
+  assert.equal(await runDuty(f.config, f.db.getDuty(duty.id), { store: f.db, clock, launch: runningLaunch, stdout: sink() }), 0);
+  assert.equal(f.db.listDutyRuns(duty.id)[0].summary, 'Finished current work');
+  assert.equal(f.db.getDot(dot.id).paused_at, at);
+  f.db.close();
+});
+
+test('dot HTTP pause and resume routes keep messages and return 404 for missing dots', () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Helper' }, at);
+  const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home-http', at);
+  f.db.finishDutyRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at }, at);
+  const spawned = [];
+  const routes = makeRoutes({ config: f.config, store: f.db, spawnDuty: (_, id) => { spawned.push(id); return 1; } });
+  const call = (method, url, body = {}) => {
+    const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
+    assert.ok(route);
+    return route[2](route[1].exec(url).slice(1), new URLSearchParams(), body, {});
+  };
+  const paused = call('POST', `/api/dots/${dot.id}/pause`);
+  assert.equal(paused.status, 'Queue checked');
+  assert.match(paused.paused_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  assert.equal(call('POST', `/api/dots/${dot.id}/messages`, { text: 'Keep this' })[1].text, 'Keep this');
+  assert.deepEqual(spawned, []);
+  assert.deepEqual([call('GET', `/api/dots/${dot.id}`).status, call('GET', '/api/dots')[0].paused_at], ['Queue checked', paused.paused_at]);
+  const resumed = call('POST', `/api/dots/${dot.id}/resume`);
+  assert.deepEqual([resumed.status, resumed.paused_at], ['Queue checked', null]);
+  assert.equal(call('GET', `/api/dots/${dot.id}/messages`)[0].text, 'Keep this');
+  assert.throws(() => call('POST', '/api/dots/missing/pause'), (err) => err.status === 404);
+  assert.throws(() => call('POST', '/api/dots/missing/resume'), (err) => err.status === 404);
+  f.db.close();
+});
+
+test('MCP dot pause and resume tools preserve home status and update pause time', async () => {
+  const f = fixture();
+  const dot = f.db.createDot({ name: 'Helper' }, at);
+  const run = f.db.startDutyRun(dot.home_duty_id, '/tmp/home-mcp', at);
+  f.db.finishDutyRun(run, { status: 'ok', summary: 'Queue checked', nextCheckAt: at }, at);
+  const stdin = new PassThrough(); const stdout = sink();
+  const done = startMcpServer(f.config, { stdin, stdout, stderr: sink(), store: f.db });
+  for (const [id, name, args] of [[1, 'dot_pause', { id: 'Helper' }], [2, 'dot_show', { id: dot.id }],
+    [3, 'dot_resume', { id: dot.id }]]) {
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })}\n`);
+  }
+  stdin.end(); await done;
+  const responses = stdout.text().trim().split('\n').map(JSON.parse);
+  const pausedAt = responses[0].result.structuredContent.paused_at;
+  assert.match(pausedAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  assert.deepEqual(responses.map((r) => [r.result.structuredContent.status, r.result.structuredContent.paused_at]),
+    [['Queue checked', pausedAt], ['Queue checked', pausedAt], ['Queue checked', null]]);
+  assert.equal(f.db.getDot(dot.id).paused_at, null);
+  f.db.close();
 });

@@ -135,7 +135,7 @@ export function localTimeHHMM(date = new Date()) {
 }
 
 export function isBriefDue(dot, now = new Date()) {
-  if (!dot?.brief_at) return false;
+  if (!dot?.brief_at || dot.paused_at) return false;
   const today = localDateString(now);
   if (dot.last_brief_on && dot.last_brief_on >= today) return false;
   return localTimeHHMM(now) >= dot.brief_at;
@@ -397,7 +397,7 @@ export function buildDutyPrompt(config, duty, { persona = null, dot = null, othe
     if (agents) parts.push(agents);
     const peers = otherDots.filter((other) => other.id !== dot.id).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 12);
     if (peers.length) {
-      const directory = peers.map((other) => `- ${other.name}: ${other.status || 'no recent activity'}`.replace(/\s+/g, ' ').slice(0, 160)).join('\n');
+      const directory = peers.map((other) => `- ${other.name}${other.paused_at ? ' [paused]' : ''}: ${other.status || 'no recent activity'}`.replace(/\s+/g, ' ').slice(0, 160)).join('\n');
       parts.push(`# Other dots\n\n${directory}\n\nTheir conversations are separate and are not in your context. Look at one only when the user's request needs it, with \`crewboss dot show <name>\` or \`crewboss dot messages <name> --limit 20\`. To hand work or a question to another dot, run \`crewboss dot say <name> "<text>" --author "<your name>"\`. Never copy another dot's conversation into yours.`);
     }
     if (!brief && unread.length === 0 && wakeReasons.length === 0) {
@@ -585,7 +585,8 @@ export function sayToDuty(config, db, dutyId, text, {
   const duty = db.getDuty(dutyId);
   if (!duty) throw new Error(`duty not found: ${dutyId}`);
   const message = db.sayToDuty(duty.id, validateDutyMessage(text), now, validateDutyMessageAuthor(author));
-  if (duty.role === 'home' && !isLockHeld(path.join(config.logsDir, 'duties', `${duty.id}.lock`), lock)) {
+  const dotActive = !duty.dot_id || !db.getDot(duty.dot_id)?.paused_at;
+  if (duty.role === 'home' && dotActive && !isLockHeld(path.join(config.logsDir, 'duties', `${duty.id}.lock`), lock)) {
     if (spawnDuty) spawnDuty(config, duty.id, false);
     else spawnDutyRun(config, duty.id, { spawn, env });
   } else if (duty.role !== 'home' && duty.status === 'active') {
@@ -628,6 +629,8 @@ export async function runDuty(config, duty, {
   const release = dryRun ? null : acquireLock(path.join(base, `${duty.id}.lock`), lock);
   try {
     if (!dryRun && !release) return 0;
+    // A detached home turn may have been queued just before its dot was paused.
+    if (!dryRun && duty.dot_id && db.getDot(duty.dot_id)?.paused_at) return 0;
     const activeTracker = tracker ?? makeTracker(config.tracker, config.root, { store: db });
     const runDir = dryRun ? null : newRunDir(path.join(base, duty.id), nowDate(clock));
     if (runDir) {
@@ -829,12 +832,14 @@ export async function tick(config, options = {}) {
     const now = nowDate(options.clock ?? Date.now);
     const nowIso = now.toISOString();
     for (const watch of db.listWatches({ due: nowIso })) {
+      if (db.getDot(watch.dot_id)?.paused_at) continue;
       await runWatch(config, db, watch, { now, stderr: options.stderr ?? process.stderr,
         ...(options.watchSpawn ? { spawnProcess: options.watchSpawn } : {}),
         ...(options.watchKill ? { kill: options.watchKill } : {}), env: options.env ?? process.env });
     }
     const dueHomes = new Map();
     for (const home of db.listDuties({ status: 'active', due: nowIso, role: 'home' })) {
+      if (home.dot_id && db.getDot(home.dot_id)?.paused_at) continue;
       dueHomes.set(home.id, home);
     }
     for (const dot of db.listDots()) {
@@ -857,6 +862,7 @@ export async function tick(config, options = {}) {
     const due = db.listDuties({ status: 'active', due: nowIso, role: 'responsibility' });
     let code = 0;
     for (const duty of due) {
+      if (duty.dot_id && db.getDot(duty.dot_id)?.paused_at) continue;
       const result = await runDuty(config, duty, { ...options, store: db });
       if (result) code = result;
     }

@@ -293,7 +293,7 @@ For clients that use an `mcpServers` configuration:
 }
 ```
 
-Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, `dot_add`, `dot_list`, `dot_show`, `dot_update`, `dot_remove`, `dot_say`, `dot_messages`, `duty_add`, `duty_update`, `duty_list`, `duty_show`, `duty_messages`, `duty_say`, `duty_pause`, `duty_resume`, `duty_remove`, `duty_run`, and `personas_list`. Dot and duty say tools accept optional `author`; message lists accept optional `after` and `limit`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
+Tools: `agent_start`, `run_show`, `runs_list`, `events`, `say`, `projects_list`, `task_list`, `task_show`, `task_add`, `task_update`, `task_done`, `task_comment`, `memory_add`, `memory_list`, `memory_search`, `memory_remove`, `routines_list`, `routine_run`, `dot_add`, `dot_list`, `dot_show`, `dot_pause`, `dot_resume`, `dot_update`, `dot_remove`, `dot_say`, `dot_messages`, `duty_add`, `duty_update`, `duty_list`, `duty_show`, `duty_messages`, `duty_say`, `duty_pause`, `duty_resume`, `duty_remove`, `duty_run`, and `personas_list`. Dot and duty say tools accept optional `author`; message lists accept optional `after` and `limit`. List results use an `items` array in both the text and structured result. `agent_start` reserves a run ID before starting a detached agent process; use that ID with `run_show` and `events` to follow its progress. `routine_run` also starts a detached process and returns its PID. MCP sends only JSON-RPC messages to stdout; diagnostics go to stderr. The config is reloaded when its file changes, except that a changed workspace root requires a restart.
 
 ## Main sessions (presence)
 
@@ -407,13 +407,16 @@ crewboss dot say Nova "Keep an eye on open PRs and let me know every morning" --
 crewboss dot messages Nova --after 12 --limit 20 --json
 crewboss dot show Nova
 crewboss dot list
+crewboss dot pause <name|id>
+crewboss dot resume <name|id>
 crewboss dot update Nova --persona dev --size medium --no-brief
 crewboss dot rm Nova               # refuses while active responsibilities exist; pass --with-duties to remove them too
 ```
 
 How a dot works:
 
-- **Immediate conversation:** `dot say <name|id> "<text>" [--author NAME]` stores your message on the dot's home conversation and starts a detached turn right away, so replies never wait behind long background responsibilities. If a turn is already in progress, your message stays unread and is picked up as soon as that turn finishes. Omit `--author` to label it as the user; use `dot messages <name|id> [--after ID] [--limit N] [--json]` to read messages newer than an ID.
+- **Immediate conversation:** `dot say <name|id> "<text>" [--author NAME]` stores your message on the dot's home conversation and starts a detached turn right away when the dot is active, so replies never wait behind long background responsibilities. If a turn is already in progress, your message stays unread and is picked up as soon as that turn finishes. Omit `--author` to label it as the user; use `dot messages <name|id> [--after ID] [--limit N] [--json]` to read messages newer than an ID.
+- **Pause and resume:** `dot pause <name|id>` stops the dot's scheduled home turns, daily brief, responsibilities, and watches on subsequent ticks. Messages and wake reasons stay stored; each active duty handles its pending work in its next round after `dot resume <name|id>`. A duty paused individually stays paused. Already running agents continue. Both commands accept `--json`.
 - **Ongoing responsibilities:** A dot can create, update, pause, or stop duties attached to it (`crewboss duty add "<goal>" --dot <name|id>`). Those responsibilities inherit the dot's `rules`, its `persona` (when the duty has none), and its `dot:<id>` memory. Their `messages` are private `update` notes in the responsibility activity, not channel messages. Each note wakes the dot, which reads unread notes and decides whether one short message matters to you. The daily brief reads them too. Questions and errors still reach you through the channel with the dot label.
 - **Specialist agents:** A dot's home prompt lists up to 20 available workspace and mod personas with short descriptions. It delegates matching work through `crewboss agent`, tells you briefly, and checks the result in a later round; responsibilities without a persona get the same guidance.
 - **Rules and approvals:** Per-dot `rules` (`allow:`, `ask:`, `block:` lines or plain text) are injected into the dot's prompt and into every responsibility it owns above the generic approval guidance. Granted permissions and refusals are remembered as `APPROVED:` / `DENIED:` notes, and preferences as `PREFERENCE:` notes.
@@ -422,8 +425,8 @@ How a dot works:
 - **Idle help:** When nothing is pending, a dot may schedule an optional read-only check (`next_check_in_minutes`, 15 minutes to 7 days) to look for useful ways to help toward your goals and propose them; omitting it leaves the home conversation unscheduled until you message it or the next brief is due.
 - **Chat style:** Each dot message is at most 200 characters and 1–2 sentences, with no lists and at most one number unless you asked for numbers. The dot keeps details in its activity and shares them when asked.
 - **Conversation memory:** A dot keeps a rolling `digest` of decisions, approvals, open requests, and pending questions. Each new digest replaces the old one; the next round sees it with the 10 most recent messages and every unread user message.
-- **Activity view:** `crewboss dot show <name|id>` displays the dot's rules, brief schedule, recent conversation, and every responsibility with its status, next check, latest run summary, and waiting questions.
-- **Thread status:** `dot list --json`, `dot show --json`, MCP, and `/api/dots` expose `status` (the latest finished home round summary, one line and at most 200 characters), `status_at`, and `last_message_id`. A client can show one thread per dot and use the message ID to check for newer conversation messages.
+- **Activity view:** `crewboss dot show <name|id>` displays when the dot was paused, if applicable, along with its rules, brief schedule, recent conversation, and every responsibility with its status, next check, latest run summary, and waiting questions.
+- **Thread status:** `dot list --json`, `dot show --json`, MCP, and `/api/dots` expose `status` (the latest finished home round summary, one line and at most 200 characters), `status_at`, `paused_at` (ISO time when paused, or `null` when active), and `last_message_id`. A client can show one thread per dot and use the message ID to check for newer conversation messages.
 - **Other dots:** Each home round sees a short directory of other dots and their status lines. Conversations stay separate; a dot opens another dot's activity or messages only when the user's request needs it, and can send work or a question with `dot say`.
 - **Event routing:** JSON events from CLI, MCP, and `/api/events` include the run's `notify` address (or `null`) and `dot` (`{id, name}` or `null`) when a `duty:<id>` launcher belongs to a dot.
 
@@ -604,10 +607,11 @@ All endpoint paths below start at `/api`. List responses are JSON arrays; indivi
 | GET | `/dots` | — | Dot array. |
 | POST | `/dots` | `{name, persona?, size?, mode?, brief_at?, rules?}` | 201 dot object (creates its home duty); 409 if name exists. |
 | GET | `/dots/:id` | — | Activity view: dot with responsibilities (latest run, waiting question) and recent messages. |
+| POST | `/dots/:id/pause` or `/dots/:id/resume` | `{}` | Updated dot with `paused_at`; 404 if missing. |
 | PATCH | `/dots/:id` | One or more of `{name?, persona?, size?, mode?, brief_at?, rules?}` (`null` clears persona, size, brief_at, or rules) | Updated dot. |
 | DELETE | `/dots/:id` | `with_duties?` query or `{with_duties?}` body | `{id, name, removed:true}`; 409 if active responsibilities exist without `with_duties`. |
 | GET | `/dots/:id/messages` | `limit?` (1–500), `after?` (positive message ID) | Home conversation messages, oldest first; `after` returns only newer messages. |
-| POST | `/dots/:id/messages` | `{text, author?}` (text nonempty, at most 10,000 characters; author at most 80 characters) | 201 incoming message; starts a detached dot turn immediately. |
+| POST | `/dots/:id/messages` | `{text, author?}` (text nonempty, at most 10,000 characters; author at most 80 characters) | 201 incoming message; starts a detached dot turn immediately when active. |
 | GET | `/duties` | `status?` (`active`, `paused`, `done`, `all`), `dot?` | Duty array. |
 | GET | `/duty-runs` | `after?` (non-negative ID), `dot?` (name or ID), `limit?` (1–500, default 100), `changed_since?` (ISO datetime with timezone) | Duty rounds with duty and dot metadata, oldest first; without `after`, the latest matching rounds. Invalid values return 400. |
 | POST | `/duties` | `{goal, title?, persona?, size?, mode?, project?, assignee?, dot?}` | 201 duty object. |

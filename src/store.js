@@ -351,6 +351,10 @@ export const MIGRATIONS = [
     version: 19,
     sql: 'ALTER TABLE duties ADD COLUMN digest TEXT;',
   },
+  {
+    version: 20,
+    sql: 'ALTER TABLE dots ADD COLUMN paused_at TEXT;',
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -694,6 +698,15 @@ export class Store {
     return this.db.prepare(`${DOT_SELECT} ORDER BY d.created_at, d.id`).all().map(dotRow);
   }
 
+  setDotPaused(idOrName, paused, now = new Date().toISOString()) {
+    const dot = this.getDot(idOrName);
+    if (!dot) return null;
+    if (Boolean(dot.paused_at) === paused) return dot;
+    this.db.prepare('UPDATE dots SET paused_at = ?, updated_at = ? WHERE id = ?')
+      .run(paused ? now : null, now, dot.id);
+    return this.getDot(dot.id);
+  }
+
   createWatch({ dot_id, name, command, every_minutes = 15 }, now = new Date().toISOString()) {
     const insert = this.db.prepare(`INSERT INTO watches
       (id, dot_id, name, command, every_minutes, next_run_at, created_at, updated_at)
@@ -929,7 +942,11 @@ export class Store {
     if (!this.getDuty(id)) throw new StoreError(`duty not found: ${id}`);
     return inTransaction(this.db, () => {
       const message = this.addDutyMessage(id, 'in', 'message', text, now, author);
-      this.db.prepare("UPDATE duties SET awaiting_reply = 0, status = 'active', next_check_at = ?, updated_at = ? WHERE id = ?")
+      this.db.prepare(`UPDATE duties SET awaiting_reply = 0,
+        status = CASE WHEN status = 'paused' AND EXISTS
+          (SELECT 1 FROM dots WHERE dots.id = duties.dot_id AND dots.paused_at IS NOT NULL)
+          THEN status ELSE 'active' END,
+        next_check_at = ?, updated_at = ? WHERE id = ?`)
         .run(now, now, id);
       return message;
     });

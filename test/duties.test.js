@@ -60,7 +60,7 @@ test('migration 19 adds a nullable digest to an existing duty store', () => {
   db.exec('PRAGMA foreign_keys = ON');
   assert.equal(migrate(db, MIGRATIONS.slice(0, 18)), 18);
   db.prepare("INSERT INTO duties (id, title, goal, created_at, updated_at) VALUES ('old-duty', 'Old', 'Keep going', ?, ?)").run(at, at);
-  assert.equal(migrate(db), 19);
+  assert.equal(migrate(db, MIGRATIONS.slice(0, 19)), 19);
   assert.equal(db.prepare("SELECT digest FROM duties WHERE id = 'old-duty'").get().digest, null);
   db.prepare("UPDATE duties SET digest = 'Decision retained' WHERE id = 'old-duty'").run();
   assert.equal(db.prepare("SELECT digest FROM duties WHERE id = 'old-duty'").get().digest, 'Decision retained');

@@ -441,6 +441,11 @@ export function makeRoutes(ctx) {
       if (!dot) throw new HttpError(404, `dot not found: ${id}`);
       return dot;
     }],
+    ['POST', /^\/api\/dots\/([^/]+)\/(pause|resume)$/, ([id, action]) => {
+      const dot = store.setDotPaused(id, action === 'pause');
+      if (!dot) throw new HttpError(404, `dot not found: ${id}`);
+      return dot;
+    }],
     ['PATCH', /^\/api\/dots\/([^/]+)$/, ([id], __, body) => {
       const existing = store.getDot(id);
       if (!existing) throw new HttpError(404, `dot not found: ${id}`);
