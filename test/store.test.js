@@ -16,6 +16,16 @@ test('migrations are numbered 1..n without gaps', () => {
   assert.deepEqual(MIGRATIONS.map((m) => m.version), MIGRATIONS.map((_, i) => i + 1));
 });
 
+test('migration 31 defaults existing messages to system origin', () => {
+  const db = new Store(path.join(tmpDir(), 'origin.db'), { migrations: MIGRATIONS.slice(0, 30) });
+  const team = db.createTeam({ name: 'Research' }, '2026-12-07T10:00:00.000Z');
+  db.db.prepare(`INSERT INTO messages (owner_kind, owner_id, direction, kind, text, at)
+    VALUES ('team', ?, 'in', 'message', 'Existing message', '2026-12-07T10:00:00.000Z')`).run(team.id);
+  assert.equal(migrate(db.db, MIGRATIONS), 31);
+  assert.equal(db.db.prepare("SELECT origin FROM messages WHERE text = 'Existing message'").get().origin, 'system');
+  db.close();
+});
+
 test('migration 18 keeps existing duty messages with null authors', () => {
   const db = new DatabaseSync(path.join(tmpDir(), 'messages.db'));
   assert.equal(migrate(db, MIGRATIONS.slice(0, 17)), 17);

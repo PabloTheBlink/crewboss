@@ -47,7 +47,7 @@ function formatMember(view) {
   lines.push('Recent messages:');
   if (!view.messages.length) lines.push('  none');
   for (const m of view.messages) {
-    lines.push(`  ${local(m.at)} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`);
+    lines.push(`  ${local(m.at)} ${m.direction} ${m.kind} [${m.origin}]${m.author ? ` [${m.author}]` : ''}: ${m.text}`);
   }
   if (view.proposals?.length) {
     lines.push('Pending role proposals:');
@@ -57,7 +57,7 @@ function formatMember(view) {
 }
 
 function formatMessages(messages) {
-  return `${messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`).join('\n')}\n`;
+  return `${messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind} [${m.origin}]${m.author ? ` [${m.author}]` : ''}: ${m.text}`).join('\n')}\n`;
 }
 
 function needMember(db, ref) {
@@ -246,7 +246,7 @@ export const MEMBER_OPERATIONS = [
     },
     handler(ctx, a) {
       const member = needMember(ctx.store, a.id);
-      return sayToMember(ctx.config, ctx.store, member.id, a.text, { now: ctx.nowIso, author: a.author });
+      return sayToMember(ctx.config, ctx.store, member.id, a.text, { now: ctx.nowIso, author: a.author, env: ctx.env });
     },
   },
   {

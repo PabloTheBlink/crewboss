@@ -52,7 +52,7 @@ function formatTeam(view) {
   lines.push('Recent messages:');
   if (!view.messages.length) lines.push('  none');
   for (const m of view.messages) {
-    lines.push(`  ${local(m.at)} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`);
+    lines.push(`  ${local(m.at)} ${m.direction} ${m.kind} [${m.origin}]${m.author ? ` [${m.author}]` : ''}: ${m.text}`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -62,7 +62,7 @@ function formatTeamLine(t) {
 }
 
 function formatMessages(messages) {
-  return `${messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`).join('\n')}\n`;
+  return `${messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind} [${m.origin}]${m.author ? ` [${m.author}]` : ''}: ${m.text}`).join('\n')}\n`;
 }
 
 function checkLeadRole(config, role) {

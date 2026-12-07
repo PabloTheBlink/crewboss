@@ -650,24 +650,26 @@ function captureRuleFromMessage(db, scope, text, now) {
   if (isDurableNote(text)) db.addMemory({ scope, text, author: 'user' });
 }
 
-export function sayToTask(config, db, taskId, text, { now = new Date().toISOString(), author = undefined } = {}) {
+export function sayToTask(config, db, taskId, text, { now = new Date().toISOString(), author = undefined, env = process.env } = {}) {
   const task = db.getTask(taskId);
   if (!task) throw new Error(`task not found: ${taskId}`);
   if (!isRecurringTask(task)) throw new Error(`task ${task.id} is not a recurring task`);
   const validated = validateMessage(text);
   captureRuleFromMessage(db, task.member_id ? `member:${task.member_id}` : `task:${task.id}`, validated, now);
   return db.deliver('task', task.id, {
-    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author), at: now,
+    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author),
+    origin: env.CREWBOSS_RUN_ID ? 'agent' : 'user', at: now,
   });
 }
 
-export function sayToMember(config, db, memberIdOrName, text, { now = new Date().toISOString(), author = undefined } = {}) {
+export function sayToMember(config, db, memberIdOrName, text, { now = new Date().toISOString(), author = undefined, env = process.env } = {}) {
   const member = db.getMember(memberIdOrName);
   if (!member) throw new Error(`member not found: ${memberIdOrName}`);
   const validated = validateMessage(text);
   captureRuleFromMessage(db, `member:${member.id}`, validated, now);
   return db.deliver('member', member.id, {
-    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author), at: now,
+    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author),
+    origin: env.CREWBOSS_RUN_ID ? 'agent' : 'user', at: now,
   });
 }
 
@@ -679,7 +681,8 @@ export function sayToTeam(config, db, teamId, text, {
   const validated = validateMessage(text);
   captureRuleFromMessage(db, `team:${team.id}`, validated, now);
   const message = db.deliver('team', team.id, {
-    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author), at: now,
+    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author),
+    origin: env.CREWBOSS_RUN_ID ? 'agent' : 'user', at: now,
   });
   if (!team.paused_at && !isLockHeld(path.join(config.logsDir, 'teams', `${team.id}.lock`), lock)) {
     if (spawnTeam) spawnTeam(config, team.id, false);

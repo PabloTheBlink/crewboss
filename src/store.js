@@ -1349,6 +1349,11 @@ export const MIGRATIONS = [
     );
     CREATE INDEX queued_agents_pending ON queued_agents (launched_at, run_id);`,
   },
+  {
+    // Record whether messages came from the user, an agent, or internal routing.
+    version: 31,
+    sql: "ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'system' CHECK (origin IN ('user', 'agent', 'system'));",
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -1475,6 +1480,7 @@ function runEventRow(row) {
     direction: row.direction,
     kind: row.kind,
     message: row.text,
+    origin: row.origin,
     read_at: row.read_at,
   };
 }
@@ -1616,11 +1622,12 @@ export class Store {
   // Unified mailbox (run events, duty conversations, team conversations, and wake signals).
 
   /** Deliver a message to a run, task, team, or member. Waking an owner is delivering an `in` message. */
-  deliver(ownerKind, ownerId, { direction = 'in', kind = 'message', text = '', author = null, ref = null,
+  deliver(ownerKind, ownerId, { direction = 'in', kind = 'message', text = '', author = null, ref = null, origin = 'system',
     at = isoNow(), readAt = null, proactive = false, proactiveCap = null, proactiveDay = null } = {}) {
     if (!MESSAGE_OWNER_KINDS.includes(ownerKind)) throw new StoreError(`invalid message owner kind: ${ownerKind}`);
     if (!MESSAGE_DIRECTIONS.includes(direction)) throw new StoreError(`invalid message direction: ${direction}`);
     if (!MESSAGE_KINDS.includes(kind)) throw new StoreError(`invalid message kind: ${kind}`);
+    if (!['user', 'agent', 'system'].includes(origin)) throw new StoreError(`invalid message origin: ${origin}`);
     let idStr = String(ownerId);
     return inTransaction(this.db, () => {
       if (ownerKind === 'run') {
@@ -1659,8 +1666,8 @@ export class Store {
         proactiveCap !== null && this.countProactiveTeamMessages(idStr, proactiveDay) >= proactiveCap
         ? 'update' : kind;
       const { lastInsertRowid } = this.db.prepare(`INSERT INTO messages
-        (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at, proactive) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(ownerKind, idStr, direction, storedKind, text, author, ref, at, readAt, proactive ? 1 : 0);
+        (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at, proactive, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(ownerKind, idStr, direction, storedKind, text, author, ref, at, readAt, proactive ? 1 : 0, origin);
       return { ...this.db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(lastInsertRowid)) };
     });
   }

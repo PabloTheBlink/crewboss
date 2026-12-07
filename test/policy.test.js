@@ -218,6 +218,21 @@ test('a direct user message in another team thread receives a direct reply', asy
   f.db.close();
 });
 
+test('an agent message in another team thread routes its answer through the coordinator', async () => {
+  const f = fixture({ policy: { coordinator_team: 'Coord' } });
+  const coord = f.db.createTeam({ name: 'Coord', lead: 'Casey' }, at);
+  const other = f.db.createTeam({ name: 'Research', lead: 'Rae' }, at);
+  const message = sayToTeam(f.config, f.db, other.id, 'Please investigate this', {
+    now: at, author: 'Devetty', env: { CREWBOSS_RUN_ID: '42' }, spawnTeam: () => {},
+  });
+  assert.equal(message.origin, 'agent');
+  await runTeam(f.config, other, { store: f.db, clock,
+    launch: fakeLaunch({ answer: answerWith({ summary: 'Investigated', messages: ['Research result'], status: 'active' }) }), stdout: sink() });
+  assert.equal(f.db.undeliveredMessages().some((m) => m.owner_id === other.id && m.text === 'Research result'), false);
+  assert.ok(f.db.unreadMessages('member', f.db.getTeamLead(coord.id).id).some((m) => m.text === 'Research: Research result'));
+  f.db.close();
+});
+
 test('automatic retry notices go to ops lead and never queue for the channel', async () => {
   const f = fixture({ policy: { ops_team: 'Ops' } });
   const ops = f.db.createTeam({ name: 'Ops', lead: 'Olive' }, at);

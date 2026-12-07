@@ -96,8 +96,7 @@ function tail(file, chars) {
 }
 
 function hasDirectUserMessage(db, unread) {
-  return unread.some((message) => message.kind === 'message' &&
-    (!message.author || !db.getMember(message.author)));
+  return unread.some((message) => message.kind === 'message' && message.origin === 'user');
 }
 
 async function launchWithSession({
@@ -184,7 +183,7 @@ function routeOutgoingMessages(db, target, {
     }
     const proactive = messageKind === 'message' && !userReply && Boolean(policy.coordinatorTeam) &&
       team.id === db.getTeam(policy.coordinatorTeam)?.id;
-    outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: messageKind, text, author, at: endedIso,
+    outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: messageKind, text, author, origin: 'agent', at: endedIso,
       proactive, proactiveCap: policy.maxProactiveUserMessagesPerDay, proactiveDay: localDateString(new Date(endedIso)) }));
   };
   const retryError = (text, author = null) => {

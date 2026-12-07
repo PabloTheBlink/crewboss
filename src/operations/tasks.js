@@ -161,7 +161,7 @@ function formatRecurringDetails(task) {
   lines.push('Recent messages:');
   if (!task.messages.length) lines.push('  none');
   for (const message of task.messages) {
-    lines.push(`  ${local(message.at)} ${message.direction} ${message.kind}${message.author ? ` [${message.author}]` : ''}: ${message.text}`);
+    lines.push(`  ${local(message.at)} ${message.direction} ${message.kind} [${message.origin}]${message.author ? ` [${message.author}]` : ''}: ${message.text}`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -696,7 +696,7 @@ export const TASK_OPERATIONS = [
     cli: {
       words: 'task messages',
       positionals: ['id'],
-      format: (messages) => `${messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind}${m.author ? ` [${m.author}]` : ''}: ${m.text}`).join('\n')}\n`,
+      format: (messages) => `${messages.map((m) => `#${m.id} ${m.at} ${m.direction} ${m.kind} [${m.origin}]${m.author ? ` [${m.author}]` : ''}: ${m.text}`).join('\n')}\n`,
     },
     handler(ctx, a) {
       const task = needRecurringTask(ctx.store, a.id);
@@ -734,7 +734,7 @@ export const TASK_OPERATIONS = [
     },
     handler(ctx, a) {
       const task = needRecurringTask(ctx.store, a.id);
-      return sayToTask(ctx.config, ctx.store, task.id, a.text, { now: ctx.nowIso, author: a.author });
+      return sayToTask(ctx.config, ctx.store, task.id, a.text, { now: ctx.nowIso, author: a.author, env: ctx.env });
     },
   },
   {

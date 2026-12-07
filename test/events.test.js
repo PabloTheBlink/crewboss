@@ -62,7 +62,7 @@ test('migration 5 adds run_events and latest schema upgrades a version 4 databas
   assert.ok(MIGRATIONS.some((m) => m.version === 5));
   assert.equal(store.listRuns().length, 1);
   const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
-  assert.deepEqual(columns, ['id', 'owner_kind', 'owner_id', 'direction', 'kind', 'text', 'author', 'ref', 'at', 'read_at', 'delivered_at', 'proactive']);
+  assert.deepEqual(columns, ['id', 'owner_kind', 'owner_id', 'direction', 'kind', 'text', 'author', 'ref', 'at', 'read_at', 'delivered_at', 'proactive', 'origin']);
   const [run] = store.listRuns();
   const event = store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: 'hi' });
   assert.equal(event.read_at, null);
@@ -189,6 +189,7 @@ test('say sends a reply to a running run, which the agent then reads with inbox'
   assert.match(said.out, new RegExp(`^sent to run ${runId} \\(event #\\d+\\)\\n$`));
   const [event] = events(store, { runId });
   assert.deepEqual([event.direction, event.kind, event.read_at], ['in', 'reply', null]);
+  assert.equal(event.origin, 'user');
   assert.deepEqual(store.listMemory({ scopes: ['persona:dev'] }).map(({ scope, text, author }) => ({ scope, text, author })), [
     { scope: 'persona:dev', text: 'A: go ahead with option B', author: 'say' },
   ]);
@@ -299,8 +300,8 @@ test('events lists out events as one short line each, with --since, --run, --all
   assert.equal(all.code, 0, all.err);
   const lines = all.out.trimEnd().split('\n');
   assert.equal(lines.length, 2, 'only agent to launcher events by default');
-  assert.match(lines[0], new RegExp(`^#${a.id} \\d\\d:\\d\\d:\\d\\d run ${runId} dev@shop blocked: cannot write to /etc$`));
-  assert.match(lines[1], new RegExp(`^#${b.id} \\d\\d:\\d\\d:\\d\\d run ${second} reviewer@api question: which branch\\?$`));
+  assert.match(lines[0], new RegExp(`^#${a.id} \\d\\d:\\d\\d:\\d\\d run ${runId} dev@shop blocked \\[system\\]: cannot write to /etc$`));
+  assert.match(lines[1], new RegExp(`^#${b.id} \\d\\d:\\d\\d:\\d\\d run ${second} reviewer@api question \\[system\\]: which branch\\?$`));
 
   assert.equal((await cli(['events', '--since', String(a.id)], { env })).out.trimEnd().split('\n').length, 1);
   assert.equal((await cli(['events', '--run', String(second)], { env })).out.trimEnd().split('\n').length, 1);
@@ -311,6 +312,7 @@ test('events lists out events as one short line each, with --since, --run, --all
   assert.equal(json.length, 3);
   assert.deepEqual(json[0], {
     id: a.id, run_id: runId, at: a.at, direction: a.direction, kind: a.kind, message: a.text, read_at: a.read_at,
+    origin: 'system',
     run_name: 'dev', repo: 'shop', notify: null, team: null,
   });
   assert.equal(json[2].repo, 'api');
@@ -361,7 +363,7 @@ test('events --follow starts from now, prints new events as they arrive and stop
   });
   stop();
   assert.equal(await running, 0);
-  assert.match(stdout.text(), /question: new news\n$/);
+  assert.match(stdout.text(), /question \[system\]: new news\n$/);
   assert.ok(!stdout.text().includes('old news') && !stdout.text().includes('not for the watcher'));
   store.close();
 });
@@ -422,7 +424,7 @@ test('events --follow in a real process prints a new event and exits 0 on SIGTER
     const done = exited(child);
     store.deliver('run', runId, { direction: 'out', kind: 'blocked', text: `stuck ${signal}` });
     const line = await firstLine(child);
-    assert.match(line, new RegExp(`dev@shop blocked: stuck ${signal}\\n$`));
+    assert.match(line, new RegExp(`dev@shop blocked \\[system\\]: stuck ${signal}\\n$`));
     child.kill(signal);
     assert.deepEqual(await done, { code: 0, signal: null });
     store.close();
@@ -450,7 +452,7 @@ test('events --follow exits quietly with 0 when its stdout is closed (EPIPE)', a
 test('formatEventLine drops the label a started message already carries', () => {
   const run = { id: 3, name: 'dev', work_dir: '/w/shop' };
   const line = formatEventLine({ id: 9, run_id: 3, kind: 'started', at: '2026-11-23T10:01:02+01:00', message: 'dev@shop: fix it' }, run);
-  assert.equal(line, '#9 10:01:02 run 3 dev@shop started: fix it');
+  assert.equal(line, '#9 10:01:02 run 3 dev@shop started [system]: fix it');
 });
 
 // ---- Automatic events and the agent's environment ---------------------------------------

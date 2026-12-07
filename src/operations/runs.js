@@ -251,6 +251,7 @@ export const RUN_OPERATIONS = [
       const result = sayToRun(store, run, a.message.trim(), {
         remember: a.remember !== false && config.rememberAnswers,
         memoryMaxBytes: config.memoryMaxBytes,
+        origin: ctx.env?.CREWBOSS_RUN_ID ? 'agent' : 'user',
         warn: (message) => { warning = message; stderr?.write(`Warning: ${message}\n`); },
       });
       return { ...eventViews(store, [result])[0], ...(warning ? { warning } : {}) };

@@ -4,8 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [0.4.3] — 2026-12-07
 
+### Added
+
+- Store migration 31 records message origin as `user`, `agent`, or `system` and exposes it in message views.
+
 ### Fixed
 
+- Coordinator routing now distinguishes user messages from agent messages by message origin, so agent replies in another team's thread go through the coordinator.
 - Agent delegation from inside an agent now queues a reserved run for `tick` to launch outside the caller's sandbox, with a configurable `policy.max_parallel_agents` limit and completion delivered to the caller.
 - Failed task, member, and team rounds keep incoming messages unread for the next retry.
 - Successful agent answers are no longer discarded when an echoed prompt mentions "no output produced".

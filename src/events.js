@@ -35,6 +35,7 @@ function runEvent(message) {
     direction: message.direction,
     kind: message.kind,
     message: message.text,
+    origin: message.origin,
     read_at: message.read_at,
   };
 }
@@ -57,8 +58,10 @@ export function eventView(db, event, run = db.getRun(event.run_id)) {
 }
 
 /** Reply to a run and retain the answer in that run's task, member, or persona memory. */
-export function sayToRun(store, run, message, { remember = true, memoryMaxBytes = 8192, warn = () => {} } = {}) {
-  const event = runEvent(store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: message }));
+export function sayToRun(store, run, message, {
+  remember = true, memoryMaxBytes = 8192, warn = () => {}, origin = process.env[RUN_ID_ENV] ? 'agent' : 'user',
+} = {}) {
+  const event = runEvent(store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: message, origin }));
   let remembered = false;
   let memoryId;
   if (remember && memoryMaxBytes > 0) {
@@ -232,12 +235,12 @@ export function resolveRunId(runArg, env = process.env) {
   return Number(raw);
 }
 
-/** One event as a single line: `#<id> <hh:mm:ss> run <id> <persona>@<repo> <kind>: <message>`. */
+/** One event as a single line: `#<id> <hh:mm:ss> run <id> <persona>@<repo> <kind> [<origin>]: <message>`. */
 export function formatEventLine(event, run) {
   const label = run ? runLabel(run) : '?';
   let { message } = event;
   if (event.kind === 'started' && message.startsWith(`${label}: `)) message = message.slice(label.length + 2);
-  return `#${event.id} ${event.at.slice(11, 19)} run ${event.run_id} ${label} ${event.kind}: ${oneLine(message)}`;
+  return `#${event.id} ${event.at.slice(11, 19)} run ${event.run_id} ${label} ${event.kind} [${event.origin ?? 'system'}]: ${oneLine(message)}`;
 }
 
 /** Resolve after `ms`, or as soon as `stopped` (a promise) settles. */
@@ -292,6 +295,7 @@ export async function runEventsCommand(config, action, args, {
       const event = sayToRun(db, run, args.message, {
         remember: !args['no-remember'] && config.rememberAnswers,
         memoryMaxBytes: config.memoryMaxBytes,
+        origin: env[RUN_ID_ENV] ? 'agent' : 'user',
         warn: (message) => stderr.write(`Warning: ${message}\n`),
       });
       stdout.write(args.json ? `${JSON.stringify(event)}\n` : `sent to run ${run.id} (event #${event.id})\n`);
