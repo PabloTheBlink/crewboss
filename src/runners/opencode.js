@@ -1,17 +1,17 @@
-/** Runner for the `opencode` CLI. */
+/** Runner for the `opencode` CLI. The working directory is the process cwd: opencode 2.4.5 dropped `--dir`. */
 
 export const ANSWER_ON_STDOUT = true;
 /** allowed_tools / disallowed_tools are not mapped: the launcher notes it in agent.log. */
 export const SUPPORTS_TOOL_LISTS = false;
 export const SUPPORTS_ATTACHMENT = true;
 
-export function buildCommand(candidate, prompt, { workDir, mode, attachment = null } = {}) {
+export function buildCommand(candidate, prompt, { mode, attachment = null } = {}) {
   // `-f` is an array option, so it swallows following positionals; keep it last.
   const attach = attachment ? ['-f', String(attachment)] : [];
   if (mode === 'write') {
-    return ['opencode', 'run', '--auto', '-m', candidate.model, '--dir', String(workDir), prompt, ...attach];
+    return ['opencode', 'run', '--auto', '--standalone', '-m', candidate.model, prompt, ...attach];
   }
-  return ['opencode', 'run', '-m', candidate.model, '--agent', 'plan', prompt, ...attach];
+  return ['opencode', 'run', '--standalone', '-m', candidate.model, '--agent', 'plan', prompt, ...attach];
 }
 
 export function warnings(candidate) {

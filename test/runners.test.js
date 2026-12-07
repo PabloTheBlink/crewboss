@@ -57,7 +57,7 @@ test('agy write mode command', () => {
 
 test('opencode write mode command', () => {
   assert.deepEqual(cmd({ tool: 'opencode', model: 'opencode-go/beam-free' }, 'write'), [
-    'opencode', 'run', '--auto', '-m', 'opencode-go/beam-free', '--dir', root, 'My Prompt',
+    'opencode', 'run', '--auto', '--standalone', '-m', 'opencode-go/beam-free', 'My Prompt',
   ]);
 });
 
@@ -74,7 +74,8 @@ test('read mode commands for every CLI', () => {
     '{"permissions":{"allow":["command(*)"]}}', '--output-format', 'text', '--effort', 'high',
   ]);
   assert.ok(!agy.includes('--dangerously-skip-permissions'));
-  assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read'), ['opencode', 'run', '-m', 'beam-free', '--agent', 'plan', 'My Prompt']);
+  assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read'),
+    ['opencode', 'run', '--standalone', '-m', 'beam-free', '--agent', 'plan', 'My Prompt']);
   assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read', { attachment: '/run/collect.txt' }).slice(-3),
     ['My Prompt', '-f', '/run/collect.txt']);
 });
@@ -85,10 +86,11 @@ test('opencode write mode attachment follows the prompt', () => {
   assert.deepEqual(command.slice(-2), ['-f', '/run/collect.txt']);
 });
 
-test('a working dir is never mistaken for an attachment', () => {
-  const command = cmd({ tool: 'opencode', model: 'beam-free' }, 'write', { workDir: '/some_file.txt' });
-  assert.equal(command[command.indexOf('--dir') + 1], '/some_file.txt');
-  assert.ok(!command.includes('-f'));
+test('opencode launch spawns with cwd set to the work directory', async () => {
+  const workDir = tmpDir();
+  const spawn = fakeSpawn({ stdout: 'answer text' });
+  await launch({ tool: 'opencode', model: 'beam-free' }, 'Prompt', tmpDir(), workDir, { spawn, which: () => '/bin/opencode' });
+  assert.equal(spawn.calls[0].opts.cwd, workDir);
 });
 
 test('codex launch sends stdout and stderr to agent.log and leaves answer.md to -o', async () => {
