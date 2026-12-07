@@ -78,6 +78,10 @@ function clipChars(value, maxChars) {
   return chars.length <= maxChars ? value : `${chars.slice(0, maxChars - TRUNCATED.length).join('')}${TRUNCATED}`;
 }
 
+function formatRunActions(actions) {
+  return Array.isArray(actions) ? actions.join('; ') : '';
+}
+
 function conversationLines(messages, unread, speaker = 'Task', digest = '') {
   const headingBytes = Buffer.byteLength(`# Conversation\n\n${digest ? `Summary so far: ${digest}\n\n` : ''}Recent messages:\n\nUnread user messages (newest last):\n`);
   const budget = Math.max(0, CONVERSATION_BYTES - headingBytes);
@@ -468,7 +472,8 @@ export function buildMemberPrompt(config, member, { persona = null, team = null,
   if (runs.length) {
     const [latest, ...older] = runs.slice(0, 5);
     const lines = [`- ${latest.started_at} [${latest.status}]: ${clipChars(latest.summary, 1500)}`];
-    if (latest.actions?.length) lines[0] += `; actions: ${clipChars(latest.actions.join('; '), 800)}`;
+    const actions = formatRunActions(latest.actions);
+    if (actions) lines[0] += `; actions: ${clipChars(actions, 800)}`;
     for (const run of older) lines.push(`- ${run.started_at} [${run.status}]: ${clipChars(run.summary, 200)}`);
     parts.push(`# Previous runs\n\n${lines.join('\n')}`);
   }
@@ -552,7 +557,8 @@ export function buildTaskPrompt(config, task, {
   if (runs.length) {
     const [latest, ...older] = runs.slice(0, 5);
     const lines = [`- ${latest.started_at} [${latest.status}]: ${clipChars(latest.summary, 1500)}`];
-    if (latest.actions?.length) lines[0] += `; actions: ${clipChars(latest.actions.join('; '), 800)}`;
+    const actions = formatRunActions(latest.actions);
+    if (actions) lines[0] += `; actions: ${clipChars(actions, 800)}`;
     for (const run of older) lines.push(`- ${run.started_at} [${run.status}]: ${clipChars(run.summary, 200)}`);
     parts.push(`# Previous runs\n\n${lines.join('\n')}\nDetails: crewboss task show ${task.id}`);
   }

@@ -757,9 +757,12 @@ test('member shift task selection order: inbox target first, then earliest due, 
   const prompt = buildMemberPrompt(f.config, bob, {
     team, lead: team.lead,
     openTasks: [tOldMed, tEarlyHigh],
+    runs: [{ started_at: at, status: 'ok', summary: 'Earlier shift', actions: 'legacy serialized value' }],
     unread: [explicitMsg],
     now: new Date(at),
   });
+  assert.match(prompt, /Earlier shift/);
+  assert.doesNotMatch(prompt, /actions: legacy serialized value/);
   assert.match(prompt, new RegExp(`# Current task[\\s\\S]*#${tEarlyHigh.id}[\\s\\S]*Early due high`));
   assert.match(prompt, new RegExp(`# Open tasks \\(queue: 2\\)[\\s\\S]*#${tEarlyHigh.id}.*priority: high.*due: 2026-12-08.*Early due high \\[current\\]`));
   assert.match(prompt, new RegExp(`#${tOldMed.id}.*priority: medium.*due: none.*Oldest medium`));

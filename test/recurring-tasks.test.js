@@ -740,6 +740,17 @@ test('previous runs keep one clipped latest result and four one-line older summa
   f.db.close();
 });
 
+test('recurring task prompt tolerates non-array actions in a previous run', () => {
+  const f = taskFixture(); const task = addTask(f.db, f.member);
+  const { prompt } = buildTaskPrompt(f.config, task, {
+    member: f.member,
+    runs: [{ started_at: at, status: 'ok', summary: 'Earlier check', actions: 'legacy serialized value' }],
+  });
+  assert.match(prompt, /Earlier check/);
+  assert.doesNotMatch(prompt, /actions: legacy serialized value/);
+  f.db.close();
+});
+
 // 12. store updateTask changes fields, clears nullable fields with null, and updates updated_at
 test('store updateTask changes fields, clears nullable fields with null, and updates updated_at', () => {
   const f = taskFixture();
