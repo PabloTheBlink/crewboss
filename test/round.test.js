@@ -61,6 +61,8 @@ test('single round pipeline executes agent, recurring task, member shift, and te
     });
     assert.equal(await runMember(config, bob, { store, launch: memberLaunch, stdout: sink(), stderr: sink() }), 0);
     assert.equal(memberLaunch.calls.length, 1);
+    const memberRun = store.listRuns({ kind: 'member', limit: 1 })[0];
+    assert.equal(memberLaunch.calls[0].opts.env.CREWBOSS_RUN_ID, String(memberRun.id));
     assert.equal(store.unreadMessages('member', team.lead.id, { kind: 'update' }).length, 2);
 
     // 4. Team (lead) round consumes lead updates and replies to team thread
@@ -74,6 +76,8 @@ test('single round pipeline executes agent, recurring task, member shift, and te
     });
     assert.equal(await runTeam(config, team, { store, launch: teamLaunch, stdout: sink(), stderr: sink() }), 0);
     assert.equal(teamLaunch.calls.length, 1);
+    const teamRun = store.listRuns({ kind: 'team', limit: 1 })[0];
+    assert.equal(teamLaunch.calls[0].opts.env.CREWBOSS_RUN_ID, String(teamRun.id));
     assert.match(teamLaunch.calls[0].prompt, /Queue has 2 items/);
     assert.match(teamLaunch.calls[0].prompt, /No errors in logs/);
 
