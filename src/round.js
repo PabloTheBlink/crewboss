@@ -13,7 +13,8 @@ import { acquireLock } from './lock.js';
 import { memorySection, taskMemoryScopes, taskReportScopes } from './memory.js';
 import { loadConfiguredPersona } from './personas.js';
 import {
-  buildMemberPrompt, buildTaskPrompt, buildTeamPrompt, isBriefDue, localDateString, RECENT_MESSAGE_LIMIT,
+  buildMemberPrompt, buildTaskPrompt, buildTeamPrompt, compareMemberTasks, isBriefDue,
+  localDateString, RECENT_MESSAGE_LIMIT, selectMemberTask,
 } from './prompts.js';
 import { makeQuotaChecker } from './quota.js';
 import {
@@ -782,6 +783,11 @@ export async function runMember(config, member, options = {}) {
     const allUnread = db.unreadMessages('member', current.id);
     const unread = allUnread.filter((m) => m.kind !== 'wake');
     const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
+    const syncExts = options.syncExtensions
+      ? (options.syncExtensions instanceof Map ? [...options.syncExtensions.keys()] : Object.keys(options.syncExtensions))
+      : syncExtensionNames(config);
+    let focusTask = null;
+    let initialCommentCount = 0;
 
     return await executeRound(config, {
       kind: 'member',
@@ -810,24 +816,67 @@ export async function runMember(config, member, options = {}) {
         lead,
         languageHint: current.name,
       },
-      prepare: async ({ db: storeRef, runId, now }) => {
+      prepare: async ({ db: storeRef, runId, usable, now }) => {
         const scopes = [
           'global', `member:${current.id}`,
           ...(team ? [`team:${team.id}`] : []),
           ...(current.role ? [`persona:${current.role}`] : []),
         ];
-        const openTasks = storeRef.listTasks({ recurring: false, memberId: current.id });
+        const openTasks = storeRef.listTasks({ recurring: false, memberId: current.id })
+          .filter((t) => t.status === 'open' || t.status === 'in_progress')
+          .sort(compareMemberTasks);
+        focusTask = selectMemberTask(openTasks, allUnread);
+        let focusComments = [];
+        if (focusTask) {
+          focusComments = storeRef.comments(focusTask.id);
+          initialCommentCount = focusComments.length;
+          if (!options.dryRun && usable.length > 0 && focusTask.status === 'open') {
+            const updated = storeRef.setTaskStatus(focusTask.id, 'in_progress', {
+              now: now.toISOString(),
+              syncExtensions: syncExts,
+            });
+            if (updated) {
+              focusTask = updated;
+              const idx = openTasks.findIndex((t) => t.id === updated.id);
+              if (idx >= 0) openTasks[idx] = updated;
+            }
+          }
+        }
         const prompt = buildMemberPrompt(config, current, {
           persona, team, lead, mode,
           memory: memorySection(storeRef, scopes, config.memoryMaxBytes),
           runs: storeRef.listRuns({ memberId: current.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
           openTasks,
+          currentTask: focusTask,
+          currentTaskComments: focusComments.slice(-5),
           messages: storeRef.listMessages('member', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
           unread, wakeReasons, teammates: team ? storeRef.listMembers({ teamId: team.id }) : [], now,
         });
         return { prompt, unreadIds: allUnread.map((m) => m.id) };
       },
-      afterRun: ({ runDir, status, summary, actions, warning }) => {
+      afterRun: async ({ db: storeRef, runDir, status, summary, actions, report, warning, endedDate, endedIso }) => {
+        if (focusTask && status !== 'error' && status !== 'skipped') {
+          const latest = storeRef.getTask(focusTask.id);
+          if (latest && latest.status !== 'done') {
+            if (status === 'done') {
+              storeRef.setTaskStatus(latest.id, 'done', { now: endedIso, syncExtensions: syncExts });
+            } else if (storeRef.comments(latest.id).length === initialCommentCount) {
+              const note = report?.question ? `${summary}\n\nQuestion: ${report.question}` : summary;
+              if (note.trim()) {
+                storeRef.addComment(latest.id, { author: current.name, body: note }, { now: endedIso, syncExtensions: syncExts });
+              }
+            }
+          }
+        }
+        if (focusTask && syncExts.length) {
+          await flushOutbox(config, storeRef, {
+            now: () => endedDate,
+            stderr: options.stderr ?? process.stderr,
+            extensions: options.syncExtensions ?? null,
+            spawn: options.syncSpawn,
+            kill: options.syncKill,
+          });
+        }
         writeJson(path.join(runDir, 'status.json'), { status, summary, actions, warning });
       },
     }, { ...options, store: db });

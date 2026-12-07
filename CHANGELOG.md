@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] — 2026-12-07
+
+### Fixed
+
+- **Members now work assigned one-off tasks automatically**: `Store.listDueMembers` (used by `tick`) now schedules a shift for non-paused members (in non-paused teams) that have open one-off tasks (`status` `open` or `in_progress`, no recurrence) once `policy.member_work_interval_minutes` (default `60`, `0` disables) has elapsed since their last member shift started. Leads are included only for one-off tasks assigned directly to them.
+- **Task assignment wakes the assignee**: creating or reassigning an open one-off task to a member from any surface (CLI, MCP, HTTP, reports) or via `pullSync` delivers an `in` message (`"New task assigned: <title> (<id>)"`) to that member's inbox so work starts on the next `tick`.
+- **Single-task member shift focus**: each member shift selects one open task (the task pointed to by unread inbox messages, else earliest due date/time, then highest priority, then oldest), marks it `in_progress` at shift start, shows the member its full open queue (`id`, `title`, `due`, `priority`) so it can flag overload to its lead, and closes it (`done`) or records a progress/question comment when the shift ends.
+
 ## [0.4.0] — 2026-12-06
 
 A ground-up redesign around a real work-team model: **teams** (a department, with a goal and optionally a metric), **members** (persistent employees with a role, memory, and inbox of their own), **tasks** (one-off or recurring), and **shifts** (member work sessions). Watches are cheap shell sensors that may supply a team metric. Dots, duties, and routines are gone; everything that used to be one of them is now a team, a member, or a task.

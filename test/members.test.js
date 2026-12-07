@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { runAgent } from '../src/agent.js';
 import { loadConfig } from '../src/config.js';
+import { buildMemberPrompt, selectMemberTask } from '../src/prompts.js';
 import { sayToMember, validateMemberName } from '../src/recurring.js';
 import { runMember, runRecurringTask, runTeam } from '../src/round.js';
 import { tick } from '../src/tick.js';
@@ -293,12 +294,13 @@ test('member shift reads inbox and open tasks, saves memory, and delivers update
   f.db.createTask({ project: 'api', title: 'Someone else task', member_id: other.id });
   sayToMember(f.config, f.db, 'Bob', 'Look at the /search latency spike', { now: at, author: 'Alice' });
 
-  // Dry run shows prompt without marking inbox read or recording a run.
+  // Dry run shows prompt without marking inbox read, changing task status, or recording a run.
   const dry = sink();
   assert.equal(await runMember(f.config, bob, { store: f.db, clock, dryRun: true, stdout: dry }), 0);
   assert.match(dry.text(), /Look at the \/search latency spike/);
   assert.match(dry.text(), new RegExp(`#${taskId}.*Investigate p99 spike`));
-  assert.equal(f.db.unreadMessages('member', bob.id).length, 1);
+  assert.equal(f.db.unreadMessages('member', bob.id).length, 2);
+  assert.equal(f.db.getTask(taskId).status, 'open');
   assert.equal(f.db.listRuns({ kind: 'member', memberId: bob.id }).length, 0);
 
   // Real shift runs with Bob's role/tier/memory, records kind='member', marks inbox read, and sends update to Alice's inbox.
@@ -337,11 +339,13 @@ test('member shift reads inbox and open tasks, saves memory, and delivers update
   assert.equal(leadInbox[0].text, 'Search spike is a missing Redis index; patch ready.');
   assert.deepEqual(f.db.pendingWakeReasons('team', team.id), ['update from Bob']);
 
-  // Tick spawns team Ops, and does NOT double-spawn member run Alice for the update.
+  // Tick spawns team Ops (and Other, who has an open assigned task), and does NOT double-spawn member run Alice for the update.
   const tickSpawn = fakeDetachedSpawn();
   assert.equal(await tick(f.config, { store: f.db, clock, spawn: tickSpawn, stdout: sink() }), 0);
-  assert.equal(tickSpawn.calls.length, 1);
-  assert.deepEqual(tickSpawn.calls[0].args.slice(-3), ['team', 'run', team.id]);
+  const spawnedCmds = tickSpawn.calls.map((c) => c.args.slice(-3));
+  assert.ok(spawnedCmds.some((a) => a.join(' ') === `team run ${team.id}`));
+  assert.ok(spawnedCmds.some((a) => a.join(' ') === 'member run Other'));
+  assert.ok(!spawnedCmds.some((a) => a.join(' ') === 'member run Alice'));
 
   // Lead's team round sees Bob's update and marks it read on completion.
   const leadLaunch = fakeLaunch({ answer: answerWith({ summary: 'Relayed Bob finding', messages: ['Bob found a missing Redis index.'], status: 'active' }) });
@@ -537,4 +541,285 @@ test('member CLI, MCP, and HTTP operations cover full lifecycle and team show in
 
   // CLI remove Bobby
   assert.equal(JSON.parse((await callCli(['member', 'rm', 'Bobby', '--json'])).out).removed, true);
+});
+
+test('open one-off task due rule respects work interval, pauses, leads, and ignores recurring tasks', async () => {
+  const f = fixture();
+  const team = f.db.createTeam({ name: 'Ops', lead: 'Alice', brief_at: null }, at);
+  const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev' }, at);
+  const carol = f.db.createMember({ name: 'Carol', team_id: team.id, role: 'dev' }, at);
+  const recOnly = f.db.createMember({ name: 'RecOnly', team_id: team.id, role: 'dev' }, at);
+
+  // Recurring tasks do NOT make a member due for a member shift.
+  f.db.createTask({ title: 'Nightly check', goal: 'Check logs', member_id: recOnly.id, recurrence: 'adaptive' }, { now: at });
+  assert.deepEqual(f.db.listDueMembers({ now: at, workIntervalMinutes: 60 }), []);
+
+  // Assigning a one-off task to Bob makes Bob due (and NOT lead Alice).
+  const bobTask = f.db.createTask({ project: 'api', title: 'Fix timeout', member_id: bob.id }, { now: at });
+  // Mark assignment message read so we isolate the periodic open-task due rule.
+  f.db.markMessagesRead(f.db.unreadMessages('member', bob.id).map((m) => m.id), at);
+  assert.deepEqual(f.db.listDueMembers({ now: at, workIntervalMinutes: 60 }).map((m) => m.name), ['Bob']);
+
+  // After Bob starts a member shift, Bob is NOT due while within the 60-minute interval.
+  const runId = f.db.startRun({ kind: 'member', name: 'Bob', memberId: bob.id, startedAt: at });
+  f.db.finishRun(runId, { status: 'ok', summary: 'Started work', endedAt: at });
+  const at30m = new Date(Date.parse(at) + 30 * 60_000).toISOString();
+  const at59m = new Date(Date.parse(at) + 59 * 60_000).toISOString();
+  const at60m = new Date(Date.parse(at) + 60 * 60_000).toISOString();
+  const at61m = new Date(Date.parse(at) + 61 * 60_000).toISOString();
+  assert.deepEqual(f.db.listDueMembers({ now: at30m, workIntervalMinutes: 60 }), []);
+  assert.deepEqual(f.db.listDueMembers({ now: at59m, workIntervalMinutes: 60 }), []);
+
+  // Once the interval has elapsed, Bob is due again (for both open and in_progress tasks).
+  assert.deepEqual(f.db.listDueMembers({ now: at60m, workIntervalMinutes: 60 }).map((m) => m.name), ['Bob']);
+  f.db.setTaskStatus(bobTask.id, 'in_progress', { now: at30m });
+  assert.deepEqual(f.db.listDueMembers({ now: at61m, workIntervalMinutes: 60 }).map((m) => m.name), ['Bob']);
+
+  // Paused member is excluded even with an open task and elapsed interval.
+  f.db.setMemberPaused(bob.id, true, at61m);
+  assert.deepEqual(f.db.listDueMembers({ now: at61m, workIntervalMinutes: 60 }), []);
+  f.db.setMemberPaused(bob.id, false, at61m);
+
+  // Member in a paused team is excluded.
+  f.db.setTeamPaused(team.id, true, at61m);
+  assert.deepEqual(f.db.listDueMembers({ now: at61m, workIntervalMinutes: 60 }), []);
+  f.db.setTeamPaused(team.id, false, at61m);
+
+  // Completed or paused one-off tasks do not count.
+  f.db.setTaskStatus(bobTask.id, 'paused', { now: at61m });
+  assert.deepEqual(f.db.listDueMembers({ now: at61m, workIntervalMinutes: 60 }), []);
+  f.db.setTaskStatus(bobTask.id, 'done', { now: at61m });
+  assert.deepEqual(f.db.listDueMembers({ now: at61m, workIntervalMinutes: 60 }), []);
+
+  // Lead member is included ONLY for tasks assigned directly to the lead (not teammate tasks),
+  // and a team round does not reset the lead's member shift interval.
+  f.db.createTask({ project: 'api', title: 'Carol task', member_id: carol.id }, { now: at61m });
+  f.db.markMessagesRead(f.db.unreadMessages('member', carol.id).map((m) => m.id), at61m);
+  assert.deepEqual(f.db.listDueMembers({ now: at61m, workIntervalMinutes: 60 }).map((m) => m.name), ['Carol']);
+
+  f.db.createTask({ project: 'api', title: 'Lead own task', member_id: team.lead.id }, { now: at61m });
+  f.db.markMessagesRead(f.db.unreadMessages('member', team.lead.id).map((m) => m.id), at61m);
+  const teamRunId = f.db.startRun({ kind: 'team', name: 'Ops', teamId: team.id, memberId: team.lead.id, startedAt: at61m });
+  f.db.finishRun(teamRunId, { status: 'ok', summary: 'Team round', endedAt: at61m });
+  assert.deepEqual(f.db.listDueMembers({ now: at61m, workIntervalMinutes: 60 }).map((m) => m.name).sort(), ['Alice', 'Carol']);
+
+  // Interval 0 disables open-task due checks completely.
+  assert.deepEqual(f.db.listDueMembers({ now: at61m, workIntervalMinutes: 0 }), []);
+
+  // Tick uses config.policy.memberWorkIntervalMinutes and spawns due members with open tasks.
+  const spawned = [];
+  assert.equal(await tick(f.config, {
+    store: f.db,
+    clock: () => Date.parse(at61m),
+    spawnMember: (_, name) => spawned.push(name),
+    spawnTask: () => {},
+    spawnTeam: () => {},
+    stdout: sink(),
+  }), 0);
+  assert.deepEqual([...spawned].sort(), ['Alice', 'Carol']);
+  f.db.close();
+});
+
+test('assigning a one-off task via CLI, MCP, HTTP, or update delivers an inbox message to the member', async () => {
+  const f = fixture();
+  const team = f.db.createTeam({ name: 'Ops', lead: 'Alice', brief_at: null }, at);
+  const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev' }, at);
+  const carol = f.db.createMember({ name: 'Carol', team_id: team.id, role: 'dev' }, at);
+
+  // CLI task add with --member delivers "New task assigned: <title> (<id>)"
+  const addOut = sink();
+  assert.equal(await runCli(['task', 'add', 'Patch auth', '--project', 'api', '--member', 'Bob'], {
+    cwd: f.root, store: f.db, stdout: addOut, stderr: sink(), now: clock,
+  }), 0);
+  const cliTaskId = addOut.text().trim();
+  const bobInbox = f.db.unreadMessages('member', bob.id);
+  assert.equal(bobInbox.length, 1);
+  assert.equal(bobInbox[0].direction, 'in');
+  assert.equal(bobInbox[0].kind, 'message');
+  assert.equal(bobInbox[0].text, `New task assigned: Patch auth (${cliTaskId})`);
+
+  // Next tick spawns Bob even if Bob just had a member shift (inbox message wakes immediately).
+  const recentRun = f.db.startRun({ kind: 'member', name: 'Bob', memberId: bob.id, startedAt: at });
+  f.db.finishRun(recentRun, { status: 'ok', summary: 'Recent', endedAt: at });
+  const spawned = [];
+  assert.equal(await tick(f.config, {
+    store: f.db, clock, spawnMember: (_, name) => spawned.push(name), stdout: sink(),
+  }), 0);
+  assert.deepEqual(spawned, ['Bob']);
+
+  // CLI task update keeping same member does NOT send duplicate; reassigning to Carol notifies Carol.
+  assert.equal(await runCli(['task', 'update', cliTaskId, '--title', 'Patch auth v2', '--member', 'Bob'], {
+    cwd: f.root, store: f.db, stdout: sink(), stderr: sink(), now: clock,
+  }), 0);
+  assert.equal(f.db.unreadMessages('member', bob.id).length, 1);
+
+  assert.equal(await runCli(['task', 'update', cliTaskId, '--member', 'Carol'], {
+    cwd: f.root, store: f.db, stdout: sink(), stderr: sink(), now: clock,
+  }), 0);
+  assert.deepEqual(f.db.unreadMessages('member', carol.id).map((m) => m.text), [
+    `New task assigned: Patch auth v2 (${cliTaskId})`,
+  ]);
+
+  // Unassigning (--no-member) or creating a recurring task does NOT send an assignment message.
+  assert.equal(await runCli(['task', 'update', cliTaskId, '--no-member'], {
+    cwd: f.root, store: f.db, stdout: sink(), stderr: sink(), now: clock,
+  }), 0);
+  assert.equal(f.db.unreadMessages('member', carol.id).length, 1);
+  assert.equal(await runCli(['task', 'add', 'Hourly check', '--member', 'Alice', '--every', '60', '--goal', 'Check'], {
+    cwd: f.root, store: f.db, stdout: sink(), stderr: sink(), now: clock,
+  }), 0);
+  assert.equal(f.db.unreadMessages('member', team.lead.id).length, 0);
+
+  // HTTP POST /api/tasks and PATCH /api/tasks/:id deliver assignment messages.
+  const routes = makeRoutes({ config: f.config, store: f.db, tracker: () => ({}) });
+  const callHttp = async (method, urlPath, body = {}) => {
+    const found = routes.find(([m, pattern]) => m === method && pattern.test(urlPath));
+    assert.ok(found, `${method} ${urlPath}`);
+    return await found[2](found[1].exec(urlPath).slice(1), new URLSearchParams(), body, {});
+  };
+  const [, httpCreated] = await callHttp('POST', '/api/tasks', {
+    project: 'api', title: 'Audit headers', member: 'Alice',
+  });
+  assert.deepEqual(f.db.unreadMessages('member', team.lead.id).map((m) => m.text), [
+    `New task assigned: Audit headers (${httpCreated.id})`,
+  ]);
+  await callHttp('PATCH', `/api/tasks/${httpCreated.id}`, { member: 'Bob' });
+  assert.ok(f.db.unreadMessages('member', bob.id).some((m) => m.text === `New task assigned: Audit headers (${httpCreated.id})`));
+
+  // MCP task_add and task_update deliver assignment messages.
+  f.db.close();
+  const stdin = new PassThrough();
+  const mcpOut = sink();
+  const mcpDone = startMcpServer(f.config, { stdin, stdout: mcpOut, stderr: sink() });
+  stdin.write(`${JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'task_add', arguments: { project: 'api', title: 'Tune DB pool', member: 'Alice' } },
+  })}\n`);
+  stdin.end();
+  await mcpDone;
+  const mcpTask = JSON.parse(mcpOut.text().trim()).result.structuredContent;
+
+  const stdin2 = new PassThrough();
+  const mcpOut2 = sink();
+  const mcpDone2 = startMcpServer(f.config, { stdin: stdin2, stdout: mcpOut2, stderr: sink() });
+  stdin2.write(`${JSON.stringify({
+    jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'task_update', arguments: { id: mcpTask.id, member: 'Carol' } },
+  })}\n`);
+  stdin2.end();
+  await mcpDone2;
+
+  const verifyDb = openStore(f.root);
+  assert.ok(verifyDb.unreadMessages('member', team.lead.id).some((m) => m.text === `New task assigned: Tune DB pool (${mcpTask.id})`));
+  assert.ok(verifyDb.unreadMessages('member', carol.id).some((m) => m.text === `New task assigned: Tune DB pool (${mcpTask.id})`));
+  verifyDb.close();
+});
+
+test('member shift task selection order: inbox target first, then earliest due, highest priority, oldest', () => {
+  const f = fixture();
+  const team = f.db.createTeam({ name: 'Ops', lead: 'Alice', brief_at: null }, at);
+  const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev' }, at);
+
+  const tOldMed = f.db.createTask({ project: 'api', title: 'Oldest medium', priority: 'medium', member_id: bob.id }, { now: '2026-12-01T10:00:00.000Z' });
+  const tNewMed = f.db.createTask({ project: 'api', title: 'Newer medium', priority: 'medium', member_id: bob.id }, { now: '2026-12-02T10:00:00.000Z' });
+  const tHighNoDue = f.db.createTask({ project: 'api', title: 'High no due', priority: 'high', member_id: bob.id }, { now: '2026-12-03T10:00:00.000Z' });
+  const tLateHigh = f.db.createTask({ project: 'api', title: 'Late due high', priority: 'high', due: '2026-12-10', member_id: bob.id }, { now: '2026-12-04T10:00:00.000Z' });
+  const tEarlyLow = f.db.createTask({ project: 'api', title: 'Early due low', priority: 'low', due: '2026-12-08', member_id: bob.id }, { now: '2026-12-05T10:00:00.000Z' });
+  const tEarlyHigh = f.db.createTask({ project: 'api', title: 'Early due high', priority: 'high', due: '2026-12-08', member_id: bob.id }, { now: '2026-12-06T10:00:00.000Z' });
+
+  // 1. Earliest due beats later due and no-due; tied due breaks by highest priority.
+  assert.equal(selectMemberTask([tOldMed, tNewMed, tHighNoDue, tLateHigh, tEarlyLow, tEarlyHigh], []).id, tEarlyHigh.id);
+  // 2. Earliest due (even low priority) beats later due (high priority) and no due (high priority).
+  assert.equal(selectMemberTask([tOldMed, tHighNoDue, tLateHigh, tEarlyLow], []).id, tEarlyLow.id);
+  // 3. With no due dates, highest priority wins over older lower priority.
+  assert.equal(selectMemberTask([tOldMed, tNewMed, tHighNoDue], []).id, tHighNoDue.id);
+  // 4. With tied due and priority, oldest created_at wins.
+  assert.equal(selectMemberTask([tNewMed, tOldMed], []).id, tOldMed.id);
+  // 5. Datetime due values compare chronologically as well.
+  const tDueAfternoon = { ...tEarlyLow, id: 'aaaa1111', due: '2026-12-08T15:00:00.000Z' };
+  const tDueMorning = { ...tEarlyLow, id: 'bbbb2222', due: '2026-12-08T09:00:00.000Z' };
+  assert.equal(selectMemberTask([tDueAfternoon, tDueMorning], []).id, 'bbbb2222');
+
+  // 6. Inbox message pointing to a specific task overrides due/priority/age order.
+  const explicitMsg = { id: 1, text: `Please work on #${tNewMed.id} right now` };
+  assert.equal(selectMemberTask([tEarlyHigh, tOldMed, tNewMed], [explicitMsg]).id, tNewMed.id);
+
+  // 7. Explicit inbox message takes precedence over an automatic assignment notice.
+  const assignedMsg = { id: 2, text: `New task assigned: Early due high (${tEarlyHigh.id})` };
+  assert.equal(selectMemberTask([tEarlyHigh, tNewMed], [assignedMsg, explicitMsg]).id, tNewMed.id);
+
+  // 8. When only automatic assignment notices are in inbox, pick highest-ranked among those newly assigned.
+  const assignedLow = { id: 3, text: `New task assigned: Newer medium (${tNewMed.id})` };
+  const assignedEarly = { id: 4, text: `New task assigned: Early due low (${tEarlyLow.id})` };
+  assert.equal(selectMemberTask([tEarlyHigh, tNewMed, tEarlyLow], [assignedLow, assignedEarly]).id, tEarlyLow.id);
+
+  // 9. Prompt renders # Current task for the picked task and the full queue (id, title, due, priority) for overload awareness.
+  const prompt = buildMemberPrompt(f.config, bob, {
+    team, lead: team.lead,
+    openTasks: [tOldMed, tEarlyHigh],
+    unread: [explicitMsg],
+    now: new Date(at),
+  });
+  assert.match(prompt, new RegExp(`# Current task[\\s\\S]*#${tEarlyHigh.id}[\\s\\S]*Early due high`));
+  assert.match(prompt, new RegExp(`# Open tasks \\(queue: 2\\)[\\s\\S]*#${tEarlyHigh.id}.*priority: high.*due: 2026-12-08.*Early due high \\[current\\]`));
+  assert.match(prompt, new RegExp(`#${tOldMed.id}.*priority: medium.*due: none.*Oldest medium`));
+  assert.match(prompt, /overloaded/i);
+  f.db.close();
+});
+
+test('member shift marks picked task in_progress at start and closes or comments on completion', async () => {
+  const f = fixture();
+  const team = f.db.createTeam({ name: 'Ops', lead: 'Alice', brief_at: null }, at);
+  const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev', size: 'small' }, at);
+  const t1 = f.db.createTask({ project: 'api', title: 'Fix billing retry', priority: 'high', due: '2026-12-08', member_id: bob.id }, { now: at });
+  const t2 = f.db.createTask({ project: 'api', title: 'Refactor logs', priority: 'low', member_id: bob.id }, { now: at });
+
+  // Dry run must NOT change status or add comments.
+  assert.equal(await runMember(f.config, bob, { store: f.db, clock, dryRun: true, stdout: sink() }), 0);
+  assert.equal(f.db.getTask(t1.id).status, 'open');
+  assert.equal(f.db.comments(t1.id).length, 0);
+
+  // Real shift with no usable candidate (skipped) must NOT mark task in_progress.
+  const skippedConfig = { ...f.config, tiers: { small: [], medium: [], large: [] } };
+  assert.equal(await runMember(skippedConfig, bob, { store: f.db, clock, stdout: sink() }), 0);
+  assert.equal(f.db.getTask(t1.id).status, 'open');
+
+  // Real shift with active report + question marks t1 in_progress BEFORE launch and leaves a comment on t1 (t2 stays open).
+  let statusAtLaunch = null;
+  const activeLaunch = (candidate, prompt, opts) => {
+    statusAtLaunch = f.db.getTask(t1.id).status;
+    return fakeLaunch({
+      answer: answerWith({
+        summary: 'Reproduced retry race condition',
+        status: 'active',
+        question: 'Should retries cap at 3 attempts?',
+        messages: ['Reproduced the retry bug; need retry cap confirmation.'],
+      }),
+    })(candidate, prompt, opts);
+  };
+  assert.equal(await runMember(f.config, bob, { store: f.db, clock, launch: activeLaunch, stdout: sink() }), 0);
+  assert.equal(statusAtLaunch, 'in_progress');
+  assert.equal(f.db.getTask(t1.id).status, 'in_progress');
+  assert.equal(f.db.getTask(t2.id).status, 'open');
+  const t1Comments = f.db.comments(t1.id);
+  assert.equal(t1Comments.length, 1);
+  assert.equal(t1Comments[0].author, 'Bob');
+  assert.match(t1Comments[0].body, /Reproduced retry race condition/);
+  assert.match(t1Comments[0].body, /Should retries cap at 3 attempts\?/);
+
+  // If the agent adds its own comment during the shift, afterRun does not add a duplicate comment.
+  const selfCommentLaunch = (candidate, prompt, opts) => {
+    f.db.addComment(t1.id, { author: 'Bob', body: 'Applied patch locally, running tests' }, { now: at });
+    return fakeLaunch({ answer: answerWith({ summary: 'Patch applied', status: 'active' }) })(candidate, prompt, opts);
+  };
+  assert.equal(await runMember(f.config, bob, { store: f.db, clock, launch: selfCommentLaunch, stdout: sink() }), 0);
+  assert.equal(f.db.comments(t1.id).length, 2);
+  assert.equal(f.db.comments(t1.id)[1].body, 'Applied patch locally, running tests');
+
+  // Real shift returning status: 'done' closes t1 as done while leaving t2 open for the next shift.
+  const doneLaunch = fakeLaunch({ answer: answerWith({ summary: 'Shipped retry fix', status: 'done' }) });
+  assert.equal(await runMember(f.config, bob, { store: f.db, clock, launch: doneLaunch, stdout: sink() }), 0);
+  assert.equal(f.db.getTask(t1.id).status, 'done');
+  assert.equal(f.db.getTask(t2.id).status, 'open');
+  f.db.close();
 });

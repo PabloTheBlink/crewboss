@@ -11,6 +11,7 @@ import { parseReport } from '../src/report-parser.js';
 import { planSession, sayToMember, sayToTeam } from '../src/recurring.js';
 import { runMember, runTeam } from '../src/round.js';
 import { openStore } from '../src/store.js';
+import { tick } from '../src/tick.js';
 import { answerWith, fakeLaunch, makeWorkspace, runCli, sink } from './helpers.js';
 
 const at = '2026-12-06T10:00:00.000Z';
@@ -31,23 +32,59 @@ test('loadPolicy defaults match today\'s hardcoded values and rejects bad input'
     defaultNextCheckMinutes: 1440,
     sessionResumeWindowMinutes: 180,
     sessionMaxAgeMinutes: 1440,
+    memberWorkIntervalMinutes: 60,
     briefText: null,
     deepRoundText: null,
   });
   assert.throws(() => loadPolicy({ surprise: 1 }), /policy: unknown keys: surprise/);
   assert.throws(() => loadPolicy({ message_max_chars: 'x' }), ConfigError);
   assert.throws(() => loadPolicy({ heartbeat_minutes: 0 }), /heartbeat_minutes/);
+  assert.throws(() => loadPolicy({ member_work_interval_minutes: -1 }), /member_work_interval_minutes/);
   assert.throws(() => loadPolicy({ brief_text: '' }), /brief_text/);
   assert.throws(() => loadPolicy({ deep_round_text: { en: { deep: '' } } }), /deep_round_text/);
-  const custom = loadPolicy({ message_max_chars: 80, heartbeat_minutes: 60 });
+  const custom = loadPolicy({ message_max_chars: 80, heartbeat_minutes: 60, member_work_interval_minutes: 0 });
   assert.equal(custom.messageMaxChars, 80);
   assert.equal(custom.heartbeatMinutes, 60);
+  assert.equal(custom.memberWorkIntervalMinutes, 0);
 });
 
 test('a bare config without a policy key still gets full policy defaults from loadConfig', () => {
   const f = fixture();
   assert.equal(f.config.policy.messageMaxChars, 200);
   assert.equal(f.config.policy.heartbeatMinutes, 180);
+  assert.equal(f.config.policy.memberWorkIntervalMinutes, 60);
+  f.db.close();
+});
+
+test('member_work_interval_minutes defaults to 60 and 0 disables periodic open-task member shifts', async () => {
+  const f = fixture({ policy: { member_work_interval_minutes: 0 } });
+  const bob = f.db.createMember({ name: 'Bob', role: 'dev' }, at);
+  f.db.createTask({ project: 'api', title: 'Backlog item', member_id: bob.id }, { now: at });
+  // Mark the initial assignment notice read so only the periodic open-task rule could trigger a shift.
+  const unread = f.db.unreadMessages('member', bob.id);
+  f.db.markMessagesRead(unread.map((m) => m.id), at);
+
+  assert.equal(f.config.policy.memberWorkIntervalMinutes, 0);
+  assert.deepEqual(f.db.listDueMembers({ now: at, workIntervalMinutes: 0 }), []);
+  const spawned = [];
+  assert.equal(await tick(f.config, {
+    store: f.db,
+    clock,
+    spawnMember: (_, name) => spawned.push(name),
+    stdout: sink(),
+  }), 0);
+  assert.deepEqual(spawned, []);
+
+  // An unread inbox message still makes the member due even when periodic interval is 0.
+  sayToMember(f.config, f.db, 'Bob', 'Ping', { now: at });
+  assert.equal(await tick(f.config, {
+    store: f.db,
+    clock,
+    spawnMember: (_, name) => spawned.push(name),
+    stdout: sink(),
+  }), 0);
+  assert.deepEqual(spawned, ['Bob']);
+  f.db.close();
 });
 
 test('message_max_chars flows into the message-style guidance text', () => {

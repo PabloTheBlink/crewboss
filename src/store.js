@@ -1798,6 +1798,14 @@ export class Store {
     }
   }
 
+  #notifyTaskAssignedTx(memberId, taskId, title, at) {
+    if (!memberId || this.version < 23) return;
+    this.db.prepare(`INSERT INTO messages
+      (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at)
+      VALUES ('member', ?, 'in', 'message', ?, NULL, NULL, ?, NULL)`)
+      .run(memberId, `New task assigned: ${title} (${taskId})`, at);
+  }
+
   /**
    * Create a one-off or recurring task. One-off tasks have `recurrence = null` and enqueue
    * `upsert_task` into `sync_outbox` for each extension in `syncExtensions` in the same transaction.
@@ -1867,6 +1875,9 @@ export class Store {
       }
       if (!resolvedRecurrence) {
         this.#enqueueSyncTx(syncExtensions, 'upsert_task', { taskId: id }, now);
+        if (member_id && OPEN_STATUSES.includes(status)) {
+          this.#notifyTaskAssignedTx(member_id, id, title, now);
+        }
       }
       return this.getTask(id);
     });
@@ -1966,6 +1977,11 @@ export class Store {
         .run(...fields.map(encode), doneAt, now, existing.id);
       if (!existing.recurrence) {
         this.#enqueueSyncTx(syncExtensions, 'upsert_task', { taskId: existing.id }, now);
+        const nextStatus = changes.status ?? existing.status;
+        const nextMemberId = changes.member_id !== undefined ? changes.member_id : existing.member_id;
+        if (changes.member_id !== undefined && nextMemberId && nextMemberId !== existing.member_id && OPEN_STATUSES.includes(nextStatus)) {
+          this.#notifyTaskAssignedTx(nextMemberId, existing.id, changes.title ?? existing.title, now);
+        }
       }
       return this.getTask(existing.id);
     });
@@ -2184,6 +2200,9 @@ export class Store {
         }
         this.setTaskRef(id, extension, ref, now);
         this.#enqueueSyncTx(otherExtensions, 'upsert_task', { taskId: id }, now);
+        if (memberId && OPEN_STATUSES.includes(status)) {
+          this.#notifyTaskAssignedTx(memberId, id, title, now);
+        }
         return { action: 'created', task: this.getTask(id) };
       }
 
@@ -2200,6 +2219,9 @@ export class Store {
         .run(project || existing.project, title, notes, status, priority, nextMemberId,
           remote.due === undefined ? existing.due : due, doneAt, updatedAt, existing.id);
       this.#enqueueSyncTx(otherExtensions, 'upsert_task', { taskId: existing.id }, now);
+      if (nextMemberId && nextMemberId !== existing.member_id && OPEN_STATUSES.includes(status)) {
+        this.#notifyTaskAssignedTx(nextMemberId, existing.id, title, now);
+      }
       return { action: 'updated', task: this.getTask(existing.id) };
     });
   }
@@ -2351,17 +2373,43 @@ export class Store {
       ORDER BY m.lead DESC, m.created_at, m.id`).all(teamId, teamId).map(memberRow);
   }
 
-  listDueMembers() {
+  listDueMembers({ now = isoNow(), workIntervalMinutes = 60 } = {}) {
+    const nowIso = now instanceof Date ? now.toISOString() : now;
+    const interval = Number(workIntervalMinutes);
+    const inboxDue = `EXISTS (
+      SELECT 1 FROM messages msg
+      WHERE msg.owner_kind = 'member' AND msg.owner_id = m.id
+        AND msg.direction = 'in' AND msg.read_at IS NULL
+        AND NOT (m.lead = 1 AND msg.kind = 'update')
+    )`;
+    if (!Number.isFinite(interval) || interval <= 0) {
+      return this.db.prepare(`${MEMBER_SELECT}
+        WHERE m.paused_at IS NULL
+          AND (m.team_id IS NULL OR t.paused_at IS NULL)
+          AND ${inboxDue}
+        ORDER BY m.created_at, m.id`).all().map(memberRow);
+    }
+    const cutoff = new Date(Date.parse(nowIso) - interval * 60_000).toISOString();
     return this.db.prepare(`${MEMBER_SELECT}
       WHERE m.paused_at IS NULL
         AND (m.team_id IS NULL OR t.paused_at IS NULL)
-        AND EXISTS (
-          SELECT 1 FROM messages msg
-          WHERE msg.owner_kind = 'member' AND msg.owner_id = m.id
-            AND msg.direction = 'in' AND msg.read_at IS NULL
-            AND NOT (m.lead = 1 AND msg.kind = 'update')
+        AND (
+          ${inboxDue}
+          OR (
+            EXISTS (
+              SELECT 1 FROM tasks tk
+              WHERE tk.member_id = m.id
+                AND tk.recurrence IS NULL
+                AND tk.status IN ('open', 'in_progress')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM runs r
+              WHERE r.kind = 'member' AND r.member_id = m.id AND r.dry_run = 0
+                AND julianday(r.started_at) > julianday(?)
+            )
+          )
         )
-      ORDER BY m.created_at, m.id`).all().map(memberRow);
+      ORDER BY m.created_at, m.id`).all(cutoff).map(memberRow);
   }
 
   setMemberPaused(idOrName, paused, now = new Date().toISOString()) {

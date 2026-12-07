@@ -280,24 +280,125 @@ function memberFrame(member, team = null, lead = null, policy = {}, teammates = 
   parts.push([
     messageStyle(policy),
     deliveryNote,
+    'Work on ONE task per shift: the task shown under # Current task (marked in_progress at shift start). Do not try to finish your whole queue in one shift. Before ending your shift, close it (`crewboss task done <id>` or `"status":"done"` in your JSON report) or leave a progress note or question on it (`crewboss task comment <id> "..."`). Review # Open tasks for your full queue and tell your lead if you are overloaded.',
     ...commandLines,
     'In read mode, only investigate and propose actions; do not make changes.',
     "Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for an answer. Record granted permission in memory starting with APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.",
     'End your answer with ONE fenced ```json block containing:',
-    '{"summary":"...","actions":["..."],"messages":["optional message"],"question":"optional question","memory":["durable lesson or preference"],"findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}],"role_proposal":{"text":"optional: proposed new text for your own role file"}}',
-    'Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. actions, messages, question, memory, findings, and role_proposal are optional.',
+    '{"summary":"...","status":"active|done","actions":["..."],"messages":["optional message"],"question":"optional question","memory":["durable lesson or preference"],"findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}],"role_proposal":{"text":"optional: proposed new text for your own role file"}}',
+    'Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. Use status "done" only when your current task is complete; otherwise omit status or use "active". actions, messages, question, memory, findings, and role_proposal are optional.',
   ].join('\n'));
   return parts.join('\n\n');
 }
 
-function formatMemberOpenTasks(tasks) {
+const PRIORITY_RANK = { high: 0, medium: 1, low: 2 };
+const TASK_ID_TOKEN_RE = /\b[a-f0-9]{8}\b/gi;
+const ASSIGNED_PREFIX = 'New task assigned:';
+
+function compareTimestamps(a, b) {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return aMs - bMs;
+  return String(a).localeCompare(String(b));
+}
+
+/** Order open one-off tasks: earliest due date/time first, then highest priority, then oldest. */
+export function compareMemberTasks(a, b) {
+  const aHasDue = Boolean(a.due);
+  const bHasDue = Boolean(b.due);
+  if (aHasDue !== bHasDue) return aHasDue ? -1 : 1;
+  if (aHasDue && bHasDue) {
+    const dueCmp = compareTimestamps(a.due, b.due);
+    if (dueCmp !== 0) return dueCmp;
+  }
+  const prioCmp = (PRIORITY_RANK[a.priority] ?? 3) - (PRIORITY_RANK[b.priority] ?? 3);
+  if (prioCmp !== 0) return prioCmp;
+  if (a.created_at && b.created_at) {
+    const createdCmp = compareTimestamps(a.created_at, b.created_at);
+    if (createdCmp !== 0) return createdCmp;
+  }
+  return 0;
+}
+
+/**
+ * Pick ONE open one-off task for a member shift:
+ * 1. The open task pointed to by unread inbox messages (explicit messages before automatic
+ *    assignment notices; newest explicit message wins, or highest-ranked among tied tasks).
+ * 2. Else the open task with earliest due date/time, then highest priority, then oldest.
+ */
+export function selectMemberTask(openTasks, unreadMessages = []) {
+  if (!openTasks?.length) return null;
+  const byId = new Map(openTasks.map((t) => [t.id.toLowerCase(), t]));
+  const referencedIn = (msg) => {
+    const matches = String(msg?.text ?? '').match(TASK_ID_TOKEN_RE) ?? [];
+    const seen = new Set();
+    const found = [];
+    for (const token of matches) {
+      const task = byId.get(token.toLowerCase());
+      if (task && !seen.has(task.id)) {
+        seen.add(task.id);
+        found.push(task);
+      }
+    }
+    return found;
+  };
+
+  const explicit = unreadMessages.filter((m) => !String(m?.text ?? '').startsWith(ASSIGNED_PREFIX));
+  for (let i = explicit.length - 1; i >= 0; i -= 1) {
+    const refs = referencedIn(explicit[i]);
+    if (refs.length) return [...refs].sort(compareMemberTasks)[0];
+  }
+
+  const assignedRefs = new Map();
+  for (const msg of unreadMessages) {
+    if (!String(msg?.text ?? '').startsWith(ASSIGNED_PREFIX)) continue;
+    for (const task of referencedIn(msg)) assignedRefs.set(task.id, task);
+  }
+  if (assignedRefs.size) return [...assignedRefs.values()].sort(compareMemberTasks)[0];
+
+  return [...openTasks].sort(compareMemberTasks)[0];
+}
+
+function formatMemberCurrentTask(task, comments = []) {
+  if (!task) return '';
+  const lines = [
+    '# Current task',
+    '',
+    'Focus on this ONE task during this shift (marked in_progress):',
+    `- ID: #${task.id}`,
+    `- Title: ${task.title}`,
+    `- Status: ${task.status}`,
+    `- Priority: ${task.priority}`,
+    `- Due: ${task.due ?? 'none'}`,
+  ];
+  if (task.project) lines.push(`- Project: ${task.project}`);
+  if (task.notes?.trim()) lines.push(`- Notes: ${clipChars(task.notes.replace(/\s+/g, ' ').trim(), 500)}`);
+  if (comments.length) {
+    lines.push('- Recent comments:');
+    for (const c of comments) {
+      const who = c.author ? `${c.author}: ` : '';
+      lines.push(`  - ${c.created_at} ${who}${clipChars(String(c.body ?? '').replace(/\s+/g, ' ').trim(), 300)}`);
+    }
+  }
+  lines.push(
+    '',
+    `When finished, close #${task.id} (\`crewboss task done ${task.id}\` or \`"status":"done"\` in your JSON report). Otherwise leave a progress note or question (\`crewboss task comment ${task.id} "..."\`); if you do not close or comment directly, your shift summary/question will be recorded as a comment on #${task.id}.`,
+  );
+  return lines.join('\n');
+}
+
+function formatMemberOpenTasks(tasks, currentTaskId = null, { hasLead = false } = {}) {
   if (!tasks.length) return '# Open tasks\n\nNone.';
-  const lines = ['# Open tasks', ''];
+  const lines = [`# Open tasks (queue: ${tasks.length})`, ''];
   for (const t of tasks) {
-    const meta = [t.status, t.priority, t.project ? `project: ${t.project}` : null].filter(Boolean).join(', ');
-    const due = t.due ? ` (due ${t.due})` : '';
+    const meta = [t.status, `priority: ${t.priority}`, `due: ${t.due ?? 'none'}`, t.project ? `project: ${t.project}` : null]
+      .filter(Boolean).join(', ');
+    const marker = currentTaskId && t.id === currentTaskId ? ' [current]' : '';
     const notes = t.notes?.trim() ? `: ${clipChars(t.notes.replace(/\s+/g, ' ').trim(), 200)}` : '';
-    lines.push(`- #${t.id} [${meta}] ${t.title}${due}${notes}`);
+    lines.push(`- #${t.id} [${meta}] ${t.title}${marker}${notes}`);
+  }
+  if (hasLead) {
+    lines.push('', 'This is your full open queue. Work only on your current task this shift; if the queue is overloaded or priorities conflict, tell your lead.');
   }
   return lines.join('\n');
 }
@@ -341,7 +442,8 @@ export function buildTeamPrompt(config, team, { lead = null, persona = null, mod
 }
 
 export function buildMemberPrompt(config, member, { persona = null, team = null, lead = null, mode = 'write',
-  memory = '', runs = [], openTasks = [], messages = [], unread = [], wakeReasons = [], teammates = [], now = new Date() } = {}) {
+  memory = '', runs = [], openTasks = [], currentTask = undefined, currentTaskComments = [],
+  messages = [], unread = [], wakeReasons = [], teammates = [], now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
@@ -358,7 +460,10 @@ export function buildMemberPrompt(config, member, { persona = null, team = null,
     const { recent, fresh } = conversationLines(messages, unread, member.name, '');
     parts.push(`# Inbox\n\nRecent messages:\n${recent || 'None'}\n\nUnread messages (newest last):\n${fresh || 'None'}`);
   }
-  parts.push(formatMemberOpenTasks(openTasks));
+  const orderedTasks = [...openTasks].sort(compareMemberTasks);
+  const focus = currentTask === undefined ? selectMemberTask(orderedTasks, unread) : currentTask;
+  if (focus) parts.push(formatMemberCurrentTask(focus, currentTaskComments));
+  parts.push(formatMemberOpenTasks(orderedTasks, focus?.id ?? null, { hasLead: Boolean(team && !member.lead) }));
   if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
   if (mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
   parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);

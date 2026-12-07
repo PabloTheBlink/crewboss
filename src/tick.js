@@ -61,7 +61,8 @@ export async function tick(config, options = {}) {
     }
 
     // 3. Spawn detached due member shifts, each guarded by its own lock.
-    for (const member of db.listDueMembers()) {
+    const workIntervalMinutes = config.policy?.memberWorkIntervalMinutes ?? 60;
+    for (const member of db.listDueMembers({ now: nowIso, workIntervalMinutes })) {
       if (isLockHeld(path.join(config.logsDir, 'members', `${member.id}.lock`), options.lock ?? {})) continue;
       try {
         if (options.spawnMember) options.spawnMember(config, member.name, false);

@@ -272,6 +272,79 @@ test('pullSync imports new tasks by ref, updates when remote updated_at is newer
   store.close();
 });
 
+test('pullSync delivers an assignment inbox message on newly assigned or reassigned open tasks only', async () => {
+  const { root, configPath } = makeWorkspace({
+    sync: [{ name: 'ext', type: 'command', command: ['sync-ext'] }],
+  });
+  const config = loadConfig(configPath);
+  const store = openStore(root);
+  const alice = store.createMember({ name: 'Alice' });
+  const bob = store.createMember({ name: 'Bob' });
+
+  let phase = 1;
+  const syncSpawn = pluginSpawn(() => {
+    if (phase === 1) {
+      return json({
+        result: {
+          cursor: 'c1',
+          tasks: [
+            {
+              ref: 'S-1', title: 'Remote open task', status: 'open', project: 'web',
+              assignee: 'Alice', updated_at: '2026-12-01T10:00:00.000Z',
+            },
+            {
+              ref: 'S-2', title: 'Remote done task', status: 'done', project: 'web',
+              assignee: 'Alice', updated_at: '2026-12-01T10:00:00.000Z',
+            },
+          ],
+        },
+      });
+    }
+    if (phase === 2) {
+      return json({
+        result: {
+          cursor: 'c2',
+          tasks: [{
+            ref: 'S-1', title: 'Remote open task v2', status: 'open', project: 'web',
+            assignee: 'Bob', updated_at: '2026-12-01T12:00:00.000Z',
+          }],
+        },
+      });
+    }
+    return json({
+      result: {
+        cursor: 'c3',
+        tasks: [{
+          ref: 'S-1', title: 'Remote open task v3', status: 'open', project: 'web',
+          assignee: 'Bob', updated_at: '2026-12-01T14:00:00.000Z',
+        }],
+      },
+    });
+  });
+
+  // Phase 1: open task notifies Alice; already-done task does not.
+  await pullSync(config, store, { spawn: syncSpawn, stderr: sink() });
+  const s1 = store.findTaskByRef('ext', 'S-1');
+  assert.deepEqual(store.unreadMessages('member', alice.id).map((m) => m.text), [
+    `New task assigned: Remote open task (${s1.id})`,
+  ]);
+  assert.equal(store.unreadMessages('member', bob.id).length, 0);
+
+  // Phase 2: reassigning S-1 to Bob notifies Bob (and does not re-notify Alice).
+  phase = 2;
+  await pullSync(config, store, { spawn: syncSpawn, stderr: sink() });
+  assert.deepEqual(store.unreadMessages('member', bob.id).map((m) => m.text), [
+    `New task assigned: Remote open task v2 (${s1.id})`,
+  ]);
+  assert.equal(store.unreadMessages('member', alice.id).length, 1);
+
+  // Phase 3: updating title while keeping Bob assigned does not send a duplicate message.
+  phase = 3;
+  await pullSync(config, store, { spawn: syncSpawn, stderr: sink() });
+  assert.equal(store.unreadMessages('member', bob.id).length, 1);
+  store.close();
+});
+
 // ---- Removing sync config leaves every task intact and usable ----
 
 test('removing sync config leaves all stored tasks intact and fully usable', async () => {
