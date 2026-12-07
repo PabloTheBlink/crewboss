@@ -129,13 +129,13 @@ test('agy read-mode launch passes session permission rules to the CLI', async ()
   assert.deepEqual(rules, ['command(*)']);
 });
 
-test('startup failure is recognized by error strings', () => {
+test('startup failure is recognized by error strings in tool error output', () => {
   for (const err of ['429', 'model_not_found', 'Free usage limit', 'quota']) {
-    const [failed, reason] = isStartupFailure(0, 5, `Some log with ${err} inside`);
+    const [failed, reason] = isStartupFailure(1, 5, `ERROR: ${err} from provider`);
     assert.equal(failed, true);
     assert.ok(reason.includes(err));
   }
-  assert.equal(isStartupFailure(0, 5, 'QUOTA reached')[0], true);
+  assert.equal(isStartupFailure(1, 5, 'Error: QUOTA reached')[0], true);
 });
 
 test('a long run with error strings is not a startup failure', () => {
@@ -149,9 +149,34 @@ test('empty answer and agy no output produced are startup failures after 60 seco
 });
 
 test('a short run with model_not_found is a startup failure', () => {
-  const [failed, reason] = isStartupFailure(0, 5, 'Error: model_not_found in provider registry');
+  const [failed, reason] = isStartupFailure(1, 5, 'Error: model_not_found in provider registry');
   assert.equal(failed, true);
   assert.match(reason, /model_not_found/);
+});
+
+test('a successful answer is not discarded when the echoed prompt mentions 429', () => {
+  assert.deepEqual(isStartupFailure(0, 5, "Prompt: the log contains '429'\nAnswer complete", 'Valid answer'), [false, '']);
+});
+
+test('a failed run recognizes an explicit 429 error line', () => {
+  const [failed, reason] = isStartupFailure(1, 5, 'ERROR: 429 Too Many Requests');
+  assert.equal(failed, true);
+  assert.equal(reason, "log contains '429'");
+});
+
+test('a failed run recognizes Error 429 within the startup window', () => {
+  assert.deepEqual(isStartupFailure(1, 5, 'Error 429'), [true, "log contains '429'"]);
+});
+
+test('an empty answer is a startup failure after a successful exit', () => {
+  assert.deepEqual(isStartupFailure(0, 5, 'normal output', ' \n '), [true, 'empty answer']);
+});
+
+test('an echoed quota mention does not replace the non-zero exit reason', () => {
+  const [failed, reason] = isStartupFailure(1, 5, 'Prompt: quota status from other teams');
+  assert.equal(failed, true);
+  assert.match(reason, /^non-zero exit 1/);
+  assert.doesNotMatch(reason, /quota/);
 });
 
 test('a short run with exit 1 is a startup failure', () => {
@@ -181,7 +206,7 @@ test('only the log written by the current candidate counts', async () => {
     tried.push(candidate.tool);
     fs.appendFileSync(path.join(dir, 'agent.log'), candidate.tool === 'agy' ? 'Error 429\n' : 'fine\n');
     fs.writeFileSync(path.join(dir, 'answer.md'), 'answer');
-    return { returncode: 0, duration: 5 };
+    return { returncode: candidate.tool === 'agy' ? 1 : 0, duration: 5 };
   };
   const result = await launchWithFallback([{ tool: 'agy', model: 'a' }, { tool: 'codex', model: 'b' }], 'p', runDir, tmpDir(), {
     launcher, stdout: sink(), stderr: sink(),

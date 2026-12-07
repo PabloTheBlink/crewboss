@@ -120,15 +120,20 @@ export async function launch(candidate, prompt, runDir, workDir, {
  */
 export function isStartupFailure(returncode, duration, logText, answerText = null) {
   if (/no output produced/i.test(logText)) return [true, "log contains 'no output produced'"];
-  if (duration <= STARTUP_WINDOW_SECONDS) {
+  const emptyAnswer = answerText !== null && !answerText.trim();
+  const failedRun = returncode !== 0 || emptyAnswer;
+  if (failedRun && duration <= STARTUP_WINDOW_SECONDS) {
+    const errorOutput = logText.split(/\r?\n/).filter((line) =>
+      /^\s*error\b/i.test(line)
+      || /\b(?:HTTP 429|status 429|Too Many Requests|rate limit|usage limit)\b/i.test(line));
     for (const err of STARTUP_ERROR_STRINGS) {
-      if (logText.includes(err) || (err === 'quota' && logText.toLowerCase().includes('quota'))) {
+      if (errorOutput.some((line) => line.includes(err) || (err === 'quota' && line.toLowerCase().includes('quota')))) {
         return [true, `log contains '${err}'`];
       }
     }
     if (returncode !== 0) return [true, `non-zero exit ${returncode} within 60 s (${duration.toFixed(1)}s)`];
   }
-  if (answerText !== null && !answerText.trim()) return [true, 'empty answer'];
+  if (emptyAnswer) return [true, 'empty answer'];
   return [false, ''];
 }
 
