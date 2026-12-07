@@ -794,7 +794,7 @@ test('non-lead recurring task messages stay private as lead updates, wake the te
   f.db.close();
 });
 
-test('lead recurring task messages, questions, and errors reach the team thread and channel with the team label', async () => {
+test('lead recurring task questions reach the channel with the team label while retry errors stay internal', async () => {
   const f = fixture({ channel: { command: ['channel'] } });
   const team = f.db.createTeam({ name: 'Nova' }, at);
   const resp = f.db.createTask({ goal: 'Watch traffic', title: 'Traffic', recurrence: 'adaptive', member_id: team.lead.id }, { now: at });
@@ -804,8 +804,9 @@ test('lead recurring task messages, questions, and errors reach the team thread 
   await runRecurringTask(f.config, resp, { store: f.db, clock, channelSpawn: sent,
     launch: fakeLaunch({ error: new Error('Runner broke') }), stdout: sink(), stderr: sink() });
   const delivered = sent.calls.map((c) => JSON.parse(c.input).args);
-  assert.deepEqual(delivered.map((m) => m.kind), ['question', 'error']);
+  assert.deepEqual(delivered.map((m) => m.kind), ['question']);
   assert.ok(delivered.every((m) => m.team.id === team.id && m.team.name === 'Nova'));
+  assert.ok(f.db.listMessages('team', team.id).some((m) => m.kind === 'update' && m.text.includes("couldn't finish")));
   f.db.close();
 });
 

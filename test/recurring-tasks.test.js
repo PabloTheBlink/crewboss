@@ -1083,7 +1083,7 @@ test('failed team notice follows the latest incoming language and keeps the raw 
     const f = taskFixture(); const team = f.db.createTeam({ name: 'Nova' }, at);
     f.db.deliver('team', team.id, { direction: 'in', kind: 'message', text: incoming, at });
     await runTeam(f.config, team, { store: f.db, clock, launch: fakeLaunch({ error: new Error('invalid finding') }), stdout: sink(), stderr: sink() });
-    assert.equal(f.db.listMessages('team', team.id, { conversationOnly: true }).find((m) => m.kind === 'error').text, expected);
+    assert.equal(f.db.listMessages('team', team.id, { conversationOnly: true }).find((m) => m.direction === 'out' && m.kind === 'update').text, expected);
     assert.match(f.db.listRuns({ kind: 'team', teamId: team.id })[0].summary, /all candidates failed at startup/);
     f.db.close();
   }
@@ -1350,10 +1350,10 @@ test('recurring task error notification occurs once per error streak', async () 
   const failed = fakeLaunch({ error: new Error('runner unavailable') });
   await runRecurringTask(f.config, task, { store: f.db, clock, launch: failed, stderr: sink(), stdout: sink() });
   await runRecurringTask(f.config, task, { store: f.db, clock, launch: failed, stderr: sink(), stdout: sink() });
-  assert.equal(f.db.listMessages('task', task.id).filter((m) => m.kind === 'error').length, 1);
+  assert.equal(f.db.listMessages('task', task.id).filter((m) => m.kind === 'update' && m.text.includes("couldn't finish")).length, 1);
   await runRecurringTask(f.config, task, { store: f.db, clock, launch: fakeLaunch({ answer: response() }), stdout: sink() });
   await runRecurringTask(f.config, task, { store: f.db, clock, launch: failed, stderr: sink(), stdout: sink() });
-  assert.equal(f.db.listMessages('task', task.id).filter((m) => m.kind === 'error').length, 2);
+  assert.equal(f.db.listMessages('task', task.id).filter((m) => m.kind === 'update' && m.text.includes("couldn't finish")).length, 2);
   f.db.close();
 });
 

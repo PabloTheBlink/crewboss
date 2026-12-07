@@ -95,6 +95,11 @@ function tail(file, chars) {
   catch { return ''; }
 }
 
+function hasDirectUserMessage(db, unread) {
+  return unread.some((message) => message.kind === 'message' &&
+    (!message.author || !db.getMember(message.author)));
+}
+
 async function launchWithSession({
   usable, prompt, runDir, workDir, mode, attachment, allowedTools, disallowedTools, notify = null,
   config, env, timeoutSeconds, checkStartup, session, setSession, launch,
@@ -148,38 +153,67 @@ async function launchWithSession({
 /**
  * Route outgoing messages, questions, and error notices for task, member, and team rounds:
  * - non-lead team member -> lead's mailbox as `in`/`update`, waking the team
- * - team lead (or team round) -> team conversation thread (`out`/`message` or `question`)
+ * - team lead (or team round) -> team thread, or coordinator lead's inbox when configured
+ * - automatic retry notices -> internal update and optional ops lead inbox
  * - standalone member (no team) -> owner's own mailbox (`task` or `member`)
  */
 function routeOutgoingMessages(db, target, {
-  messages = [], question = null, status, previousStatus, endedIso, runDir, messageMaxChars = 200,
+  messages = [], question = null, status, previousStatus, endedIso, runDir, messageMaxChars = 200, policy = {},
 }) {
-  const { kind, ownerId, title, member, team, lead, languageHint } = target;
+  const { kind, ownerId, title, member, team, lead, languageHint, userReply = false } = target;
   const isNonLead = Boolean(team && member && !member.lead && lead);
   const isLead = Boolean(team && member?.lead);
   const outgoing = [];
 
+  const routedLead = (name) => {
+    const destination = db.getTeam(name);
+    const recipient = destination && db.getTeamLead(destination.id);
+    if (!recipient) throw new Error(`policy team '${name}' must exist and have a lead`);
+    return { destination, recipient };
+  };
+  const toLead = (name, text, messageKind) => {
+    const { destination, recipient } = routedLead(name);
+    db.deliver('member', recipient.id, { direction: 'in', kind: messageKind, text, author: team?.name ?? member?.name ?? title, at: endedIso });
+    db.deliver('team', destination.id, { direction: 'in', kind: 'wake', text: `${messageKind} from ${team?.name ?? title}`, at: endedIso });
+  };
+  const teamOutgoing = (text, messageKind, author = null) => {
+    if (policy.coordinatorTeam && team.id !== db.getTeam(policy.coordinatorTeam)?.id && !userReply) {
+      outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'update', text, author, at: endedIso }));
+      toLead(policy.coordinatorTeam, `${team.name}: ${text}`, messageKind === 'question' ? 'question' : 'update');
+      return;
+    }
+    const proactive = messageKind === 'message' && !userReply && Boolean(policy.coordinatorTeam) &&
+      team.id === db.getTeam(policy.coordinatorTeam)?.id;
+    outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: messageKind, text, author, at: endedIso,
+      proactive, proactiveCap: policy.maxProactiveUserMessagesPerDay, proactiveDay: localDateString(new Date(endedIso)) }));
+  };
+  const retryError = (text, author = null) => {
+    outgoing.push(db.deliver(team ? 'team' : kind === 'task' ? 'task' : 'member',
+      team?.id ?? ownerId, { direction: 'out', kind: 'update', text, author, at: endedIso }));
+    if (policy.opsTeam) toLead(policy.opsTeam, `${team?.name ?? title}: ${text}`, 'update');
+  };
+
   if (kind === 'team') {
     for (const text of messages) {
-      outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'message', text, at: endedIso }));
+      teamOutgoing(text, 'message');
     }
     if (question) {
-      outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'question', text: question, at: endedIso }));
+      teamOutgoing(question, 'question');
     }
     if (status === 'error' && previousStatus !== 'error') {
       const latestIn = db.listMessages('team', team.id, { conversationOnly: true }).reverse().find((m) => m.direction === 'in');
       const retryNotice = detectLanguage(latestIn?.text ?? languageHint) === 'es'
         ? 'No he podido terminarlo; lo reintento en un rato.'
         : "I couldn't finish that; I'll retry shortly.";
-      outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso }));
+      retryError(retryNotice);
     }
   } else if (kind === 'member') {
     if (isLead) {
       for (const text of messages) {
-        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'message', text, author: member.name, at: endedIso }));
+        teamOutgoing(text, 'message', member.name);
       }
       if (question) {
-        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'question', text: question, author: member.name, at: endedIso }));
+        teamOutgoing(question, 'question', member.name);
       }
     } else if (isNonLead) {
       for (const text of messages) {
@@ -205,11 +239,11 @@ function routeOutgoingMessages(db, target, {
     if (isLead) {
       for (const text of messages) {
         db.deliver('task', ownerId, { direction: 'out', kind: 'message', text, author: member.name, at: endedIso, readAt: endedIso });
-        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'message', text, author: member.name, at: endedIso }));
+        teamOutgoing(text, 'message', member.name);
       }
       if (question) {
         db.deliver('task', ownerId, { direction: 'out', kind: 'question', text: question, author: member.name, at: endedIso, readAt: endedIso });
-        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'question', text: question, author: member.name, at: endedIso }));
+        teamOutgoing(question, 'question', member.name);
       }
     } else if (isNonLead) {
       for (const text of messages) {
@@ -238,14 +272,13 @@ function routeOutgoingMessages(db, target, {
         ? 'No he podido terminarlo; lo reintento en un rato.'
         : "I couldn't finish that; I'll retry shortly.";
       if (isLead) {
-        db.deliver('task', ownerId, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso, readAt: endedIso });
-        outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'error', text: `${title}: ${retryNotice}`, author: member.name, at: endedIso }));
+        db.deliver('task', ownerId, { direction: 'out', kind: 'update', text: retryNotice, at: endedIso, readAt: endedIso });
+        retryError(`${title}: ${retryNotice}`, member.name);
       } else if (isNonLead) {
-        outgoing.push(db.deliver('task', ownerId, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso, readAt: endedIso }));
-        db.deliver('member', lead.id, { direction: 'in', kind: 'update', text: `${title} error: ${retryNotice}`, author: member.name, at: endedIso });
-        db.deliver('team', team.id, { direction: 'in', kind: 'wake', text: `error from ${title}`, at: endedIso });
+        db.deliver('task', ownerId, { direction: 'out', kind: 'update', text: retryNotice, at: endedIso, readAt: endedIso });
+        retryError(`${title}: ${retryNotice}`, member.name);
       } else {
-        outgoing.push(db.deliver('task', ownerId, { direction: 'out', kind: 'error', text: retryNotice, at: endedIso }));
+        retryError(retryNotice);
       }
     }
   }
@@ -598,8 +631,9 @@ export async function executeRound(config, spec, options = {}) {
       const alert = taskAlert(report, publishedReference);
       if (alert !== null) outgoingTexts.push(alert);
     }
+    let outgoing = [];
     if (spec.messageTarget) {
-      routeOutgoingMessages(db, spec.messageTarget, {
+      outgoing = routeOutgoingMessages(db, spec.messageTarget, {
         messages: outgoingTexts,
         question: report.question ?? null,
         status,
@@ -607,6 +641,7 @@ export async function executeRound(config, spec, options = {}) {
         endedIso,
         runDir,
         messageMaxChars: config.policy?.messageMaxChars ?? 200,
+        policy: config.policy,
       });
     }
 
@@ -614,6 +649,7 @@ export async function executeRound(config, spec, options = {}) {
     await spec.afterRun?.({
       db, runId, runDir, status, runStatus, summary, actions, report, warning,
       endedDate, endedIso, publishedReference, promptResult,
+      outgoing,
     });
 
     await deliverMessages(config, db, { clock: nowMs, stderr, channelSpawn });
@@ -705,6 +741,7 @@ export async function runRecurringTask(config, task, options = {}) {
         team,
         lead,
         languageHint: current.goal || current.title,
+        userReply: hasDirectUserMessage(db, unread),
       },
       defaultErrorNextCheckAt: (nowTimestamp) => new Date(nowTimestamp + 60 * MINUTES).toISOString(),
       computeNextCheckAt: ({ status, currentNextCheckAt, endedDate }) => {
@@ -815,6 +852,7 @@ export async function runMember(config, member, options = {}) {
         team,
         lead,
         languageHint: current.name,
+        userReply: hasDirectUserMessage(db, unread),
       },
       prepare: async ({ db: storeRef, runId, usable, now }) => {
         const scopes = [
@@ -902,6 +940,7 @@ export async function runTeam(config, team, options = {}) {
     const unread = allUnread.filter((m) => m.kind !== 'wake');
     const wakeReasons = allUnread.filter((m) => m.kind === 'wake' && m.text.trim() !== '').map((m) => m.text.trim());
     let isBrief = false;
+    let briefHeldIds = [];
 
     return await executeRound(config, {
       kind: 'team',
@@ -934,6 +973,7 @@ export async function runTeam(config, team, options = {}) {
         team: current,
         lead,
         languageHint: current.goal || current.name,
+        userReply: hasDirectUserMessage(db, unread),
       },
       defaultErrorNextCheckAt: (nowTimestamp) => new Date(nowTimestamp + 60 * MINUTES).toISOString(),
       previousRun: (storeRef, runId) => storeRef.listRuns({ kind: 'team', teamId: current.id, limit: 2 }).find((r) => r.id !== runId),
@@ -945,7 +985,8 @@ export async function runTeam(config, team, options = {}) {
           ...(lead?.role ? [`persona:${lead.role}`] : []),
         ];
         const updates = storeRef.unreadTeamUpdates(current.id);
-        const memberUpdates = lead ? storeRef.unreadMessages('member', lead.id, { kind: 'update' }) : [];
+        const memberUpdates = lead ? storeRef.unreadMessages('member', lead.id)
+          .filter((m) => m.kind === 'update' || m.kind === 'question') : [];
         isBrief = Boolean(options.brief || (unread.length === 0 && isBriefDue(current, now)));
         const teamMembers = storeRef.listMembers({ teamId: current.id });
         const memberLatestRuns = storeRef.listLatestRunsByMember(teamMembers.map((m) => m.id));
@@ -981,8 +1022,11 @@ export async function runTeam(config, team, options = {}) {
           recent_runs: isBrief ? (briefRuns.get(t.id) ?? []) : [],
           waiting_question: t.awaiting_reply ? (waitingQuestions.get(t.id) ?? null) : null,
         }));
+        const heldMessages = isBrief ? storeRef.heldTeamMessages(current.id) : [];
+        briefHeldIds = heldMessages.map((m) => m.id);
         const prompt = buildTeamPrompt(config, fullTeam, {
           lead, persona, mode, members, otherTeams: storeRef.listTeams(), tasks, brief: isBrief, proposals,
+          heldMessages,
           memory: memorySection(storeRef, scopes, config.memoryMaxBytes),
           messages: storeRef.listMessages('team', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
           unread, updates, memberUpdates, wakeReasons, now,
@@ -997,9 +1041,11 @@ export async function runTeam(config, team, options = {}) {
           readLeadUpdateIds: memberUpdates.map((m) => m.id),
         };
       },
-      afterRun: ({ db: storeRef, runDir, status, summary, actions, report, warning, endedDate, endedIso }) => {
-        if (isBrief && (status === 'ok' || status === 'issues')) {
+      afterRun: ({ db: storeRef, runDir, status, summary, actions, report, warning, endedDate, endedIso, outgoing }) => {
+        const briefSent = outgoing.some((m) => m.owner_kind === 'team' && m.owner_id === current.id && m.kind === 'message');
+        if (isBrief && (status === 'ok' || status === 'issues') && (!briefHeldIds.length || briefSent)) {
           storeRef.setTeamLastBrief(current.id, localDateString(endedDate), endedIso);
+          if (briefSent && briefHeldIds.length) storeRef.markHeldTeamMessagesRead(current.id, briefHeldIds, endedIso);
         }
         const pendingReply = storeRef.unreadMessages('team', current.id).length > 0;
         if (report.question && !pendingReply) storeRef.clearTeamNextCheck(current.id, endedIso);

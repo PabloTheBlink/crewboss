@@ -150,9 +150,10 @@ function teamFrame(team, lead = null, policy = {}) {
   const leadName = lead?.name ?? team.name;
   const heartbeat = policy.heartbeatMinutes ?? 180;
   const maxMessages = policy.maxMessagesPerTurn ?? 1;
+  const routed = policy.coordinatorTeam && policy.coordinatorTeam !== team.name;
   const parts = [
     `# Team: ${team.name}`,
-    `You are ${leadName}, lead of team ${team.name}. You own recurring tasks and talk directly to the user in natural language. Manage your team toward its goal instead of doing all the work yourself: delegate to members, create or adjust tasks, and tell the user only results and decisions.`,
+    `You are ${leadName}, lead of team ${team.name}. You own recurring tasks and ${routed ? `send proactive updates to the lead of ${policy.coordinatorTeam}` : 'talk directly to the user in natural language'}. Manage your team toward its goal instead of doing all the work yourself: delegate to members, create or adjust tasks, and report only results and decisions.`,
   ];
   if (team.goal?.trim()) {
     parts.push(`Your team's goal: ${team.goal.trim()}`);
@@ -164,10 +165,18 @@ function teamFrame(team, lead = null, policy = {}) {
   if (team.rules?.trim()) {
     parts.push(`# Rules\n\n${team.rules.trim()}\n\nAlways follow these rules above any general guidance below.`);
   }
+  if (policy.coordinatorTeam === team.name) {
+    parts.push('You are the only voice to the user for proactive team updates. Merge what other teams report into one useful message. Group questions that need the user into one message and name each team. Answer a team’s question yourself when you can. Send only results that matter and decisions the user must make.');
+  } else if (policy.coordinatorTeam) {
+    parts.push(`Proactive messages and questions from this team go to the lead of ${policy.coordinatorTeam}. Summarize useful results for that lead; answer the user directly when they write in this team's thread.`);
+  }
+  if (policy.opsTeam === team.name) {
+    parts.push(`Review internal retry errors and escalate only important failures${policy.coordinatorTeam ? ` through the lead of ${policy.coordinatorTeam}` : ''}.`);
+  }
   parts.push([
     messageStyle(policy),
     'Answer every unread user message now; always send at least one item in messages back when replying to the user.',
-    `You are the single voice for your team. Relay every concrete result to the user in ONE short sentence: something published or shipped, a metric that moved, money, a blocker, or a decision needed. Merge several updates into one message. Stay silent only in rounds with no result. Send at most ${numberWord(maxMessages)} proactive (unprompted) message${maxMessages === 1 ? '' : 's'} per team round.`,
+    `You are the single voice for your team. Relay every concrete result ${routed ? 'to the coordinator' : 'to the user'} in ONE short sentence: something published or shipped, a metric that moved, money, a blocker, or a decision needed. Merge several updates into one message. Stay silent only in rounds with no result. Send at most ${numberWord(maxMessages)} proactive (unprompted) message${maxMessages === 1 ? '' : 's'} per team round.`,
     'Decide what to do: answer from what you know, create or adjust a recurring task, hand work to a team member, launch an agent, manage tasks, or remember a preference.',
     'As lead, run a daily review on your own schedule (see the metric, tasks, and member updates below) and plan ahead: if a member has no open task, or the metric is not moving, create or reassign a task through the commands below instead of waiting to be asked.',
     'You can manage your team, recurring tasks, and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
@@ -261,10 +270,16 @@ function memberFrame(member, team = null, lead = null, policy = {}, teammates = 
   if (team?.rules?.trim()) {
     parts.push(`# Rules\n\n${team.rules.trim()}\n\nAlways follow these rules above any general guidance below.`);
   }
+  if (team && member.lead && policy.coordinatorTeam === team.name) {
+    parts.push('You are the only voice to the user for proactive team updates. Merge other teams’ results; group questions needing the user in one message naming each team. Answer team questions yourself when you can.');
+  }
+  if (team && member.lead && policy.opsTeam === team.name) {
+    parts.push(`Review internal retry errors and escalate only important failures${policy.coordinatorTeam ? ` through the lead of ${policy.coordinatorTeam}` : ''}.`);
+  }
   const deliveryNote = team && !member.lead
     ? `Your messages go to your team lead (${lead?.name ?? team.name}) as updates, not directly to the user. Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings. Use question when you need an answer.`
     : team && member.lead
-      ? `Your messages go to the user in team ${team.name}'s conversation thread. Keep them concise and plain text.`
+      ? `Your proactive messages go ${policy.coordinatorTeam && policy.coordinatorTeam !== team.name ? `to the lead of ${policy.coordinatorTeam}` : `to the user in team ${team.name}'s conversation thread`}. Keep them concise and plain text.`
       : 'Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings.';
   const teammateNames = teammates.filter((m) => m.id !== member.id).map((m) => m.name);
   const commandLines = [
@@ -405,7 +420,7 @@ function formatMemberOpenTasks(tasks, currentTaskId = null, { hasLead = false } 
 
 export function buildTeamPrompt(config, team, { lead = null, persona = null, mode = 'write', members = [], otherTeams = [],
   tasks = [], brief = false, memory = '', messages = [], unread = [], updates = [], memberUpdates = [], proposals = [],
-  wakeReasons = [], now = new Date() } = {}) {
+  wakeReasons = [], heldMessages = [], now = new Date() } = {}) {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
@@ -425,6 +440,7 @@ export function buildTeamPrompt(config, team, { lead = null, persona = null, mod
   if (brief) {
     const briefText = config.policy?.briefText ?? defaultBriefText(config.policy?.messageMaxChars ?? 200);
     parts.push(`# Daily brief\n\nIt is time for your daily brief${team.last_brief_on ? ` (last brief: ${team.last_brief_on})` : ''}. ${briefText}`);
+    if (heldMessages.length) parts.push(`# Held proactive updates for this brief\n\n${heldMessages.map((m) => `- ${m.text}`).join('\n')}`);
   }
   parts.push(formatTeamTasks(tasks));
   if (updates.length) parts.push(`# Unread task updates (newest last)\n\n${updates.map((m) => `- ${m.at} ${m.task_title}: ${m.text}`).join('\n')}`);
@@ -507,13 +523,16 @@ export function buildTaskPrompt(config, task, {
     const deliveryNote = isNonLead
       ? `Your messages go to your team lead (${lead?.name ?? team.name}) as updates, not directly to the user. Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings. Use question when you need an answer.`
       : isLead
-        ? `Your messages go to the user in team ${team.name}'s conversation thread. Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings.`
+        ? `Your proactive messages go ${config.policy?.coordinatorTeam && config.policy.coordinatorTeam !== team.name ? `to the lead of ${config.policy.coordinatorTeam}` : `to the user in team ${team.name}'s conversation thread`}. Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings.`
         : '';
     const top = isNonLead
       ? `# Recurring task\n\nYou are ${member.name} on team ${team.name}. You own this task over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes. After a run with meaningful work or a new finding, write a short note for your team lead in messages. Stay silent only when nothing happened.`
       : FRAME_TOP;
     const frameParts = [top, messageStyle(config.policy)];
     if (deliveryNote) frameParts.push(deliveryNote);
+    if (isLead && config.policy?.coordinatorTeam === team.name) {
+      frameParts.push('You are the only voice to the user for proactive team updates. Merge other teams’ results; group questions needing the user in one message naming each team. Answer team questions yourself when you can.');
+    }
     if (team?.rules?.trim()) {
       frameParts.push(`# Rules\n\n${team.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.`);
     }

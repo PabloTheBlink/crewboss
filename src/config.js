@@ -172,7 +172,8 @@ const POLICY_NUMERIC_KEYS = {
   session_max_age_minutes: { prop: 'sessionMaxAgeMinutes', min: 1, max: 30 * 24 * 60, default: 1440 },
   member_work_interval_minutes: { prop: 'memberWorkIntervalMinutes', min: 0, max: 7 * 24 * 60, default: 60 },
 };
-const POLICY_KEYS = new Set([...Object.keys(POLICY_NUMERIC_KEYS), 'brief_text', 'deep_round_text']);
+const POLICY_KEYS = new Set([...Object.keys(POLICY_NUMERIC_KEYS), 'brief_text', 'deep_round_text',
+  'coordinator_team', 'ops_team', 'max_proactive_user_messages_per_day']);
 
 function validateDeepRoundText(value) {
   if (!isObject(value)) throw new ConfigError('policy deep_round_text must be an object');
@@ -195,7 +196,7 @@ function validateDeepRoundText(value) {
 /**
  * Validate the optional `policy` section: numeric knobs (message length, heartbeat cadence,
  * session windows, default next check) with today's hardcoded values as defaults, plus optional
- * text overrides for the daily brief and deep/sweep round guidance. A team overrides any of this
+ * text overrides for the daily brief and deep/sweep round guidance, and quiet routing. A team overrides guidance
  * informally, through its own `rules` text, which prompts always place above the general guidance.
  */
 export function loadPolicy(data = {}) {
@@ -215,6 +216,18 @@ export function loadPolicy(data = {}) {
   }
   result.briefText = data.brief_text ?? null;
   result.deepRoundText = 'deep_round_text' in data ? validateDeepRoundText(data.deep_round_text) : null;
+  for (const [key, prop] of [['coordinator_team', 'coordinatorTeam'], ['ops_team', 'opsTeam']]) {
+    const value = data[key] ?? null;
+    if (value !== null && (typeof value !== 'string' || !value.trim())) {
+      throw new ConfigError(`policy ${key} must be a nonempty team name or null`);
+    }
+    result[prop] = value;
+  }
+  const cap = data.max_proactive_user_messages_per_day ?? null;
+  if (cap !== null && (!Number.isInteger(cap) || cap < 0)) {
+    throw new ConfigError('policy max_proactive_user_messages_per_day must be a nonnegative integer or null');
+  }
+  result.maxProactiveUserMessagesPerDay = cap;
   return result;
 }
 

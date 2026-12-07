@@ -1331,6 +1331,11 @@ export const MIGRATIONS = [
     version: 28,
     sql: 'ALTER TABLE teams ADD COLUMN last_brief_at TEXT;',
   },
+  {
+    // Distinguish proactive channel messages from replies when enforcing the daily limit.
+    version: 29,
+    sql: 'ALTER TABLE messages ADD COLUMN proactive INTEGER NOT NULL DEFAULT 0;',
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -1598,7 +1603,8 @@ export class Store {
   // Unified mailbox (run events, duty conversations, team conversations, and wake signals).
 
   /** Deliver a message to a run, task, team, or member. Waking an owner is delivering an `in` message. */
-  deliver(ownerKind, ownerId, { direction = 'in', kind = 'message', text = '', author = null, ref = null, at = isoNow(), readAt = null } = {}) {
+  deliver(ownerKind, ownerId, { direction = 'in', kind = 'message', text = '', author = null, ref = null,
+    at = isoNow(), readAt = null, proactive = false, proactiveCap = null, proactiveDay = null } = {}) {
     if (!MESSAGE_OWNER_KINDS.includes(ownerKind)) throw new StoreError(`invalid message owner kind: ${ownerKind}`);
     if (!MESSAGE_DIRECTIONS.includes(direction)) throw new StoreError(`invalid message direction: ${direction}`);
     if (!MESSAGE_KINDS.includes(kind)) throw new StoreError(`invalid message kind: ${kind}`);
@@ -1636,9 +1642,12 @@ export class Store {
           throw new StoreError(`member not found: ${idStr}`);
         }
       }
+      const storedKind = proactive && ownerKind === 'team' && direction === 'out' && kind === 'message' &&
+        proactiveCap !== null && this.countProactiveTeamMessages(idStr, proactiveDay) >= proactiveCap
+        ? 'update' : kind;
       const { lastInsertRowid } = this.db.prepare(`INSERT INTO messages
-        (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(ownerKind, idStr, direction, kind, text, author, ref, at, readAt);
+        (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at, proactive) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(ownerKind, idStr, direction, storedKind, text, author, ref, at, readAt, proactive ? 1 : 0);
       return { ...this.db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(lastInsertRowid)) };
     });
   }
@@ -1656,6 +1665,25 @@ export class Store {
     }
     return this.db.prepare(`SELECT * FROM (SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?) ORDER BY id`)
       .all(...params, limit).map((row) => ({ ...row }));
+  }
+
+  countProactiveTeamMessages(teamId, localDay) {
+    return this.db.prepare(`SELECT COUNT(*) AS count FROM messages
+      WHERE owner_kind = 'team' AND owner_id = ? AND direction = 'out'
+        AND kind = 'message' AND proactive = 1 AND date(at, 'localtime') = ?`)
+      .get(teamId, localDay).count;
+  }
+
+  heldTeamMessages(teamId) {
+    return this.db.prepare(`SELECT * FROM messages WHERE owner_kind = 'team' AND owner_id = ?
+      AND direction = 'out' AND kind = 'update' AND proactive = 1
+      AND read_at IS NULL ORDER BY id`).all(teamId);
+  }
+
+  markHeldTeamMessagesRead(teamId, ids, now) {
+    const mark = this.db.prepare(`UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'team' AND owner_id = ?
+      AND direction = 'out' AND kind = 'update' AND proactive = 1 AND read_at IS NULL`);
+    inTransaction(this.db, () => { for (const id of ids) mark.run(now, id, teamId); });
   }
 
   unreadMessages(ownerKind, ownerId, { kind = null, excludeKind = null } = {}) {
@@ -1733,7 +1761,7 @@ export class Store {
       WHERE m.owner_kind IN ('team', 'task')
         AND m.direction = 'out'
         AND m.delivered_at IS NULL
-        AND m.kind IN ('message', 'question', 'error')
+        AND m.kind IN ('message', 'question')
         AND NOT (m.owner_kind = 'task' AND dm.team_id IS NOT NULL)
         AND ((m.owner_kind = 'team' AND t.id IS NOT NULL) OR (m.owner_kind = 'task' AND tk.id IS NOT NULL))
       ORDER BY m.id`).all().map((row) => ({ ...row }));
@@ -2632,7 +2660,7 @@ export class Store {
     }
     if (readLeadUpdateIds.length) {
       const markLeadUpdateRead = this.db.prepare(`UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'member'
-        AND direction = 'in' AND kind = 'update' AND read_at IS NULL
+        AND direction = 'in' AND kind IN ('update', 'question') AND read_at IS NULL
         AND owner_id IN (SELECT id FROM members WHERE team_id = ? AND lead = 1)`);
       for (const id of readLeadUpdateIds) markLeadUpdateRead.run(now, id, teamId);
     }

@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] — 2026-12-07
+
+### Added
+
+- Optional `policy.coordinator_team` routes other teams' proactive messages and questions to one lead, while direct replies stay in their original threads.
+- Optional `policy.ops_team` receives automatic retry notices internally; these notices never reach the user channel.
+- Optional `policy.max_proactive_user_messages_per_day` limits the coordinator's proactive messages by local day and holds excess updates for the next daily brief. Answers and questions remain exempt.
+- Store migration 29 records whether a message is proactive so the daily limit survives restarts.
+
 ## [0.4.1] — 2026-12-07
 
 ### Fixed

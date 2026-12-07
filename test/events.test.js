@@ -62,7 +62,7 @@ test('migration 5 adds run_events and latest schema upgrades a version 4 databas
   assert.ok(MIGRATIONS.some((m) => m.version === 5));
   assert.equal(store.listRuns().length, 1);
   const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
-  assert.deepEqual(columns, ['id', 'owner_kind', 'owner_id', 'direction', 'kind', 'text', 'author', 'ref', 'at', 'read_at', 'delivered_at']);
+  assert.deepEqual(columns, ['id', 'owner_kind', 'owner_id', 'direction', 'kind', 'text', 'author', 'ref', 'at', 'read_at', 'delivered_at', 'proactive']);
   const [run] = store.listRuns();
   const event = store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: 'hi' });
   assert.equal(event.read_at, null);
