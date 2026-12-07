@@ -68,6 +68,26 @@ test('HTTP agent start reserves the run ID passed to the detached process', asyn
   } finally { store.close(); }
 });
 
+test('HTTP agent start inside an agent queues a reserved run without spawning', async () => {
+  const ws = makeWorkspace();
+  const store = openStore(ws.root);
+  const parentId = store.startRun({ kind: 'agent', name: 'lead' });
+  const routes = makeRoutes({
+    config: loadConfig(ws.configPath), store,
+    env: { CREWBOSS_RUN_ID: String(parentId) },
+    spawn: () => assert.fail('nested HTTP agent start must not spawn'),
+  });
+  try {
+    const [status, result] = await route(routes, 'POST', '/api/runs')([], new URLSearchParams(), { persona: 'dev', task: 'Do work', size: 'small' });
+    assert.equal(status, 202);
+    assert.equal(result.status, 'queued');
+    const queued = store.listQueuedAgents()[0];
+    assert.equal(queued.run_id, result.run_id);
+    assert.equal(queued.notify, `run:${parentId}`);
+    assert.deepEqual(queued.options, { persona: 'dev', size: 'small' });
+  } finally { store.close(); }
+});
+
 test('HTTP task tidy and task done endpoints use shared task handlers', async () => {
   const ws = makeWorkspace({ tidy: { stale_after_days: 7 } });
   const config = loadConfig(ws.configPath);

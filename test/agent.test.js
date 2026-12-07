@@ -5,7 +5,8 @@ import { test } from 'node:test';
 
 import { runAgent } from '../src/agent.js';
 import { loadConfig } from '../src/config.js';
-import { fakeLaunch, makeWorkspace, onlyRunDir, sink, TIERS } from './helpers.js';
+import { fakeLaunch, makeWorkspace, onlyRunDir, runCli, sink, TIERS } from './helpers.js';
+import { openStore } from '../src/store.js';
 
 function setup(config = {}) {
   const ws = makeWorkspace(config);
@@ -87,6 +88,27 @@ test('launches the first usable candidate in write mode in the persona dir', asy
 test('returns the agent exit code', async () => {
   const { config, stdout, stderr } = setup();
   assert.equal(await runAgent(config, 'dev', 'Task', { launch: fakeLaunch({ returncode: 7, duration: 120 }), stdout, stderr }), 7);
+});
+
+test('agent CLI inside an agent queues the child request with its options without launching', async () => {
+  const ws = makeWorkspace();
+  const store = openStore(ws.root);
+  const parentRun = store.startRun({ kind: 'agent', name: 'lead' });
+  const stdout = sink();
+  const launch = fakeLaunch();
+  try {
+    assert.equal(await runCli(['--config', ws.configPath, 'agent', 'dev', 'Queued work', '--size', 'small', '--mode', 'read'], {
+      env: { CREWBOSS_RUN_ID: String(parentRun), CREWBOSS_CONFIG: ws.configPath }, store, launch, stdout, stderr: sink(),
+    }), 0);
+    assert.match(stdout.text(), /^queued agent run \d+\n$/);
+    assert.equal(launch.calls.length, 0);
+    const queued = store.listQueuedAgents()[0];
+    assert.equal(queued.name, 'dev');
+    assert.equal(queued.task, 'Queued work');
+    assert.deepEqual(queued.options, { persona: 'dev', size: 'small', mode: 'read' });
+    assert.equal(queued.notify, `run:${parentRun}`);
+    assert.equal(store.getRun(queued.run_id).pid, null);
+  } finally { store.close(); }
 });
 
 test('--size, --dir and --model override the persona defaults', async () => {

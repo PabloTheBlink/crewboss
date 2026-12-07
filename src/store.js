@@ -1336,6 +1336,19 @@ export const MIGRATIONS = [
     version: 29,
     sql: 'ALTER TABLE messages ADD COLUMN proactive INTEGER NOT NULL DEFAULT 0;',
   },
+  {
+    // Arguments and dispatch state for agent requests queued by another agent.
+    version: 30,
+    sql: `CREATE TABLE queued_agents (
+      run_id INTEGER PRIMARY KEY REFERENCES runs (id) ON DELETE CASCADE,
+      task TEXT NOT NULL,
+      options TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      launched_at TEXT,
+      claimed_at TEXT
+    );
+    CREATE INDEX queued_agents_pending ON queued_agents (launched_at, run_id);`,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -2802,19 +2815,59 @@ export class Store {
   /** Atomically attach this agent process to an MCP-reserved run. */
   claimAgentRun(id, name, { dryRun = false, logDir = null, workDir = null, notify = null, preflightRequired = false, memberId = null } = {}) {
     const row = this.getRun(id);
-    if (!row || row.kind !== 'agent' || row.name !== name || row.status !== 'running' || row.pid !== null) {
+    const queued = this.version >= 30 ? this.db.prepare('SELECT claimed_at FROM queued_agents WHERE run_id = ?').get(id) : null;
+    if (!row || row.kind !== 'agent' || row.name !== name || row.status !== 'running'
+      || (row.pid !== null && (row.pid !== this.pid || !queued || queued.claimed_at !== null))) {
       throw new StoreError(`run ${id} is not an unclaimed agent run for ${name}`);
     }
     const withNotify = this.version >= 6;
     const withPreflight = this.version >= 10;
     const withMember = this.version >= 23;
+    const pidCondition = this.version >= 30 ? `(pid IS NULL OR
+      (pid = ? AND EXISTS (SELECT 1 FROM queued_agents WHERE run_id = runs.id AND claimed_at IS NULL)))` : 'pid IS NULL';
     const result = this.db.prepare(`UPDATE runs SET pid = ?, dry_run = ?, log_dir = ?, work_dir = ?${withNotify ? ', notify = ?' : ''}${withPreflight ? ', preflight_required = ?' : ''}${withMember ? ', member_id = COALESCE(member_id, ?)' : ''}
-      WHERE id = ? AND kind = 'agent' AND name = ? AND status = 'running' AND pid IS NULL`)
+      WHERE id = ? AND kind = 'agent' AND name = ? AND status = 'running' AND ${pidCondition}`)
       .run(this.pid, dryRun ? 1 : 0, logDir, workDir, ...(withNotify ? [notify] : []),
-        ...(withPreflight ? [preflightRequired ? 1 : 0] : []), ...(withMember ? [memberId] : []), id, name);
+        ...(withPreflight ? [preflightRequired ? 1 : 0] : []), ...(withMember ? [memberId] : []), id, name,
+        ...(this.version >= 30 ? [this.pid] : []));
     if (result.changes !== 1) throw new StoreError(`run ${id} was already claimed`);
+    if (queued) this.db.prepare('UPDATE queued_agents SET claimed_at = ? WHERE run_id = ? AND claimed_at IS NULL').run(isoNow(), id);
     this.runStarts.set(id, Date.now());
     return id;
+  }
+
+  /** Reserve a child-agent run and persist its CLI inputs until `tick` dispatches it. */
+  reserveQueuedAgent({ name, task, options = {}, notify = null, workDir = null, dryRun = false, preflightRequired = false, memberId = null }) {
+    const id = this.startRun({ kind: 'agent', name, reserved: true, notify, workDir, dryRun, preflightRequired, memberId });
+    this.db.prepare('INSERT INTO queued_agents (run_id, task, options, created_at) VALUES (?, ?, ?, ?)')
+      .run(id, task, JSON.stringify(options), isoNow());
+    return id;
+  }
+
+  /** Oldest queued child-agent runs, including their persisted invocation arguments. */
+  listQueuedAgents({ limit = 100 } = {}) {
+    return this.db.prepare(`SELECT q.run_id, r.name, r.notify, q.task, q.options, q.created_at
+      FROM queued_agents q JOIN runs r ON r.id = q.run_id
+      WHERE q.launched_at IS NULL AND r.status = 'running' AND r.pid IS NULL
+      ORDER BY q.run_id ASC LIMIT ?`).all(limit).map((row) => ({ ...row, options: JSON.parse(row.options) }));
+  }
+
+  /** Number of dispatched queued agents that have not finished. */
+  countLaunchedQueuedAgents() {
+    return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM queued_agents q JOIN runs r ON r.id = q.run_id
+      WHERE q.launched_at IS NOT NULL AND r.status = 'running'`).get().count);
+  }
+
+  markQueuedAgentLaunched(id, pid, launchedAt = isoNow()) {
+    return inTransaction(this.db, () => {
+      const changed = this.db.prepare(`UPDATE queued_agents SET launched_at = ? WHERE run_id = ? AND launched_at IS NULL
+        AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND status = 'running' AND (pid IS NULL OR pid = ?))`)
+        .run(launchedAt, id, id, pid).changes;
+      if (changed !== 1) return false;
+      this.db.prepare("UPDATE runs SET pid = ? WHERE id = ? AND status = 'running' AND (pid IS NULL OR pid = ?)")
+        .run(pid, id, pid);
+      return true;
+    });
   }
 
   finishRun(id, { status, tool = null, model = undefined, exitCode = null, summary = '', logDir = undefined,

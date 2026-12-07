@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Agent delegation from inside an agent now queues a reserved run for `tick` to launch outside the caller's sandbox, with a configurable `policy.max_parallel_agents` limit and completion delivered to the caller.
 - Failed task, member, and team rounds keep incoming messages unread for the next retry.
 - Successful agent answers are no longer discarded when an echoed prompt mentions "no output produced".
 - Team, member, and task prompts require self-contained questions with options and a recommendation, including questions relayed by a coordinator.

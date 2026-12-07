@@ -1,6 +1,8 @@
 /** The single scheduler (`crewboss tick`): syncs config tasks, flushes/pulls sync extensions, runs sensors, and spawns detached due work. */
 import path from 'node:path';
+import { spawn as nodeSpawn } from 'node:child_process';
 
+import { recordFinished } from './events.js';
 import { acquireLock, isLockHeld } from './lock.js';
 import { isBriefDue } from './prompts.js';
 import {
@@ -8,9 +10,50 @@ import {
 } from './recurring.js';
 import { openStore } from './store.js';
 import { flushOutbox, pullSync } from './sync/index.js';
+import { BIN_PATH } from './units.js';
 import { runWatch } from './watches.js';
 
 const MINUTES = 60_000;
+
+function launchQueuedAgents(config, db, { spawn = nodeSpawn, env = process.env, stderr, now }) {
+  const maxParallel = config.policy?.maxParallelAgents ?? 3;
+  let slots = Math.max(0, maxParallel - db.countLaunchedQueuedAgents());
+  if (!slots) return;
+  for (const queued of db.listQueuedAgents({ limit: slots })) {
+    const args = ['--config', config.path, 'agent', queued.options.persona, queued.task, '--run-id', String(queued.run_id)];
+    if (queued.options.member) args.push('--member', queued.options.member);
+    for (const [key, flag] of [['size', '--size'], ['mode', '--mode'], ['model', '--model'], ['dir', '--dir'], ['attachment', '--attachment']]) {
+      if (queued.options[key] !== undefined) args.push(flag, queued.options[key]);
+    }
+    if (queued.options.allowPaid) args.push('--allow-paid');
+    if (queued.options.dryRun) args.push('--dry-run');
+    if (queued.notify) args.push('--notify', queued.notify);
+    const childEnv = { ...env, CREWBOSS_CONFIG: config.path };
+    delete childEnv.CREWBOSS_RUN_ID;
+    const fail = (err) => {
+      try {
+        const run = db.getRun(queued.run_id);
+        if (run?.status !== 'running') return;
+        db.finishRun(queued.run_id, { status: 'error', exitCode: 1, summary: err.message });
+        recordFinished(db, queued.run_id);
+      } catch { /* The tick store may already be closing. */ }
+    };
+    try {
+      const child = spawn(process.execPath, [BIN_PATH, ...args], {
+        cwd: config.root, stdio: 'ignore', detached: true, env: childEnv,
+      });
+      child.on?.('error', fail);
+      child.on?.('close', (code) => { if (code !== 0) fail(new Error(`detached process exited with code ${code}`)); });
+      if (!Number.isSafeInteger(child.pid) || child.pid < 1) throw new Error('detached process has no PID');
+      child.unref?.();
+      db.markQueuedAgentLaunched(queued.run_id, child.pid, now.toISOString());
+      slots -= 1;
+    } catch (err) {
+      fail(err);
+      stderr.write(`agent run ${queued.run_id}: spawn warning: ${err.message}\n`);
+    }
+  }
+}
 
 export async function tick(config, options = {}) {
   const db = options.store ?? openStore(config.root);
@@ -24,6 +67,9 @@ export async function tick(config, options = {}) {
     db.reapOrphanRounds(config.logsDir, options.lock ?? {});
     syncConfigTasks(db, config, now);
     await deliverMessages(config, db, options);
+
+    // Child agents queued from a sandboxed run are launched by the unsandboxed scheduler.
+    launchQueuedAgents(config, db, { spawn: options.agentSpawn ?? options.spawn, env: options.env, stderr, now });
 
     // Sync extensions: retry/deliver pending pushes and pull external changes (never blocks tick).
     const syncOpts = {

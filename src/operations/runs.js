@@ -59,7 +59,7 @@ export const RUN_OPERATIONS = [
     cli: {
       words: 'run start',
       positionals: ['persona', 'task'],
-      format: (r) => `run #${r.run_id} started (${r.persona}, pid ${r.pid})\n`,
+      format: (r) => r.status === 'queued' ? `queued agent run ${r.run_id}\n` : `run #${r.run_id} started (${r.persona}, pid ${r.pid})\n`,
     },
     handler(ctx, a) {
       const { config, store, spawn, env } = ctx;
@@ -77,6 +77,29 @@ export const RUN_OPERATIONS = [
       }
       const runMode = a.mode ?? member?.mode ?? persona.mode;
       const runName = member ? member.name : persona.name;
+      if (env.CREWBOSS_RUN_ID) {
+        const notify = env.CREWBOSS_NOTIFY || `run:${env.CREWBOSS_RUN_ID}`;
+        const queuedId = store.reserveQueuedAgent({
+          name: runName,
+          task: a.task,
+          options: {
+            persona: a.persona,
+            ...(member ? { member: member.name } : {}),
+            ...(a.size !== undefined ? { size: a.size } : {}),
+            ...(a.mode !== undefined ? { mode: a.mode } : {}),
+            ...(a.model !== undefined ? { model: a.model } : {}),
+            ...(a.dir !== undefined ? { dir: a.dir } : {}),
+            ...(a.allow_paid ? { allowPaid: true } : {}),
+            ...(a.dry_run ? { dryRun: true } : {}),
+          },
+          notify,
+          workDir,
+          dryRun: a.dry_run ?? false,
+          preflightRequired: runMode === 'write' && persona.preflight.length > 0,
+          memberId: member?.id ?? null,
+        });
+        return { run_id: queuedId, persona: persona.name, ...(member ? { member: member.name } : {}), status: 'queued' };
+      }
       const runId = store.startRun({
         kind: 'agent', name: runName, memberId: member?.id ?? null, dryRun: a.dry_run ?? false, workDir,
         preflightRequired: runMode === 'write' && persona.preflight.length > 0, reserved: true,

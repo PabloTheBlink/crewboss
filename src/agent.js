@@ -39,6 +39,7 @@ export async function runAgent(config, personaName, task, {
   allowPaid = false,
   dryRun = false,
   runId = null,
+  parentRunId = null,
   attachment = null,
   notify = process.env[NOTIFY_ENV] || null,
   notifySource = null,
@@ -74,6 +75,32 @@ export async function runAgent(config, personaName, task, {
     const memberId = memberRow?.id ?? null;
     const base = { tier, mode: runMode, forced: forced !== null };
     const toolLists = { allowedTools: persona.allowedTools, disallowedTools: persona.disallowedTools, notify };
+
+    if (parentRunId !== null && runId === null) {
+      const owner = notify ?? `run:${parentRunId}`;
+      const queuedId = history.reserveQueuedAgent({
+        name: runName,
+        task,
+        options: {
+          persona: effectivePersonaName,
+          ...(member ? { member } : {}),
+          ...(size ? { size } : {}),
+          ...(mode ? { mode } : {}),
+          ...(model ? { model } : {}),
+          ...(dir ? { dir } : {}),
+          ...(allowPaid ? { allowPaid: true } : {}),
+          ...(dryRun ? { dryRun: true } : {}),
+          ...(attachment ? { attachment } : {}),
+        },
+        notify: owner,
+        workDir,
+        dryRun,
+        preflightRequired,
+        memberId,
+      });
+      stdout.write(`queued agent run ${queuedId}\n`);
+      return 0;
+    }
 
     return await executeRound(config, {
       kind: 'agent',

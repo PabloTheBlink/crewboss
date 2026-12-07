@@ -511,6 +511,7 @@ export async function main(argv, {
       size: values.size, mode: values.mode, model: values.model, dir: values.dir,
       allowPaid: values['allow-paid'] ?? false, dryRun: values['dry-run'] ?? false,
       runId: values['run-id'] ? Number(values['run-id']) : null,
+      parentRunId: env.CREWBOSS_RUN_ID ? Number(env.CREWBOSS_RUN_ID) : null,
       attachment: values.attachment ? path.resolve(cwd, values.attachment) : null,
       notify: resolved.notify, notifySource: resolved.source,
       launch: deps.launch, store: deps.store, stdout, stderr,

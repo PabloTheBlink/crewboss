@@ -180,15 +180,19 @@ test('crewboss agent links to the session of the socket by default, and the clau
   store.close();
 });
 
-test('crewboss agent run inside an agent (CREWBOSS_RUN_ID) does not take the socket as notify', async () => {
+test('crewboss agent run inside an agent queues without taking the parent session socket as notify', async () => {
   const ws = makeWorkspace();
   const launcher = fakeLaunch({ answer: answerWith('ok') });
+  const stdout = sink();
   const code = await main(['--config', ws.configPath, 'agent', 'dev', 'Do it', '--model', 'claude:haiku'], {
-    env: { [MESSAGING_SOCKET_ENV]: SOCKET, CREWBOSS_RUN_ID: '9' }, launch: launcher, stdout: sink(), stderr: sink(),
+    env: { [MESSAGING_SOCKET_ENV]: SOCKET, CREWBOSS_RUN_ID: '9' }, launch: launcher, stdout, stderr: sink(),
   });
   assert.equal(code, 0);
-  assert.equal(launcher.calls[0].opts.notify, null);
-  assert.ok(!launcher.calls[0].prompt.includes('SendMessage'));
+  assert.match(stdout.text(), /^queued agent run \d+\n$/);
+  assert.equal(launcher.calls.length, 0);
+  const db = openStore(ws.root);
+  assert.equal(db.listQueuedAgents()[0].notify, 'run:9');
+  db.close();
 });
 
 test('agent --dry-run says where the notify came from', async () => {

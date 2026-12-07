@@ -10,7 +10,7 @@ import { OPERATIONS } from '../src/operations.js';
 import { openStore } from '../src/store.js';
 import { fakeLaunch, makeTaskWorkspace, runCli, sink } from './helpers.js';
 
-function fixture() {
+function fixture({ env = { USER: 'tester' }, beforeStart = null } = {}) {
   const ws = makeTaskWorkspace();
   const calls = [];
   const spawn = (command, args, options) => {
@@ -21,7 +21,10 @@ function fixture() {
   const stdout = sink();
   const stderr = sink();
   const config = loadConfig(ws.configPath);
-  const done = startMcpServer(config, { stdin, stdout, stderr, spawn, env: { USER: 'tester' } });
+  const seed = openStore(ws.root);
+  const seeded = beforeStart?.(seed);
+  seed.close();
+  const done = startMcpServer(config, { stdin, stdout, stderr, spawn, env });
   const ask = async (messages) => {
     for (const message of messages) stdin.write(typeof message === 'string' ? `${message}\n` : `${JSON.stringify(message)}\n`);
     stdin.end();
@@ -29,7 +32,7 @@ function fixture() {
     return stdout.text().trim().split('\n').filter(Boolean).map(JSON.parse);
   };
   const call = (name, args = {}, id = 1) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
-  return { ...ws, calls, stdin, stdout, stderr, config, done, ask, call };
+  return { ...ws, calls, stdin, stdout, stderr, config, done, ask, call, seeded };
 }
 
 test('MCP task_list done_since includes open and recently done tasks', async () => {
@@ -233,6 +236,20 @@ test('MCP agent_start reserves the exact ID passed to the detached agent', async
   const db = openStore(f.root);
   assert.equal(db.getRun(id).name, 'dev');
   assert.equal(db.getRun(id).pid, null);
+  db.close();
+});
+
+test('MCP agent_start inside an agent queues a reserved run without spawning', async () => {
+  const f = fixture({ env: { USER: 'tester', CREWBOSS_RUN_ID: '1' }, beforeStart: (db) => db.startRun({ kind: 'agent', name: 'lead' }) });
+  const [res] = await f.ask([f.call('agent_start', { persona: 'dev', task: 'Do work', size: 'small' })]);
+  const run = res.result.structuredContent;
+  assert.equal(run.status, 'queued');
+  assert.equal(f.calls.length, 0);
+  const db = openStore(f.root);
+  const queued = db.listQueuedAgents()[0];
+  assert.equal(queued.run_id, run.run_id);
+  assert.equal(queued.notify, 'run:1');
+  assert.deepEqual(queued.options, { persona: 'dev', size: 'small' });
   db.close();
 });
 
