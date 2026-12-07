@@ -246,6 +246,20 @@ test('opening the store marks running runs of dead processes as errors', () => {
   s.close();
 });
 
+test('opening the store reaps an orphan run whose namespace PID collides with a system or non-crewboss process', () => {
+  const root = tmpDir();
+  const sandboxed = openStore(root, { pid: 2, reap: false });
+  const orphan = sandboxed.startRun({ kind: 'agent', name: 'gala' });
+  sandboxed.close();
+
+  const host = openStore(root);
+  const run = host.getRun(orphan);
+  assert.equal(run.status, 'error');
+  assert.equal(run.summary, 'process gone');
+  assert.match(run.ended_at, /T/);
+  host.close();
+});
+
 test('opening a store inside an agent does not reap a launcher pid outside its namespace', () => {
   const root = tmpDir();
   const launcher = openStore(root, { pid: 98765 });

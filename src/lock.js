@@ -2,13 +2,60 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-/** True if a process with this PID exists (EPERM means it exists but is not ours). */
-export function processAlive(pid) {
+const CREWBOSS_ARGV = /(^|[\\/])crewboss(\.[cm]?js)?$/i;
+
+function parseProcState(stat) {
+  const closeParen = stat.lastIndexOf(')');
+  if (closeParen === -1) return null;
+  const rest = stat.slice(closeParen + 1).trim();
+  return rest ? rest[0] : null;
+}
+
+function isCrewbossCommand(cmdline) {
+  if (!cmdline) return false;
+  return cmdline.split('\0').some((arg) => arg && CREWBOSS_ARGV.test(arg));
+}
+
+function procMounted(readFile, selfPid) {
   try {
-    process.kill(pid, 0);
+    readFile(`/proc/${selfPid}/stat`, 'utf8');
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True if a crewboss process owned by the current user is alive at this PID.
+ * EPERM (another user's process, e.g. root's PID 1/2 when a PID came from a namespace)
+ * counts as dead. On Linux, `/proc` also rejects zombies, kernel threads, and
+ * unrelated same-user processes that happen to hold the same PID.
+ */
+export function processAlive(pid, {
+  kill = process.kill.bind(process),
+  readFile = fs.readFileSync,
+  platform = process.platform,
+  selfPid = process.pid,
+} = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (pid === selfPid || platform !== 'linux') return true;
+  try {
+    const state = parseProcState(readFile(`/proc/${pid}/stat`, 'utf8'));
+    if (state === 'Z' || state === 'X') return false;
   } catch (err) {
-    return err.code === 'EPERM';
+    if (err.code === 'ESRCH' || (err.code === 'ENOENT' && procMounted(readFile, selfPid))) return false;
+  }
+  try {
+    const cmdline = readFile(`/proc/${pid}/cmdline`, 'utf8');
+    return isCrewbossCommand(cmdline);
+  } catch (err) {
+    if (err.code === 'ESRCH' || (err.code === 'ENOENT' && procMounted(readFile, selfPid))) return false;
+    return true;
   }
 }
 
