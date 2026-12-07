@@ -32,7 +32,16 @@ export function parseReport(answer, {
   heartbeatMinutes = 180, defaultNextCheckMinutes = 1440,
 } = {}) {
   const blocks = [...answer.matchAll(JSON_BLOCK_RE)];
-  if (!blocks.length) throw new Error('missing fenced JSON report');
+  if (!blocks.length) {
+    if (kind === 'member' && text(answer)) {
+      return {
+        status: 'issues', summary: Array.from(answer.trim()).slice(0, 600).join(''),
+        findings: [], actions: [], memory: [], messages: [], nextCheckAt: null,
+        warning: 'no JSON report; prose answer kept as summary',
+      };
+    }
+    throw new Error('missing fenced JSON report');
+  }
   let raw;
   try { raw = JSON.parse(blocks.at(-1)[1]); } catch (err) { throw new Error(`malformed JSON report: ${err.message}`); }
   if (!isObject(raw)) throw new Error(`${kind} report must be a JSON object`);
@@ -40,8 +49,9 @@ export function parseReport(answer, {
   const isTeam = kind === 'team';
   const isMember = kind === 'member';
   const isTask = kind === 'task';
-  const allowedStatuses = isTask ? ['ok', 'issues', 'active', 'done'] : ['active', 'done'];
-  const status = raw.status ?? (isTeam || isMember ? 'active' : undefined);
+  const allowedStatuses = isTask ? ['ok', 'issues', 'active', 'done']
+    : isMember ? ['active', 'done', 'issues'] : ['active', 'done'];
+  let status = raw.status ?? (isTeam || isMember ? 'active' : undefined);
   if (!allowedStatuses.includes(status)) {
     throw new Error(`${kind} report needs status ${allowedStatuses.join('|')}`);
   }
@@ -52,7 +62,11 @@ export function parseReport(answer, {
     throw new Error(`${kind} report needs messages array`);
   }
   if (raw.question !== undefined && !text(raw.question)) throw new Error(`${kind} report question must not be empty`);
-  if (raw.question && status === 'done') throw new Error(`${kind} cannot be done while asking a question`);
+  const warnings = [];
+  if (raw.question && status === 'done') {
+    status = 'active';
+    warnings.push(`${kind} reported done while asking a question; keeping work open`);
+  }
   if ('notify' in raw && (!isObject(raw.notify) || typeof raw.notify.send !== 'boolean' || typeof raw.notify.message !== 'string')) {
     throw new Error('notify must contain boolean send and string message');
   }
@@ -60,7 +74,6 @@ export function parseReport(answer, {
     throw new Error(`${kind} report role_proposal needs nonempty text`);
   }
 
-  const warnings = [];
   const findings = validList(raw.findings === undefined ? [] : raw.findings,
     (entry) => validateFinding(entry, { allowString: tolerantFindings }),
     'findings', warnings);

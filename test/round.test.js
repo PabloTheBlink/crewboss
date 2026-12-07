@@ -58,6 +58,52 @@ for (const { kind, failure } of [
   });
 }
 
+test('done with a question stays open and delivers the question in member and task rounds', async () => {
+  for (const kind of ['member', 'task']) {
+    const ws = makeWorkspace();
+    const config = loadConfig(ws.configPath);
+    const store = openStore(ws.root);
+    try {
+      const member = store.createMember({ name: 'Researcher' }, retryAt);
+      const owner = kind === 'member' ? member : store.createTask({ title: 'Research', goal: 'Answer questions',
+        recurrence: 'adaptive', member_id: member.id, next_check_at: '2026-12-05T00:00:00.000Z' }, { now: retryAt });
+      const runner = kind === 'member' ? runMember : runRecurringTask;
+      const result = await runner(config, owner, {
+        store, clock: retryClock,
+        launch: fakeLaunch({ answer: answerWith({ status: 'done', summary: 'Work complete?', question: 'Can I close it?' }) }),
+        stdout: sink(), stderr: sink(),
+      });
+      assert.equal(result, 0);
+      assert.equal(store.listRuns({ kind, limit: 1 })[0].status, 'ok');
+      assert.ok(store.listMessages(kind, owner.id).some((message) => message.kind === 'question' && message.text === 'Can I close it?'));
+      assert.match(fs.readFileSync(path.join(store.listRuns({ kind, limit: 1 })[0].log_dir, 'agent.log'), 'utf8'), /keeping work open/);
+      if (kind === 'task') assert.notEqual(store.getTask(owner.id).status, 'done');
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test('member prose answer is kept as an issues summary and logged', async () => {
+  const ws = makeWorkspace();
+  const config = loadConfig(ws.configPath);
+  const store = openStore(ws.root);
+  try {
+    const member = store.createMember({ name: 'Researcher' }, retryAt);
+    assert.equal(await runMember(config, member, {
+      store, clock: retryClock,
+      launch: fakeLaunch({ answer: 'I reviewed the code and made the requested changes.' }),
+      stdout: sink(), stderr: sink(),
+    }), 0);
+    const run = store.listRuns({ kind: 'member', limit: 1 })[0];
+    assert.equal(run.status, 'issues');
+    assert.equal(run.summary, 'I reviewed the code and made the requested changes.');
+    assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /no JSON report; prose answer kept as summary/);
+  } finally {
+    store.close();
+  }
+});
+
 test('single round pipeline executes agent, recurring task, member shift, and team round', async () => {
   const ws = makeWorkspace();
   const config = loadConfig(ws.configPath);

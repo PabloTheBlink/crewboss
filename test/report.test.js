@@ -27,8 +27,28 @@ test('parses a valid JSON report and uses the last block', () => {
   assert.equal(report.notify.send, true);
 });
 
-test('rejects a missing JSON report', () => {
+test('keeps prose only member answers as an issues summary', () => {
+  const prose = `  ${'A'.repeat(650)}  `;
+  const parsed = parseReport(prose, { kind: 'member' });
+  assert.equal(parsed.status, 'issues');
+  assert.equal(parsed.summary.length, 600);
+  assert.deepEqual(parsed.findings, []);
+  assert.deepEqual(parsed.actions, []);
+  assert.equal(parsed.warning, 'no JSON report; prose answer kept as summary');
+});
+
+test('an empty answer still rejects a missing JSON report', () => {
   assert.throws(() => parseReport('Short report only'), /missing/);
+  assert.throws(() => parseReport('  ', { kind: 'member' }), /missing/);
+});
+
+test('keeps done reports with questions open for tasks and members', () => {
+  for (const kind of ['task', 'member']) {
+    const parsed = parseReport(answerWith({ status: 'done', summary: 'Work complete?', question: 'May I close this?' }), { kind });
+    assert.equal(parsed.status, 'active');
+    assert.equal(parsed.question, 'May I close this?');
+    assert.match(parsed.warning, /keeping work open/);
+  }
 });
 
 test('rejects a malformed JSON report', () => {
