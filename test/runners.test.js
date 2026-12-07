@@ -143,9 +143,14 @@ test('a long run with error strings is not a startup failure', () => {
   assert.equal(isStartupFailure(1, 70, 'Log with 429 and quota')[0], false);
 });
 
-test('empty answer and agy no output produced are startup failures after 60 seconds', () => {
+test('empty answer and agy output line are startup failures after 60 seconds', () => {
   assert.deepEqual(isStartupFailure(0, 90, 'normal log', ' \n\t'), [true, 'empty answer']);
-  assert.deepEqual(isStartupFailure(0, 90, 'jetski: no output produced', 'answer'), [true, "log contains 'no output produced'"]);
+  assert.deepEqual(isStartupFailure(0, 90, 'jetski: no output produced', '  '), [true, "log contains 'no output produced'"]);
+  assert.deepEqual(isStartupFailure(1, 5, 'Prompt: no output produced\nSome other error'), [true, 'non-zero exit 1 within 60 s (5.0s)']);
+});
+
+test('successful answer ignores no output produced in an echoed prompt', () => {
+  assert.deepEqual(isStartupFailure(0, 5, "Prompt: the log contains 'no output produced'\nValid output", 'Valid answer'), [false, '']);
 });
 
 test('a short run with model_not_found is a startup failure', () => {
@@ -233,14 +238,14 @@ test('empty answer retries the next candidate even after a long run', async () =
   assert.match(stderr.text(), /Failed at startup: agy:a \(empty answer\) -> trying codex:b/);
 });
 
-test('agy no output produced retries even when answer is nonempty', async () => {
+test('agy no output produced retries when answer is empty', async () => {
   const runDir = tmpDir();
   const tried = [];
   const stderr = sink();
   const launcher = async (candidate, prompt, dir) => {
     tried.push(candidate.tool);
     fs.appendFileSync(path.join(dir, 'agent.log'), candidate.tool === 'agy' ? 'jetski: no output produced\n' : 'fine\n');
-    fs.writeFileSync(path.join(dir, 'answer.md'), 'answer');
+    fs.writeFileSync(path.join(dir, 'answer.md'), candidate.tool === 'agy' ? '' : 'answer');
     return { returncode: 0, duration: 90 };
   };
   const result = await launchWithFallback([{ tool: 'agy', model: 'a' }, { tool: 'codex', model: 'b' }], 'p', runDir, tmpDir(), {
@@ -249,6 +254,22 @@ test('agy no output produced retries even when answer is nonempty', async () => 
   assert.deepEqual(tried, ['agy', 'codex']);
   assert.equal(result.chosen.tool, 'codex');
   assert.match(stderr.text(), /Failed at startup: agy:a \(log contains 'no output produced'\) -> trying codex:b/);
+});
+
+test('agy output line does not discard a successful nonempty answer', async () => {
+  const runDir = tmpDir();
+  const tried = [];
+  const launcher = async (candidate, prompt, dir) => {
+    tried.push(candidate.tool);
+    fs.appendFileSync(path.join(dir, 'agent.log'), "Prompt: log contains 'no output produced'\njetski: no output produced\n");
+    fs.writeFileSync(path.join(dir, 'answer.md'), 'Final answer');
+    return { returncode: 0, duration: 90 };
+  };
+  const result = await launchWithFallback([{ tool: 'agy', model: 'a' }, { tool: 'codex', model: 'b' }], 'p', runDir, tmpDir(), {
+    launcher, stdout: sink(), stderr: sink(),
+  });
+  assert.deepEqual(tried, ['agy']);
+  assert.equal(result.chosen.tool, 'agy');
 });
 
 test('without checkStartup a failing candidate is not retried', async () => {

@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.4.3] — 2026-12-07
+
+### Fixed
+
+- Failed task, member, and team rounds keep incoming messages unread for the next retry.
+- Successful agent answers are no longer discarded when an echoed prompt mentions "no output produced".
+- Team, member, and task prompts require self-contained questions with options and a recommendation, including questions relayed by a coordinator.
+
 ## [0.4.2] — 2026-12-07
 
 ### Added

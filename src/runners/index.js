@@ -114,13 +114,16 @@ export async function launch(candidate, prompt, runDir, workDir, {
 }
 
 /**
- * Empty answers and agy's "no output produced" are startup failures at any duration.
+ * Empty answers and agy's own "no output produced" line are startup failures at any duration.
  * Other recognized errors and non-zero exits only count within 60 s. The optional
  * answer text is supplied by launchWithFallback, never searched for error strings.
  */
 export function isStartupFailure(returncode, duration, logText, answerText = null) {
-  if (/no output produced/i.test(logText)) return [true, "log contains 'no output produced'"];
   const emptyAnswer = answerText !== null && !answerText.trim();
+  if (returncode === 0 && answerText !== null && !emptyAnswer) return [false, ''];
+  if (logText.split(/\r?\n/).some((line) => /^\s*(?:(?:jetski|error|output)\s*:\s*)?no output produced\s*$/i.test(line))) {
+    return [true, "log contains 'no output produced'"];
+  }
   const failedRun = returncode !== 0 || emptyAnswer;
   if (failedRun && duration <= STARTUP_WINDOW_SECONDS) {
     const errorOutput = logText.split(/\r?\n/).filter((line) =>

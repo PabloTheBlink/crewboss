@@ -5,9 +5,58 @@ import { test } from 'node:test';
 
 import { runAgent } from '../src/agent.js';
 import { loadConfig } from '../src/config.js';
+import { isTaskDue } from '../src/recurring.js';
 import { runMember, runRecurringTask, runTeam } from '../src/round.js';
 import { openStore } from '../src/store.js';
 import { answerWith, fakeLaunch, makeWorkspace, sink } from './helpers.js';
+
+const retryAt = '2026-12-03T10:00:00.000Z';
+const retryClock = () => Date.parse(retryAt);
+
+for (const { kind, failure } of [
+  { kind: 'task', failure: { returncode: 1, answer: '' } },
+  { kind: 'member', failure: { error: new Error('launcher failed') } },
+  { kind: 'team', failure: { answer: 'Finished without a JSON report' } },
+]) {
+  test(`${kind} round keeps a user message unread and due after an error, then reads it after a report`, async () => {
+    const ws = makeWorkspace();
+    const config = loadConfig(ws.configPath);
+    const store = openStore(ws.root);
+    try {
+      const owner = kind === 'team'
+        ? store.createTeam({ name: 'Research' }, retryAt)
+        : kind === 'member'
+          ? store.createMember({ name: 'Researcher' }, retryAt)
+          : store.createTask({ title: 'Research', goal: 'Answer questions', recurrence: 'adaptive',
+            member_id: store.createMember({ name: 'Researcher' }, retryAt).id,
+            next_check_at: '2026-12-05T00:00:00.000Z' }, { now: retryAt });
+      const runner = { task: runRecurringTask, member: runMember, team: runTeam }[kind];
+      const due = () => kind === 'task' ? isTaskDue(store.getTask(owner.id), new Date(retryAt))
+        : kind === 'member' ? store.listDueMembers({ now: retryAt }).some((m) => m.id === owner.id)
+          : store.listDueTeams(retryAt).some((t) => t.id === owner.id);
+      const question = 'Which report should I use?';
+      store.deliver(kind, owner.id, { direction: 'in', kind: 'message', text: question, at: retryAt });
+      assert.equal(due(), true);
+
+      const failed = fakeLaunch(failure);
+      assert.equal(await runner(config, owner, { store, clock: retryClock, launch: failed, stdout: sink(), stderr: sink() }), 1);
+      assert.match(failed.calls[0].prompt, /Which report should I use\?/);
+      assert.equal(store.listRuns({ kind, limit: 1 })[0].status, 'error');
+      assert.deepEqual(store.unreadMessages(kind, owner.id).map((m) => m.text), [question]);
+      assert.equal(due(), true);
+      if (kind === 'team') assert.equal(store.undeliveredMessages().length, 0);
+
+      const answered = fakeLaunch({ answer: answerWith({ status: kind === 'task' ? 'issues' : 'active',
+        summary: 'Answered the question', messages: ['Use the weekly report.'] }) });
+      assert.equal(await runner(config, owner, { store, clock: retryClock, launch: answered, stdout: sink(), stderr: sink() }), 0);
+      assert.match(answered.calls[0].prompt, /Which report should I use\?/);
+      assert.equal(store.listRuns({ kind, limit: 1 })[0].status, kind === 'task' ? 'issues' : 'ok');
+      assert.equal(store.unreadMessages(kind, owner.id).length, 0);
+    } finally {
+      store.close();
+    }
+  });
+}
 
 test('single round pipeline executes agent, recurring task, member shift, and team round', async () => {
   const ws = makeWorkspace();

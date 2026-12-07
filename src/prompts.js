@@ -14,7 +14,7 @@ const TRUNCATED = ' [truncated]';
 export function messageStyle(policy = {}) {
   const max = policy.messageMaxChars ?? 200;
   const count = policy.maxMessagesPerTurn ?? 1;
-  return `# How to write messages\n\nWrite like a person in a chat: use 1–2 short sentences per message, put the most important thing first, and use plain text (no headings, bold, bullet lists, file paths, or commit IDs unless the user asks). Each message: at most ${max} characters, 1–2 sentences, no lists, at most one number unless the user asked for numbers. Details only when asked. Send at most ${numberWord(count)} message${count === 1 ? '' : 's'} per turn unless the user asked several things. If there is more detail, offer it in one sentence and give it only when asked. Honor the user's PREFERENCE notes about what to report within this length rule. Put the detailed account in summary, actions, and findings (stored and shown in the activity view), not in messages.`;
+  return `# How to write messages\n\nWrite like a person in a chat: use 1–2 short sentences per message, put the most important thing first, and use plain text (no headings, bold, bullet lists, file paths, or commit IDs unless the user asks). Each message: at most ${max} characters, 1–2 sentences, no lists, at most one number unless the user asked for numbers. Details only when asked. Send at most ${numberWord(count)} message${count === 1 ? '' : 's'} per turn unless the user asked several things. If there is more detail, offer it in one sentence and give it only when asked. Every question to the user must stand on its own: state what is being decided, the concrete options, and your recommendation. Never refer only to "this" or "este criterio" without naming the decision. Honor the user's PREFERENCE notes about what to report within this length rule. Put the detailed account in summary, actions, and findings (stored and shown in the activity view), not in messages.`;
 }
 
 /** How to write a numeric policy value as the sentence read today (e.g. "one" for 1). */
@@ -170,7 +170,7 @@ function teamFrame(team, lead = null, policy = {}) {
     parts.push(`# Rules\n\n${team.rules.trim()}\n\nAlways follow these rules above any general guidance below.`);
   }
   if (policy.coordinatorTeam === team.name) {
-    parts.push('You are the only voice to the user for proactive team updates. Merge what other teams report into one useful message. Group questions that need the user into one message and name each team. Answer a team’s question yourself when you can. Send only results that matter and decisions the user must make.');
+    parts.push('You are the only voice to the user for proactive team updates. Merge what other teams report into one useful message. Group questions that need the user into one message and name each team. When relaying a question, include the decision, concrete options, and recommendation so it stands on its own. Answer a team’s question yourself when you can. Send only results that matter and decisions the user must make.');
   } else if (policy.coordinatorTeam) {
     parts.push(`Proactive messages and questions from this team go to the lead of ${policy.coordinatorTeam}. Summarize useful results for that lead; answer the user directly when they write in this team's thread.`);
   }
@@ -275,7 +275,7 @@ function memberFrame(member, team = null, lead = null, policy = {}, teammates = 
     parts.push(`# Rules\n\n${team.rules.trim()}\n\nAlways follow these rules above any general guidance below.`);
   }
   if (team && member.lead && policy.coordinatorTeam === team.name) {
-    parts.push('You are the only voice to the user for proactive team updates. Merge other teams’ results; group questions needing the user in one message naming each team. Answer team questions yourself when you can.');
+    parts.push('You are the only voice to the user for proactive team updates. Merge other teams’ results; group questions needing the user in one message naming each team. When relaying a question, include the decision, concrete options, and recommendation so it stands on its own. Answer team questions yourself when you can.');
   }
   if (team && member.lead && policy.opsTeam === team.name) {
     parts.push(`Review internal retry errors and escalate only important failures${policy.coordinatorTeam ? ` through the lead of ${policy.coordinatorTeam}` : ''}.`);
@@ -521,6 +521,7 @@ export function buildTaskPrompt(config, task, {
 
   if (task.prompt_file) {
     parts.push(fs.readFileSync(resolveTaskPromptPath(config, task), 'utf8').trimEnd());
+    parts.push(messageStyle(config.policy));
     if (task.goal?.trim()) parts.push(`# Goal\n\n${task.goal.trim()}`);
   } else {
     const isNonLead = Boolean(team && member && !member.lead);
@@ -536,7 +537,7 @@ export function buildTaskPrompt(config, task, {
     const frameParts = [top, messageStyle(config.policy)];
     if (deliveryNote) frameParts.push(deliveryNote);
     if (isLead && config.policy?.coordinatorTeam === team.name) {
-      frameParts.push('You are the only voice to the user for proactive team updates. Merge other teams’ results; group questions needing the user in one message naming each team. Answer team questions yourself when you can.');
+      frameParts.push('You are the only voice to the user for proactive team updates. Merge other teams’ results; group questions needing the user in one message naming each team. When relaying a question, include the decision, concrete options, and recommendation so it stands on its own. Answer team questions yourself when you can.');
     }
     if (team?.rules?.trim()) {
       frameParts.push(`# Rules\n\n${team.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.`);

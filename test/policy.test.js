@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { loadConfig, loadPolicy } from '../src/config.js';
 import { ConfigError } from '../src/errors.js';
 import { isDurableNote, memorySection } from '../src/memory.js';
-import { buildTaskPrompt, buildTeamPrompt, messageStyle, roundKindSection } from '../src/prompts.js';
+import { buildMemberPrompt, buildTaskPrompt, buildTeamPrompt, messageStyle, roundKindSection } from '../src/prompts.js';
 import { parseReport } from '../src/report-parser.js';
 import { planSession, sayToMember, sayToTeam } from '../src/recurring.js';
 import { runMember, runRecurringTask, runTeam } from '../src/round.js';
@@ -21,6 +21,32 @@ function fixture(config = {}) {
   const ws = makeWorkspace(config);
   return { ...ws, config: loadConfig(ws.configPath), db: openStore(ws.root) };
 }
+
+test('team, member, task, and coordinator frames require self-contained user questions', () => {
+  const f = fixture({ policy: { coordinator_team: 'Ops' } });
+  try {
+    const team = f.db.createTeam({ name: 'Ops', goal: 'Coordinate work' }, at);
+    const lead = f.db.getTeamLead(team.id);
+    const member = f.db.createMember({ name: 'Researcher', team_id: team.id }, at);
+    const task = f.db.createTask({ title: 'Review', goal: 'Review work', recurrence: 'adaptive', member_id: lead.id }, { now: at });
+    const prompts = [
+      buildTeamPrompt(f.config, team, { lead }),
+      buildMemberPrompt(f.config, member, { team, lead }),
+      buildMemberPrompt(f.config, lead, { team, lead }),
+      buildTaskPrompt(f.config, task, { member: lead, team, lead }).prompt,
+      buildTaskPrompt(f.config, { ...task, prompt_file: 'agents/dev.md' }, { member: lead, team, lead }).prompt,
+    ];
+    for (const prompt of prompts) {
+      assert.match(prompt, /Every question to the user must stand on its own: state what is being decided, the concrete options, and your recommendation/);
+      assert.match(prompt, /Never refer only to "this" or "este criterio" without naming the decision/);
+    }
+    for (const prompt of [prompts[0], prompts[2], prompts[3]]) {
+      assert.match(prompt, /When relaying a question, include the decision, concrete options, and recommendation so it stands on its own/);
+    }
+  } finally {
+    f.db.close();
+  }
+});
 
 
 test('loadPolicy defaults match today\'s hardcoded values and rejects bad input', () => {

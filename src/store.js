@@ -2833,6 +2833,14 @@ export class Store {
     const taskId = owner?.kind === 'task' ? (owner.task_id ?? null) : null;
     const teamId = owner?.kind === 'team' ? (owner.team_id ?? null) : null;
     const memberId = owner?.kind === 'member' ? (owner.member_id ?? null) : null;
+    // A failed round has no report that acknowledges its inbox. Keep those messages
+    // unread so the owner stays due and the next round receives them again.
+    const reported = status === 'ok' || status === 'issues';
+    if (!reported) {
+      readMessageIds = [];
+      readUpdateIds = [];
+      readLeadUpdateIds = [];
+    }
     const finish = () => {
       this.db.prepare(`UPDATE runs SET status = ?, tool = ?, model = COALESCE(?, model), exit_code = ?, summary = ?, ended_at = ?, duration_ms = ?,
         log_dir = COALESCE(?, log_dir)${this.version >= 21 ? ', actions = COALESCE(?, actions), next_check_at = ?' : ''} WHERE id = ?`)
