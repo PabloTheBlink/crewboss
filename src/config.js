@@ -171,6 +171,7 @@ const POLICY_NUMERIC_KEYS = {
   session_resume_window_minutes: { prop: 'sessionResumeWindowMinutes', min: 1, max: 24 * 60, default: 180 },
   session_max_age_minutes: { prop: 'sessionMaxAgeMinutes', min: 1, max: 30 * 24 * 60, default: 1440 },
   member_work_interval_minutes: { prop: 'memberWorkIntervalMinutes', min: 0, max: 7 * 24 * 60, default: 60 },
+  error_backoff_minutes: { prop: 'errorBackoffMinutes', min: 1, max: 240, default: 30 },
   max_parallel_agents: { prop: 'maxParallelAgents', min: 1, max: 100, default: 3 },
 };
 const POLICY_KEYS = new Set([...Object.keys(POLICY_NUMERIC_KEYS), 'brief_text', 'deep_round_text',

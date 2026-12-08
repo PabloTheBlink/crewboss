@@ -94,9 +94,11 @@ export async function tick(config, options = {}) {
       });
     }
 
+    const errorBackoffMinutes = config.policy?.errorBackoffMinutes ?? 30;
     // 2. Spawn detached due recurring tasks, each guarded by its own lock.
     for (const task of db.listTasks({ recurring: true, status: 'open', includeRetired: false })) {
       if (!isTaskDue(task, now)) continue;
+      if (db.isInErrorBackoff('task', task.id, { now: nowIso, baseMinutes: errorBackoffMinutes })) continue;
       if (isLockHeld(path.join(config.logsDir, 'tasks', `${task.id}.lock`), options.lock ?? {})) continue;
       try {
         if (options.spawnTask) options.spawnTask(config, task.id, false);
@@ -108,7 +110,7 @@ export async function tick(config, options = {}) {
 
     // 3. Spawn detached due member shifts, each guarded by its own lock.
     const workIntervalMinutes = config.policy?.memberWorkIntervalMinutes ?? 60;
-    for (const member of db.listDueMembers({ now: nowIso, workIntervalMinutes })) {
+    for (const member of db.listDueMembers({ now: nowIso, workIntervalMinutes, errorBackoffMinutes })) {
       if (isLockHeld(path.join(config.logsDir, 'members', `${member.id}.lock`), options.lock ?? {})) continue;
       try {
         if (options.spawnMember) options.spawnMember(config, member.name, false);
@@ -120,7 +122,7 @@ export async function tick(config, options = {}) {
 
     // 4. Spawn detached due team rounds (including daily briefs), each guarded by its own lock.
     const dueTeams = new Map();
-    for (const team of db.listDueTeams(nowIso)) dueTeams.set(team.id, team);
+    for (const team of db.listDueTeams(nowIso, { errorBackoffMinutes })) dueTeams.set(team.id, team);
     for (const team of db.listTeams()) {
       if (!isBriefDue(team, now) || dueTeams.has(team.id)) continue;
       const lastRun = db.listRuns({ kind: 'team', teamId: team.id, limit: 1 })[0];

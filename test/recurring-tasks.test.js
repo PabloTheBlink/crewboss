@@ -643,7 +643,8 @@ test('tick marks an orphaned running task round as error and spawns the task aga
   const task = addTask(f.db, f.member);
   const interrupted = f.db.startRun({ kind: 'task', taskId: task.id, memberId: f.member.id, name: task.title, logDir: path.join(f.config.logsDir, 'tasks', task.id, 'interrupted'), startedAt: at });
   const spawned = [];
-  assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
+  const afterBackoff = () => Date.now() + 31 * 60_000;
+  assert.equal(await tick(f.config, { store: f.db, clock: afterBackoff, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   const runs = f.db.listRuns({ kind: 'task', taskId: task.id });
   const orphan = runs.find((run) => run.id === interrupted);
   assert.equal(orphan.status, 'error');
@@ -1251,7 +1252,7 @@ test('recurring task run records preparation errors and tick continues past spaw
   const stderr = sink();
   f.db.updateTask(failing.id, { next_check_at: at }, { now: at });
   assert.equal(await tick(f.config, {
-    store: f.db, clock, stderr, stdout: sink(),
+    store: f.db, clock: () => Date.now() + 31 * 60_000, stderr, stdout: sink(),
     spawnTask: (_, id) => {
       if (id === failing.id) throw new Error('spawn boom');
       spawned.push(id);

@@ -18,7 +18,7 @@ for (const { kind, failure } of [
   { kind: 'member', failure: { error: new Error('launcher failed') } },
   { kind: 'team', failure: { answer: 'Finished without a JSON report' } },
 ]) {
-  test(`${kind} round keeps a user message unread and due after an error, then reads it after a report`, async () => {
+  test(`${kind} round keeps a user message unread, backs off, and is due after the backoff, then reads it after a report`, async () => {
     const ws = makeWorkspace();
     const config = loadConfig(ws.configPath);
     const store = openStore(ws.root);
@@ -31,9 +31,10 @@ for (const { kind, failure } of [
             member_id: store.createMember({ name: 'Researcher' }, retryAt).id,
             next_check_at: '2026-12-05T00:00:00.000Z' }, { now: retryAt });
       const runner = { task: runRecurringTask, member: runMember, team: runTeam }[kind];
-      const due = () => kind === 'task' ? isTaskDue(store.getTask(owner.id), new Date(retryAt))
-        : kind === 'member' ? store.listDueMembers({ now: retryAt }).some((m) => m.id === owner.id)
-          : store.listDueTeams(retryAt).some((t) => t.id === owner.id);
+      const due = (when = retryAt) => kind === 'task'
+        ? isTaskDue(store.getTask(owner.id), new Date(when)) && !store.isInErrorBackoff('task', owner.id, { now: when })
+        : kind === 'member' ? store.listDueMembers({ now: when }).some((m) => m.id === owner.id)
+          : store.listDueTeams(when).some((t) => t.id === owner.id);
       const question = 'Which report should I use?';
       store.deliver(kind, owner.id, { direction: 'in', kind: 'message', text: question, at: retryAt });
       assert.equal(due(), true);
@@ -43,7 +44,8 @@ for (const { kind, failure } of [
       assert.match(failed.calls[0].prompt, /Which report should I use\?/);
       assert.equal(store.listRuns({ kind, limit: 1 })[0].status, 'error');
       assert.deepEqual(store.unreadMessages(kind, owner.id).map((m) => m.text), [question]);
-      assert.equal(due(), true);
+      assert.equal(due(), false); // backing off after the error, message still unread
+      assert.equal(due(new Date(Date.now() + 31 * 60_000).toISOString()), true);
       if (kind === 'team') assert.equal(store.undeliveredMessages().length, 0);
 
       const answered = fakeLaunch({ answer: answerWith({ status: kind === 'task' ? 'issues' : 'active',

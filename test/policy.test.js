@@ -59,6 +59,7 @@ test('loadPolicy defaults match today\'s hardcoded values and rejects bad input'
     sessionResumeWindowMinutes: 180,
     sessionMaxAgeMinutes: 1440,
     memberWorkIntervalMinutes: 60,
+    errorBackoffMinutes: 30,
     maxParallelAgents: 3,
     briefText: null,
     deepRoundText: null,

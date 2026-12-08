@@ -2321,13 +2321,41 @@ export class Store {
     return this.db.prepare(`${TEAM_SELECT} ORDER BY t.created_at, t.id`).all().map(teamRow);
   }
 
-  listDueTeams(due) {
+  /**
+   * True while an owner (kind 'team' | 'member' | 'task') is backing off after failed rounds:
+   * its latest finished round ended in error/skipped and fewer than base * 2^(n-1) minutes
+   * (capped at 240, n = consecutive failures) have passed, unless a user-origin message
+   * arrived after that failure (which wakes it once).
+   */
+  isInErrorBackoff(kind, ownerId, { now = isoNow(), baseMinutes = 30 } = {}) {
+    if (this.version < 24) return false;
+    const col = { team: 'team_id', member: 'member_id', task: 'task_id' }[kind];
+    if (!col) return false;
+    const rows = this.db.prepare(`SELECT status, started_at, ended_at FROM runs
+      WHERE kind = ? AND ${col} = ? AND dry_run = 0 AND status IN ('ok', 'issues', 'error', 'skipped')
+      ORDER BY id DESC LIMIT 12`).all(kind, ownerId);
+    if (!rows.length || !['error', 'skipped'].includes(rows[0].status)) return false;
+    let failures = 0;
+    while (failures < rows.length && ['error', 'skipped'].includes(rows[failures].status)) failures += 1;
+    const base = Number(baseMinutes);
+    const minutes = Math.min(base * 2 ** (failures - 1), Math.max(240, base));
+    const failedAt = rows[0].ended_at ?? rows[0].started_at;
+    const nowIso = now instanceof Date ? now.toISOString() : now;
+    if (Date.parse(nowIso) - Date.parse(failedAt) >= minutes * 60_000) return false;
+    const woke = this.db.prepare(`SELECT 1 FROM messages WHERE owner_kind = ? AND owner_id = ?
+      AND direction = 'in' AND origin = 'user' AND read_at IS NULL AND julianday(at) > julianday(?) LIMIT 1`)
+      .get(kind, String(ownerId), failedAt);
+    return !woke;
+  }
+
+  listDueTeams(due, { errorBackoffMinutes = 30 } = {}) {
     return this.db.prepare(`${TEAM_SELECT}
       WHERE t.paused_at IS NULL AND (
         EXISTS (SELECT 1 FROM messages m WHERE m.owner_kind = 'team' AND m.owner_id = t.id AND m.direction = 'in' AND m.read_at IS NULL)
         OR (t.next_check_at IS NOT NULL AND julianday(t.next_check_at) <= julianday(?))
       )
-      ORDER BY t.next_check_at, t.created_at, t.id`).all(due).map(teamRow);
+      ORDER BY t.next_check_at, t.created_at, t.id`).all(due).map(teamRow)
+      .filter((team) => !this.isInErrorBackoff('team', team.id, { now: due, baseMinutes: errorBackoffMinutes }));
   }
 
   setTeamPaused(idOrName, paused, now = new Date().toISOString()) {
@@ -2421,7 +2449,12 @@ export class Store {
       ORDER BY m.lead DESC, m.created_at, m.id`).all(teamId, teamId).map(memberRow);
   }
 
-  listDueMembers({ now = isoNow(), workIntervalMinutes = 60 } = {}) {
+  listDueMembers({ now = isoNow(), workIntervalMinutes = 60, errorBackoffMinutes = 30 } = {}) {
+    const due = this.#listDueMembersRaw({ now, workIntervalMinutes });
+    return due.filter((m) => !this.isInErrorBackoff('member', m.id, { now, baseMinutes: errorBackoffMinutes }));
+  }
+
+  #listDueMembersRaw({ now, workIntervalMinutes }) {
     const nowIso = now instanceof Date ? now.toISOString() : now;
     const interval = Number(workIntervalMinutes);
     const inboxDue = `EXISTS (

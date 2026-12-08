@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Teams, members, and tasks whose round ends in `error` or `skipped` now back off (`policy.error_backoff_minutes`, default 30, doubling per consecutive failure up to 240, reset by an `ok`/`issues` round) instead of retrying every tick; a new user message wakes them once.
+
 ## [0.4.3] — 2026-12-07
 
 ### Added
