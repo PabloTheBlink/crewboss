@@ -86,6 +86,40 @@ test('done with a question stays open and delivers the question in member and ta
   }
 });
 
+test('team round does not deliver a repeated unanswered question within 24 hours', async () => {
+  const ws = makeWorkspace();
+  const config = loadConfig(ws.configPath);
+  const store = openStore(ws.root);
+  try {
+    const team = store.createTeam({ name: 'Research', brief_at: null }, retryAt);
+    store.deliver('team', team.id, {
+      direction: 'in', kind: 'message', text: 'Need a deployment decision', origin: 'user', at: retryAt,
+    });
+    const first = fakeLaunch({
+      answer: answerWith({ summary: 'Waiting on deployment window', question: 'Which deployment window should I use?' }),
+    });
+    assert.equal(await runTeam(config, team, { store, clock: retryClock, launch: first, stdout: sink() }), 0);
+    assert.equal(store.undeliveredMessages().filter((message) => message.kind === 'question').length, 1);
+    assert.equal(store.listPendingUserQuestions('team', team.id).length, 1);
+
+    const later = Date.parse(retryAt) + 5 * 60_000;
+    const second = fakeLaunch({
+      answer: answerWith({ summary: 'Still waiting', question: '  which   deployment window should I use?  ' }),
+    });
+    assert.equal(await runTeam(config, team, {
+      store, clock: () => later, launch: second, stdout: sink(),
+    }), 0);
+    assert.match(second.calls[0].prompt, /# Pending user questions[\s\S]*Which deployment window should I use\?/);
+    assert.equal(store.undeliveredMessages().filter((message) => message.kind === 'question').length, 1);
+    assert.ok(store.listMessages('team', team.id).some((message) =>
+      message.kind === 'update' && message.text.includes('Question kept internal because it was suppressed')));
+    const latestRun = store.listRuns({ kind: 'team', teamId: team.id, limit: 1 })[0];
+    assert.match(fs.readFileSync(path.join(latestRun.log_dir, 'agent.log'), 'utf8'), /suppressed duplicate user question \(pending within 24 hours\)/);
+  } finally {
+    store.close();
+  }
+});
+
 test('member prose answer is kept as an issues summary and logged', async () => {
   const ws = makeWorkspace();
   const config = loadConfig(ws.configPath);

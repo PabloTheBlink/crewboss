@@ -220,7 +220,7 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.say',
     mcp: 'member_say',
-    description: 'Deliver a message to a member mailbox (makes the member due on the next tick).',
+    description: 'Deliver a message to a member inbox, or to the team thread when addressing its lead.',
     inputSchema: schema({
       id: memberId,
       text,

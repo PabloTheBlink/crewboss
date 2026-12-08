@@ -150,7 +150,26 @@ function agentsSection(config) {
   return `# Agents\n\n${lines.join('\n')}\n\nWhen a task matches an agent's speciality (code, design, content, etc.), launch it with \`crewboss agent <name> "<task with all context it needs>"\` instead of doing the work yourself; tell the user in one short message and check the result in a later round. Do the work yourself only when it is quick or no agent fits.`;
 }
 
-function teamFrame(team, lead = null, policy = {}) {
+function unansweredUserQuestions(messages = []) {
+  const lastUserMessageId = messages.reduce((latest, message) =>
+    message.direction === 'in' && message.origin === 'user' ? Math.max(latest, Number(message.id) || 0) : latest, 0);
+  const seen = new Set();
+  return messages.filter((message) => {
+    if (message.direction !== 'out' || message.kind !== 'question' || Number(message.id) <= lastUserMessageId) return false;
+    const key = String(message.text).toLowerCase().replace(/\s+/g, ' ').trim();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function pendingQuestionsSection(questions = []) {
+  if (!questions.length) return null;
+  const lines = questions.map((question) => `- ${question.at}: ${String(question.text).replace(/\s+/g, ' ').trim()}`);
+  return `# Pending user questions\n\n${lines.join('\n')}\n\nDo not ask again a question that is already pending. At most send one reminder per pending question in any 24-hour period. If the user has not answered yet, wait rather than repeating the question.`;
+}
+
+function teamFrame(team, lead = null, policy = {}, pendingQuestions = []) {
   const leadName = lead?.name ?? team.name;
   const heartbeat = policy.heartbeatMinutes ?? 180;
   const maxMessages = policy.maxMessagesPerTurn ?? 1;
@@ -159,6 +178,8 @@ function teamFrame(team, lead = null, policy = {}) {
     `# Team: ${team.name}`,
     `You are ${leadName}, lead of team ${team.name}. You own recurring tasks and ${routed ? `send proactive updates to the lead of ${policy.coordinatorTeam}` : 'talk directly to the user in natural language'}. Manage your team toward its goal instead of doing all the work yourself: delegate to members, create or adjust tasks, and report only results and decisions.`,
   ];
+  const pending = pendingQuestionsSection(pendingQuestions);
+  if (pending) parts.push(pending);
   if (team.goal?.trim()) {
     parts.push(`Your team's goal: ${team.goal.trim()}`);
   }
@@ -240,6 +261,15 @@ function formatTeamMembers(members, now = new Date()) {
   return lines.join('\n');
 }
 
+function formatLeadOpenTasks(members) {
+  const tasks = (members.find((member) => member.lead)?.open_tasks ?? [])
+    .filter((task) => task.status === 'open' || task.status === 'in_progress');
+  if (!tasks.length) return "# Lead's open tasks\n\nNone.";
+  return `# Lead's open tasks\n\n${tasks.map((task) =>
+    `- #${task.id} [${task.status}, priority: ${task.priority}, due: ${task.due ?? 'none'}] ${task.title}${task.project ? ` (project: ${task.project})` : ''}`
+  ).join('\n')}`;
+}
+
 function formatTeamTasks(tasks) {
   if (!tasks.length) return '# Recurring tasks\n\nNone.';
   const lines = ['# Recurring tasks', ''];
@@ -259,8 +289,10 @@ function formatTeamTasks(tasks) {
   return lines.join('\n');
 }
 
-function memberFrame(member, team = null, lead = null, policy = {}, teammates = []) {
+function memberFrame(member, team = null, lead = null, policy = {}, teammates = [], pendingQuestions = []) {
   const parts = [`# Member: ${member.name}`];
+  const pending = pendingQuestionsSection(pendingQuestions);
+  if (pending) parts.push(pending);
   if (team && member.lead) {
     parts.push(`You are ${member.name}, lead of team ${team.name}. Read your inbox and assigned open tasks, take action, and report back.`);
   } else if (team) {
@@ -424,12 +456,14 @@ function formatMemberOpenTasks(tasks, currentTaskId = null, { hasLead = false } 
 
 export function buildTeamPrompt(config, team, { lead = null, persona = null, mode = 'write', members = [], otherTeams = [],
   tasks = [], brief = false, memory = '', messages = [], unread = [], updates = [], memberUpdates = [], proposals = [],
-  wakeReasons = [], heldMessages = [], now = new Date() } = {}) {
+  wakeReasons = [], heldMessages = [], pendingQuestions = null, now = new Date() } = {}) {
   const parts = [];
+  const unresolvedQuestions = pendingQuestions ?? unansweredUserQuestions(messages);
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
-  parts.push(teamFrame(team, lead, config.policy));
+  parts.push(teamFrame(team, lead, config.policy, unresolvedQuestions));
   parts.push(formatTeamMembers(members, now));
+  if (lead) parts.push(formatLeadOpenTasks(members));
   if (proposals.length) parts.push(`# Pending role proposals\n\n${proposals.map((p) => `- #${p.id} ${p.member_name}: ${clipChars(p.text, 500)}; approve with \`crewboss proposal approve ${p.id}\` or reject with \`crewboss proposal reject ${p.id}\``).join('\n')}`);
   const agents = agentsSection(config);
   if (agents) parts.push(agents);
@@ -463,11 +497,12 @@ export function buildTeamPrompt(config, team, { lead = null, persona = null, mod
 
 export function buildMemberPrompt(config, member, { persona = null, team = null, lead = null, mode = 'write',
   memory = '', runs = [], openTasks = [], currentTask = undefined, currentTaskComments = [],
-  messages = [], unread = [], wakeReasons = [], teammates = [], now = new Date() } = {}) {
+  messages = [], unread = [], wakeReasons = [], teammates = [], pendingQuestions = null, now = new Date() } = {}) {
   const parts = [];
+  const unresolvedQuestions = pendingQuestions ?? unansweredUserQuestions(messages);
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
-  parts.push(memberFrame(member, team, lead, config.policy, teammates));
+  parts.push(memberFrame(member, team, lead, config.policy, teammates, unresolvedQuestions));
   if (memory.trim()) parts.push(memory.trim());
   if (runs.length) {
     const [latest, ...older] = runs.slice(0, 5);

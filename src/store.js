@@ -1687,6 +1687,29 @@ export class Store {
       .all(...params, limit).map((row) => ({ ...row }));
   }
 
+  listPendingUserQuestions(ownerKind, ownerId, { since = null } = {}) {
+    const where = ["q.owner_kind = ?", 'q.owner_id = ?', "q.direction = 'out'", "q.kind = 'question'"];
+    const params = [ownerKind, String(ownerId)];
+    if (since !== null) {
+      where.push('julianday(q.at) >= julianday(?)');
+      params.push(since);
+    }
+    return this.db.prepare(`SELECT q.* FROM messages q
+      WHERE ${where.join(' AND ')}
+        AND NOT EXISTS (
+          SELECT 1 FROM messages reply WHERE reply.owner_kind = q.owner_kind AND reply.owner_id = q.owner_id
+            AND reply.direction = 'in' AND reply.origin = 'user' AND reply.id > q.id
+        )
+      ORDER BY q.id`).all(...params).map((row) => ({ ...row }));
+  }
+
+  listQuestionsInMinute(ownerKind, ownerId, minuteStart, minuteEnd) {
+    return this.db.prepare(`SELECT * FROM messages
+      WHERE owner_kind = ? AND owner_id = ? AND direction = 'out' AND kind = 'question'
+        AND julianday(at) >= julianday(?) AND julianday(at) < julianday(?)
+      ORDER BY id`).all(ownerKind, String(ownerId), minuteStart, minuteEnd).map((row) => ({ ...row }));
+  }
+
   countProactiveTeamMessages(teamId, localDay) {
     return this.db.prepare(`SELECT COUNT(*) AS count FROM messages
       WHERE owner_kind = 'team' AND owner_id = ? AND direction = 'out'
@@ -2348,13 +2371,36 @@ export class Store {
     return !woke;
   }
 
-  listDueTeams(due, { errorBackoffMinutes = 30 } = {}) {
+  listDueTeams(due, { errorBackoffMinutes = 30, workIntervalMinutes = 60 } = {}) {
+    const nowIso = due instanceof Date ? due.toISOString() : due;
+    const interval = Number(workIntervalMinutes);
+    const params = [nowIso];
+    let leadInboxDue = `EXISTS (
+      SELECT 1 FROM messages msg
+      JOIN members lead ON lead.id = msg.owner_id AND lead.team_id = t.id AND lead.lead = 1
+      WHERE msg.owner_kind = 'member' AND msg.direction = 'in' AND msg.read_at IS NULL
+    )`;
+    let leadTasksDue = '0';
+    if (Number.isFinite(interval) && interval > 0) {
+      const cutoff = new Date(Date.parse(nowIso) - interval * 60_000).toISOString();
+      params.push(cutoff);
+      leadTasksDue = `EXISTS (
+        SELECT 1 FROM tasks tk
+        JOIN members lead ON lead.id = tk.member_id AND lead.team_id = t.id AND lead.lead = 1
+        WHERE tk.recurrence IS NULL AND tk.status IN ('open', 'in_progress')
+      ) AND NOT EXISTS (
+        SELECT 1 FROM runs r WHERE r.kind = 'team' AND r.team_id = t.id AND r.dry_run = 0
+          AND julianday(r.started_at) > julianday(?)
+      )`;
+    }
     return this.db.prepare(`${TEAM_SELECT}
       WHERE t.paused_at IS NULL AND (
         EXISTS (SELECT 1 FROM messages m WHERE m.owner_kind = 'team' AND m.owner_id = t.id AND m.direction = 'in' AND m.read_at IS NULL)
         OR (t.next_check_at IS NOT NULL AND julianday(t.next_check_at) <= julianday(?))
+        OR ${leadInboxDue}
+        OR (${leadTasksDue})
       )
-      ORDER BY t.next_check_at, t.created_at, t.id`).all(due).map(teamRow)
+      ORDER BY t.next_check_at, t.created_at, t.id`).all(...params).map(teamRow)
       .filter((team) => !this.isInErrorBackoff('team', team.id, { now: due, baseMinutes: errorBackoffMinutes }));
   }
 
@@ -2465,14 +2511,14 @@ export class Store {
     )`;
     if (!Number.isFinite(interval) || interval <= 0) {
       return this.db.prepare(`${MEMBER_SELECT}
-        WHERE m.paused_at IS NULL
+        WHERE m.lead = 0 AND m.paused_at IS NULL
           AND (m.team_id IS NULL OR t.paused_at IS NULL)
           AND ${inboxDue}
         ORDER BY m.created_at, m.id`).all().map(memberRow);
     }
     const cutoff = new Date(Date.parse(nowIso) - interval * 60_000).toISOString();
     return this.db.prepare(`${MEMBER_SELECT}
-      WHERE m.paused_at IS NULL
+      WHERE m.lead = 0 AND m.paused_at IS NULL
         AND (m.team_id IS NULL OR t.paused_at IS NULL)
         AND (
           ${inboxDue}
@@ -2701,7 +2747,7 @@ export class Store {
       updated_at = ? WHERE id = ?`).run(now, taskId, now, nextCheckAt, taskId, status, status, now, now, taskId);
   }
 
-  #updateTeamAfterRun(teamId, { digest, nextCheckAt, readMessageIds = [], readUpdateIds = [], readLeadUpdateIds = [] }, now) {
+  #updateTeamAfterRun(teamId, { digest, nextCheckAt, readMessageIds = [], readUpdateIds = [], readLeadMessageIds = [] }, now) {
     if (digest !== undefined) this.db.prepare('UPDATE teams SET digest = ? WHERE id = ?').run(digest, teamId);
     const markRead = this.db.prepare("UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'team' AND owner_id = ? AND direction = 'in' AND read_at IS NULL");
     for (const id of readMessageIds) markRead.run(now, id, teamId);
@@ -2711,11 +2757,11 @@ export class Store {
         AND owner_id IN (SELECT t.id FROM tasks t JOIN members m ON m.id = t.member_id WHERE m.team_id = ?)`);
       for (const id of readUpdateIds) markUpdateRead.run(now, id, teamId);
     }
-    if (readLeadUpdateIds.length) {
-      const markLeadUpdateRead = this.db.prepare(`UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'member'
-        AND direction = 'in' AND kind IN ('update', 'question') AND read_at IS NULL
+    if (readLeadMessageIds.length) {
+      const markLeadMessageRead = this.db.prepare(`UPDATE messages SET read_at = ? WHERE id = ? AND owner_kind = 'member'
+        AND direction = 'in' AND read_at IS NULL
         AND owner_id IN (SELECT id FROM members WHERE team_id = ? AND lead = 1)`);
-      for (const id of readLeadUpdateIds) markLeadUpdateRead.run(now, id, teamId);
+      for (const id of readLeadMessageIds) markLeadMessageRead.run(now, id, teamId);
     }
     this.db.prepare(`UPDATE teams SET
       next_check_at = CASE WHEN EXISTS (SELECT 1 FROM messages WHERE owner_kind = 'team' AND owner_id = ? AND direction = 'in' AND read_at IS NULL)
@@ -2912,7 +2958,7 @@ export class Store {
 
   finishRun(id, { status, tool = null, model = undefined, exitCode = null, summary = '', logDir = undefined,
     actions = undefined, nextCheckAt = undefined, endedAt = isoNow(), digest = undefined,
-    readMessageIds = [], readUpdateIds = [], readLeadUpdateIds = [] }) {
+    readMessageIds = [], readUpdateIds = [], readLeadMessageIds = [] }) {
     const started = this.runStarts.get(id);
     this.runStarts.delete(id);
     const duration = started === undefined ? null : Date.now() - started;
@@ -2932,7 +2978,7 @@ export class Store {
     if (!reported) {
       readMessageIds = [];
       readUpdateIds = [];
-      readLeadUpdateIds = [];
+      readLeadMessageIds = [];
     }
     const finish = () => {
       this.db.prepare(`UPDATE runs SET status = ?, tool = ?, model = COALESCE(?, model), exit_code = ?, summary = ?, ended_at = ?, duration_ms = ?,
@@ -2940,7 +2986,7 @@ export class Store {
         .run(status, tool, model ?? null, exitCode, summary, endedAt, duration, logDir ?? null,
           ...(this.version >= 21 ? [actions === undefined ? null : JSON.stringify(actions), nextCheckAt ?? null] : []), id);
       if (taskId) this.#updateTaskAfterRun(taskId, { status, digest, nextCheckAt, readMessageIds }, endedAt);
-      if (teamId) this.#updateTeamAfterRun(teamId, { digest, nextCheckAt, readMessageIds, readUpdateIds, readLeadUpdateIds }, endedAt);
+      if (teamId) this.#updateTeamAfterRun(teamId, { digest, nextCheckAt, readMessageIds, readUpdateIds, readLeadMessageIds }, endedAt);
       if (memberId) this.#updateMemberAfterRun(memberId, { readMessageIds }, endedAt);
     };
     if (taskId || teamId || memberId) inTransaction(this.db, finish);

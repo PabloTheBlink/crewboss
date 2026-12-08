@@ -163,6 +163,20 @@ function routeOutgoingMessages(db, target, {
   const isNonLead = Boolean(team && member && !member.lead && lead);
   const isLead = Boolean(team && member?.lead);
   const outgoing = [];
+  const normalizeQuestion = (text) => String(text).normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 80);
+  const duplicateQuestion = (ownerKind, ownerId, text) => {
+    const fingerprint = normalizeQuestion(text);
+    if (!fingerprint) return null;
+    const atMs = Date.parse(endedIso);
+    const since = new Date(atMs - 24 * 60 * 60_000).toISOString();
+    const pending = db.listPendingUserQuestions(ownerKind, ownerId, { since });
+    if (pending.some((message) => normalizeQuestion(message.text) === fingerprint)) return 'pending within 24 hours';
+    const minuteStart = new Date(Math.floor(atMs / 60_000) * 60_000).toISOString();
+    const minuteEnd = new Date(Math.floor(atMs / 60_000) * 60_000 + 60_000).toISOString();
+    if (db.listQuestionsInMinute(ownerKind, ownerId, minuteStart, minuteEnd)
+      .some((message) => normalizeQuestion(message.text) === fingerprint)) return 'already sent in the same minute';
+    return null;
+  };
 
   const routedLead = (name) => {
     const destination = db.getTeam(name);
@@ -180,6 +194,18 @@ function routeOutgoingMessages(db, target, {
       outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: 'update', text, author, at: endedIso }));
       toLead(policy.coordinatorTeam, `${team.name}: ${text}`, messageKind === 'question' ? 'question' : 'update');
       return;
+    }
+    if (messageKind === 'question') {
+      const duplicate = duplicateQuestion('team', team.id, text);
+      if (duplicate) {
+        db.deliver('team', team.id, {
+          direction: 'out', kind: 'update',
+          text: `Question kept internal because it was suppressed (${duplicate}): ${text}`,
+          author, origin: 'agent', at: endedIso, readAt: endedIso,
+        });
+        fs.appendFileSync(path.join(runDir, 'agent.log'), `Warning: suppressed duplicate user question (${duplicate}): ${text}\n`);
+        return;
+      }
     }
     const proactive = messageKind === 'message' && !userReply && Boolean(policy.coordinatorTeam) &&
       team.id === db.getTeam(policy.coordinatorTeam)?.id;
@@ -421,7 +447,7 @@ export async function executeRound(config, spec, options = {}) {
     let warning = null;
     let unreadIds = [];
     let readUpdateIds = [];
-    let readLeadUpdateIds = [];
+    let readLeadMessageIds = [];
     let collected = '';
     let collectPath = null;
     let publishedReference = null;
@@ -465,7 +491,7 @@ export async function executeRound(config, spec, options = {}) {
       const { prompt, attachment = null, session = null, extraDryRun = {} } = promptResult;
       unreadIds = promptResult.unreadIds ?? [];
       readUpdateIds = promptResult.readUpdateIds ?? [];
-      readLeadUpdateIds = promptResult.readLeadUpdateIds ?? [];
+      readLeadMessageIds = promptResult.readLeadMessageIds ?? [];
       collected = promptResult.collected ?? '';
       collectPath = promptResult.collectPath ?? null;
 
@@ -620,7 +646,7 @@ export async function executeRound(config, spec, options = {}) {
       exitCode: agentExit,
       readMessageIds: unreadIds,
       readUpdateIds,
-      readLeadUpdateIds,
+      readLeadMessageIds,
       endedAt: endedIso,
     }, { event: Boolean(spec.recordEvents), answerPath: fs.existsSync(answerPath) ? answerPath : null });
 
@@ -887,6 +913,7 @@ export async function runMember(config, member, options = {}) {
           currentTask: focusTask,
           currentTaskComments: focusComments.slice(-5),
           messages: storeRef.listMessages('member', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
+          pendingQuestions: storeRef.listPendingUserQuestions('member', current.id),
           unread, wakeReasons, teammates: team ? storeRef.listMembers({ teamId: team.id }) : [], now,
         });
         return { prompt, unreadIds: allUnread.map((m) => m.id) };
@@ -984,8 +1011,10 @@ export async function runTeam(config, team, options = {}) {
           ...(lead?.role ? [`persona:${lead.role}`] : []),
         ];
         const updates = storeRef.unreadTeamUpdates(current.id);
-        const memberUpdates = lead ? storeRef.unreadMessages('member', lead.id)
-          .filter((m) => m.kind === 'update' || m.kind === 'question') : [];
+        const leadInbox = lead ? storeRef.unreadMessages('member', lead.id) : [];
+        const memberUpdates = leadInbox.filter((m) => m.kind !== 'wake');
+        const memberWakeReasons = leadInbox.filter((m) => m.kind === 'wake' && m.text.trim() !== '')
+          .map((m) => `lead inbox: ${m.text.trim()}`);
         isBrief = Boolean(options.brief || (unread.length === 0 && isBriefDue(current, now)));
         const teamMembers = storeRef.listMembers({ teamId: current.id });
         const memberLatestRuns = storeRef.listLatestRunsByMember(teamMembers.map((m) => m.id));
@@ -1026,9 +1055,10 @@ export async function runTeam(config, team, options = {}) {
         const prompt = buildTeamPrompt(config, fullTeam, {
           lead, persona, mode, members, otherTeams: storeRef.listTeams(), tasks, brief: isBrief, proposals,
           heldMessages,
+          pendingQuestions: storeRef.listPendingUserQuestions('team', current.id),
           memory: memorySection(storeRef, scopes, config.memoryMaxBytes),
           messages: storeRef.listMessages('team', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
-          unread, updates, memberUpdates, wakeReasons, now,
+          unread, updates, memberUpdates, wakeReasons: [...wakeReasons, ...memberWakeReasons], now,
         });
         const lastRun = storeRef.listRuns({ kind: 'team', teamId: current.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
         const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now, randomUUID, sessionWindows(config)) : null;
@@ -1037,7 +1067,7 @@ export async function runTeam(config, team, options = {}) {
           session,
           unreadIds: allUnread.map((m) => m.id),
           readUpdateIds: updates.map((m) => m.id),
-          readLeadUpdateIds: memberUpdates.map((m) => m.id),
+          readLeadMessageIds: leadInbox.map((m) => m.id),
         };
       },
       afterRun: ({ db: storeRef, runDir, status, summary, actions, report, warning, endedDate, endedIso, outgoing }) => {

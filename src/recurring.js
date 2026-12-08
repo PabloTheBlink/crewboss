@@ -666,8 +666,11 @@ export function sayToMember(config, db, memberIdOrName, text, { now = new Date()
   const member = db.getMember(memberIdOrName);
   if (!member) throw new Error(`member not found: ${memberIdOrName}`);
   const validated = validateMessage(text);
-  captureRuleFromMessage(db, `member:${member.id}`, validated, now);
-  return db.deliver('member', member.id, {
+  const team = member.lead && member.team_id ? db.getTeam(member.team_id) : null;
+  const ownerKind = team ? 'team' : 'member';
+  const ownerId = team?.id ?? member.id;
+  captureRuleFromMessage(db, team ? `team:${team.id}` : `member:${member.id}`, validated, now);
+  return db.deliver(ownerKind, ownerId, {
     direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author),
     origin: env.CREWBOSS_RUN_ID ? 'agent' : 'user', at: now,
   });

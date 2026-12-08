@@ -122,7 +122,10 @@ export async function tick(config, options = {}) {
 
     // 4. Spawn detached due team rounds (including daily briefs), each guarded by its own lock.
     const dueTeams = new Map();
-    for (const team of db.listDueTeams(nowIso, { errorBackoffMinutes })) dueTeams.set(team.id, team);
+    for (const team of db.listDueTeams(nowIso, {
+      errorBackoffMinutes,
+      workIntervalMinutes: config.policy?.memberWorkIntervalMinutes ?? 60,
+    })) dueTeams.set(team.id, team);
     for (const team of db.listTeams()) {
       if (!isBriefDue(team, now) || dueTeams.has(team.id)) continue;
       const lastRun = db.listRuns({ kind: 'team', teamId: team.id, limit: 1 })[0];
