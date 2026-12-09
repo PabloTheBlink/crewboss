@@ -1561,8 +1561,10 @@ export class Store {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     try {
       this.db = new DatabaseSync(file);
-      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
     } catch (err) {
+      try { this.db?.close(); } catch {}
       throw new StoreError(`cannot open ${file}: ${err.message}`);
     }
     this.closed = false;
