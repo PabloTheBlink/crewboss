@@ -63,6 +63,24 @@ function nextRetryIso(nowDate, priorAttempts) {
 }
 
 /**
+ * Findings store local task ids, but an extension only understands its own refs. Swap each one
+ * for the ref synced to that extension and drop it when there is none: sending a local id makes
+ * remote validators reject the whole report, so the link is lost either way but the report survives.
+ */
+function findingsWithExtensionRefs(payload, store, extension) {
+  if (!Array.isArray(payload?.findings)) return payload;
+  return {
+    ...payload,
+    findings: payload.findings.map((finding) => {
+      if (!finding || typeof finding !== 'object' || finding.task === undefined) return finding;
+      const { task, ...rest } = finding;
+      const ref = task === null ? null : store.getTaskRef(task, extension);
+      return ref ? { ...rest, task: ref } : rest;
+    }),
+  };
+}
+
+/**
  * Best-effort delivery of due outbox entries. Never throws: extension errors are logged to
  * `stderr` and recorded on the outbox row for retry by `tick`.
  * Returns `{ delivered, failed, reportRef, reportRefs }`.
@@ -124,7 +142,7 @@ export async function flushOutbox(config, store, {
         store.markOutboxDelivered(entry.id, nowIso);
         delivered += 1;
       } else if (entry.op === 'publish_report') {
-        const ref = await ext.publishReport(entry.payload);
+        const ref = await ext.publishReport(findingsWithExtensionRefs(entry.payload, store, entry.extension));
         if (ref !== undefined && ref !== null) {
           reportRefs.set(entry.id, ref);
           if (reportRef === null) reportRef = ref;

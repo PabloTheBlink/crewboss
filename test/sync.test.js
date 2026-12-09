@@ -406,6 +406,27 @@ test('listSyncProjects returns store projects and merges display names from exte
   store.close();
 });
 
+test('flushOutbox sends a finding task as the extension ref and drops a local id with no ref', async () => {
+  const { root, configPath } = makeWorkspace();
+  const config = loadConfig(configPath);
+  const store = openStore(root);
+  const task = store.createTask({ project: 'web', title: 'T' });
+  store.setTaskRef(task.id, 'ext', 'R-9', '2026-12-09T10:00:00.000Z');
+  store.recordReport({
+    project: 'web', source: 'audit', title: 'Report', status: 'issues', summary: 's', body: 'b',
+    findings: [
+      { severity: 'high', title: 'Synced', evidence: 'e', proposal: 'p', task: task.id },
+      { severity: 'low', title: 'Unsynced', evidence: 'e', proposal: 'p', task: 'ffffffff' },
+    ],
+  }, { syncExtensions: ['ext'] });
+  const ext = fakeSyncExtension();
+  const res = await flushOutbox(config, store, { extensions: { ext }, stderr: sink() });
+  assert.equal(res.failed, 0);
+  const [report] = ext.reports();
+  assert.deepEqual(report.findings.map((f) => f.task), ['R-9', undefined]);
+  store.close();
+});
+
 test('flushOutbox marks unsupported optional ops as delivered without retrying', async () => {
   const { root, configPath } = makeWorkspace();
   const config = loadConfig(configPath);

@@ -233,7 +233,7 @@ test('large collected data goes as an attachment path instead of inline', async 
 // 12 (was 14). issues create deduplicated tasks and one report linking them
 test('issues create deduplicated tasks and one report linking them', async () => {
   const ctx = setup();
-  const existing = ctx.store.createTask({ title: 'Known', project: 'project-20', member_id: ctx.task.member_id });
+  ctx.store.createTask({ title: 'Known', project: 'project-20', member_id: ctx.task.member_id });
   const findings = [
     { title: 'Known', severity: 'high', evidence: 'e', proposal: 'p' },
     { title: 'New one', severity: 'medium', evidence: 'e', proposal: 'p' },
@@ -247,7 +247,7 @@ test('issues create deduplicated tasks and one report linking them', async () =>
   assert.ok(created);
   const reports = ctx.sync.reports();
   assert.equal(reports.length, 1);
-  assert.deepEqual(reports[0].findings.map((f) => f.task), [existing.id, created.id, created.id, undefined]);
+  assert.deepEqual(reports[0].findings.map((f) => f.task), [undefined, 'ext-1', 'ext-1', undefined]);
   assert.match(reports[0].body, /^Markdown body/);
   assert.ok(!reports[0].body.includes('```json'));
   ctx.store.close();
