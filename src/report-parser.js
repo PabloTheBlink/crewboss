@@ -32,18 +32,27 @@ export function parseReport(answer, {
   heartbeatMinutes = 180, defaultNextCheckMinutes = 1440,
 } = {}) {
   const blocks = [...answer.matchAll(JSON_BLOCK_RE)];
-  if (!blocks.length) {
-    if (kind === 'member' && text(answer)) {
+  let source;
+  if (blocks.length) {
+    source = blocks.at(-1)[1];
+  } else {
+    const trimmed = answer.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      source = trimmed;
+    } else if (kind === 'member' && text(answer)) {
       return {
         status: 'issues', summary: Array.from(answer.trim()).slice(0, 600).join(''),
         findings: [], actions: [], memory: [], messages: [], nextCheckAt: null,
         warning: 'no JSON report; prose answer kept as summary',
       };
+    } else {
+      throw new Error('missing fenced JSON report');
     }
-    throw new Error('missing fenced JSON report');
   }
   let raw;
-  try { raw = JSON.parse(blocks.at(-1)[1]); } catch (err) { throw new Error(`malformed JSON report: ${err.message}`); }
+  try { raw = JSON.parse(source); } catch (err) {
+    throw new Error(`malformed JSON report: ${err.message}`);
+  }
   if (!isObject(raw)) throw new Error(`${kind} report must be a JSON object`);
 
   const isTeam = kind === 'team';
@@ -61,7 +70,9 @@ export function parseReport(answer, {
   if (raw.messages !== undefined && (!Array.isArray(raw.messages) || !raw.messages.every(text))) {
     throw new Error(`${kind} report needs messages array`);
   }
-  if (raw.question !== undefined && !text(raw.question)) throw new Error(`${kind} report question must not be empty`);
+  // Models often echo the template's `"question": ""` when they have nothing to ask;
+  // treat it as no question instead of failing the whole round.
+  if (raw.question !== undefined && !text(raw.question)) delete raw.question;
   const warnings = [];
   if (raw.question && status === 'done') {
     status = 'active';

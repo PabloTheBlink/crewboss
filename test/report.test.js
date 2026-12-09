@@ -27,6 +27,12 @@ test('parses a valid JSON report and uses the last block', () => {
   assert.equal(report.notify.send, true);
 });
 
+test('parses a valid root JSON report without a fenced block', () => {
+  const report = parseReport(JSON.stringify({ status: 'issues', summary: 'One error', findings: [finding('Bad URL')] }));
+  assert.equal(report.summary, 'One error');
+  assert.equal(report.findings[0].title, 'Bad URL');
+});
+
 test('keeps prose only member answers as an issues summary', () => {
   const prose = `  ${'A'.repeat(650)}  `;
   const parsed = parseReport(prose, { kind: 'member' });
@@ -51,8 +57,16 @@ test('keeps done reports with questions open for tasks and members', () => {
   }
 });
 
+test('treats a blank team report question as absent instead of failing the round', () => {
+  const parsed = parseReport(answerWith({ status: 'active', summary: 'No updates', question: '' }), { kind: 'team' });
+  assert.equal(parsed.status, 'active');
+  assert.equal(parsed.question, undefined);
+  assert.equal(parsed.summary, 'No updates');
+});
+
 test('rejects a malformed JSON report', () => {
   assert.throws(() => parseReport('```json\n{oops}\n```'), /malformed/);
+  assert.throws(() => parseReport('{"status":"issues","summary":}'), /malformed/);
 });
 
 test('rejects error or skipped statuses from the agent', () => {

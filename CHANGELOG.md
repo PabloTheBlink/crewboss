@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Team and member rounds no longer fail when the report echoes the template's empty `question`: a blank question is treated as no question instead of aborting the round.
 - Teams, members, and tasks whose round ends in `error` or `skipped` now back off (`policy.error_backoff_minutes`, default 30, doubling per consecutive failure up to 240, reset by an `ok`/`issues` round) instead of retrying every tick; a new user message wakes them once.
 - Team leads no longer receive separate member shifts: lead inbox messages and assigned one-off tasks wake the team, whose round includes and consumes the lead's inbox and open tasks.
 - Team and member prompts show unanswered user questions; duplicate user-facing questions are kept internal and logged instead of being delivered again.
