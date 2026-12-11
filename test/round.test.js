@@ -140,6 +140,34 @@ test('member prose answer is kept as an issues summary and logged', async () => 
   }
 });
 
+test('team round persists every quota-skipped candidate before any runner attempt', async () => {
+  const ws = makeWorkspace({ tiers: {
+    small: [{ tool: 'agy', model: 'flash' }, { tool: 'codex', model: 'gpt-luna' }],
+    medium: [{ tool: 'agy', model: 'flash' }, { tool: 'codex', model: 'gpt-luna' }],
+    large: [{ tool: 'agy', model: 'flash' }],
+  } });
+  const config = loadConfig(ws.configPath);
+  const store = openStore(ws.root);
+  try {
+    const team = store.createTeam({ name: 'Research', brief_at: null }, retryAt);
+    let attempts = 0;
+    const result = await runTeam(config, team, {
+      store,
+      quota: async () => '5h 99%',
+      launch: async () => { attempts += 1; throw new Error('must not launch'); },
+      stdout: sink(), stderr: sink(),
+    });
+    assert.equal(result, 0);
+    assert.equal(attempts, 0);
+    const run = store.listRuns({ kind: 'team', limit: 1 })[0];
+    const log = fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8');
+    assert.match(log, /Skipped candidate: tool=agy model=flash; reason=quota limit exceeded: 5h 99%/);
+    assert.match(log, /Skipped candidate: tool=codex model=gpt-luna; reason=quota limit exceeded: 5h 99%/);
+  } finally {
+    store.close();
+  }
+});
+
 test('single round pipeline executes agent, recurring task, member shift, and team round', async () => {
   const ws = makeWorkspace();
   const config = loadConfig(ws.configPath);

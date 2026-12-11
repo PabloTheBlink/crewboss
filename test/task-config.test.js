@@ -98,6 +98,12 @@ test('allowed_tools and options are accepted for config tasks', () => {
   assert.throws(() => load([{ ...RECURRING_TASK, options: [] }]), /options must be an object/);
 });
 
+test('temporary_codex_home is opt-in and must be boolean', () => {
+  assert.equal(load([RECURRING_TASK])[0].temporary_codex_home, undefined);
+  assert.equal(load([{ ...RECURRING_TASK, temporary_codex_home: true }])[0].temporary_codex_home, true);
+  assert.throws(() => load([{ ...RECURRING_TASK, temporary_codex_home: 'yes' }]), /temporary_codex_home must be a boolean/);
+});
+
 // 10. disallowed_tools is accepted for routines and defaults to an empty list
 test('disallowed_tools is accepted for config tasks and defaults to an empty list', () => {
   assert.deepEqual(load([RECURRING_TASK])[0].disallowed_tools, []);

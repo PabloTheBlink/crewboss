@@ -90,6 +90,13 @@ export function skippedReasons(skipped) {
   return skipped.map((item) => `${formatCandidateLabel(item.candidate)}: ${item.reason}`).join('; ');
 }
 
+function recordSkippedCandidates(runDir, skipped, label = 'candidate') {
+  if (!runDir || !skipped.length) return;
+  const lines = skipped.map(({ candidate, reason }) =>
+    `Skipped ${label}: tool=${candidate.tool} model=${candidate.model}${candidate.effort ? ` effort=${candidate.effort}` : ''}; reason=${reason}`);
+  fs.appendFileSync(path.join(runDir, 'agent.log'), `${lines.join('\n')}\n`);
+}
+
 function tail(file, chars) {
   try { return fs.readFileSync(file, 'utf8').slice(-chars); }
   catch { return ''; }
@@ -365,11 +372,12 @@ export async function executeRound(config, spec, options = {}) {
         warn: (message) => stderr.write(`${message}\n`),
       });
       if (!usable.length) {
-        const { id } = beginRound(db, {
+        const { id, runDir } = beginRound(db, {
           kind: 'agent', name: spec.name, memberId: spec.ownerIds?.memberId ?? null,
-          runId: spec.runId ?? null, dryRun, workDir: spec.workDir,
+          base: spec.logBase, runId: spec.runId ?? null, dryRun, workDir: spec.workDir,
           notify: spec.notify ?? null, preflightRequired: spec.preflightRequired ?? false,
         });
+        recordSkippedCandidates(runDir, skipped);
         finishRound(db, id, {
           status: 'skipped', exitCode: 1, summary: `No usable agent candidate: ${skippedReasons(skipped)}`,
         }, { event: true });
@@ -382,6 +390,7 @@ export async function executeRound(config, spec, options = {}) {
         base: spec.logBase, runId: spec.runId ?? null, dryRun, workDir: spec.workDir,
         notify: spec.notify ?? null, preflightRequired: spec.preflightRequired ?? false,
       });
+      recordSkippedCandidates(runDir, skipped);
       const prepared = await spec.prepare({ db, runId: id, runDir, usable, skipped, now: new Date(nowMs()) });
       const { prompt, attachment = null } = prepared;
       try {
@@ -464,6 +473,7 @@ export async function executeRound(config, spec, options = {}) {
 
       let deepCandidates = [];
       let deepNote = null;
+      let allSkipped = [...skipped];
       if (spec.selection.deep) {
         const plan = spec.selection.deep.plan({ db, runId, now: new Date(nowMs()) });
         if (plan.deep) {
@@ -473,6 +483,7 @@ export async function executeRound(config, spec, options = {}) {
             quota: check,
             which,
           });
+          allSkipped = [...deepSel.skipped, ...allSkipped];
           if (deepSel.usable.length) {
             deepCandidates = deepSel.usable;
             usable = [...deepSel.usable, ...usable];
@@ -484,6 +495,7 @@ export async function executeRound(config, spec, options = {}) {
         }
       }
 
+      recordSkippedCandidates(runDir, allSkipped);
       promptResult = await spec.prepare({
         db, runId, runDir, usable, skipped, deepCandidates, deepNote,
         now: new Date(nowMs()), collect,
@@ -744,7 +756,9 @@ export async function runRecurringTask(config, task, options = {}) {
       notify: `task:${current.id}`,
       startedMessage: `${mode} mode${current.project ? `, project ${current.project}` : ''}`,
       recordEvents: true,
-      env: (runId) => ({ CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `task:${current.id}` }),
+      env: (runId) => ({ CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `task:${current.id}`,
+        ...(config.tasks?.find((task) => task.name === current.name)?.temporary_codex_home === true
+          ? { CREWBOSS_TEMPORARY_CODEX_HOME: '1' } : {}) }),
       timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
       parse: { kind: 'task', adaptive, memoryScopes: reportScopes, defaultNextCheckMinutes: config.policy?.defaultNextCheckMinutes },
       memory: { defaultScope: `task:${current.id}`, author: `task:${current.id}` },

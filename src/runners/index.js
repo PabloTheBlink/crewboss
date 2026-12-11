@@ -1,6 +1,8 @@
 /** CLI runners: build each tool's command, launch it, and fall back within a tier on startup failure. */
 import { spawn as nodeSpawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import { communicationNotes } from '../events.js';
@@ -83,6 +85,13 @@ export async function launch(candidate, prompt, runDir, workDir, {
 
   const answerPath = path.join(runDir, 'answer.md');
   const logFd = fs.openSync(path.join(runDir, 'agent.log'), 'a');
+  const warn = (message) => {
+    try {
+      fs.writeSync(logFd, `warning: ${message}\n`);
+    } catch {
+      try { process.stderr.write(`warning: ${message}\n`); } catch { /* preserve the child's result */ }
+    }
+  };
   let answerFd = null;
   try {
     for (const note of launchWarnings(candidate, { mode, allowedTools, disallowedTools })) fs.writeSync(logFd, `${note}\n`);
@@ -94,10 +103,74 @@ export async function launch(candidate, prompt, runDir, workDir, {
       stdio = ['ignore', logFd, logFd];
     }
     const start = performance.now();
-    const child = spawn(cmd[0], cmd.slice(1), {
-      cwd: workDir, stdio, env: withoutSessionCredentials({ ...process.env, ...env }), detached: timeoutSeconds != null,
-    });
-    const returncode = await waitForExit(child, { timeoutSeconds, kill });
+    const childEnv = withoutSessionCredentials({ ...process.env, ...env });
+    let temporaryHome = null;
+    let sourceHome = null;
+    let originalAuth = null;
+    let returncode;
+    try {
+      if (candidate.tool === 'codex' && childEnv.CREWBOSS_TEMPORARY_CODEX_HOME === '1') {
+        delete childEnv.CREWBOSS_TEMPORARY_CODEX_HOME;
+        temporaryHome = fs.mkdtempSync(path.join(os.tmpdir(), 'crewboss-codex-'));
+        fs.chmodSync(temporaryHome, 0o700);
+        sourceHome = childEnv.CODEX_HOME || path.join(os.homedir(), '.codex');
+        for (const name of ['auth.json', 'config.toml']) {
+          const source = path.join(sourceHome, name);
+          try {
+            const stat = fs.statSync(source, { bigint: true });
+            if (stat.isFile()) {
+              const target = path.join(temporaryHome, name);
+              fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
+              fs.chmodSync(target, 0o600);
+              if (name === 'auth.json') originalAuth = { content: fs.readFileSync(target), mtimeNs: stat.mtimeNs };
+            }
+          } catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+          }
+        }
+        childEnv.CODEX_HOME = temporaryHome;
+      }
+      const child = spawn(cmd[0], cmd.slice(1), {
+        cwd: workDir, stdio, env: childEnv, detached: timeoutSeconds != null,
+      });
+      returncode = await waitForExit(child, { timeoutSeconds, kill });
+    } finally {
+      if (temporaryHome) {
+        try {
+          const temporaryAuth = path.join(temporaryHome, 'auth.json');
+          if (fs.existsSync(temporaryAuth)) {
+            const content = fs.readFileSync(temporaryAuth);
+            if (!originalAuth || !content.equals(originalAuth.content)) {
+              const sourceAuth = path.join(sourceHome, 'auth.json');
+              let sourceChanged;
+              try {
+                const stat = fs.statSync(sourceAuth, { bigint: true });
+                sourceChanged = !originalAuth || stat.mtimeNs !== originalAuth.mtimeNs
+                  || !fs.readFileSync(sourceAuth).equals(originalAuth.content);
+              } catch (err) {
+                if (err.code !== 'ENOENT') throw err;
+                sourceChanged = !!originalAuth;
+              }
+              if (sourceChanged) {
+                warn('source Codex auth.json changed during run; refreshed credentials were not copied back');
+              } else {
+                const sibling = path.join(sourceHome, `.auth.json.crewboss-${process.pid}-${randomUUID()}.tmp`);
+                try {
+                  fs.writeFileSync(sibling, content, { flag: 'wx', mode: 0o600 });
+                  fs.renameSync(sibling, sourceAuth);
+                } finally {
+                  fs.rmSync(sibling, { force: true });
+                }
+              }
+            }
+          }
+        } catch (err) {
+          warn(`could not copy Codex auth.json back: ${err.message}`);
+        } finally {
+          fs.rmSync(temporaryHome, { recursive: true, force: true });
+        }
+      }
+    }
     const duration = (performance.now() - start) / 1000;
     if (answerFd !== null) {
       fs.closeSync(answerFd);

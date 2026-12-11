@@ -107,6 +107,135 @@ test('codex launch sends stdout and stderr to agent.log and leaves answer.md to 
   assert.ok(!log.includes('workspace-write sandbox may block `crewboss notify`'));
 });
 
+test('temporary Codex home is private, receives credentials, and is removed after launch', async () => {
+  const sourceHome = tmpDir();
+  fs.writeFileSync(path.join(sourceHome, 'auth.json'), '{"token":"fixture"}');
+  fs.writeFileSync(path.join(sourceHome, 'config.toml'), 'model = "fixture"');
+  const childSpawn = fakeSpawn({ stdout: 'ok' });
+  let observedHome;
+  const spawn = (...args) => {
+    observedHome = args[2].env.CODEX_HOME;
+    assert.equal(fs.statSync(observedHome).mode & 0o777, 0o700);
+    for (const name of ['auth.json', 'config.toml']) {
+      assert.equal(fs.readFileSync(path.join(observedHome, name), 'utf8'), fs.readFileSync(path.join(sourceHome, name), 'utf8'));
+      assert.equal(fs.statSync(path.join(observedHome, name)).mode & 0o777, 0o600);
+    }
+    return childSpawn(...args);
+  };
+  await launch({ tool: 'codex', model: 'gpt-sol' }, 'Prompt', tmpDir(), tmpDir(), {
+    env: { CODEX_HOME: sourceHome, CREWBOSS_TEMPORARY_CODEX_HOME: '1' },
+    spawn, which: () => '/bin/codex',
+  });
+  assert.notEqual(observedHome, sourceHome);
+  assert.equal(fs.existsSync(observedHome), false);
+  assert.equal(fs.existsSync(path.join(sourceHome, 'auth.json')), true);
+});
+
+test('temporary Codex auth.json rewritten by the child is copied back to source home', async () => {
+  const sourceHome = tmpDir();
+  const sourceAuth = path.join(sourceHome, 'auth.json');
+  const sourceConfig = path.join(sourceHome, 'config.toml');
+  fs.writeFileSync(sourceAuth, '{"token":"old"}');
+  fs.writeFileSync(sourceConfig, 'model = "old"');
+  const childSpawn = fakeSpawn({ code: 7 });
+  let temporaryHome;
+  const spawn = (...args) => {
+    temporaryHome = args[2].env.CODEX_HOME;
+    fs.writeFileSync(path.join(temporaryHome, 'auth.json'), '{"token":"refreshed"}');
+    fs.writeFileSync(path.join(temporaryHome, 'config.toml'), 'model = "new"');
+    return childSpawn(...args);
+  };
+  const result = await launch({ tool: 'codex', model: 'gpt-sol' }, 'Prompt', tmpDir(), tmpDir(), {
+    env: { CODEX_HOME: sourceHome, CREWBOSS_TEMPORARY_CODEX_HOME: '1' },
+    spawn, which: () => '/bin/codex',
+  });
+  assert.equal(result.returncode, 7);
+  assert.equal(fs.readFileSync(sourceAuth, 'utf8'), '{"token":"refreshed"}');
+  assert.equal(fs.statSync(sourceAuth).mode & 0o777, 0o600);
+  assert.equal(fs.readFileSync(sourceConfig, 'utf8'), 'model = "old"');
+  assert.equal(fs.existsSync(temporaryHome), false);
+});
+
+test('unchanged temporary Codex auth.json leaves source mtime untouched', async () => {
+  const sourceHome = tmpDir();
+  const sourceAuth = path.join(sourceHome, 'auth.json');
+  fs.writeFileSync(sourceAuth, '{"token":"old"}');
+  const oldTime = new Date('2020-01-01T00:00:00.000Z');
+  fs.utimesSync(sourceAuth, oldTime, oldTime);
+  const mtimeMs = fs.statSync(sourceAuth).mtimeMs;
+  const childSpawn = fakeSpawn();
+  let temporaryHome;
+  const spawn = (...args) => {
+    temporaryHome = args[2].env.CODEX_HOME;
+    return childSpawn(...args);
+  };
+  await launch({ tool: 'codex', model: 'gpt-sol' }, 'Prompt', tmpDir(), tmpDir(), {
+    env: { CODEX_HOME: sourceHome, CREWBOSS_TEMPORARY_CODEX_HOME: '1' },
+    spawn, which: () => '/bin/codex',
+  });
+  assert.equal(fs.statSync(sourceAuth).mtimeMs, mtimeMs);
+  assert.equal(fs.existsSync(temporaryHome), false);
+});
+
+test('concurrent source Codex auth.json change is not overwritten', async () => {
+  const sourceHome = tmpDir();
+  const sourceAuth = path.join(sourceHome, 'auth.json');
+  const runDir = tmpDir();
+  fs.writeFileSync(sourceAuth, '{"token":"old"}');
+  const childSpawn = fakeSpawn();
+  let temporaryHome;
+  const spawn = (...args) => {
+    temporaryHome = args[2].env.CODEX_HOME;
+    fs.writeFileSync(path.join(temporaryHome, 'auth.json'), '{"token":"refreshed"}');
+    fs.writeFileSync(sourceAuth, '{"token":"another process"}');
+    return childSpawn(...args);
+  };
+  await launch({ tool: 'codex', model: 'gpt-sol' }, 'Prompt', runDir, tmpDir(), {
+    env: { CODEX_HOME: sourceHome, CREWBOSS_TEMPORARY_CODEX_HOME: '1' },
+    spawn, which: () => '/bin/codex',
+  });
+  assert.equal(fs.readFileSync(sourceAuth, 'utf8'), '{"token":"another process"}');
+  assert.match(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), /warning: source Codex auth.json changed during run/);
+  assert.equal(fs.existsSync(temporaryHome), false);
+});
+
+test('temporary Codex home is removed when launch fails', async () => {
+  const sourceHome = tmpDir();
+  fs.writeFileSync(path.join(sourceHome, 'auth.json'), '{"token":"old"}');
+  let temporaryHome;
+  const spawn = (_command, _args, opts) => {
+    temporaryHome = opts.env.CODEX_HOME;
+    throw new Error('fake spawn failure');
+  };
+  await assert.rejects(launch({ tool: 'codex', model: 'gpt-sol' }, 'Prompt', tmpDir(), tmpDir(), {
+    env: { CODEX_HOME: sourceHome, CREWBOSS_TEMPORARY_CODEX_HOME: '1' },
+    spawn, which: () => '/bin/codex',
+  }), /fake spawn failure/);
+  assert.equal(fs.existsSync(temporaryHome), false);
+});
+
+test('Codex auth copy-back failure preserves child exit code and removes temporary home', async () => {
+  const sourceHome = tmpDir();
+  const runDir = tmpDir();
+  fs.writeFileSync(path.join(sourceHome, 'auth.json'), '{"token":"old"}');
+  const childSpawn = fakeSpawn({ code: 9 });
+  let temporaryHome;
+  const spawn = (...args) => {
+    temporaryHome = args[2].env.CODEX_HOME;
+    fs.rmSync(path.join(temporaryHome, 'auth.json'));
+    fs.mkdirSync(path.join(temporaryHome, 'auth.json'));
+    return childSpawn(...args);
+  };
+  const result = await launch({ tool: 'codex', model: 'gpt-sol' }, 'Prompt', runDir, tmpDir(), {
+    env: { CODEX_HOME: sourceHome, CREWBOSS_TEMPORARY_CODEX_HOME: '1' },
+    spawn, which: () => '/bin/codex',
+  });
+  assert.equal(result.returncode, 9);
+  assert.equal(fs.readFileSync(path.join(sourceHome, 'auth.json'), 'utf8'), '{"token":"old"}');
+  assert.match(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), /warning: could not copy Codex auth.json back/);
+  assert.equal(fs.existsSync(temporaryHome), false);
+});
+
 test('agy and opencode launches close stdin and capture stdout as the answer', async () => {
   for (const tool of ['agy', 'opencode']) {
     const runDir = tmpDir();

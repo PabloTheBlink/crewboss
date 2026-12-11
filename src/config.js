@@ -237,7 +237,7 @@ const CONFIG_TASK_KEYS = new Set([
   'name', 'title', 'enabled', 'member', 'role', 'team', 'schedule', 'every_minutes',
   'goal', 'prompt', 'collect', 'collect_timeout_minutes', 'timeout_minutes', 'mode',
   'size', 'tool', 'model', 'effort', 'project',
-  'allowed_tools', 'disallowed_tools', 'options',
+  'allowed_tools', 'disallowed_tools', 'options', 'temporary_codex_home',
   'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
 ]);
 export const TASK_MODES = ['read', 'write'];
@@ -329,6 +329,9 @@ function validateConfigTask(task, seen, root) {
   }
   if ('deep_max_per_hour' in task && (!Number.isInteger(task.deep_max_per_hour) || task.deep_max_per_hour < 0 || task.deep_max_per_hour > 100)) {
     throw new ConfigError(`${where}: deep_max_per_hour must be an integer from 0 to 100`);
+  }
+  if ('temporary_codex_home' in task && typeof task.temporary_codex_home !== 'boolean') {
+    throw new ConfigError(`${where}: temporary_codex_home must be a boolean`);
   }
   const toolList = (key) => {
     const list = task[key] ?? [];

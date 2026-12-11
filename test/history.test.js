@@ -64,7 +64,9 @@ test('agent dry runs, failures and unusable tiers are recorded too', async () =>
     assert.equal(failed.summary, 'agent exited 4');
     assert.equal(unusable.status, 'skipped');
     assert.match(unusable.summary, /claude:opus: paid model not allowed/);
-    assert.equal(unusable.log_dir, null);
+    assert.equal(typeof unusable.log_dir, 'string');
+    assert.ok(unusable.log_dir.length > 0);
+    assert.match(fs.readFileSync(path.join(unusable.log_dir, 'agent.log'), 'utf8'), /Skipped candidate: tool=claude model=opus.*paid model not allowed/);
   });
 });
 
