@@ -59,6 +59,7 @@ export const SYSTEM_OPERATIONS = [
     description: 'List usable personas.',
     needsStore: false,
     inputSchema: schema({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/personas' },
     cli: {
       words: 'personas list',
@@ -72,6 +73,7 @@ export const SYSTEM_OPERATIONS = [
     mcp: 'status',
     description: 'Show store and sync status.',
     inputSchema: schema({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/status' },
     cli: {
       words: 'status',
@@ -91,6 +93,7 @@ export const SYSTEM_OPERATIONS = [
     mcp: 'presence_list',
     description: 'List live sessions with their running agents.',
     inputSchema: schema({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/presence' },
     cli: {
       words: 'presence list',
@@ -120,6 +123,7 @@ export const SYSTEM_OPERATIONS = [
     mcp: 'reports_list',
     description: 'List recent reports with current task totals.',
     inputSchema: schema({ source: str('Report source.'), limit }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/reports' },
     cli: {
       words: 'report list',
@@ -143,6 +147,7 @@ export const SYSTEM_OPERATIONS = [
     mcp: 'report_show',
     description: 'Show a report and its findings with current task status.',
     inputSchema: schema({ id }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'GET',
       path: '/api/reports/:id',

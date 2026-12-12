@@ -50,6 +50,7 @@ export const PROPOSAL_OPERATIONS = [
     mcp: 'member_proposals',
     description: "List a member's role improvement proposals.",
     inputSchema: schema({ id: str('Member ID or name.') }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/members/:id/proposals', input: ([id]) => ({ id }) },
     cli: {
       words: 'member proposals',
@@ -63,6 +64,7 @@ export const PROPOSAL_OPERATIONS = [
     mcp: 'proposal_approve',
     description: "Approve a pending role proposal: write its text to the member's role file (workspace personas only).",
     inputSchema: schema({ id: proposalId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     http: { method: 'POST', path: '/api/proposals/:id/approve', input: ([id]) => ({ id: Number(id) }) },
     cli: { words: 'proposal approve', positionals: ['id'], format: formatProposal },
     handler(ctx, a) {
@@ -99,6 +101,7 @@ export const PROPOSAL_OPERATIONS = [
     mcp: 'proposal_reject',
     description: 'Reject a pending role proposal.',
     inputSchema: schema({ id: proposalId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     http: { method: 'POST', path: '/api/proposals/:id/reject', input: ([id]) => ({ id: Number(id) }) },
     cli: { words: 'proposal reject', positionals: ['id'], format: formatProposal },
     handler(ctx, a) {

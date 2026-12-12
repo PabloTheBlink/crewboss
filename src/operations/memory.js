@@ -11,6 +11,7 @@ export const MEMORY_OPERATIONS = [
     mcp: 'memory_add',
     description: 'Add a scoped memory note.',
     inputSchema: schema({ text, scope, author: str('Note author.') }, ['text']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     http: {
       method: 'POST',
       path: '/api/memory',
@@ -35,6 +36,7 @@ export const MEMORY_OPERATIONS = [
     mcp: 'memory_list',
     description: 'List memory notes.',
     inputSchema: schema({ scope, limit }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'GET',
       path: '/api/memory',
@@ -62,6 +64,7 @@ export const MEMORY_OPERATIONS = [
     mcp: 'memory_search',
     description: 'Search memory notes.',
     inputSchema: schema({ query: text, scope, limit }, ['query']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'GET',
       path: '/api/memory/search',
@@ -86,6 +89,7 @@ export const MEMORY_OPERATIONS = [
     mcp: 'memory_remove',
     description: 'Delete a memory note.',
     inputSchema: schema({ id }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'DELETE',
       path: '/api/memory/:id',

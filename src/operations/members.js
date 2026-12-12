@@ -88,6 +88,7 @@ export const MEMBER_OPERATIONS = [
       size: str('Model tier override.', { enum: TIER_SIZES }),
       mode: str('Mode override.', { enum: PERSONA_MODES }),
     }, ['name']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     validate: (a) => { validateMember(a); },
     http: { method: 'POST', path: '/api/members', status: 201 },
     cli: { words: 'member add', positionals: ['name'], format: formatMemberLine },
@@ -113,6 +114,7 @@ export const MEMBER_OPERATIONS = [
     inputSchema: schema({
       team: str('Filter by team ID or name.'),
     }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/members' },
     cli: {
       words: 'member list',
@@ -129,6 +131,7 @@ export const MEMBER_OPERATIONS = [
     mcp: 'member_show',
     description: 'Show a member with recurring tasks, recent runs, and recent messages.',
     inputSchema: schema({ id: memberId }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/members/:id', input: ([id]) => ({ id }) },
     cli: { words: 'member show', positionals: ['id'], format: formatMember },
     handler(ctx, a) {
@@ -150,6 +153,7 @@ export const MEMBER_OPERATIONS = [
       size: nullableStr('Model tier override, or null to clear.', { enum: [...TIER_SIZES, null] }),
       mode: nullableStr('Mode override, or null to clear.', { enum: [...PERSONA_MODES, null] }),
     }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     validate(a) {
       const { id: _id, ...rawChanges } = a;
       validateMemberUpdate(rawChanges);
@@ -191,6 +195,7 @@ export const MEMBER_OPERATIONS = [
     mcp: 'member_remove',
     description: 'Remove a member.',
     inputSchema: schema({ id: memberId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     http: { method: 'DELETE', path: '/api/members/:id', input: ([id]) => ({ id }) },
     cli: { words: 'member rm', positionals: ['id'], format: (removed) => `${removed.id} removed\n` },
     handler(ctx, a) {
@@ -204,6 +209,7 @@ export const MEMBER_OPERATIONS = [
     mcp: 'member_pause',
     description: 'Pause a member and its automatic shifts and recurring tasks.',
     inputSchema: schema({ id: memberId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'POST', path: '/api/members/:id/pause', input: ([id]) => ({ id }) },
     cli: { words: 'member pause', positionals: ['id'], format: formatMemberLine },
     handler: (ctx, a) => ctx.store.setMemberPaused(needMember(ctx.store, a.id).id, true, ctx.nowIso),
@@ -213,6 +219,7 @@ export const MEMBER_OPERATIONS = [
     mcp: 'member_resume',
     description: 'Resume a member.',
     inputSchema: schema({ id: memberId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'POST', path: '/api/members/:id/resume', input: ([id]) => ({ id }) },
     cli: { words: 'member resume', positionals: ['id'], format: formatMemberLine },
     handler: (ctx, a) => ctx.store.setMemberPaused(needMember(ctx.store, a.id).id, false, ctx.nowIso),
@@ -226,6 +233,7 @@ export const MEMBER_OPERATIONS = [
       text,
       author: str('Message author, at most 80 characters.'),
     }, ['id', 'text']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     validate(a) {
       validateMessage(a.text);
       validateMessageAuthor(a.author);
@@ -258,6 +266,7 @@ export const MEMBER_OPERATIONS = [
       after: num('Return messages after this ID.', { minimum: 1 }),
       limit,
     }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     validate(a) {
       if (a.after !== undefined) validateMessageAfter(a.after);
     },
@@ -277,6 +286,7 @@ export const MEMBER_OPERATIONS = [
     mcp: 'member_run',
     description: 'Start a detached member shift.',
     inputSchema: schema({ id: memberId, dry_run: bool('Show candidate and prompt only.') }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     http: {
       method: 'POST',
       path: '/api/members/:id/run',

@@ -55,6 +55,7 @@ export const RUN_OPERATIONS = [
       allow_paid: bool('Allow paid candidates.'),
       dry_run: bool('Record a dry run without launching an agent runner.'),
     }, ['persona', 'task']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     http: { method: 'POST', path: '/api/runs', status: 202 },
     cli: {
       words: 'run start',
@@ -132,6 +133,7 @@ export const RUN_OPERATIONS = [
     mcp: 'run_show',
     description: 'Show a run and its capped answer.',
     inputSchema: schema({ run_id: id }, ['run_id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'GET',
       path: '/api/runs/:run_id',
@@ -175,6 +177,7 @@ export const RUN_OPERATIONS = [
       status: str('Run status.', { enum: ['running', 'ok', 'issues', 'error', 'skipped'] }),
       limit,
     }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/runs' },
     cli: {
       words: 'runs list',
@@ -199,6 +202,7 @@ export const RUN_OPERATIONS = [
       direction: str('Event direction.', { enum: MESSAGE_DIRECTIONS }),
       limit,
     }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'GET',
       path: '/api/events',
@@ -229,6 +233,7 @@ export const RUN_OPERATIONS = [
       message: text,
       remember: bool('Remember this answer in the run scope.'),
     }, ['run_id', 'message']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     http: {
       method: 'POST',
       path: '/api/runs/:run_id/messages',

@@ -186,6 +186,7 @@ export const TASK_OPERATIONS = [
     mcp: 'projects_list',
     description: 'List projects from the store and any configured sync extensions.',
     inputSchema: schema({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     http: { method: 'GET', path: '/api/projects' },
     cli: {
       words: 'task projects',
@@ -208,6 +209,7 @@ export const TASK_OPERATIONS = [
       due_before: due,
       done_since: str('YYYY-MM-DD or ISO datetime; includes open tasks and recently done tasks.'),
     }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     validate(a) {
       if (a.recurring) {
         if (a.due_before !== undefined || a.done_since !== undefined) {
@@ -282,6 +284,7 @@ export const TASK_OPERATIONS = [
       limit,
       changed_since: str('ISO datetime with timezone; include rounds started or finished since then.'),
     }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     validate(a) {
       validateRunsFeedOptions({ after: a.after ?? null, limit: a.limit ?? null, changedSince: a.changed_since ?? null });
     },
@@ -312,6 +315,7 @@ export const TASK_OPERATIONS = [
       stale_days: num('Days without activity, from 1 to 365.', { minimum: 1, maximum: 365 }),
       dry_run: bool('Describe changes without writing.'),
     }),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     http: { method: 'POST', path: '/api/tasks/tidy' },
     cli: {
       words: 'task tidy',
@@ -340,6 +344,7 @@ export const TASK_OPERATIONS = [
     mcp: 'task_show',
     description: 'Show a task (with comments and refs for one-off tasks, or recent runs and messages for recurring tasks).',
     inputSchema: schema({ id: taskId }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'GET',
       path: '/api/tasks/:id',
@@ -383,6 +388,7 @@ export const TASK_OPERATIONS = [
       deep_allow_paid: bool('Let deep rounds use paid candidates (default false).'),
       deep_max_per_hour: num('Deep rounds allowed per hour, 0 to 100 (default 4).', { minimum: 0, maximum: 100 }),
     }, ['title']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     validate(a) {
       if (isRecurringAdd(a)) {
         for (const key of ONE_OFF_ONLY_FIELDS) {
@@ -470,6 +476,7 @@ export const TASK_OPERATIONS = [
       deep_allow_paid: bool('Let deep rounds use paid candidates.'),
       deep_max_per_hour: num('Deep rounds allowed per hour, 0 to 100.', { minimum: 0, maximum: 100 }),
     }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     validate(a) {
       const setSchedule = a.schedule !== undefined && a.schedule !== null;
       const setEvery = a.every_minutes !== undefined && a.every_minutes !== null;
@@ -563,6 +570,7 @@ export const TASK_OPERATIONS = [
     mcp: 'task_done',
     description: 'Mark a store-owned task done.',
     inputSchema: schema({ id: taskId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     http: {
       method: 'POST',
       path: '/api/tasks/:id/done',
@@ -588,6 +596,7 @@ export const TASK_OPERATIONS = [
     mcp: 'task_comment',
     description: 'Comment on a task.',
     inputSchema: schema({ id: taskId, text, author: str('Comment author.') }, ['id', 'text']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     http: {
       method: 'POST',
       path: '/api/tasks/:id/comments',
@@ -623,6 +632,7 @@ export const TASK_OPERATIONS = [
     mcp: 'task_pause',
     description: 'Pause a task (works on store, config, and mod tasks).',
     inputSchema: schema({ id: taskId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     http: { method: 'POST', path: '/api/tasks/:id/pause', input: ([id]) => ({ id }) },
     cli: { words: 'task pause', positionals: ['id'], format: formatRecurringShort },
     async handler(ctx, a) {
@@ -639,6 +649,7 @@ export const TASK_OPERATIONS = [
     mcp: 'task_resume',
     description: 'Resume a paused task (works on store, config, and mod tasks).',
     inputSchema: schema({ id: taskId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     http: { method: 'POST', path: '/api/tasks/:id/resume', input: ([id]) => ({ id }) },
     cli: { words: 'task resume', positionals: ['id'], format: formatRecurringShort },
     async handler(ctx, a) {
@@ -655,6 +666,7 @@ export const TASK_OPERATIONS = [
     mcp: 'task_wake',
     description: 'Wake an open recurring task now, optionally leaving a reason for its next round.',
     inputSchema: schema({ id: taskId, reason: str('Why it is being woken.') }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     validate(a) {
       validateWakeReason(a.reason);
     },
@@ -671,6 +683,7 @@ export const TASK_OPERATIONS = [
     mcp: 'task_remove',
     description: 'Remove a store-owned task.',
     inputSchema: schema({ id: taskId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     http: { method: 'DELETE', path: '/api/tasks/:id', input: ([id]) => ({ id }) },
     cli: { words: 'task rm', positionals: ['id'], format: (removed) => `${removed.id} removed\n` },
     handler(ctx, a) {
@@ -689,6 +702,7 @@ export const TASK_OPERATIONS = [
       after: num('Return messages after this ID.', { minimum: 1 }),
       limit,
     }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     validate(a) {
       if (a.after !== undefined) validateMessageAfter(a.after);
     },
@@ -716,6 +730,7 @@ export const TASK_OPERATIONS = [
       text,
       author: str('Message author, at most 80 characters.'),
     }, ['id', 'text']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     validate(a) {
       validateMessage(a.text);
       validateMessageAuthor(a.author);
@@ -742,6 +757,7 @@ export const TASK_OPERATIONS = [
     mcp: 'task_run',
     description: 'Start a detached recurring task run.',
     inputSchema: schema({ id: taskId, dry_run: bool('Show candidate and prompt only.') }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     http: {
       method: 'POST',
       path: '/api/tasks/:id/run',

@@ -41,6 +41,8 @@ Mecanismos (una sola implementación cada uno):
 
 ## Interfaz
 
+Cada operación declara `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), que MCP `tools/list` expone, y un test comprueba que las cuatro claves booleanas existen en cada herramienta.
+
 Paquete npm con `"bin": {"crewboss": "bin/crewboss.js"}`; código en `src/`, tests en `test/`.
 
 `src/operations.js` (junto con `src/operations/*.js`) es la única fuente de verdad de todas las operaciones compartidas entre CLI, MCP y HTTP (nombre, descripción, esquema de entrada, validación, rutas REST, banderas CLI y formateadores). `crewboss --help`, MCP `tools/list` y las rutas `/api/*` de `serve` se generan automáticamente desde ese registro; aquí no se duplica la lista a mano. Incluye, entre otras: `team add|list|show|pause|resume|update|rm|say|messages|run`, `team export <team> [--dir DIR] [--with-memory]`, `team import <dir> [--rename]`, `member add|list|show|update|rm|pause|resume|say|messages|run`, `member proposals <member>`, `proposal approve|reject <id>`, `task add|list|show|update|done|comment|pause|resume|wake|rm|say|messages|run|runs|tidy`, `watch add|list|show|update|pause|resume|rm|run` (con `--metric` para marcar la métrica del team), y `memory add|list|search|rm`.

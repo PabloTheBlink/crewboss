@@ -34,6 +34,7 @@ export const WATCH_OPERATIONS = [
       every_minutes: everyMinutes,
       metric: metricFlag,
     }, ['team', 'name', 'command']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     validate: (a) => { validateWatch(a); },
     http: { method: 'POST', path: '/api/watches', status: 201 },
     cli: {
@@ -51,6 +52,7 @@ export const WATCH_OPERATIONS = [
     mcp: 'watch_list',
     description: 'List watches.',
     inputSchema: schema({ team: str('Team ID or name.') }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/watches' },
     cli: {
       words: 'watch list',
@@ -64,6 +66,7 @@ export const WATCH_OPERATIONS = [
     mcp: 'watch_show',
     description: 'Show a watch.',
     inputSchema: schema({ id: watchId }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/watches/:id', input: ([id]) => ({ id }) },
     cli: { words: 'watch show', positionals: ['id'], format: formatWatch },
     handler: (ctx, a) => needWatch(ctx.store, a.id),
@@ -80,6 +83,7 @@ export const WATCH_OPERATIONS = [
       status: str('Watch status.', { enum: ['active', 'paused'] }),
       metric: metricFlag,
     }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     validate(a) {
       const { id: _id, ...changes } = a;
       validateWatch(changes, { partial: true });
@@ -102,6 +106,7 @@ export const WATCH_OPERATIONS = [
     mcp: 'watch_pause',
     description: 'Pause a watch.',
     inputSchema: schema({ id: watchId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'POST', path: '/api/watches/:id/pause', input: ([id]) => ({ id }) },
     cli: { words: 'watch pause', positionals: ['id'], format: formatWatch },
     handler(ctx, a) {
@@ -114,6 +119,7 @@ export const WATCH_OPERATIONS = [
     mcp: 'watch_resume',
     description: 'Resume a watch.',
     inputSchema: schema({ id: watchId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'POST', path: '/api/watches/:id/resume', input: ([id]) => ({ id }) },
     cli: { words: 'watch resume', positionals: ['id'], format: formatWatch },
     handler(ctx, a) {
@@ -126,6 +132,7 @@ export const WATCH_OPERATIONS = [
     mcp: 'watch_remove',
     description: 'Remove a watch.',
     inputSchema: schema({ id: watchId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     http: { method: 'DELETE', path: '/api/watches/:id', input: ([id]) => ({ id }) },
     cli: { words: 'watch rm', positionals: ['id'], format: formatWatch },
     handler(ctx, a) {
@@ -138,6 +145,7 @@ export const WATCH_OPERATIONS = [
     mcp: 'watch_run',
     description: 'Run a watch now without waking its team.',
     inputSchema: schema({ id: watchId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     http: { method: 'POST', path: '/api/watches/:id/run', input: ([id]) => ({ id }) },
     cli: {
       words: 'watch run',

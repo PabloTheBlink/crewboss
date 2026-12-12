@@ -26,7 +26,7 @@ export const OPERATIONS = [
   ...PROPOSAL_OPERATIONS,
 ];
 
-export const TOOLS = OPERATIONS.map(({ mcp: name, description, inputSchema }) => ({ name, description, inputSchema }));
+export const TOOLS = OPERATIONS.map(({ mcp: name, description, inputSchema, annotations }) => ({ name, description, inputSchema, annotations }));
 export const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
 export const OPERATION_BY_MCP = new Map(OPERATIONS.map((operation) => [operation.mcp, operation]));
 export const OPERATION_BY_NAME = new Map(OPERATIONS.map((operation) => [operation.name, operation]));

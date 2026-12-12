@@ -88,6 +88,7 @@ export const TEAM_OPERATIONS = [
       brief_at: str('Daily brief local time as HH:MM.'),
       rules: str('Team rules text.'),
     }, ['name']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     validate: (a) => { validateTeam(a); },
     http: { method: 'POST', path: '/api/teams', status: 201 },
     cli: { words: 'team add', positionals: ['name'], format: formatTeamLine },
@@ -103,6 +104,7 @@ export const TEAM_OPERATIONS = [
     mcp: 'team_list',
     description: 'List teams.',
     inputSchema: schema({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/teams' },
     cli: {
       words: 'team list',
@@ -116,6 +118,7 @@ export const TEAM_OPERATIONS = [
     mcp: 'team_show',
     description: 'Show a team activity view with members, recurring tasks, and recent messages.',
     inputSchema: schema({ id: teamId }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/teams/:id', input: ([id]) => ({ id }) },
     cli: { words: 'team show', positionals: ['id'], format: formatTeam },
     handler(ctx, a) {
@@ -129,6 +132,7 @@ export const TEAM_OPERATIONS = [
     mcp: 'team_pause',
     description: 'Pause a team and its automatic work.',
     inputSchema: schema({ id: teamId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'POST', path: '/api/teams/:id/pause', input: ([id]) => ({ id }) },
     cli: { words: 'team pause', positionals: ['id'], format: formatTeamLine },
     handler: (ctx, a) => ctx.store.setTeamPaused(needTeam(ctx.store, a.id).id, true, ctx.nowIso),
@@ -138,6 +142,7 @@ export const TEAM_OPERATIONS = [
     mcp: 'team_resume',
     description: 'Resume a team and its automatic work.',
     inputSchema: schema({ id: teamId }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'POST', path: '/api/teams/:id/resume', input: ([id]) => ({ id }) },
     cli: { words: 'team resume', positionals: ['id'], format: formatTeamLine },
     handler: (ctx, a) => ctx.store.setTeamPaused(needTeam(ctx.store, a.id).id, false, ctx.nowIso),
@@ -153,6 +158,7 @@ export const TEAM_OPERATIONS = [
       brief_at: nullableStr('Daily brief local time as HH:MM, or null to clear.'),
       rules: nullableStr('Team rules text, or null to clear.'),
     }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     validate(a) {
       const { id: _id, ...rawChanges } = a;
       validateTeamUpdate(rawChanges);
@@ -184,6 +190,7 @@ export const TEAM_OPERATIONS = [
       id: teamId,
       with_tasks: bool('Also remove all recurring tasks owned by members of this team.'),
     }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'DELETE',
       path: '/api/teams/:id',
@@ -214,6 +221,7 @@ export const TEAM_OPERATIONS = [
       text,
       author: str('Message author, at most 80 characters.'),
     }, ['id', 'text']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     validate(a) {
       validateMessage(a.text);
       validateMessageAuthor(a.author);
@@ -248,6 +256,7 @@ export const TEAM_OPERATIONS = [
       after: num('Return messages after this ID.', { minimum: 1 }),
       limit,
     }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     validate(a) {
       if (a.after !== undefined) validateMessageAfter(a.after);
     },
@@ -275,6 +284,7 @@ export const TEAM_OPERATIONS = [
     mcp: 'team_run',
     description: 'Start a detached team round.',
     inputSchema: schema({ id: teamId, dry_run: bool('Show candidate and prompt only.') }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     http: {
       method: 'POST',
       path: '/api/teams/:id/run',
@@ -302,6 +312,7 @@ export const TEAM_OPERATIONS = [
       dir: str('Target folder, relative to the workspace root (default exports/<team-slug>).'),
       with_memory: bool('Also export team and member memory notes.'),
     }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'POST', path: '/api/teams/:id/export', input: ([id], _, body) => ({ ...body, id }) },
     cli: {
       words: 'team export',
@@ -322,6 +333,7 @@ export const TEAM_OPERATIONS = [
       dir: text,
       rename: bool('Import under a new name if a team with the same name already exists.'),
     }, ['dir']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     http: { method: 'POST', path: '/api/teams/import' },
     cli: {
       words: 'team import',
