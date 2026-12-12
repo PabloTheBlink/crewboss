@@ -2746,7 +2746,7 @@ export class Store {
         THEN 0 ELSE awaiting_reply END,
       status = CASE WHEN ? = 'done' THEN 'done' ELSE status END,
       done_at = CASE WHEN ? = 'done' THEN ? ELSE done_at END,
-      updated_at = ? WHERE id = ?`).run(now, taskId, now, nextCheckAt, taskId, status, status, now, now, taskId);
+      updated_at = ? WHERE id = ?`).run(now, taskId, now, nextCheckAt ?? null, taskId, status, status, now, now, taskId);
   }
 
   #updateTeamAfterRun(teamId, { digest, nextCheckAt, readMessageIds = [], readUpdateIds = [], readLeadMessageIds = [] }, now) {
@@ -2768,7 +2768,7 @@ export class Store {
     this.db.prepare(`UPDATE teams SET
       next_check_at = CASE WHEN EXISTS (SELECT 1 FROM messages WHERE owner_kind = 'team' AND owner_id = ? AND direction = 'in' AND read_at IS NULL)
         THEN ? ELSE ? END,
-      updated_at = ? WHERE id = ?`).run(teamId, now, nextCheckAt, now, teamId);
+      updated_at = ? WHERE id = ?`).run(teamId, now, nextCheckAt ?? null, now, teamId);
   }
 
   #updateMemberAfterRun(memberId, { readMessageIds = [] }, now) {
