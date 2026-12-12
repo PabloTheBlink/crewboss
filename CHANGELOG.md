@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-12
+
+### Added
+
+- Every MCP tool declares the four annotations `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` in `tools/list`; a test pins the expected annotations of each tool by name.
+
 ### Fixed
 
 - Team and member rounds no longer fail when the report echoes the template's empty `question`: a blank question is treated as no question instead of aborting the round.

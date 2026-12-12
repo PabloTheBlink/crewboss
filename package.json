@@ -1,6 +1,6 @@
 {
   "name": "crewboss",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Run AI agents as a team: teams, members, recurring tasks, and watches, with model tiers, fallback, and optional sync to an external tracker",
   "keywords": [
     "crewboss",
