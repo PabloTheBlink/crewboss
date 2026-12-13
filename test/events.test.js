@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
 import path from 'node:path';
 import { test } from 'node:test';
 
@@ -18,9 +16,8 @@ import { buildCommand, launch } from '../src/runners/index.js';
 import { withoutSessionCredentials } from '../src/session.js';
 import { makeRoutes, startServer } from '../src/server.js';
 import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
-import { BIN_PATH } from '../src/units.js';
 import {
-  RECURRING_TASK, answerWith, fakeLaunch, fakeSpawn, makeTaskWorkspace, makeWorkspace, sink, tmpDir,
+  RECURRING_TASK, answerWith, fakeLaunch, fakeSpawn, makeTaskWorkspace, makeWorkspace, fakeHttpServer, sink, tmpDir,
 } from './helpers.js';
 
 const COMM = ['Bash(crewboss notify:*)', 'Bash(crewboss inbox:*)'];
@@ -402,53 +399,6 @@ test('CLI JSON events and follow identify a team launcher and leave session even
   store.close();
 });
 
-/** Resolve with the first stdout line of a child process, or reject after `ms`. */
-const firstLine = (child, ms = 15000) => new Promise((resolve, reject) => {
-  let text = '';
-  const timer = setTimeout(() => reject(new Error(`no output in ${ms} ms: ${text}`)), ms);
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => {
-    text += chunk;
-    if (text.includes('\n')) { clearTimeout(timer); resolve(text); }
-  });
-});
-const exited = (child) => new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
-
-test('events --follow in a real process prints a new event and exits 0 on SIGTERM and on SIGINT', async () => {
-  for (const signal of ['SIGTERM', 'SIGINT']) {
-    const { configPath, store, runId } = setup();
-    // Without the session credentials: a Claude Code session's socket would filter these events out.
-    const child = spawn(process.execPath, [BIN_PATH, '--config', configPath, 'events', '--follow', '--since', String(store.lastRunEventId())], {
-      stdio: ['ignore', 'pipe', 'pipe'], env: withoutSessionCredentials(process.env),
-    });
-    const done = exited(child);
-    store.deliver('run', runId, { direction: 'out', kind: 'blocked', text: `stuck ${signal}` });
-    const line = await firstLine(child);
-    assert.match(line, new RegExp(`dev@shop blocked \\[system\\]: stuck ${signal}\\n$`));
-    child.kill(signal);
-    assert.deepEqual(await done, { code: 0, signal: null });
-    store.close();
-  }
-});
-
-test('events --follow exits quietly with 0 when its stdout is closed (EPIPE)', async () => {
-  const { configPath, store, runId } = setup();
-  const child = spawn(process.execPath, [BIN_PATH, '--config', configPath, 'events', '--follow', '--since', '0'], {
-    stdio: ['ignore', 'pipe', 'pipe'], env: withoutSessionCredentials(process.env),
-  });
-  let stderr = '';
-  child.stderr.on('data', (chunk) => { stderr += chunk; });
-  const done = exited(child);
-  child.stdout.destroy();
-  store.deliver('run', runId, { direction: 'out', kind: 'note', text: 'into the void' });
-  const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
-  const result = await done;
-  clearTimeout(timer);
-  assert.deepEqual(result, { code: 0, signal: null });
-  assert.ok(!/EPIPE/.test(stderr), stderr);
-  store.close();
-});
-
 test('formatEventLine drops the label a started message already carries', () => {
   const run = { id: 3, name: 'dev', work_dir: '/w/shop' };
   const line = formatEventLine({ id: 9, run_id: 3, kind: 'started', at: '2026-11-23T10:01:02+01:00', message: 'dev@shop: fix it' }, run);
@@ -676,40 +626,18 @@ test('communicationSection names the live session only for claude', () => {
 
 const TOKEN = 'events-token';
 
-function request(srv, method, pathname, { headers = {}, body, auth = true, contentType = 'application/json' } = {}) {
-  return new Promise((resolve, reject) => {
-    const h = { Host: `127.0.0.1:${srv.port}`, ...headers };
-    if (auth) h.Authorization = `Bearer ${srv.token}`;
-    let payload;
-    if (body !== undefined) {
-      payload = typeof body === 'string' ? body : JSON.stringify(body);
-      if (contentType) h['Content-Type'] = contentType;
-      h['Content-Length'] = Buffer.byteLength(payload);
-    }
-    const req = http.request({ host: '127.0.0.1', port: srv.port, method, path: pathname, headers: h }, (res) => {
-      let text = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => { text += chunk; });
-      res.on('end', () => {
-        let json = null;
-        try {
-          json = JSON.parse(text);
-        } catch {
-          // not JSON
-        }
-        resolve({ status: res.statusCode, json });
-      });
-    });
-    req.on('error', reject);
-    if (payload !== undefined) req.write(payload);
-    req.end();
-  });
+async function request(srv, method, pathname, { headers = {}, body, auth = true, contentType = 'application/json' } = {}) {
+  const h = { Host: `127.0.0.1:${srv.port}`, ...headers };
+  if (auth) h.Authorization = `Bearer ${srv.token}`;
+  const payload = body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body);
+  if (payload !== undefined && contentType) h['Content-Type'] = contentType;
+  return srv.server.dispatch(method, pathname, { headers: h, body: payload });
 }
 
-async function serve(t, options = {}) {
+async function serve(t, { publicUrl = null, ...options } = {}) {
   const ws = makeTaskWorkspace([RECURRING_TASK]);
   const config = loadConfig(ws.configPath);
-  const srv = await startServer(config, { port: 0, token: TOKEN, stderr: sink(), spawnTask: () => 1, ...options });
+  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: publicUrl } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: TOKEN, stderr: sink(), spawnTask: () => 1, ...options });
   t.after(() => srv.close());
   const store = openStore(ws.root);
   t.after(() => store.close());

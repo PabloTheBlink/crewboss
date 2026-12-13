@@ -86,7 +86,7 @@ test('processAlive on Linux accepts live crewboss processes and rejects unrelate
     ...base,
     readFile: fakeProc({
       '/proc/43/stat': '43 (node) S 1 43 43 0 -1',
-      '/proc/43/cmdline': '/usr/bin/node\0/srv/crewboss/bin/crewboss.js\0tick\0',
+      '/proc/43/cmdline': '/usr/bin/node\0/srv/crewboss/bin/crewboss.js\0serve\0',
     }),
   }), true);
 

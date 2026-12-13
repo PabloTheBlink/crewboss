@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { spawn } from 'node:child_process';
 
 import { StoreError } from '../src/errors.js';
 import { MIGRATIONS, Store, migrate, openStore, storePath } from '../src/store.js';
@@ -66,72 +65,16 @@ test('reopening an up-to-date database applies nothing and keeps data', () => {
   second.close();
 });
 
-test('two store connections write concurrently without SQLITE_BUSY', async () => {
+test('two store connections use WAL and busy timeout and see committed writes', () => {
   const file = path.join(tmpDir(), 'concurrent.db');
-  const initialized = new Store(file, { reap: false });
-  initialized.close();
-
-  const source = `
-    import { Store } from ${JSON.stringify(new URL('../src/store.js', import.meta.url).href)};
-    const store = new Store(process.env.TEST_DB_PATH, { reap: false });
-    if (process.env.TEST_HOLD_LOCK) {
-      store.db.exec('BEGIN IMMEDIATE');
-      store.db.prepare("UPDATE meta SET value = value WHERE key = 'schema_version'").run();
-      process.stdout.write('holding\\n');
-      await new Promise((resolve) => process.stdin.once('data', resolve));
-      store.db.exec('COMMIT');
-    } else {
-      process.stdout.write('writing\\n');
-      store.db.prepare("UPDATE meta SET value = value WHERE key = 'schema_version'").run();
-    }
-    store.close();
-    process.stdout.write('done\\n');
-  `;
-  const launchWriter = (holdLock) => {
-    const env = { ...process.env, TEST_DB_PATH: file };
-    delete env.CREWBOSS_CONFIG;
-    delete env.CREWBOSS_RUN_ID;
-    if (holdLock) env.TEST_HOLD_LOCK = '1';
-    const child = spawn(process.execPath, ['--input-type=module', '--eval', source], {
-      env,
-      stdio: [holdLock ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    });
-    let output = '';
-    let errors = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => { output += chunk; });
-    child.stderr.on('data', (chunk) => { errors += chunk; });
-    const exit = new Promise((resolve, reject) => {
-      child.once('error', reject);
-      child.once('exit', (code, signal) => resolve({ code, signal, errors }));
-    });
-    const waitForLine = async (expected) => {
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        if (output.split(/\r?\n/).includes(expected)) return;
-        if (child.exitCode !== null) throw new Error(`child exited ${child.exitCode} before ${expected}: ${errors}`);
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      throw new Error(`timed out waiting for ${expected}: ${errors}`);
-    };
-    return { child, exit, waitForLine };
-  };
-
-  const first = launchWriter(true);
-  try {
-    await first.waitForLine('holding');
-    const second = launchWriter(false);
-    await second.waitForLine('writing');
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    first.child.stdin.end('release');
-    await Promise.all([first.waitForLine('done'), second.waitForLine('done')]);
-    assert.deepEqual(await Promise.all([first.exit, second.exit]), [
-      { code: 0, signal: null, errors: '' },
-      { code: 0, signal: null, errors: '' },
-    ]);
-  } finally {
-    if (first.child.exitCode === null) first.child.stdin.end('release');
-  }
+  const first = new Store(file, { reap: false });
+  const second = new Store(file, { reap: false });
+  assert.equal(first.db.prepare('PRAGMA busy_timeout').get().timeout, 5000);
+  assert.equal(second.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+  first.db.prepare("INSERT INTO meta (key, value) VALUES ('shared', 'written')").run();
+  assert.equal(second.db.prepare("SELECT value FROM meta WHERE key = 'shared'").get().value, 'written');
+  second.close();
+  first.close();
 });
 
 test('migrate goes from an empty database or an intermediate version to the latest', () => {

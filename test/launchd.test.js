@@ -10,14 +10,12 @@ import { schedulerFor } from '../src/schedule.js';
 import { RECURRING_TASK, makeTaskWorkspace, sink, tmpDir } from './helpers.js';
 
 const PATHS = { env: { PATH: '/opt/homebrew/bin:/usr/bin', HOME: '/Users/test' }, nodeCommand: ['/opt/homebrew/bin/node'], binPath: '/opt/crewboss/bin/crewboss.js' };
-const TICK = { name: 'tick', tick: true, schedule: '*-*-* *:00/5:00' };
-const TIDY = { name: 'tidy', tidy: true, schedule: '*-*-* 07:00:00' };
 
-test('without a nodeCommand the plist uses a stable node, never a versioned path', () => {
+test('without a nodeCommand the plist uses a stable node', () => {
   const ws = makeTaskWorkspace();
   const config = loadConfig(ws.configPath);
-  const plist = renderPlist(config, TICK, { env: { PATH: '/nonexistent-dir', HOME: '/h' }, binPath: '/opt/crewboss/bin/crewboss.js' });
-  assert.match(plist, /<array>\n    <string>\/usr\/bin\/env<\/string>\n    <string>node<\/string>\n    <string>\/opt\/crewboss\/bin\/crewboss\.js<\/string>/);
+  const plist = renderPlist(config, { env: { PATH: '/nonexistent-dir', HOME: '/h' }, binPath: '/opt/crewboss/bin/crewboss.js' });
+  assert.match(plist, /<string>\/usr\/bin\/env<\/string>\n    <string>node<\/string>/);
 });
 
 test('OnCalendar shorthands become launchd calendar intervals', () => {
@@ -55,161 +53,57 @@ test('schedules launchd cannot express are refused with a hint', () => {
   }
 });
 
-test('the tick and tidy plists run with the config, PATH, HOME, logs and interval/calendar', () => {
+test('serve LaunchAgent keeps running with config, PATH, HOME, and logs', () => {
   const ws = makeTaskWorkspace();
-  const config = loadConfig(ws.configPath);
-  const tickPlist = renderPlist(config, TICK, PATHS);
-  const tickLog = path.join(ws.root, 'logs/crewboss/tick.log');
-  assert.match(tickPlist, /<key>Label<\/key><string>crewboss-tick<\/string>/);
-  assert.ok(tickPlist.includes([
-    '    <string>/opt/homebrew/bin/node</string>',
-    '    <string>/opt/crewboss/bin/crewboss.js</string>',
-    '    <string>--config</string>',
-    `    <string>${ws.configPath}</string>`,
-    '    <string>tick</string>',
-  ].join('\n')));
-  assert.ok(tickPlist.includes(`<key>WorkingDirectory</key><string>${ws.root}</string>`));
-  assert.match(tickPlist, /<key>PATH<\/key><string>\/opt\/homebrew\/bin:\/usr\/bin<\/string>/);
-  assert.match(tickPlist, /<key>HOME<\/key><string>\/Users\/test<\/string>/);
-  assert.ok(tickPlist.includes(`<key>StandardOutPath</key><string>${tickLog}</string>`));
-  assert.ok(tickPlist.includes(`<key>StandardErrorPath</key><string>${tickLog}</string>`));
-  assert.match(tickPlist, /<key>StartInterval<\/key><integer>300<\/integer>/);
-  assert.match(tickPlist, /<key>RunAtLoad<\/key><false\/>/);
-
-  const tidyPlist = renderPlist(config, TIDY, PATHS);
-  assert.ok(tidyPlist.includes('    <string>task</string>\n    <string>tidy</string>'));
-  assert.match(tidyPlist, /<key>Hour<\/key><integer>7<\/integer>/);
-});
-
-test('mod service plist keeps the process alive and starts at load', () => {
-  const ws = makeTaskWorkspace();
-  const config = loadConfig(ws.configPath);
-  const modDir = path.join(ws.root, '.crewboss/mods/alpha');
-  const service = { name: 'service-alpha-listen', service: true, modDir, command: ['node', path.join(modDir, 'listen.mjs')] };
-  const plist = renderPlist(config, service, PATHS);
+  const plist = renderPlist(loadConfig(ws.configPath), PATHS);
+  assert.match(plist, /<key>Label<\/key><string>crewboss-serve<\/string>/);
+  assert.match(plist, /<string>serve<\/string>/);
   assert.match(plist, /<key>KeepAlive<\/key><true\/>/);
   assert.match(plist, /<key>RunAtLoad<\/key><true\/>/);
-  assert.doesNotMatch(plist, /StartCalendarInterval|StartInterval/);
-  assert.ok(plist.includes(`<key>CREWBOSS_CONFIG</key><string>${config.path}</string>`));
-  assert.ok(plist.includes(`<key>CREWBOSS_MOD_DIR</key><string>${modDir}</string>`));
-  assert.match(plist, /<key>Label<\/key><string>crewboss-service-alpha-listen<\/string>/);
-  assert.match(plist, /<key>ProgramArguments<\/key>\n  <array>\n    <string>\/opt\/homebrew\/bin\/node<\/string>/);
-  assert.ok(plist.includes(`<string>${path.join(modDir, 'listen.mjs')}</string>`));
-  const agentsDir = tmpDir();
-  const launchctl = fakeLaunchctl();
-  assert.ok(manageLaunchd({ ...config, services: [{ ...service, name: 'alpha-listen' }] }, { agentsDir, launchctl, uid: 501, ...PATHS }).installed.includes('service-alpha-listen'));
-  assert.ok(fs.existsSync(path.join(agentsDir, 'crewboss-service-alpha-listen.plist')));
-  const removal = fakeLaunchctl();
-  assert.ok(manageLaunchd(config, { agentsDir, launchctl: removal, uid: 501, ...PATHS }).removed.includes('service-alpha-listen'));
-  assert.ok(removal.calls.some(([call]) => call === 'bootout gui/501/crewboss-service-alpha-listen'));
-  manageLaunchd({ ...config, services: [{ ...service, name: 'alpha-listen' }] }, { agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS });
-  assert.ok(manageLaunchd(config, { uninstall: true, agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS }).removed.includes('service-alpha-listen'));
+  assert.ok(plist.includes(`<key>CREWBOSS_CONFIG</key><string>${ws.configPath}</string>`));
+  assert.ok(plist.includes(`<key>StandardOutPath</key><string>${path.join(ws.root, 'logs/crewboss/serve.log')}</string>`));
 });
-
-test('service node uses stableNodeCommand fallback in a plist', () => {
-  const ws = makeTaskWorkspace();
-  const config = loadConfig(ws.configPath);
-  const service = { name: 'service-alpha-listen', service: true, modDir: ws.root, command: ['node', '/mod/listen.js'] };
-  const plist = renderPlist(config, service, { env: { PATH: '/missing' } });
-  assert.match(plist, /<key>ProgramArguments<\/key>\n  <array>\n    <string>\/usr\/bin\/env<\/string>\n    <string>node<\/string>\n    <string>\/mod\/listen\.js<\/string>/);
-});
-
-test('service bare executable uses the first executable on the stored PATH in a plist', () => {
-  const ws = makeTaskWorkspace();
-  const config = loadConfig(ws.configPath);
-  const first = tmpDir();
-  const second = tmpDir();
-  fs.writeFileSync(path.join(first, 'worker'), 'no');
-  fs.writeFileSync(path.join(second, 'worker'), 'yes', { mode: 0o755 });
-  const service = { name: 'service-alpha-listen', service: true, modDir: ws.root, command: ['worker', '--go'] };
-  const plist = renderPlist(config, service, { env: { PATH: `${first}:${second}` }, nodeCommand: ['/node'] });
-  assert.ok(plist.includes(`<key>ProgramArguments</key>\n  <array>\n    <string>${second}/worker</string>\n    <string>--go</string>`));
-});
-
-test('unknown service executable aborts launchd install before writing plists', () => {
-  const ws = makeTaskWorkspace();
-  const config = loadConfig(ws.configPath);
-  const agentsDir = path.join(tmpDir(), 'LaunchAgents');
-  const launchctl = fakeLaunchctl();
-  const services = [{ name: 'alpha-listen', modDir: ws.root, command: ['absent-worker'] }];
-  assert.throws(() => manageLaunchd({ ...config, services }, { agentsDir, launchctl, uid: 501, env: { PATH: tmpDir() }, nodeCommand: ['/node'] }),
-    /service 'alpha-listen': executable 'absent-worker' not found in PATH/);
-  assert.equal(fs.existsSync(agentsDir), false);
-  assert.deepEqual(launchctl.calls, []);
-});
-
-test('absolute service executable stays unchanged in a plist', () => {
-  const ws = makeTaskWorkspace();
-  const config = loadConfig(ws.configPath);
-  const service = { name: 'service-alpha-listen', service: true, modDir: ws.root, command: ['/opt/worker', '--go'] };
-  const plist = renderPlist(config, service, { env: { PATH: '/missing' }, nodeCommand: ['/node'] });
-  assert.match(plist, /<key>ProgramArguments<\/key>\n  <array>\n    <string>\/opt\/worker<\/string>\n    <string>--go<\/string>/);
-});
-
-test('plist values are XML-escaped', () => {
-  const ws = makeTaskWorkspace();
-  const config = loadConfig(ws.configPath);
-  const plist = renderPlist({ ...config, path: '/a & b/<crewboss>.json' }, TICK, PATHS);
-  assert.ok(plist.includes('<string>/a &amp; b/&lt;crewboss&gt;.json</string>'));
-});
-
 function fakeLaunchctl() {
   const calls = [];
   const launchctl = (args, { check }) => { calls.push([args.join(' '), check]); return 0; };
   launchctl.calls = calls;
   return launchctl;
 }
-
-test('install writes only tick, tidy, and services plists and removes leftover routine plists', () => {
-  const ws = makeTaskWorkspace([RECURRING_TASK], { tidy: { stale_after_days: 14 } });
+test('install reconciles all prefixed LaunchAgents into one serve agent', () => {
+  const ws = makeTaskWorkspace([], { tidy: { stale_after_days: 14 } });
   const config = loadConfig(ws.configPath);
   const agentsDir = tmpDir();
-  for (const file of ['crewboss-audit.plist', 'crewboss-gone.plist', 'com.other.plist']) fs.writeFileSync(path.join(agentsDir, file), 'old');
+  for (const file of ['crewboss-tick.plist', 'crewboss-tidy.plist', 'crewboss-service-a.plist', 'other.plist'])
+    fs.writeFileSync(path.join(agentsDir, file), 'old');
   const launchctl = fakeLaunchctl();
-  const result = manageLaunchd(config, { agentsDir, launchctl, uid: 501, ...PATHS });
-  assert.deepEqual(result, { installed: ['tidy', 'tick'], removed: ['audit', 'gone'] });
-  assert.deepEqual(fs.readdirSync(agentsDir).sort(), ['com.other.plist', 'crewboss-tick.plist', 'crewboss-tidy.plist']);
-  assert.deepEqual(launchctl.calls, [
-    ['bootout gui/501/crewboss-audit', false],
-    ['bootout gui/501/crewboss-gone', false],
-    ['bootout gui/501/crewboss-tidy', false],
-    [`bootstrap gui/501 ${path.join(agentsDir, 'crewboss-tidy.plist')}`, true],
-    ['bootout gui/501/crewboss-tick', false],
-    [`bootstrap gui/501 ${path.join(agentsDir, 'crewboss-tick.plist')}`, true],
-  ]);
+  assert.deepEqual(manageLaunchd(config, { agentsDir, launchctl, uid: 501, ...PATHS }),
+    { installed: ['serve'], removed: ['service-a', 'tick', 'tidy'] });
+  assert.deepEqual(fs.readdirSync(agentsDir).sort(), ['crewboss-serve.plist', 'other.plist']);
+  assert.ok(launchctl.calls.some(([cmd]) => cmd === `bootstrap gui/501 ${path.join(agentsDir, 'crewboss-serve.plist')}`));
 });
-
-test('uninstall removes every plist with the prefix', () => {
+test('uninstall removes the serve LaunchAgent', () => {
   const ws = makeTaskWorkspace();
   const config = loadConfig(ws.configPath);
   const agentsDir = tmpDir();
   manageLaunchd(config, { agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS });
-  const launchctl = fakeLaunchctl();
-  assert.deepEqual(manageLaunchd(config, { uninstall: true, agentsDir, launchctl, uid: 501, ...PATHS }), { installed: [], removed: ['tick'] });
+  assert.deepEqual(manageLaunchd(config, { uninstall: true, agentsDir, launchctl: fakeLaunchctl(), uid: 501, ...PATHS }),
+    { installed: [], removed: ['serve'] });
   assert.deepEqual(fs.readdirSync(agentsDir), []);
-  assert.deepEqual(launchctl.calls, [['bootout gui/501/crewboss-tick', false]]);
 });
-
-test('the scheduler is systemd on Linux, launchd on macOS and unsupported elsewhere', () => {
+test('the supervisor is systemd on Linux, launchd on macOS, and manual elsewhere', () => {
   assert.equal(schedulerFor('linux'), 'systemd');
   assert.equal(schedulerFor('darwin'), 'launchd');
-  assert.throws(() => schedulerFor('win32'), /not supported on win32/);
+  assert.throws(() => schedulerFor('win32'), /crewboss serve/);
 });
-
-test('crewboss install on macOS goes through launchd from the CLI', async () => {
+test('crewboss install on macOS uses the single LaunchAgent', async () => {
   const { root } = makeTaskWorkspace();
   const agentsDir = tmpDir();
-  fs.writeFileSync(path.join(agentsDir, 'crewboss-audit.plist'), 'legacy');
-  const launchctl = fakeLaunchctl();
   const stdout = sink();
-  const code = await main(['install'], { cwd: root, env: {}, stdout, stderr: sink(), platform: 'darwin', agentsDir, launchctl, uid: 501 });
+  const code = await main(['install'], { cwd: root, env: {}, stdout, stderr: sink(),
+    platform: 'darwin', agentsDir, launchctl: fakeLaunchctl(), uid: 501 });
   assert.equal(code, 0);
-  assert.match(stdout.text(), /removed crewboss-audit \(launchd\)/);
-  assert.match(stdout.text(), /installed crewboss-tick \(launchd\)/);
-  assert.deepEqual(fs.readdirSync(agentsDir), ['crewboss-tick.plist']);
-  const stderr = sink();
-  assert.equal(await main(['install'], { cwd: root, env: {}, stdout: sink(), stderr, platform: 'win32' }), 1);
-  assert.match(stderr.text(), /not supported on win32/);
+  assert.match(stdout.text(), /installed crewboss-serve \(launchd\)/);
+  assert.deepEqual(fs.readdirSync(agentsDir), ['crewboss-serve.plist']);
 });
 
 test('nextRunAt gives the next local time for OnCalendar schedules', () => {

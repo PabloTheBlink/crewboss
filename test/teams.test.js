@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
@@ -10,14 +9,14 @@ import { loadConfig } from '../src/config.js';
 import { buildTaskPrompt, buildTeamPrompt } from '../src/prompts.js';
 import { isTaskDue, sayToTask, sayToTeam } from '../src/recurring.js';
 import { runRecurringTask, runTeam } from '../src/round.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { deliverToOwner } from '../src/events.js';
 import { startMcpServer } from '../src/mcp.js';
 import { isValidScope } from '../src/memory.js';
 import { parseReport } from '../src/report-parser.js';
 import { makeRoutes, startServer } from '../src/server.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
-import { answerWith, fakeLaunch, json, makeWorkspace, pluginSpawn, runCli, sink, tmpDir } from './helpers.js';
+import { answerWith, fakeLaunch, json, makeWorkspace, pluginSpawn, runCli, fakeHttpServer, sink, tmpDir } from './helpers.js';
 
 const parseTeam = (answer, now) => parseReport(answer, { kind: 'team', now });
 const at = '2026-12-03T10:00:00.000Z';
@@ -48,30 +47,12 @@ function teamResponse(extra = {}) {
   });
 }
 
-function httpRequest(srv, method, urlPath, { headers = {}, body = undefined, auth = 'bearer', contentType = 'application/json' } = {}) {
-  return new Promise((resolve, reject) => {
-    const reqHeaders = { ...headers };
-    if (auth === 'bearer' && srv.token) reqHeaders.Authorization = `Bearer ${srv.token}`;
-    let payload = null;
-    if (body !== undefined) {
-      payload = typeof body === 'string' ? body : JSON.stringify(body);
-      reqHeaders['Content-Type'] = contentType;
-      reqHeaders['Content-Length'] = Buffer.byteLength(payload);
-    }
-    const req = http.request({ host: '127.0.0.1', port: srv.port, path: urlPath, method, headers: reqHeaders }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8');
-        let parsed = null;
-        try { parsed = JSON.parse(text); } catch { /* non-json */ }
-        resolve({ status: res.statusCode, text, json: parsed });
-      });
-    });
-    req.on('error', reject);
-    if (payload !== null) req.write(payload);
-    req.end();
-  });
+async function httpRequest(srv, method, urlPath, { headers = {}, body = undefined, auth = 'bearer', contentType = 'application/json' } = {}) {
+  const reqHeaders = { Host: `127.0.0.1:${srv.port}`, ...headers };
+  if (auth === 'bearer' && srv.token) reqHeaders.Authorization = `Bearer ${srv.token}`;
+  const payload = body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body);
+  if (payload !== undefined) reqHeaders['Content-Type'] = contentType;
+  return srv.server.dispatch(method, urlPath, { headers: reqHeaders, body: payload });
 }
 
 test('migration 13 upgrades a pre-13 database and applies cleanly to a fresh database', () => {
@@ -489,11 +470,11 @@ test('locked team keeps incoming message unread and picks it up after the curren
   assert.equal(f.db.unreadMessages('team', team.id).length, 1);
   assert.equal(f.db.getTeam(team.id).next_check_at, at);
 
-  // Next tick sees the team is due and spawns a detached turn.
-  const tickSpawn = fakeDetachedSpawn();
-  assert.equal(await tick(f.config, { store: f.db, clock, spawn: tickSpawn, stdout: sink() }), 0);
-  assert.equal(tickSpawn.calls.length, 1);
-  assert.deepEqual(tickSpawn.calls[0].args.slice(-3), ['team', 'run', team.id]);
+  // Next scheduler pass sees the team is due and spawns a detached turn.
+  const schedulerSpawn = fakeDetachedSpawn();
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawn: schedulerSpawn, stdout: sink() }), 0);
+  assert.equal(schedulerSpawn.calls.length, 1);
+  assert.deepEqual(schedulerSpawn.calls[0].args.slice(-3), ['team', 'run', team.id]);
 
   // Running that turn delivers the unread message and schedules the next heartbeat.
   const secondLaunch = fakeLaunch({ answer: teamResponse({ messages: ['Got second'] }) });
@@ -504,7 +485,7 @@ test('locked team keeps incoming message unread and picks it up after the curren
   f.db.close();
 });
 
-test('tick spawns due teams and recurring tasks detached in their own processes', async () => {
+test('scheduler pass spawns due teams and recurring tasks detached in their own processes', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Nova' }, at);
   const task = f.db.createTask({ goal: 'Long audit', title: 'Audit', recurrence: 'adaptive', member_id: team.lead.id }, { now: at });
@@ -516,7 +497,7 @@ test('tick spawns due teams and recurring tasks detached in their own processes'
     return { pid: 6161 + spawned.length, on() {}, unref() {} };
   };
 
-  assert.equal(await tick(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
   assert.deepEqual(spawned, [
     ['task', 'run', task.id],
     ['team', 'run', team.id],
@@ -743,7 +724,7 @@ test('outgoing messages carry team info for teams and standalone tasks and route
   const mSolo = f.db.deliver('task', standalone.id, { direction: 'out', kind: 'message', text: 'Solo update', at });
 
   const channelSpawn = pluginSpawn(({ args }) => json({ result: { ref: `ext-${args.message_id}` } }));
-  await tick(f.config, {
+  await schedulerPass(f.config, {
     store: f.db, clock, channelSpawn, spawn: fakeDetachedSpawn(), stdout: sink(),
   });
 
@@ -822,15 +803,15 @@ test('daily brief runs once per local day at or after brief_at and not before', 
   const laterSameDay = () => new Date(2026, 11, 3, 9, 5).getTime();
   const nextDayAtBrief = () => new Date(2026, 11, 4, 9, 0).getTime();
 
-  // Before 09:00 local: tick does not spawn team round.
+  // Before 09:00 local: the scheduler does not spawn team round.
   const spawnBefore = fakeDetachedSpawn();
-  assert.equal(await tick(f.config, { store: f.db, clock: beforeBrief, spawn: spawnBefore, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock: beforeBrief, spawn: spawnBefore, stdout: sink() }), 0);
   assert.equal(spawnBefore.calls.length, 0);
   assert.equal(f.db.getTeam(team.id).last_brief_on, null);
 
-  // At 09:00 local: tick spawns team round.
+  // At 09:00 local: scheduler pass spawns team round.
   const spawnAt = fakeDetachedSpawn();
-  assert.equal(await tick(f.config, { store: f.db, clock: atBrief, spawn: spawnAt, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock: atBrief, spawn: spawnAt, stdout: sink() }), 0);
   assert.equal(spawnAt.calls.length, 1);
   assert.deepEqual(spawnAt.calls[0].args.slice(-3), ['team', 'run', team.id]);
 
@@ -845,14 +826,14 @@ test('daily brief runs once per local day at or after brief_at and not before', 
   assert.equal(f.db.unreadTeamUpdates(team.id).length, 0);
   assert.equal(f.db.getTeam(team.id).last_brief_on, '2026-12-03');
 
-  // At 09:05 same day: tick does NOT trigger another brief.
+  // At 09:05 same day: the scheduler does not trigger another brief.
   const spawnLater = fakeDetachedSpawn();
-  assert.equal(await tick(f.config, { store: f.db, clock: laterSameDay, spawn: spawnLater, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock: laterSameDay, spawn: spawnLater, stdout: sink() }), 0);
   assert.equal(spawnLater.calls.length, 0);
 
-  // Next day at 09:00: tick triggers the brief again.
+  // Next day at 09:00: the scheduler triggers the brief again.
   const spawnNextDay = fakeDetachedSpawn();
-  assert.equal(await tick(f.config, { store: f.db, clock: nextDayAtBrief, spawn: spawnNextDay, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock: nextDayAtBrief, spawn: spawnNextDay, stdout: sink() }), 0);
   assert.equal(spawnNextDay.calls.length, 1);
   f.db.close();
 });
@@ -1108,8 +1089,8 @@ test('MCP team tools and recurring task member parameter work end to end', async
 test('HTTP API /api/teams and /api/tasks team routes enforce auth, origin, content-type, and spawn on team messages', async (t) => {
   const f = fixture(); f.db.close();
   const spawned = [];
-  const srv = await startServer(f.config, {
-    host: '127.0.0.1', port: 0, publicUrl: 'http://api.example.test:4317', token: 'secret-tok',
+  const srv = await startServer({ ...f.config, server: { host: '127.0.0.1', port: 0, public_url: 'http://api.example.test:4317' } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 },
+    token: 'secret-tok',
     spawnTeam: (_, id, dryRun) => { spawned.push({ id, dryRun }); return 7171; },
     stderr: sink(),
   });
@@ -1231,7 +1212,7 @@ test('team CLI pause and resume show pause time by name or ID without changing r
   f.db.close();
 });
 
-test('paused team retains messages and wakes while tick skips rounds, briefs and watches until resume', async () => {
+test('paused team retains messages and wakes while scheduler pass skips rounds, briefs and watches until resume', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Helper', brief_at: '00:00' }, at);
   const active = f.db.createTask({ title: 'Active work', goal: 'Review queue', recurrence: 'adaptive', member_id: team.lead.id }, { now: at });
@@ -1250,10 +1231,10 @@ test('paused team retains messages and wakes while tick skips rounds, briefs and
   assert.equal(deliverToOwner(f.db, { notify: `task:${active.id}` }, 'agent failed').delivered, true);
   f.db.deliver('team', team.id, { direction: 'in', kind: 'wake', text: '', at });
   f.db.wakeTask(active.id, null, at);
-  const tickSpawn = fakeDetachedSpawn();
-  const tickOptions = { store: f.db, clock, spawn: tickSpawn, stdout: sink(), stderr: sink() };
-  assert.equal(await tick(f.config, tickOptions), 0);
-  assert.equal(tickSpawn.calls.length, 0);
+  const schedulerSpawn = fakeDetachedSpawn();
+  const schedulerOptions = { store: f.db, clock, spawn: schedulerSpawn, stdout: sink(), stderr: sink() };
+  assert.equal(await schedulerPass(f.config, schedulerOptions), 0);
+  assert.equal(schedulerSpawn.calls.length, 0);
   assert.equal(f.db.getWatch(watch.id).last_run_at, null);
   assert.equal(f.db.getTeam(team.id).last_brief_on, null);
   assert.equal(f.db.unreadMessages('team', team.id, { excludeKind: 'wake' }).length, 2);
@@ -1262,8 +1243,8 @@ test('paused team retains messages and wakes while tick skips rounds, briefs and
   assert.equal(f.db.getTask(paused.id).status, 'paused');
 
   f.db.setTeamPaused(team.id, false, at);
-  assert.equal(await tick(f.config, tickOptions), 0);
-  assert.deepEqual(tickSpawn.calls.map((c) => c.args.slice(-3)), [
+  assert.equal(await schedulerPass(f.config, schedulerOptions), 0);
+  assert.deepEqual(schedulerSpawn.calls.map((c) => c.args.slice(-3)), [
     ['task', 'run', active.id],
     ['team', 'run', team.id],
   ]);
@@ -1286,16 +1267,16 @@ test('paused team retains messages and wakes while tick skips rounds, briefs and
   assert.doesNotMatch(teamLaunch.calls[0].prompt, /# Daily brief/);
   assert.deepEqual(f.db.pendingWakeReasons('team', team.id), []);
   assert.equal(f.db.unreadMessages('team', team.id).length, 0);
-  assert.equal(await tick(f.config, tickOptions), 0);
-  assert.equal(tickSpawn.calls.length, 3);
-  assert.deepEqual(tickSpawn.calls[2].args.slice(-3), ['team', 'run', team.id]);
+  assert.equal(await schedulerPass(f.config, schedulerOptions), 0);
+  assert.equal(schedulerSpawn.calls.length, 3);
+  assert.deepEqual(schedulerSpawn.calls[2].args.slice(-3), ['team', 'run', team.id]);
   const briefLaunch = fakeLaunch({ answer: teamResponse() });
   assert.equal(await runTeam(f.config, f.db.getTeam(team.id), { store: f.db, clock, launch: briefLaunch, stdout: sink() }), 0);
   assert.match(briefLaunch.calls[0].prompt, /# Daily brief/);
   assert.doesNotMatch(briefLaunch.calls[0].prompt, /agent finished|agent blocked/);
   assert.equal(f.db.getTeam(team.id).last_brief_on, '2026-12-03');
-  assert.equal(await tick(f.config, tickOptions), 0);
-  assert.equal(tickSpawn.calls.length, 3);
+  assert.equal(await schedulerPass(f.config, schedulerOptions), 0);
+  assert.equal(schedulerSpawn.calls.length, 3);
   f.db.close();
 });
 

@@ -10,7 +10,7 @@ import { openStore } from '../src/store.js';
 import {
   CommandSync, FileSync, flushOutbox, listSyncProjects, makeFileSync, makeSyncExtension, pullSync,
 } from '../src/sync/index.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { fakeSyncExtension, json, makeWorkspace, pluginSpawn, sink, tmpDir } from './helpers.js';
 
 // ---- Built-in file sync extension (writes the exact same files the file tracker wrote) ----
@@ -90,7 +90,7 @@ test('makeFileSync resolves dir against the root and makeSyncExtension builds fi
   assert.ok(makeSyncExtension({ name: 'c', type: 'command', command: ['x'], options: {}, timeout_seconds: 60 }, root) instanceof CommandSync);
 });
 
-// ---- Outbox push -> ref stored, failure -> retry by tick, operation still succeeds ----
+// ---- Outbox push -> ref stored, failure -> retry by the scheduler, operation still succeeds ----
 
 test('outbox pushes task create/update/comment to extension and stores external ref per extension', async () => {
   const { root, configPath } = makeWorkspace({
@@ -138,7 +138,7 @@ test('outbox pushes task create/update/comment to extension and stores external 
   store.close();
 });
 
-test('failing extension never fails crewboss operations and is retried by tick until delivered', async () => {
+test('failing extension never fails crewboss operations and is retried by scheduler pass until delivered', async () => {
   const { root, configPath } = makeWorkspace({
     sync: [{ name: 'ext', type: 'command', command: ['tools/sync'] }],
   });
@@ -173,9 +173,9 @@ test('failing extension never fails crewboss operations and is retried by tick u
   assert.deepEqual(pending.map((e) => e.op), ['upsert_task', 'comment_task']);
   assert.equal(pending[0].attempts, 2);
 
-  // Extension comes back online -> tick retries after backoff and delivers both in order.
+  // Extension comes back online -> the scheduler retries after backoff and delivers both in order.
   online = true;
-  assert.equal(await tick(config, { store, syncSpawn, clock: () => Date.now() + 6 * 60_000, stderr: sink() }), 0);
+  assert.equal(await schedulerPass(config, { store, syncSpawn, clock: () => Date.now() + 6 * 60_000, stderr: sink() }), 0);
   assert.equal(store.getTaskRef(id, 'ext'), 'REMOTE-42');
   assert.equal(store.listPendingOutbox({ extension: 'ext' }).length, 0);
   store.close();

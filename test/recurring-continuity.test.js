@@ -11,7 +11,7 @@ import {
 import { runRecurringTask } from '../src/round.js';
 import { buildCommand } from '../src/runners/claude.js';
 import { openStore } from '../src/store.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { answerWith, makeWorkspace, runCli, sink } from './helpers.js';
 
 const T0 = Date.parse('2026-12-03T10:00:00.000Z');
@@ -197,7 +197,7 @@ test('task wake accumulates reasons, shows them, reaches the prompt and is clear
   assert.deepEqual((await call('show', f.task.id)).wake_reasons, ['deploy failed', 'queue is at 500']);
 
   const spawned = [];
-  assert.equal(await tick(f.config, { store: f.db, clock: () => later, spawnTask: (_, id) => spawned.push(id), stdout: sink(), stderr: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock: () => later, spawnTask: (_, id) => spawned.push(id), stdout: sink(), stderr: sink() }), 0);
   assert.deepEqual(spawned, [f.task.id]);
 
   const launch = scriptedLaunch();

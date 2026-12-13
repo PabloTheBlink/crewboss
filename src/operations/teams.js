@@ -214,6 +214,7 @@ export const TEAM_OPERATIONS = [
   },
   {
     name: 'team.say',
+    scheduleAfterWrite: true,
     mcp: 'team_say',
     description: 'Send a message to a team and trigger an immediate turn.',
     inputSchema: schema({
@@ -281,6 +282,7 @@ export const TEAM_OPERATIONS = [
   },
   {
     name: 'team.run',
+    scheduleAfterWrite: true,
     mcp: 'team_run',
     description: 'Start a detached team round.',
     inputSchema: schema({ id: teamId, dry_run: bool('Show candidate and prompt only.') }, ['id']),

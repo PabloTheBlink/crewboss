@@ -56,6 +56,8 @@ test('init detects Claude only and generates its three model tiers', async () =>
     large: [{ tool: 'claude', model: 'opus', paid: true }],
   });
   assert.equal(result.spawn.calls.length, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(cwd, 'crewboss.json'))).server,
+    { host: '127.0.0.1', port: 4317, public_url: null });
   assert.match(result.out, /crewboss agent dev "\.\.\." --dry-run/);
 });
 
@@ -180,7 +182,7 @@ test('init --force overwrites both generated files', async () => {
   fs.writeFileSync(path.join(cwd, 'agents/dev.md'), 'old persona');
   const result = await run(['--force'], { cwd, found: ['claude'] });
   assert.equal(result.code, 0);
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(cwd, 'crewboss.json')))), ['tiers']);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(cwd, 'crewboss.json')))), ['tiers', 'server']);
   assert.match(fs.readFileSync(path.join(cwd, 'agents/dev.md'), 'utf8'), /You are a careful developer/);
 });
 

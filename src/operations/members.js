@@ -226,6 +226,7 @@ export const MEMBER_OPERATIONS = [
   },
   {
     name: 'member.say',
+    scheduleAfterWrite: true,
     mcp: 'member_say',
     description: 'Deliver a message to a member inbox, or to the team thread when addressing its lead.',
     inputSchema: schema({
@@ -283,6 +284,7 @@ export const MEMBER_OPERATIONS = [
   },
   {
     name: 'member.run',
+    scheduleAfterWrite: true,
     mcp: 'member_run',
     description: 'Start a detached member shift.',
     inputSchema: schema({ id: memberId, dry_run: bool('Show candidate and prompt only.') }, ['id']),

@@ -19,7 +19,7 @@ import { runMember, runRecurringTask, runTeam } from '../src/round.js';
 import { manageSchedules } from '../src/schedule.js';
 import { makeRoutes } from '../src/server.js';
 import { MIGRATIONS, ORPHAN_SUMMARY, isRecurringTask, migrate, openStore } from '../src/store.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { renderUnits } from '../src/units.js';
 import {
   RECURRING_TASK, answerWith, fakeLaunch, fakeSyncExtension, json, makeTaskWorkspace, makeWorkspace, pluginSpawn, runCli, sink, tmpDir,
@@ -212,9 +212,9 @@ test('config tasks sync creates, auto-creates member with role and team, updates
   store.close();
 });
 
-// ---- Tick due rules & detached spawning -------------------------------------------------
+// ---- Scheduler pass due rules & detached spawning --------------------------------------
 
-test('tick enforces OnCalendar schedule, every_minutes, adaptive next_check_at, unread wake, pause, and lock rules', async () => {
+test('scheduler pass enforces OnCalendar schedule, every_minutes, adaptive next_check_at, unread wake, pause, and lock rules', async () => {
   const ws = makeWorkspace();
   const config = loadConfig(ws.configPath);
   const db = openStore(ws.root);
@@ -260,7 +260,7 @@ test('tick enforces OnCalendar schedule, every_minutes, adaptive next_check_at, 
   db.deliver('team', team.id, { direction: 'in', kind: 'message', text: 'Status?', at: '2026-12-06T11:00:00.000Z' });
 
   const spawn = fakeDetachedSpawn();
-  assert.equal(await tick(config, { store: db, clock: () => Date.parse('2026-12-06T11:00:00.000Z'), spawn, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(config, { store: db, clock: () => Date.parse('2026-12-06T11:00:00.000Z'), spawn, stdout: sink() }), 0);
   const spawnedCmds = spawn.calls.map((c) => c.args.slice(-3));
   assert.deepEqual(spawnedCmds, [
     ['task', 'run', tAdapt.id],
@@ -424,43 +424,21 @@ test('CLI task add creates one-off tracker tasks vs recurring tasks and requires
 
 // ---- Top-level install / uninstall removing leftover routine units ----------------------
 
-test('crewboss install and uninstall manage only tick, tidy, and mod services and clean leftover per-routine units on systemd and launchd', () => {
+test('install and uninstall reconcile one serve unit on systemd and launchd', () => {
   const ws = makeTaskWorkspace([RECURRING_TASK], { tidy: { stale_after_days: 7 } });
   const config = loadConfig(ws.configPath);
-
-  // Systemd (injected unitDir and systemctl): pre-create a leftover per-routine unit and verify install removes it.
   const unitDir = tmpDir();
-  fs.writeFileSync(path.join(unitDir, `${config.unitPrefix}audit.service`), '[Unit]\n');
-  fs.writeFileSync(path.join(unitDir, `${config.unitPrefix}audit.timer`), '[Timer]\n');
-  const sysCalls = [];
-  const fakeSystemctl = (args) => { sysCalls.push(args); };
-  const sysInstall = manageSchedules(config, { platform: 'linux', unitDir, systemctl: fakeSystemctl });
-  assert.deepEqual(sysInstall.installed.sort(), ['tick', 'tidy']);
-  assert.ok(fs.existsSync(path.join(unitDir, `${config.unitPrefix}tick.timer`)));
-  assert.ok(fs.existsSync(path.join(unitDir, `${config.unitPrefix}tidy.timer`)));
-  assert.equal(fs.existsSync(path.join(unitDir, `${config.unitPrefix}audit.service`)), false);
-  assert.equal(fs.existsSync(path.join(unitDir, `${config.unitPrefix}audit.timer`)), false);
-  assert.ok(sysCalls.some((a) => a.includes('disable') && a.includes(`${config.unitPrefix}audit.timer`)));
-
-  const sysUninstall = manageSchedules(config, { platform: 'linux', unitDir, systemctl: fakeSystemctl, uninstall: true });
-  assert.deepEqual(sysUninstall.removed.sort(), ['tick', 'tidy']);
-  assert.deepEqual(fs.readdirSync(unitDir), []);
-
-  // launchd (injected agentsDir and launchctl): pre-create a leftover per-routine plist and verify install removes it.
+  fs.writeFileSync(path.join(unitDir, `${config.unitPrefix}audit.timer`), 'old');
+  const sys = () => 0;
+  assert.deepEqual(manageSchedules(config, { platform: 'linux', unitDir, systemctl: sys }).installed, ['serve']);
+  assert.deepEqual(fs.readdirSync(unitDir), [`${config.unitPrefix}serve.service`]);
+  assert.deepEqual(manageSchedules(config, { platform: 'linux', unitDir, systemctl: sys, uninstall: true }).removed, ['serve']);
   const agentsDir = tmpDir();
-  fs.writeFileSync(path.join(agentsDir, `${config.unitPrefix}audit.plist`), '<plist/>');
-  const launchCalls = [];
-  const fakeLaunchctl = (args) => { launchCalls.push(args); };
-  const macInstall = manageSchedules(config, { platform: 'darwin', agentsDir, launchctl: fakeLaunchctl, uid: 501 });
-  assert.deepEqual(macInstall.installed.sort(), ['tick', 'tidy']);
-  assert.ok(fs.existsSync(path.join(agentsDir, `${config.unitPrefix}tick.plist`)));
-  assert.ok(fs.existsSync(path.join(agentsDir, `${config.unitPrefix}tidy.plist`)));
-  assert.equal(fs.existsSync(path.join(agentsDir, `${config.unitPrefix}audit.plist`)), false);
-  assert.ok(launchCalls.some((a) => a[0] === 'bootout' && a[1].endsWith(`/${config.unitPrefix}audit`)));
-
-  const macUninstall = manageSchedules(config, { platform: 'darwin', agentsDir, launchctl: fakeLaunchctl, uid: 501, uninstall: true });
-  assert.deepEqual(macUninstall.removed.sort(), ['tick', 'tidy']);
-  assert.deepEqual(fs.readdirSync(agentsDir), []);
+  fs.writeFileSync(path.join(agentsDir, `${config.unitPrefix}audit.plist`), 'old');
+  const mac = () => 0;
+  assert.deepEqual(manageSchedules(config, { platform: 'darwin', agentsDir, launchctl: mac, uid: 501 }).installed, ['serve']);
+  assert.deepEqual(fs.readdirSync(agentsDir), [`${config.unitPrefix}serve.plist`]);
+  assert.deepEqual(manageSchedules(config, { platform: 'darwin', agentsDir, launchctl: mac, uid: 501, uninstall: true }).removed, ['serve']);
 });
 
 // ---- Ported coverage from deleted duties.test.js (61 tests) -----------------------------
@@ -610,23 +588,23 @@ test('task runs changed-since returns an older run finished after the poll time'
   f.db.close();
 });
 
-// 6. tick runs only due active duties and respects both locks
-test('tick spawns only due active recurring tasks and respects both tick and task locks', async () => {
+// 6. the scheduler runs only due active duties and respects both locks
+test('scheduler pass spawns only due active recurring tasks and respects both scheduler and task locks', async () => {
   const f = taskFixture();
   const due = addTask(f.db, f.member);
   const paused = addTask(f.db, f.member); f.db.setTaskStatus(paused.id, 'paused', { now: at });
   const done = addTask(f.db, f.member); f.db.setTaskStatus(done.id, 'done', { now: at });
   const later = addTask(f.db, f.member); f.db.updateTask(later.id, { next_check_at: '2026-12-07T10:00:00.000Z' }, { now: at });
   const spawned = [];
-  assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   assert.deepEqual(spawned, [due.id]);
 
-  // tick.lock held -> nothing spawns
+  // scheduler.lock held -> nothing spawns
   fs.mkdirSync(f.config.logsDir, { recursive: true });
-  fs.writeFileSync(path.join(f.config.logsDir, 'tick.lock'), `${process.pid}\n`);
-  assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
+  fs.writeFileSync(path.join(f.config.logsDir, 'scheduler.lock'), `${process.pid}\n`);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   assert.deepEqual(spawned, [due.id]);
-  fs.rmSync(path.join(f.config.logsDir, 'tick.lock'));
+  fs.rmSync(path.join(f.config.logsDir, 'scheduler.lock'));
 
   // per-task lock held -> runRecurringTask skips without launching
   fs.mkdirSync(path.join(f.config.logsDir, 'tasks'), { recursive: true });
@@ -637,14 +615,14 @@ test('tick spawns only due active recurring tasks and respects both tick and tas
   f.db.close();
 });
 
-// 7. tick marks an orphaned running duty round as error and can run the duty again
-test('tick marks an orphaned running task round as error and spawns the task again', async () => {
+// 7. scheduler pass marks an orphaned running duty round as error and can run the duty again
+test('scheduler pass marks an orphaned running task round as error and spawns the task again', async () => {
   const f = taskFixture();
   const task = addTask(f.db, f.member);
   const interrupted = f.db.startRun({ kind: 'task', taskId: task.id, memberId: f.member.id, name: task.title, logDir: path.join(f.config.logsDir, 'tasks', task.id, 'interrupted'), startedAt: at });
   const spawned = [];
   const afterBackoff = () => Date.now() + 31 * 60_000;
-  assert.equal(await tick(f.config, { store: f.db, clock: afterBackoff, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock: afterBackoff, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   const runs = f.db.listRuns({ kind: 'task', taskId: task.id });
   const orphan = runs.find((run) => run.id === interrupted);
   assert.equal(orphan.status, 'error');
@@ -655,8 +633,8 @@ test('tick marks an orphaned running task round as error and spawns the task aga
   f.db.close();
 });
 
-// 8. tick leaves a running duty round alone while its lock is held
-test('tick leaves a running task round alone while its lock is held', async () => {
+// 8. scheduler pass leaves a running duty round alone while its lock is held
+test('scheduler pass leaves a running task round alone while its lock is held', async () => {
   const f = taskFixture();
   const task = addTask(f.db, f.member);
   const running = f.db.startRun({ kind: 'task', taskId: task.id, memberId: f.member.id, name: task.title, logDir: path.join(f.config.logsDir, 'tasks', task.id, 'running'), startedAt: at });
@@ -664,7 +642,7 @@ test('tick leaves a running task round alone while its lock is held', async () =
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
   fs.writeFileSync(lockFile, `${process.pid}\n`);
   const spawned = [];
-  assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   assert.deepEqual(spawned, []);
   const [run] = f.db.listRuns({ kind: 'task', taskId: task.id });
   assert.equal(run.id, running);
@@ -1238,8 +1216,8 @@ test('task show prints recurring task details and recent runs in human output', 
   assert.match(stdout.text(), /Next check: .+\d/);
 });
 
-// 46. tick records preparation errors and continues to the next duty
-test('recurring task run records preparation errors and tick continues past spawn failures', async () => {
+// 46. the scheduler records preparation errors and continues to the next duty
+test('recurring task run records preparation errors and scheduler pass continues past spawn failures', async () => {
   const f = taskFixture();
   const failing = addTask(f.db, f.member, { project: 'p', collect: 'echo hi' });
   const next = addTask(f.db, f.member);
@@ -1251,7 +1229,7 @@ test('recurring task run records preparation errors and tick continues past spaw
   const spawned = [];
   const stderr = sink();
   f.db.updateTask(failing.id, { next_check_at: at }, { now: at });
-  assert.equal(await tick(f.config, {
+  assert.equal(await schedulerPass(f.config, {
     store: f.db, clock: () => Date.now() + 31 * 60_000, stderr, stdout: sink(),
     spawnTask: (_, id) => {
       if (id === failing.id) throw new Error('spawn boom');
@@ -1263,17 +1241,11 @@ test('recurring task run records preparation errors and tick continues past spaw
   f.db.close();
 });
 
-// 47. tick units render every five minutes on systemd and launchd
-test('tick units render every five minutes on systemd and launchd', () => {
-  const f = taskFixture(); const entry = { name: 'tick', tick: true, schedule: '*-*-* *:00/5:00' };
+test('serve unit and plist start the always-on process', () => {
+  const f = taskFixture();
   const opts = { env: { PATH: '/bin', HOME: '/tmp' }, nodeCommand: ['/usr/bin/node'], binPath: '/opt/crewboss/bin/crewboss.js' };
-  const { service, timer } = renderUnits(f.config, entry, opts);
-  assert.match(service, /--config .* tick$/m);
-  assert.match(timer, /OnCalendar=\*-\*-\* \*:00\/5:00/);
-  assert.match(timer, /Persistent=true/);
-  const plist = renderPlist(f.config, entry, opts);
-  assert.match(plist, /<key>StartInterval<\/key><integer>300<\/integer>/);
-  assert.match(plist, /<string>tick<\/string>/);
+  assert.match(renderUnits(f.config, opts).service, /--config .* serve$/m);
+  assert.match(renderPlist(f.config, opts), /<string>serve<\/string>/);
   f.db.close();
 });
 
@@ -1333,8 +1305,8 @@ test('task say --ref routes replies and rejects unknown refs', async () => {
   db.close();
 });
 
-// 51. duty reports create outbound messages and questions suspend tick until say
-test('recurring task reports create outbound messages and questions suspend tick until say', async () => {
+// 51. duty reports create outbound messages and questions suspend scheduler pass until say
+test('recurring task reports create outbound messages and questions suspend scheduler pass until say', async () => {
   const f = taskFixture(); const task = addTask(f.db, f.member);
   const launch = fakeLaunch({ answer: response({ messages: ['A useful finding'], question: 'May I publish?' }) });
   assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch, stdout: sink() }), 0);
@@ -1346,10 +1318,10 @@ test('recurring task reports create outbound messages and questions suspend tick
   assert.match(shown.text(), /Status: waiting for reply/);
   assert.match(shown.text(), /May I publish\?/);
   const spawned = [];
-  assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   assert.deepEqual(spawned, []);
   f.db.deliver('task', task.id, { direction: 'in', kind: 'message', text: 'Yes', at });
-  assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   assert.deepEqual(spawned, [task.id]);
   assert.equal(await runRecurringTask(f.config, f.db.getTask(task.id), { store: f.db, clock, launch: fakeLaunch({ answer: response() }), stdout: sink() }), 0);
   assert.equal(f.db.listRuns({ kind: 'task', taskId: task.id }).length, 2);
@@ -1386,7 +1358,7 @@ test('recurring task prompt includes unread messages and only a real run marks t
   f.db.close();
 });
 
-// 54. duty reply during a run stays due and appears in the next tick prompt
+// 54. duty reply during a run stays due and appears in the next scheduler pass prompt
 test('recurring task reply during a run stays due and appears in the next round prompt', async () => {
   const f = taskFixture(); const task = addTask(f.db, f.member);
   const first = async (candidate, prompt, dir) => {
@@ -1400,7 +1372,7 @@ test('recurring task reply during a run stays due and appears in the next round 
   assert.equal(f.db.getTask(task.id).awaiting_reply, 0);
   assert.equal(f.db.unreadMessages('task', task.id).length, 1);
   const spawned = [];
-  assert.equal(await tick(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawnTask: (_, id) => spawned.push(id), stdout: sink() }), 0);
   assert.deepEqual(spawned, [task.id]);
   const next = fakeLaunch({ answer: response() });
   assert.equal(await runRecurringTask(f.config, f.db.getTask(task.id), { store: f.db, clock, launch: next, stdout: sink() }), 0);
@@ -1419,11 +1391,11 @@ test('recurring task channel sends, stores refs, retries failures, and stays idl
   let fails = true;
   const spawn = pluginSpawn(() => (fails ? json({ error: 'unavailable' }) : json({ result: { ref: 'ref-1' } })));
   const warning = sink();
-  await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stderr: warning, stdout: sink() });
+  await schedulerPass(f.config, { store: f.db, clock, channelSpawn: spawn, stderr: warning, stdout: sink() });
   assert.match(warning.text(), /channel warning: unavailable/);
   assert.equal(f.db.listMessages('task', task.id)[0].delivered_at, null);
   fails = false;
-  await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
+  await schedulerPass(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
   const delivered = f.db.listMessages('task', task.id)[0];
   assert.equal(delivered.ref, 'ref-1');
   assert.equal(delivered.delivered_at, at);
@@ -1433,7 +1405,7 @@ test('recurring task channel sends, stores refs, retries failures, and stays idl
   });
   f.config.channel = null;
   f.db.deliver('task', task.id, { direction: 'out', kind: 'message', text: 'Stored only', at });
-  await tick(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
+  await schedulerPass(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
   assert.equal(spawn.calls.length, 2);
   assert.equal(f.db.undeliveredMessages().length, 1);
   f.db.close();

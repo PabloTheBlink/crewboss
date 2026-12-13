@@ -1,7 +1,5 @@
 /**
- * macOS scheduling and OnCalendar parsing: launchd agents (~/Library/LaunchAgents/<label>.plist)
- * for tick, optional task tidy, and activated mod services, plus OnCalendar parsing and next-run
- * computation used by tick for recurring tasks.
+ * macOS LaunchAgent for serve, plus OnCalendar parsing for recurring tasks.
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,8 +7,6 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { stableNodeCommand } from './node-command.js';
-import { serviceCommand } from './service-command.js';
-import { scheduledEntries, serviceEntries } from './task-schedule.js';
 import { BIN_PATH, unitName } from './units.js';
 
 const MAX_INTERVALS = 300;
@@ -153,49 +149,28 @@ export function nextRunAt(schedule, from = new Date()) {
 
 const xml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
-/** The plist of tick, tidy, or an activated mod service. */
-export function renderPlist(config, entry, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
-  const label = unitName(config, entry.name);
-  const logFile = entry.service
-    ? path.join(config.logsDir, 'services', `${entry.name}.log`)
-    : path.join(config.logsDir, `${entry.name}.log`);
-  const args = entry.service
-    ? serviceCommand(entry, { env, nodeCommand })
-    : [...nodeCommand, binPath, '--config', config.path, ...(entry.tick ? ['tick'] : ['task', 'tidy'])];
-  // Detached task/member/team runs already use a separate process group, so stopping tick or a service does not target them.
-  const intervals = (entry.service || entry.tick ? [] : onCalendarToLaunchd(entry.schedule)).map((item) => [
-    '      <dict>',
-    ...Object.entries(item).map(([key, value]) => `        <key>${key}</key><integer>${value}</integer>`),
-    '      </dict>',
-  ].join('\n'));
+/** The single always-on serve LaunchAgent. */
+export function renderPlist(config, { env = process.env, nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
+  const label = unitName(config, 'serve');
+  const log = path.join(config.logsDir, 'serve.log');
+  const args = [...nodeCommand, binPath, '--config', config.path, 'serve'];
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
+    '<plist version="1.0">', '<dict>',
     `  <key>Label</key><string>${xml(label)}</string>`,
-    '  <key>ProgramArguments</key>',
-    '  <array>',
-    ...args.map((arg) => `    <string>${xml(arg)}</string>`),
-    '  </array>',
+    '  <key>ProgramArguments</key>', '  <array>',
+    ...args.map((arg) => `    <string>${xml(arg)}</string>`), '  </array>',
     `  <key>WorkingDirectory</key><string>${xml(config.root)}</string>`,
-    '  <key>EnvironmentVariables</key>',
-    '  <dict>',
+    '  <key>EnvironmentVariables</key>', '  <dict>',
     `    <key>PATH</key><string>${xml(env.PATH ?? '')}</string>`,
     `    <key>HOME</key><string>${xml(env.HOME ?? os.homedir())}</string>`,
-    ...(entry.service ? [
-      `    <key>CREWBOSS_CONFIG</key><string>${xml(config.path)}</string>`,
-      `    <key>CREWBOSS_MOD_DIR</key><string>${xml(entry.modDir)}</string>`,
-    ] : []),
+    `    <key>CREWBOSS_CONFIG</key><string>${xml(config.path)}</string>`,
     '  </dict>',
-    `  <key>StandardOutPath</key><string>${xml(logFile)}</string>`,
-    `  <key>StandardErrorPath</key><string>${xml(logFile)}</string>`,
-    ...(entry.service ? ['  <key>KeepAlive</key><true/>'] : entry.tick ? ['  <key>StartInterval</key><integer>300</integer>'] : [
-      '  <key>StartCalendarInterval</key>', '  <array>', ...intervals, '  </array>']),
-    `  <key>RunAtLoad</key><${entry.service ? 'true' : 'false'}/>`,
-    '</dict>',
-    '</plist>',
-    '',
+    `  <key>StandardOutPath</key><string>${xml(log)}</string>`,
+    `  <key>StandardErrorPath</key><string>${xml(log)}</string>`,
+    '  <key>KeepAlive</key><true/>', '  <key>RunAtLoad</key><true/>',
+    '</dict>', '</plist>', '',
   ].join('\n');
 }
 
@@ -209,43 +184,27 @@ export function runLaunchctl(args, { check = true } = {}) {
   return result.status;
 }
 
-/**
- * Install launchd agents for tick, optional tidy, and activated mod services, and remove
- * any leftover plists with the configured prefix (including old per-routine plists).
- * With uninstall, remove them all.
- */
-export function manageLaunchd(config, {
-  uninstall = false,
-  agentsDir = defaultLaunchAgentsDir(),
-  launchctl = runLaunchctl,
-  uid = process.getuid?.() ?? 0,
-  env = process.env,
-  nodeCommand = stableNodeCommand({ env }),
-  binPath = BIN_PATH,
-} = {}) {
+/** Reconcile the single serve LaunchAgent and all units with this prefix. */
+export function manageLaunchd(config, { uninstall = false, agentsDir = defaultLaunchAgentsDir(),
+  launchctl = runLaunchctl, uid = process.getuid?.() ?? 0, env = process.env,
+  nodeCommand = stableNodeCommand({ env }), binPath = BIN_PATH } = {}) {
   const prefix = config.unitPrefix;
   const domain = `gui/${uid}`;
-  const desired = uninstall ? [] : [...scheduledEntries(config), ...serviceEntries(config)];
-  const plists = desired.map((entry) => [entry, renderPlist(config, entry, { env, nodeCommand, binPath })]);
   fs.mkdirSync(agentsDir, { recursive: true });
   fs.mkdirSync(config.logsDir, { recursive: true });
-  if (!uninstall && config.services?.length) fs.mkdirSync(path.join(config.logsDir, 'services'), { recursive: true });
-
-  const desiredNames = new Set(desired.map((entry) => entry.name));
-  const existing = fs.readdirSync(agentsDir)
-    .filter((file) => file.startsWith(prefix) && file.endsWith('.plist'))
+  const existing = fs.readdirSync(agentsDir).filter((file) => file.startsWith(prefix) && file.endsWith('.plist'))
     .map((file) => file.slice(prefix.length, -'.plist'.length));
-  const removed = existing.filter((name) => !desiredNames.has(name)).sort();
+  const removed = existing.filter((name) => uninstall || name !== 'serve').sort();
   for (const name of removed) {
     launchctl(['bootout', `${domain}/${prefix}${name}`], { check: false });
     fs.rmSync(path.join(agentsDir, `${prefix}${name}.plist`), { force: true });
   }
-  for (const [entry, plist] of plists) {
-    const label = unitName(config, entry.name);
+  if (!uninstall) {
+    const label = unitName(config, 'serve');
     const file = path.join(agentsDir, `${label}.plist`);
-    fs.writeFileSync(file, plist, 'utf8');
+    fs.writeFileSync(file, renderPlist(config, { env, nodeCommand, binPath }));
     launchctl(['bootout', `${domain}/${label}`], { check: false });
     launchctl(['bootstrap', domain, file], { check: true });
   }
-  return { installed: [...desiredNames], removed };
+  return { installed: uninstall ? [] : ['serve'], removed };
 }

@@ -42,6 +42,7 @@ function formatRunDetail(run) {
 export const RUN_OPERATIONS = [
   {
     name: 'agent.start',
+    scheduleAfterWrite: true,
     mcp: 'agent_start',
     description: 'Start a detached persona run and return its reserved run ID.',
     inputSchema: schema({

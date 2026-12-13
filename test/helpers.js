@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { after } from 'node:test';
 
 import { main } from '../src/cli.js';
@@ -83,6 +83,47 @@ export function makeWorkspace(config = {}) {
 export function sink() {
   const chunks = [];
   return { write: (chunk) => chunks.push(String(chunk)), text: () => chunks.join('') };
+}
+
+/** In-memory replacement for http.createServer; no socket is opened. */
+export function fakeHttpServer(handler) {
+  const server = new EventEmitter();
+  let host = '127.0.0.1';
+  let port = 49152;
+  server.listen = (requestedPort, requestedHost, callback) => {
+    host = requestedHost;
+    port = requestedPort || 49152;
+    queueMicrotask(callback);
+    return server;
+  };
+  server.address = () => ({ address: host, port });
+  server.close = (callback) => queueMicrotask(callback);
+  server.closeAllConnections = () => {};
+  server.dispatch = (method, url, { headers = {}, body } = {}) => new Promise((resolve) => {
+    const literal = host.includes(':') ? `[${host}]` : host;
+    const normalized = Object.fromEntries(Object.entries({ Host: `${literal}:${port}`, ...headers })
+      .map(([key, value]) => [key.toLowerCase(), value]));
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(String(body))]);
+    Object.assign(req, { method, url, headers: normalized });
+    const res = {
+      headersSent: false,
+      writeHead(status, responseHeaders) {
+        this.statusCode = status;
+        this.headers = Object.fromEntries(Object.entries(responseHeaders).map(([key, value]) =>
+          [key.toLowerCase(), key.toLowerCase() === 'set-cookie' ? [value] : value]));
+        this.headersSent = true;
+      },
+      end(value = '') {
+        const text = Buffer.isBuffer(value) ? value.toString('utf8') : String(value);
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* Response is plain text. */ }
+        resolve({ status: this.statusCode, headers: this.headers, text, json });
+      },
+      destroy() { resolve({ status: 500, headers: {}, text: '', json: null }); },
+    };
+    handler(req, res);
+  });
+  return server;
 }
 
 /**

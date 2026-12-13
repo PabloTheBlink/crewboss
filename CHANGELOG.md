@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- `crewboss serve` is the single always-on process: it schedules due work every 60 seconds and after relevant API writes, performs daily tidy, and supervises activated mod services.
+- `crewboss install|uninstall` manage one systemd service or LaunchAgent and reconcile prefixed units.
+- Server address options now live in the optional `server` config key (`host`, `port`, `public_url`).
+
+### Removed
+
+- The `tick` command and the `serve` flags `--host`, `--port`, `--public-url`, and `--ui`.
+- Timer, tidy, and per-mod-service units.
+
 ## [0.5.0] — 2026-12-12
 
 ### Added
@@ -13,7 +24,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 
 - Team and member rounds no longer fail when the report echoes the template's empty `question`: a blank question is treated as no question instead of aborting the round.
-- Teams, members, and tasks whose round ends in `error` or `skipped` now back off (`policy.error_backoff_minutes`, default 30, doubling per consecutive failure up to 240, reset by an `ok`/`issues` round) instead of retrying every tick; a new user message wakes them once.
+- Teams, members, and tasks whose round ends in `error` or `skipped` now back off (`policy.error_backoff_minutes`, default 30, doubling per consecutive failure up to 240, reset by an `ok`/`issues` round) instead of retrying every scheduler pass; a new user message wakes them once.
 - Team leads no longer receive separate member shifts: lead inbox messages and assigned one-off tasks wake the team, whose round includes and consumes the lead's inbox and open tasks.
 - Team and member prompts show unanswered user questions; duplicate user-facing questions are kept internal and logged instead of being delivered again.
 
@@ -26,7 +37,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 
 - Coordinator routing now distinguishes user messages from agent messages by message origin, so agent replies in another team's thread go through the coordinator.
-- Agent delegation from inside an agent now queues a reserved run for `tick` to launch outside the caller's sandbox, with a configurable `policy.max_parallel_agents` limit and completion delivered to the caller.
+- Agent delegation from inside an agent now queues a reserved run for the scheduler to launch outside the caller's sandbox, with a configurable `policy.max_parallel_agents` limit and completion delivered to the caller.
 - Failed task, member, and team rounds keep incoming messages unread for the next retry.
 - Successful agent answers are no longer discarded when an echoed prompt mentions "no output produced".
 - Team, member, and task prompts require self-contained questions with options and a recommendation, including questions relayed by a coordinator.
@@ -44,8 +55,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
-- **Members now work assigned one-off tasks automatically**: `Store.listDueMembers` (used by `tick`) now schedules a shift for non-paused members (in non-paused teams) that have open one-off tasks (`status` `open` or `in_progress`, no recurrence) once `policy.member_work_interval_minutes` (default `60`, `0` disables) has elapsed since their last member shift started. Leads are included only for one-off tasks assigned directly to them.
-- **Task assignment wakes the assignee**: creating or reassigning an open one-off task to a member from any surface (CLI, MCP, HTTP, reports) or via `pullSync` delivers an `in` message (`"New task assigned: <title> (<id>)"`) to that member's inbox so work starts on the next `tick`.
+- **Members now work assigned one-off tasks automatically**: `Store.listDueMembers` (used by the scheduler) now schedules a shift for non-paused members (in non-paused teams) that have open one-off tasks (`status` `open` or `in_progress`, no recurrence) once `policy.member_work_interval_minutes` (default `60`, `0` disables) has elapsed since their last member shift started. Leads are included only for one-off tasks assigned directly to them.
+- **Task assignment wakes the assignee**: creating or reassigning an open one-off task to a member from any surface (CLI, MCP, HTTP, reports) or via `pullSync` delivers an `in` message (`"New task assigned: <title> (<id>)"`) to that member's inbox so work starts on the next scheduler pass.
 - **Single-task member shift focus**: each member shift selects one open task (the task pointed to by unread inbox messages, else earliest due date/time, then highest priority, then oldest), marks it `in_progress` at shift start, shows the member its full open queue (`id`, `title`, `due`, `priority`) so it can flag overload to its lead, and closes it (`done`) or records a progress/question comment when the shift ends.
 
 ## [0.4.0] — 2026-12-06

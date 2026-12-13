@@ -215,12 +215,12 @@ test('mod task collector receives workspace cwd and CREWBOSS_MOD_DIR', async () 
   assert.equal(calls[0].options.env.CREWBOSS_MOD_DIR, f.modDir);
 });
 
-test('active mod task runs via tick (no per-task systemd unit is generated)', () => {
+test('active mod task uses serve with no per-task systemd unit', () => {
   const f = fixture();
   const config = loadConfig(f.configPath);
   const unitDir = tmpDir();
   const result = manageUnits(config, { unitDir, systemctl: () => 0, env: { PATH: '/bin', HOME: '/tmp' }, nodeCommand: ['node'], binPath: '/bin/crewboss' });
-  assert.deepEqual(result.installed, ['tick']);
+  assert.deepEqual(result.installed, ['serve']);
   assert.equal(fs.existsSync(path.join(unitDir, 'crewboss-alpha-audit.service')), false);
 });
 

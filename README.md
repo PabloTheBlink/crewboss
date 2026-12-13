@@ -6,7 +6,7 @@ Run a crew of AI agents as a real work team, on the cheapest model that still ha
 
 [![CI](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/crewboss)](https://www.npmjs.com/package/crewboss) [![License: MIT](https://img.shields.io/github/license/PabloTheBlink/crewboss)](#license)
 
-crewboss models **teams** (a department with a goal), **members** (persistent employees with a role, memory, and inbox), **tasks** (one-off or recurring work), and **shifts** (the work session that handles a member’s due task). Watches are cheap shell sensors that can supply a team metric. Everything lives in one local SQLite file — no account or server required — with optional **sync extensions** to mirror or import tasks and reports in an external tracker, a JSON API (`serve`), and an MCP server (`mcp`).
+crewboss models **teams** (a department with a goal), **members** (persistent employees with a role, memory, and inbox), **tasks** (one-off or recurring work), and **shifts** (the work session that handles a member’s due task). Watches are cheap shell sensors that can supply a team metric. Everything lives in one local SQLite file — no account or remote server required — with optional **sync extensions** to mirror or import tasks and reports in an external tracker, a JSON API (`serve`), and an MCP server (`mcp`).
 
 - **Spend less:** a member's role picks a model tier. crewboss tries candidates cheapest first, skips paid models unless you pass `--allow-paid`, skips models your quota plugin marks exhausted, and tries the next candidate if one fails at startup.
 - **Proactive by design:** each team's lead reviews progress, checks its metric, and creates or reassigns tasks on its own — it manages the team toward its goal instead of doing all the work itself.
@@ -18,7 +18,7 @@ crewboss models **teams** (a department with a goal), **members** (persistent em
 
 - **Node.js 22.13 or later.**
 - **At least one agent CLI**, installed and signed in: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`), [agy](https://www.npmjs.com/package/agy) (`agy`), or [opencode](https://opencode.ai/docs/) (`opencode`). crewboss runs them for you; it does not replace them.
-- **Linux (systemd) or macOS (launchd)**, only if you want crewboss's background scheduler (`crewboss install`). Anywhere else, run `crewboss tick` from your own scheduler.
+- **Linux (systemd) or macOS (launchd)**, only if you want crewboss's background scheduler (`crewboss install`). Anywhere else, run `crewboss serve` under your own process supervisor.
 
 ## Install
 
@@ -42,6 +42,7 @@ This walks through everything in one go: a team with two members, a recurring ta
     "medium": [{"tool": "claude", "model": "sonnet"}],
     "large":  [{"tool": "claude", "model": "opus", "paid": true}]
   },
+  "server": {"host": "127.0.0.1", "port": 4317, "public_url": null},
   "sync": [{"type": "file", "dir": "reports"}]
 }
 ```
@@ -94,13 +95,13 @@ crewboss events --follow               # watch for questions while agents work
 
 Message the team directly at any time — `crewboss team say Platform "What shipped this week?"` wakes Alice's team round immediately — and hand Bob a task with `crewboss task add "<title>" --project PROJ --member Bob`.
 
-### 6. Schedule it for real
+### 6. Run it continuously
 
 ```bash
-crewboss install   # Linux (systemd) or macOS (launchd): installs the `tick` timer, every 5 minutes
+crewboss install   # Linux (systemd) or macOS (launchd): installs one always-on `serve` service
 ```
 
-From here on, `tick` runs due tasks, team rounds, member shifts, and watches on their own — no cron entry to maintain.
+`serve` checks due work at startup and every 60 seconds, and immediately after API writes that create work. It also supervises activated mod services and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them.
 
 ## Everything else
 
@@ -112,7 +113,7 @@ The full contract — every command, the configuration reference, the mod and pl
 git clone https://github.com/PabloTheBlink/crewboss.git
 cd crewboss
 npm link
-bash -c 'ulimit -v 2000000; timeout 120 node --test'
+env -u CREWBOSS_CONFIG -u CREWBOSS_RUN_ID bash -c 'ulimit -v 2000000; timeout 120 node --test'
 ```
 
 No dependencies, ever: `src/` only uses Node's standard library. See `CHANGELOG.md` for release notes.

@@ -11,7 +11,7 @@ import { startMcpServer } from '../src/mcp.js';
 import { buildTeamPrompt } from '../src/prompts.js';
 import { makeRoutes } from '../src/server.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { collectWatch, runWatch } from '../src/watches.js';
 import { makeWorkspace, runCli, sink, tmpDir } from './helpers.js';
 
@@ -42,11 +42,11 @@ test('migration 17 upgrades an existing store and cascades dot watches', () => {
   db.close();
 });
 
-test('tick baselines, detects changes with a diff, ignores unchanged and paused watches, and schedules by interval', async () => {
+test('scheduler pass baselines, detects changes with a diff, ignores unchanged and paused watches, and schedules by interval', async () => {
   const f = fixture();
   const spawned = [];
   const spawn = (_, args) => { spawned.push(args); return { pid: 12345, on() {}, unref() {} }; };
-  const run = (now) => tick(f.config, { store: f.db, clock: () => now.getTime(), spawn, stderr: sink() });
+  const run = (now) => schedulerPass(f.config, { store: f.db, clock: () => now.getTime(), spawn, stderr: sink() });
   await run(later(0));
   assert.equal(f.db.getWatch(f.watch.id).last_output, 'sales: 1\n');
   assert.equal(f.db.getWatch(f.watch.id).next_run_at, later(5).toISOString());

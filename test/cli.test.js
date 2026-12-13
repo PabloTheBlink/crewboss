@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import { main } from '../src/cli.js';
 import { RECURRING_TASK, answerWith, fakeLaunch, makeTaskWorkspace, makeWorkspace, sink, tmpDir } from './helpers.js';
@@ -99,7 +100,7 @@ test('task run publishes to the configured file sync extension', async () => {
   assert.equal(fs.readdirSync(path.join(root, 'out', 'audit')).length, 2);
 });
 
-test('install and uninstall manage only tick (plus tidy/services) and remove leftover routine units', async () => {
+test('install and uninstall reconcile a single serve unit', async () => {
   const { root } = makeTaskWorkspace();
   const unitDir = tmpDir();
   fs.writeFileSync(path.join(unitDir, 'crewboss-audit.service'), 'legacy');
@@ -109,15 +110,15 @@ test('install and uninstall manage only tick (plus tidy/services) and remove lef
   const installed = await run(['install'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(installed.code, 0);
   assert.match(installed.out, /removed crewboss-audit \(systemd\)/);
-  assert.match(installed.out, /installed crewboss-tick \(systemd\)/);
-  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-tick.service', 'crewboss-tick.timer']);
+  assert.match(installed.out, /installed crewboss-serve \(systemd\)/);
+  assert.deepEqual(fs.readdirSync(unitDir).sort(), ['crewboss-serve.service']);
   const removed = await run(['uninstall'], { cwd: root, unitDir, systemctl, platform: 'linux' });
   assert.equal(removed.code, 0);
-  assert.match(removed.out, /removed crewboss-tick/);
+  assert.match(removed.out, /removed crewboss-serve/);
   assert.deepEqual(fs.readdirSync(unitDir), []);
   assert.ok(calls.includes('--user disable --now crewboss-audit.timer'));
-  assert.ok(calls.includes('--user enable --now crewboss-tick.timer'));
-  assert.ok(calls.includes('--user disable --now crewboss-tick.timer'));
+  assert.ok(calls.includes('--user enable --now crewboss-serve.service'));
+  assert.ok(calls.includes('--user disable --now crewboss-serve.service'));
 });
 
 test('removed routines and duty commands exit 2', async () => {
@@ -126,6 +127,15 @@ test('removed routines and duty commands exit 2', async () => {
     const { code, err } = await run(argv, { cwd: root });
     assert.equal(code, 2, argv.join(' '));
     assert.match(err, /^crewboss: error: .+\nRun crewboss --help for usage\.\n$/);
+  }
+});
+
+test('removed tick command and serve flags are rejected', async () => {
+  const { root } = makeTaskWorkspace();
+  for (const argv of [['tick'], ['serve', '--host', 'localhost'], ['serve', '--port', '1'],
+    ['serve', '--public-url', 'https://example.test'], ['serve', '--ui', 'office']]) {
+    const result = await run(argv, { cwd: root });
+    assert.equal(result.code, 2, argv.join(' '));
   }
 });
 
@@ -138,7 +148,7 @@ test('bin/crewboss.js runs as an executable', () => {
 test('bin/crewboss.js exits 0 and silently when stdout is closed early (EPIPE)', async () => {
   const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'crewboss.js');
   const { root, configPath } = makeWorkspace();
-  // Enough output (about 600 KB) to overflow the pipe buffer, so the writes really hit a closed pipe.
+  // Fill the output pipe so the child attempts another write after its reader closes.
   for (let i = 0; i < 200; i++) {
     const { code } = await run(['--config', configPath, 'task', 'add', `${i} ${'x'.repeat(3000)}`, '--project', 'web'], { cwd: root });
     assert.equal(code, 0);
@@ -147,7 +157,7 @@ test('bin/crewboss.js exits 0 and silently when stdout is closed early (EPIPE)',
   let stderr = '';
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   const exited = new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal })));
-  await new Promise((resolve) => child.stdout.once('data', resolve)); // like `| head -1`: read a bit, then close
+  await new Promise((resolve) => child.stdout.once('data', resolve));
   child.stdout.destroy();
   const { code, signal } = await exited;
   assert.equal(signal, null);

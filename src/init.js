@@ -158,7 +158,7 @@ export async function initWorkspace({ dir, force = false, json = false }, {
   }
   loadTiers(tiers);
   io.mkdirSync(path.join(root, 'agents'), { recursive: true });
-  io.writeFileSync(configPath, JSON.stringify({ tiers }, null, 2) + '\n', 'utf8');
+  io.writeFileSync(configPath, JSON.stringify({ tiers, server: { host: '127.0.0.1', port: 4317, public_url: null } }, null, 2) + '\n', 'utf8');
   io.writeFileSync(personaPath, DEV_PERSONA, 'utf8');
   const written = ['crewboss.json', 'agents/dev.md'];
   const skipped = [];

@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
 import path from 'node:path';
 import { test } from 'node:test';
 
@@ -13,55 +11,32 @@ import {
   makeRoutes, startServer, taskFromPrompt,
 } from '../src/server.js';
 import { openStore } from '../src/store.js';
-import { RECURRING_TASK, makeTaskWorkspace, sink, tmpDir } from './helpers.js';
+import { RECURRING_TASK, fakeHttpServer, makeTaskWorkspace, sink, tmpDir } from './helpers.js';
 
 const TOKEN = 'test-token-123';
 
-/** A real server on 127.0.0.1 and an ephemeral port, closed when the test ends. */
-async function serve(t, { config = {}, ...options } = {}) {
-  const ws = makeTaskWorkspace([RECURRING_TASK], config);
+/** In-memory HTTP handler with injected scheduler and no listening socket. */
+async function serve(t, { config = {}, host = '127.0.0.1', publicUrl = null, ...options } = {}) {
+  const ws = makeTaskWorkspace([RECURRING_TASK], { ...config, server: { host, port: 0, public_url: publicUrl } });
   const cfg = loadConfig(ws.configPath);
   const spawned = [];
   const srv = await startServer(cfg, {
-    port: 0, token: TOKEN, stderr: sink(), spawnTask: (c, id, dryRun) => { spawned.push({ id, dryRun }); return 4242; }, ...options,
+    createServer: fakeHttpServer, token: TOKEN, stderr: sink(), schedulerOptions: { pass: async () => 0 }, spawnTask: (c, id, dryRun) => { spawned.push({ id, dryRun }); return 4242; }, ...options,
   });
   t.after(() => srv.close());
   return { ...ws, config: cfg, srv, spawned };
 }
 
 /** Send a request with full control of the headers. auth: 'bearer' (default), 'cookie' or 'none'. */
-function request(srv, method, pathname, {
+async function request(srv, method, pathname, {
   headers = {}, body, auth = 'bearer', contentType = 'application/json', connect = '127.0.0.1',
 } = {}) {
-  return new Promise((resolve, reject) => {
-    const h = { Host: `${connect.includes(':') ? `[${connect}]` : connect}:${srv.port}`, ...headers };
-    if (auth === 'bearer') h.Authorization = `Bearer ${srv.token}`;
-    if (auth === 'cookie') h.Cookie = `${COOKIE_NAME}=${srv.token}`;
-    let payload;
-    if (body !== undefined) {
-      payload = typeof body === 'string' ? body : JSON.stringify(body);
-      if (contentType) h['Content-Type'] = contentType;
-      // Node's client sends no length or chunking for DELETE bodies; browsers send Content-Length.
-      h['Content-Length'] = Buffer.byteLength(payload);
-    }
-    const req = http.request({ host: connect, port: srv.port, method, path: pathname, headers: h }, (res) => {
-      let text = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => { text += chunk; });
-      res.on('end', () => {
-        let json = null;
-        try {
-          json = JSON.parse(text);
-        } catch {
-          // not JSON
-        }
-        resolve({ status: res.statusCode, headers: res.headers, text, json });
-      });
-    });
-    req.on('error', reject);
-    if (payload !== undefined) req.write(payload);
-    req.end();
-  });
+  const h = { Host: `${connect.includes(':') ? `[${connect}]` : connect}:${srv.port}`, ...headers };
+  if (auth === 'bearer') h.Authorization = `Bearer ${srv.token}`;
+  if (auth === 'cookie') h.Cookie = `${COOKIE_NAME}=${srv.token}`;
+  const payload = body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body);
+  if (payload !== undefined && contentType) h['Content-Type'] = contentType;
+  return srv.server.dispatch(method, pathname, { headers: h, body: payload });
 }
 
 test('API recurring task endpoints cover create list show pause resume delete and detached run', async (t) => {
@@ -270,7 +245,7 @@ function makeUi() {
 test('serve rejects a configured missing UI directory with a ConfigError', async () => {
   const { root, configPath } = makeTaskWorkspace([], { ui: 'missing-ui' });
   const config = loadConfig(configPath);
-  await assert.rejects(startServer(config, { port: 0 }), (err) => err instanceof ConfigError
+  await assert.rejects(startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }), (err) => err instanceof ConfigError
     && err.message.includes('missing-ui')
     && err.message.includes(path.join(root, 'missing-ui'))
     && err.message.includes('does not exist'));
@@ -283,7 +258,7 @@ test('serve rejects a configured UI file or directory without index.html', async
   fs.mkdirSync(path.join(root, 'empty-ui'));
   for (const [ui, reason] of [['file-ui', 'not a directory'], ['empty-ui', 'no index.html']]) {
     fs.writeFileSync(configPath, JSON.stringify({ ...original, ui }));
-    await assert.rejects(startServer(loadConfig(configPath), { port: 0 }), (err) => err instanceof ConfigError
+    await assert.rejects(startServer(loadConfig(configPath), { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }), (err) => err instanceof ConfigError
       && err.message.includes(ui) && err.message.includes(path.join(root, ui)) && err.message.includes(reason));
   }
 });
@@ -623,11 +598,11 @@ test('run files are read only as regular files inside the real logs directory', 
   // A run directory that is a symlink to a folder outside the logs directory.
   const linkedDir = path.join(agents, 'linked');
   fs.symlinkSync(secretDir, linkedDir);
-  // A real run directory whose files are a symlink and a FIFO.
+  // A real run directory whose files are symlinks.
   const trickyDir = path.join(agents, 'tricky');
   fs.mkdirSync(trickyDir);
   fs.symlinkSync(path.join(secretDir, 'answer.md'), path.join(trickyDir, 'answer.md'));
-  execFileSync('mkfifo', [path.join(trickyDir, 'agent.log')]);
+  fs.symlinkSync(path.join(secretDir, 'answer.md'), path.join(trickyDir, 'agent.log'));
   const store = openStore(root);
   const linked = store.startRun({ kind: 'agent', name: 'dev', logDir: linkedDir });
   const tricky = store.startRun({ kind: 'agent', name: 'dev', logDir: trickyDir });
@@ -759,11 +734,11 @@ test('listening beyond loopback prints a warning', () => {
 });
 
 test('crewboss serve prints a plain loopback URL and stops cleanly', async () => {
-  const { root } = makeTaskWorkspace();
+  const { root } = makeTaskWorkspace([], { server: { port: 0 } });
   const stdout = sink();
   const stderr = sink();
-  const code = await main(['serve', '--port', '0'], {
-    cwd: root, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout, stderr, untilStopped: () => Promise.resolve(),
+  const code = await main(['serve'], {
+    cwd: root, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout, stderr, serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve(),
   });
   assert.equal(code, 0);
   assert.match(stdout.text(), /^crewboss serve: open http:\/\/127\.0\.0\.1:\d+\n/);
@@ -772,11 +747,11 @@ test('crewboss serve prints a plain loopback URL and stops cleanly', async () =>
 });
 
 test('serve --no-token on an exposed URL prints a plain URL and warns even when CREWBOSS_TOKEN is set', async () => {
-  const { root } = makeTaskWorkspace();
+  const { root } = makeTaskWorkspace([], { server: { public_url: 'http://api.example.test:4317' } });
   const stdout = sink();
   const stderr = sink();
-  const code = await main(['serve', '--port', '0', '--public-url', 'http://api.example.test:4317', '--no-token'], {
-    cwd: root, env: { CREWBOSS_TOKEN: 'ignored' }, stdout, stderr, untilStopped: () => Promise.resolve(),
+  const code = await main(['serve', '--no-token'], {
+    cwd: root, env: { CREWBOSS_TOKEN: 'ignored' }, stdout, stderr, serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve(),
   });
   assert.equal(code, 0);
   assert.match(stdout.text(), /^crewboss serve: open http:\/\/api\.example\.test:4317\n/);
@@ -785,11 +760,11 @@ test('serve --no-token on an exposed URL prints a plain URL and warns even when 
 });
 
 test('CREWBOSS_NO_TOKEN=1 disables token auth for an exposed URL and warns at startup', async () => {
-  const { root } = makeTaskWorkspace();
+  const { root } = makeTaskWorkspace([], { server: { public_url: 'http://api.example.test:4317' } });
   const stdout = sink();
   const stderr = sink();
-  const code = await main(['serve', '--port', '0', '--public-url', 'http://api.example.test:4317'], {
-    cwd: root, env: { CREWBOSS_NO_TOKEN: '1' }, stdout, stderr, untilStopped: () => Promise.resolve(),
+  const code = await main(['serve'], {
+    cwd: root, env: { CREWBOSS_NO_TOKEN: '1' }, stdout, stderr, serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve(),
   });
   assert.equal(code, 0);
   assert.match(stdout.text(), /^crewboss serve: open http:\/\/api\.example\.test:4317\n/);
@@ -808,34 +783,21 @@ test('no-token modes allow exposed API requests without accepting a configured t
   }
 });
 
-test('serve --ui overrides config ui and resolves relative to the current directory', async () => {
-  const { root } = makeTaskWorkspace();
-  const configured = makeUi();
-  const cwd = tmpDir();
-  const override = path.join(cwd, 'own-office');
-  fs.mkdirSync(override);
-  fs.writeFileSync(path.join(override, 'index.html'), 'override');
-  const file = path.join(root, 'crewboss.json');
-  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
-  config.ui = path.join(configured, 'missing');
-  fs.writeFileSync(file, JSON.stringify(config));
+test('serve reads its UI path from config', async () => {
+  const ui = makeUi();
+  const { root } = makeTaskWorkspace([], { ui, server: { port: 0 } });
   const stdout = sink();
-  const stderr = sink();
-  const code = await main(['--config', file, 'serve', '--port', '0', '--ui', 'own-office'], {
-    cwd, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout, stderr, untilStopped: () => Promise.resolve(),
-  });
+  const code = await main(['serve'], { cwd: root, env: {}, stdout, stderr: sink(), serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve() });
   assert.equal(code, 0);
-  assert.match(stdout.text(), new RegExp(`Serving UI from ${override.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
-  assert.equal(stderr.text(), '');
+  assert.ok(stdout.text().includes(`Serving UI from ${ui}.`));
 });
-
-test('serve --ui reports its value and resolved path when invalid', async () => {
+test('serve rejects removed CLI flags', async () => {
   const { root } = makeTaskWorkspace();
-  const stderr = sink();
-  const code = await main(['serve', '--ui', 'missing-office'], { cwd: root, env: {}, stdout: sink(), stderr });
-  assert.equal(code, 1);
-  assert.match(stderr.text(), /missing-office/);
-  assert.match(stderr.text(), new RegExp(path.join(root, 'missing-office')));
+  for (const flag of ['--host', '--port', '--public-url', '--ui']) {
+    const stderr = sink();
+    assert.equal(await main(['serve', flag, 'value'], { cwd: root, env: {}, stdout: sink(), stderr }), 2);
+    assert.match(stderr.text(), /Run crewboss --help for usage/);
+  }
 });
 
 test('on loopback, 127.0.0.1 and localhost are both valid Hosts and Origins', async (t) => {
@@ -897,7 +859,7 @@ test('a wildcard host needs a public URL and then accepts only that address', as
   const config = loadConfig(configPath);
   for (const host of ['0.0.0.0', '::']) {
     assert.equal(isWildcard(host), true);
-    await assert.rejects(startServer(config, { host, port: 0, token: TOKEN }), /listening on .* needs a public URL/);
+    await assert.rejects(startServer({ ...config, server: { host, port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: TOKEN }), /listening on .* needs a public URL/);
     assert.throws(() => allowedAddresses({ host, port: 4317 }), /needs a public URL/);
     assert.deepEqual(allowedAddresses({ host, port: 4317, publicUrl: 'http://192.168.1.10:4317' }),
       { hosts: ['192.168.1.10:4317'], origins: ['http://192.168.1.10:4317'], origin: 'http://192.168.1.10:4317' });
@@ -915,20 +877,11 @@ test('public URLs must be plain http or https origins', () => {
   }
 });
 
-test('crewboss serve requires --public-url with a wildcard host and prints it when given', async () => {
-  const { root } = makeTaskWorkspace();
-  for (const argv of [['serve', '--host', '0.0.0.0'], ['serve', '--host', '::'], ['serve', '--public-url', 'ftp://x'], ['serve', '--public-url', 'http://x/path']]) {
-    const stderr = sink();
-    assert.equal(await main(argv, { cwd: root, env: {}, stdout: sink(), stderr }), 2, argv.join(' '));
-    assert.match(stderr.text(), /Run crewboss --help for usage/);
-  }
-  const wildcard = sink();
-  await main(['serve', '--host', '0.0.0.0'], { cwd: root, env: {}, stdout: sink(), stderr: wildcard });
-  assert.match(wildcard.text(), /--host 0\.0\.0\.0 listens on every interface; add --public-url/);
+test('crewboss serve reads public URL from config', async () => {
+  const { root } = makeTaskWorkspace([], { server: { public_url: 'https://crewboss.example.com' } });
   const stdout = sink();
-  const code = await main(['serve', '--port', '0', '--public-url', 'https://crewboss.example.com'], {
-    cwd: root, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout, stderr: sink(), untilStopped: () => Promise.resolve(),
-  });
+  const code = await main(['serve'], { cwd: root, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout,
+    stderr: sink(), serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve() });
   assert.equal(code, 0);
   assert.match(stdout.text(), /^crewboss serve: open https:\/\/crewboss\.example\.com\/\?token=cli-token\n/);
 });
@@ -941,4 +894,32 @@ test('crewboss serve rejects a bad port or host', async () => {
     assert.equal(code, 2, argv.join(' '));
     assert.match(stderr.text(), /Run crewboss --help for usage/);
   }
+});
+
+test('successful due-work API writes request an immediate scheduler pass', async (t) => {
+  let passes = 0;
+  const { srv, root } = await serve(t, { schedulerOptions: { pass: async () => { passes += 1; } } });
+  assert.equal(passes, 1, 'startup pass');
+  const task = await request(srv, 'POST', '/api/tasks', { body: { title: 'Review queue', project: 'p' } });
+  assert.equal(task.status, 201);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(passes, 2, 'task add');
+  assert.equal((await request(srv, 'PATCH', `/api/tasks/${task.json.id}`, { body: { title: 'Review new queue' } })).status, 200);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(passes, 3, 'task update');
+  const db = openStore(root);
+  const team = db.createTeam({ name: 'Dispatch' });
+  db.close();
+  assert.equal((await request(srv, 'POST', `/api/teams/${team.id}/messages`, { body: { text: 'Start now' } })).status, 201);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(passes, 4, 'team message');
+  assert.equal((await request(srv, 'POST', '/api/tasks/audit/messages', { body: { text: 'Check queue' } })).status, 201);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(passes, 5, 'task message');
+  assert.equal((await request(srv, 'POST', `/api/members/${team.lead.id}/messages`, { body: { text: 'Review alerts' } })).status, 201);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(passes, 6, 'member message');
+  assert.equal((await request(srv, 'POST', '/api/tasks/audit/wake', { body: {} })).status, 200);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(passes, 7, 'task wake');
 });

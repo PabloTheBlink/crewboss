@@ -128,21 +128,13 @@ test('tidy config validates stale_after_days and unknown keys', () => {
   assert.equal(loadConfig(configPath).tidy.stale_after_days, 30);
 });
 
-test('tidy systemd and launchd units install at 07:00 and uninstall', () => {
+test('tidy runs inside serve and install still manages one unit', () => {
   const { configPath } = makeWorkspace({ tidy: { stale_after_days: 14 } });
   const config = loadConfig(configPath);
-  const tidy = { name: 'tidy', schedule: '*-*-* 07:00:00', tidy: true };
-  assert.match(renderUnits(config, tidy).service, /task tidy/);
-  assert.match(renderUnits(config, tidy).timer, /OnCalendar=\*-\*-\* 07:00:00/);
-  assert.match(renderPlist(config, tidy), /<key>Hour<\/key><integer>7<\/integer>/);
   const unitDir = tmpDir();
   const agentsDir = tmpDir();
-  const systemctl = () => 0;
-  const launchctl = () => 0;
-  assert.deepEqual(manageUnits(config, { unitDir, systemctl }).installed, ['tidy', 'tick']);
-  assert.ok(fs.existsSync(path.join(unitDir, 'crewboss-tidy.timer')));
-  assert.deepEqual(manageUnits(config, { unitDir, systemctl, uninstall: true }).removed, ['tick', 'tidy']);
-  assert.deepEqual(manageLaunchd(config, { agentsDir, launchctl }).installed, ['tidy', 'tick']);
-  assert.ok(fs.existsSync(path.join(agentsDir, 'crewboss-tidy.plist')));
-  assert.deepEqual(manageLaunchd(config, { agentsDir, launchctl, uninstall: true }).removed, ['tick', 'tidy']);
+  assert.deepEqual(manageUnits(config, { unitDir, systemctl: () => 0 }).installed, ['serve']);
+  assert.deepEqual(manageLaunchd(config, { agentsDir, launchctl: () => 0 }).installed, ['serve']);
+  assert.equal(fs.existsSync(path.join(unitDir, 'crewboss-tidy.timer')), false);
+  assert.equal(fs.existsSync(path.join(agentsDir, 'crewboss-tidy.plist')), false);
 });

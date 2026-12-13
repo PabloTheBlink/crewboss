@@ -1580,6 +1580,15 @@ export class Store {
     this.runStarts = new Map();
   }
 
+  getMeta(key) {
+    return this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value;
+  }
+
+  setMeta(key, value) {
+    this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
+      .run(key, String(value));
+  }
+
   /** Runs still `running` whose process is gone become errors. Returns how many. */
   reapOrphanRuns(isAlive = processAlive) {
     const orphans = this.db.prepare("SELECT id, pid FROM runs WHERE status = 'running' AND pid IS NOT NULL").all()
@@ -2924,7 +2933,7 @@ export class Store {
     return id;
   }
 
-  /** Reserve a child-agent run and persist its CLI inputs until `tick` dispatches it. */
+  /** Reserve a child-agent run and persist its CLI inputs until the scheduler dispatches it. */
   reserveQueuedAgent({ name, task, options = {}, notify = null, workDir = null, dryRun = false, preflightRequired = false, memberId = null }) {
     const id = this.startRun({ kind: 'agent', name, reserved: true, notify, workDir, dryRun, preflightRequired, memberId });
     this.db.prepare('INSERT INTO queued_agents (run_id, task, options, created_at) VALUES (?, ?, ?, ?)')

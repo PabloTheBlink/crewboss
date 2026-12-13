@@ -19,6 +19,8 @@ import { buildHttpRoutes, OperationError, ParamsError } from './operations.js';
 import { spawnMemberRun, spawnTaskRun, spawnTeamRun, syncConfigTasks } from './recurring.js';
 import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './rundir.js';
 import { openStore } from './store.js';
+import { startScheduler } from './scheduler.js';
+import { superviseServices } from './services.js';
 
 export { MAX_ANSWER_BYTES, readCapped, taskFromPrompt };
 
@@ -285,7 +287,8 @@ async function handle(req, res, ctx) {
   const params = route[1].exec(url.pathname).slice(1).map(decodeURIComponent);
   const result = await route[2](params, url.searchParams, body, {});
   const [status, value] = Array.isArray(result) && typeof result[0] === 'number' ? result : [200, result];
-  return sendJson(res, status, value);
+  sendJson(res, status, value);
+  if (status < 400 && route[3]) ctx.triggerScheduler?.();
 }
 
 function configMtime(file) {
@@ -331,11 +334,6 @@ function errorResponse(res, err, stderr) {
  * 0.0.0.0 or ::) is the address people open: its Host and Origin become the only valid ones.
  */
 export async function startServer(config, {
-  host = DEFAULT_HOST,
-  port = DEFAULT_PORT,
-  publicUrl = null,
-  ui = undefined,
-  uiBase = process.cwd(),
   token = null,
   noToken = false,
   env = process.env,
@@ -348,10 +346,14 @@ export async function startServer(config, {
   spawnMember = spawnMemberProcess,
   spawn = nodeSpawn,
   stderr = process.stderr,
+  schedulerOptions = {},
+  serviceOptions = {},
+  createServer = http.createServer,
 } = {}) {
-  const uiPath = ui === undefined
-    ? validateUi(config.uiValue, config.root, config.mods)
-    : validateUi(ui, uiBase, config.mods);
+  const host = config.server?.host ?? DEFAULT_HOST;
+  const port = config.server?.port ?? DEFAULT_PORT;
+  const publicUrl = config.server?.public_url ?? null;
+  const uiPath = validateUi(config.uiValue, config.root, config.mods);
   const tokenDisabled = noToken || env.CREWBOSS_NO_TOKEN === '1';
   const tokenRequired = !tokenDisabled && (Boolean(publicUrl) || !isLoopback(host));
   const configuredToken = token || env.CREWBOSS_TOKEN || null;
@@ -362,6 +364,8 @@ export async function startServer(config, {
   }
   const db = store ?? openStore(config.root);
   syncConfigTasks(db, config);
+  let scheduler;
+  let services;
   let configStamp = configMtime(config.path);
   const ctx = {
     config,
@@ -388,25 +392,29 @@ export async function startServer(config, {
       if (stamp === configStamp) return;
       configStamp = stamp;
       try {
-        const next = loadConfig(config.path, { ui, uiBase });
+        const next = loadConfig(config.path);
         if (next.root !== ctx.config.root) {
           throw new Error(`root changed from ${ctx.config.root} to ${next.root}; restart crewboss serve to use it`);
         }
-        const nextUiPath = ui === undefined ? validateUi(next.uiValue, next.root, next.mods) : validateUi(ui, uiBase, next.mods);
+        if (JSON.stringify(next.server) !== JSON.stringify(ctx.config.server)) {
+          throw new Error('server address changed; restart crewboss serve to use it');
+        }
+        const nextUiPath = validateUi(next.uiValue, next.root, next.mods);
         const nextUiRealPath = nextUiPath ? fs.realpathSync(nextUiPath) : null;
         ctx.config = next;
         syncConfigTasks(db, next);
-        if (ui === undefined) {
-          ctx.uiPath = nextUiPath;
-          ctx.uiRealPath = nextUiRealPath;
-        }
+        ctx.uiPath = nextUiPath;
+        ctx.uiRealPath = nextUiRealPath;
+        services?.reconcile(next);
+        scheduler?.setConfig(next);
       } catch (err) {
         stderr.write(`crewboss serve: keeping the previous configuration: ${err.message}\n`);
       }
     },
   };
   ctx.routes = makeRoutes(ctx);
-  const server = http.createServer((req, res) => {
+  ctx.triggerScheduler = () => scheduler?.trigger();
+  const server = createServer((req, res) => {
     handle(req, res, ctx).catch((err) => errorResponse(res, err, stderr));
   });
   try {
@@ -418,6 +426,8 @@ export async function startServer(config, {
     if (!store) db.close();
     throw err;
   }
+  services = superviseServices(config, { env, stderr, ...serviceOptions });
+  scheduler = startScheduler(config, { store: db, env, stderr, beforePass: ctx.refreshConfig, ...schedulerOptions });
   const actualPort = server.address().port;
   const addresses = allowedAddresses({ host, port: actualPort, publicUrl: publicOrigin });
   ctx.allowedHosts = new Set(addresses.hosts);
@@ -430,12 +440,11 @@ export async function startServer(config, {
     origin: ctx.origin,
     uiPath: ctx.uiPath,
     url: secret && tokenRequired ? `${ctx.origin}/?token=${encodeURIComponent(secret)}` : ctx.origin,
-    close: () => new Promise((resolve) => {
-      server.close(() => {
-        if (!store) db.close();
-        resolve();
-      });
-      server.closeAllConnections();
-    }),
+    close: async () => {
+      await scheduler.stop();
+      await services.stop();
+      await new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });
+      if (!store) db.close();
+    },
   };
 }

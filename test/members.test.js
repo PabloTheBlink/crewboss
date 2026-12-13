@@ -10,7 +10,7 @@ import { loadConfig } from '../src/config.js';
 import { buildMemberPrompt, selectMemberTask } from '../src/prompts.js';
 import { sayToMember, validateMemberName } from '../src/recurring.js';
 import { runMember, runRecurringTask, runTeam } from '../src/round.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { sayToRun } from '../src/events.js';
 import { startMcpServer } from '../src/mcp.js';
 import { isValidScope } from '../src/memory.js';
@@ -216,11 +216,11 @@ test('recurring task owned by a member uses member role, tier, and memory, respe
   assert.equal(task.member_id, bob.id);
   assert.equal(task.team_id, team.id);
 
-  // Pausing Bob skips the task in both tick and runRecurringTask.
+  // Pausing Bob skips the task in both schedulerPass and runRecurringTask.
   f.db.setMemberPaused(bob.id, true, at);
   const skippedLaunch = fakeLaunch({ answer: answerWith({ summary: 'Should not run', status: 'active', next_check_in_minutes: 60 }) });
   const skippedSpawn = fakeDetachedSpawn();
-  assert.equal(await tick(f.config, { store: f.db, clock, launch: skippedLaunch, spawn: skippedSpawn, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, launch: skippedLaunch, spawn: skippedSpawn, stdout: sink() }), 0);
   assert.equal(skippedSpawn.calls.length, 0);
   assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch: skippedLaunch, stdout: sink() }), 0);
   assert.equal(skippedLaunch.calls.length, 0);
@@ -246,7 +246,7 @@ test('recurring task owned by a member uses member role, tier, and memory, respe
   f.db.close();
 });
 
-test('member say makes member due and tick spawns its shift detached with its own lock', async () => {
+test('member say makes member due and scheduler pass spawns its shift detached with its own lock', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Ops', lead: 'Alice', brief_at: null }, at);
   const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev' }, at);
@@ -264,21 +264,21 @@ test('member say makes member due and tick spawns its shift detached with its ow
   assert.deepEqual(f.db.listDueMembers().map((m) => m.name), ['Bob']);
 
   const spawn = fakeDetachedSpawn();
-  assert.equal(await tick(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
   assert.equal(spawn.calls.length, 1);
   assert.deepEqual(spawn.calls[0].args.slice(-3), ['member', 'run', 'Bob']);
 
-  // A held member lock prevents tick from spawning a duplicate shift.
+  // A held member lock prevents the scheduler from spawning a duplicate shift.
   fs.mkdirSync(path.join(f.config.logsDir, 'members'), { recursive: true });
   fs.writeFileSync(path.join(f.config.logsDir, 'members', `${bob.id}.lock`), `${process.pid}\n`);
-  assert.equal(await tick(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
   assert.equal(spawn.calls.length, 1);
   fs.rmSync(path.join(f.config.logsDir, 'members', `${bob.id}.lock`));
 
-  // Pausing the team also prevents tick from spawning Bob's shift while keeping his unread message.
+  // Pausing the team also prevents the scheduler from spawning Bob's shift while keeping his unread message.
   f.db.setTeamPaused(team.id, true, at);
   assert.deepEqual(f.db.listDueMembers(), []);
-  assert.equal(await tick(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
   assert.equal(spawn.calls.length, 1);
   assert.equal(f.db.unreadMessages('member', bob.id).length, 1);
   f.db.close();
@@ -374,10 +374,10 @@ test('member shift reads inbox and open tasks, saves memory, and delivers update
   assert.equal(leadInbox[0].text, 'Search spike is a missing Redis index; patch ready.');
   assert.deepEqual(f.db.pendingWakeReasons('team', team.id), ['update from Bob']);
 
-  // Tick spawns team Ops (and Other, who has an open assigned task), and does NOT double-spawn member run Alice for the update.
-  const tickSpawn = fakeDetachedSpawn();
-  assert.equal(await tick(f.config, { store: f.db, clock, spawn: tickSpawn, stdout: sink() }), 0);
-  const spawnedCmds = tickSpawn.calls.map((c) => c.args.slice(-3));
+  // The scheduler pass spawns team Ops (and Other, who has an open assigned task), and does NOT double-spawn member run Alice for the update.
+  const schedulerSpawn = fakeDetachedSpawn();
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawn: schedulerSpawn, stdout: sink() }), 0);
+  const spawnedCmds = schedulerSpawn.calls.map((c) => c.args.slice(-3));
   assert.ok(spawnedCmds.some((a) => a.join(' ') === `team run ${team.id}`));
   assert.ok(spawnedCmds.some((a) => a.join(' ') === 'member run Other'));
   assert.ok(!spawnedCmds.some((a) => a.join(' ') === 'member run Alice'));
@@ -646,9 +646,9 @@ test('open one-off task due rule respects work interval, pauses, and ignores rec
   assert.deepEqual(f.db.listDueMembers({ now: at61m, workIntervalMinutes: 0 }), []);
   assert.deepEqual(f.db.listDueTeams(at121m, { workIntervalMinutes: 0 }), []);
 
-  // Tick uses config.policy.memberWorkIntervalMinutes and spawns due members with open tasks.
+  // The scheduler pass uses config.policy.memberWorkIntervalMinutes and spawns due members with open tasks.
   const spawned = [];
-  assert.equal(await tick(f.config, {
+  assert.equal(await schedulerPass(f.config, {
     store: f.db,
     clock: () => Date.parse(at61m),
     spawnMember: (_, name) => spawned.push(name),
@@ -678,11 +678,11 @@ test('assigning a one-off task via CLI, MCP, HTTP, or update delivers an inbox m
   assert.equal(bobInbox[0].kind, 'message');
   assert.equal(bobInbox[0].text, `New task assigned: Patch auth (${cliTaskId})`);
 
-  // Next tick spawns Bob even if Bob just had a member shift (inbox message wakes immediately).
+  // Next scheduler pass spawns Bob even if Bob just had a member shift (inbox message wakes immediately).
   const recentRun = f.db.startRun({ kind: 'member', name: 'Bob', memberId: bob.id, startedAt: at });
   f.db.finishRun(recentRun, { status: 'ok', summary: 'Recent', endedAt: at });
   const spawned = [];
-  assert.equal(await tick(f.config, {
+  assert.equal(await schedulerPass(f.config, {
     store: f.db, clock, spawnMember: (_, name) => spawned.push(name), stdout: sink(),
   }), 0);
   assert.deepEqual(spawned, ['Bob']);

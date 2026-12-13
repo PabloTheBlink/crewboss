@@ -151,3 +151,17 @@ test('loadQuota accepts null or a command plugin', () => {
   assert.throws(() => loadQuota({ path: 'x.py' }), /unknown keys/);
   assert.throws(() => loadQuota('x'), ConfigError);
 });
+
+test('server config applies defaults and validates every field and unknown keys', () => {
+  const { configPath } = makeWorkspace();
+  const original = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.deepEqual(loadConfig(configPath).server, { host: '127.0.0.1', port: 4317, public_url: null });
+  fs.writeFileSync(configPath, JSON.stringify({ ...original, server: { host: 'localhost', port: 0, public_url: 'https://example.test' } }));
+  assert.deepEqual(loadConfig(configPath).server, { host: 'localhost', port: 0, public_url: 'https://example.test' });
+  for (const value of [null, [], { port: '4317' }, { port: 65536 }, { host: '' },
+    { public_url: ['https://example.test'] }, { public_url: 'ftp://example.test' }, { public_url: 'https://example.test/path' },
+    { host: '0.0.0.0' }, { extra: true }]) {
+    fs.writeFileSync(configPath, JSON.stringify({ ...original, server: value }));
+    assert.throws(() => loadConfig(configPath), ConfigError, JSON.stringify(value));
+  }
+});

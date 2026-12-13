@@ -1,4 +1,4 @@
-/** Resolve the executable of a mod service using the PATH stored in its unit. */
+/** Resolve the executable of a mod service using the PATH inherited by serve. */
 import fs from 'node:fs';
 import path from 'node:path';
 

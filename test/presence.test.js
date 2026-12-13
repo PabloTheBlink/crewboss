@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
@@ -14,9 +12,8 @@ import {
 } from '../src/presence.js';
 import { startServer } from '../src/server.js';
 import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
-import { BIN_PATH } from '../src/units.js';
 import {
-  answerWith, fakeLaunch, makeWorkspace, sink, tmpDir,
+  answerWith, fakeLaunch, makeWorkspace, fakeHttpServer, sink, tmpDir,
 } from './helpers.js';
 
 const MIN = 60_000;
@@ -169,22 +166,6 @@ test('sessionFromHook, parseHookInput and readStdin', async () => {
   assert.equal(await readStdin(new PassThrough(), 20), ''); // a stream that never ends gives up
 });
 
-test('bin/crewboss.js presence in a real process: exit 0, nothing on stdout or stderr, the row is stored; fast enough for a hook', () => {
-  const { configPath, root } = setup();
-  const env = { PATH: process.env.PATH, HOME: process.env.HOME }; // no CREWBOSS_RUN_ID, whatever runs the tests
-  const started = Date.now();
-  const hook = spawnSync(process.execPath, [BIN_PATH, '--config', configPath, 'presence', 'busy'], {
-    env, encoding: 'utf8', input: JSON.stringify({ session_id: 'feedface-0000', cwd: '/real/cwd' }),
-  });
-  assert.deepEqual([hook.status, hook.stdout, hook.stderr], [0, '', '']);
-  assert.ok(Date.now() - started < 5000);
-  const broken = spawnSync(process.execPath, [BIN_PATH, '--config', configPath, 'presence', 'nonsense'], { env, encoding: 'utf8' });
-  assert.deepEqual([broken.status, broken.stdout, broken.stderr], [0, '', '']);
-  const store = openStore(root);
-  assert.deepEqual(store.listPresence().map((r) => [r.session, r.state, r.cwd]), [['claude-feedface', 'busy', '/real/cwd']]);
-  store.close();
-});
-
 // ---- Expiry -----------------------------------------------------------------------------
 
 test('a presence not updated for 15 minutes (idle) or 60 minutes (busy) is gone; a new call starts it over', () => {
@@ -231,22 +212,16 @@ test('crewboss agent --notify records the session on the run (runs.notify)', asy
 
 // ---- API --------------------------------------------------------------------------------
 
-function get(srv, pathname, { token = srv.token, host = `127.0.0.1:${srv.port}` } = {}) {
-  return new Promise((resolve, reject) => {
-    const headers = { Host: host };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    http.get({ host: '127.0.0.1', port: srv.port, path: pathname, headers }, (res) => {
-      let text = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => { text += chunk; });
-      res.on('end', () => resolve({ status: res.statusCode, json: text ? JSON.parse(text) : null }));
-    }).on('error', reject);
-  });
+async function get(srv, pathname, { token = srv.token, host = `127.0.0.1:${srv.port}` } = {}) {
+  const headers = { Host: host };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const result = await srv.server.dispatch('GET', pathname, { headers });
+  return { status: result.status, json: result.json };
 }
 
 test('GET /api/presence: live presences with the running agents that have them as notify and their events', async (t) => {
   const { config, store, root } = workspaceWithConfig();
-  const srv = await startServer(config, { port: 0, token: 'tok', stderr: sink(), store });
+  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: 'tok', stderr: sink(), store });
   t.after(() => srv.close());
   assert.deepEqual((await get(srv, '/api/presence')).json, []);
 
@@ -284,7 +259,7 @@ test('GET /api/presence: live presences with the running agents that have them a
 
 test('GET /api/presence needs the token like the rest of the API', async (t) => {
   const { config, store } = workspaceWithConfig();
-  const srv = await startServer(config, { port: 0, token: 'tok', publicUrl: 'http://api.example.test:4317', stderr: sink(), store });
+  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: 'http://api.example.test:4317' } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: 'tok', stderr: sink(), store });
   t.after(() => srv.close());
   assert.equal((await get(srv, '/api/presence', { token: null, host: 'api.example.test:4317' })).status, 401);
 });

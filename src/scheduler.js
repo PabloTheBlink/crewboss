@@ -1,4 +1,4 @@
-/** The single scheduler (`crewboss tick`): syncs config tasks, flushes/pulls sync extensions, runs sensors, and spawns detached due work. */
+/** One scheduler pass: sync, watches, detached due work, and daily tidy. */
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
 
@@ -12,8 +12,14 @@ import { openStore } from './store.js';
 import { flushOutbox, pullSync } from './sync/index.js';
 import { BIN_PATH } from './units.js';
 import { runWatch } from './watches.js';
+import { tidyTasks } from './tasks.js';
 
 const MINUTES = 60_000;
+const SYNC_PULL_INTERVAL = 5 * MINUTES;
+
+function localDay(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
 
 function launchQueuedAgents(config, db, { spawn = nodeSpawn, env = process.env, stderr, now }) {
   const maxParallel = config.policy?.maxParallelAgents ?? 3;
@@ -36,7 +42,7 @@ function launchQueuedAgents(config, db, { spawn = nodeSpawn, env = process.env, 
         if (run?.status !== 'running') return;
         db.finishRun(queued.run_id, { status: 'error', exitCode: 1, summary: err.message });
         recordFinished(db, queued.run_id);
-      } catch { /* The tick store may already be closing. */ }
+      } catch { /* The scheduler store may already be closing. */ }
     };
     try {
       const child = spawn(process.execPath, [BIN_PATH, ...args], {
@@ -55,9 +61,9 @@ function launchQueuedAgents(config, db, { spawn = nodeSpawn, env = process.env, 
   }
 }
 
-export async function tick(config, options = {}) {
+export async function schedulerPass(config, options = {}) {
   const db = options.store ?? openStore(config.root);
-  const release = acquireLock(path.join(config.logsDir, 'tick.lock'), options.lock ?? {});
+  const release = acquireLock(path.join(config.logsDir, 'scheduler.lock'), options.lock ?? {});
   const stderr = options.stderr ?? process.stderr;
   try {
     if (!release) return 0;
@@ -66,12 +72,23 @@ export async function tick(config, options = {}) {
 
     db.reapOrphanRounds(config.logsDir, options.lock ?? {});
     syncConfigTasks(db, config, now);
+    if (config.tidy?.stale_after_days !== undefined) {
+      const day = localDay(now);
+      const last = db.getMeta('last_tidy_at');
+      const lastDay = last ? new Date(last) : null;
+      const sameDay = lastDay && !Number.isNaN(lastDay.getTime())
+        && localDay(lastDay) === day;
+      if (now.getHours() >= 7 && !sameDay) {
+        tidyTasks(db, config.tidy.stale_after_days, { now: () => now, syncExtensions: (config.sync ?? []).map((entry) => entry.name) });
+        db.setMeta('last_tidy_at', nowIso);
+      }
+    }
     await deliverMessages(config, db, options);
 
     // Child agents queued from a sandboxed run are launched by the unsandboxed scheduler.
     launchQueuedAgents(config, db, { spawn: options.agentSpawn ?? options.spawn, env: options.env, stderr, now });
 
-    // Sync extensions: retry/deliver pending pushes and pull external changes (never blocks tick).
+    // Sync extensions: retry/deliver pending pushes and pull external changes (never blocks the scheduler).
     const syncOpts = {
       now: () => now,
       stderr,
@@ -80,9 +97,9 @@ export async function tick(config, options = {}) {
       kill: options.syncKill,
     };
     await flushOutbox(config, db, syncOpts);
-    await pullSync(config, db, syncOpts);
+    if (options.pullSyncDue !== false) await pullSync(config, db, syncOpts);
 
-    // 1. Sensors (watches) run cheap read-only checks first so changes can wake teams in this tick.
+    // 1. Sensors (watches) run cheap read-only checks first so changes can wake teams in this pass.
     for (const watch of db.listWatches({ due: nowIso })) {
       if (db.getTeam(watch.team_id)?.paused_at) continue;
       await runWatch(config, db, watch, {
@@ -148,4 +165,39 @@ export async function tick(config, options = {}) {
     release?.();
     if (!options.store) db.close();
   }
+}
+
+/** Run at startup, every minute, and after due-work API writes. */
+export function startScheduler(config, { pass = schedulerPass, beforePass = () => {}, timers = globalThis, stderr = process.stderr, clock = Date.now, ...options } = {}) {
+  let currentConfig = config;
+  let running = false;
+  let pending = false;
+  let stopped = false;
+  let active = Promise.resolve();
+  let lastPullAt = null;
+  const trigger = () => {
+    if (stopped) return active;
+    if (running) { pending = true; return active; }
+    running = true;
+    active = (async () => {
+      do {
+        pending = false;
+        try {
+          beforePass();
+          const now = clock();
+          const pullSyncDue = lastPullAt === null || now - lastPullAt >= SYNC_PULL_INTERVAL;
+          if (pullSyncDue) lastPullAt = now;
+          await pass(currentConfig, { ...options, pullSyncDue, stderr });
+        }
+        catch (err) { stderr.write(`crewboss serve: scheduler warning: ${err.message}\n`); }
+      } while (pending && !stopped);
+      running = false;
+    })();
+    return active;
+  };
+  const interval = timers.setInterval(trigger, 60_000);
+  interval?.unref?.();
+  trigger();
+  return { trigger, setConfig: (next) => { currentConfig = next; trigger(); },
+    stop: async () => { stopped = true; timers.clearInterval(interval); await active; } };
 }

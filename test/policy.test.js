@@ -11,7 +11,7 @@ import { parseReport } from '../src/report-parser.js';
 import { planSession, sayToMember, sayToTeam } from '../src/recurring.js';
 import { runMember, runRecurringTask, runTeam } from '../src/round.js';
 import { openStore } from '../src/store.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { answerWith, fakeLaunch, makeWorkspace, runCli, sink } from './helpers.js';
 
 const at = '2026-12-06T10:00:00.000Z';
@@ -101,7 +101,7 @@ test('member_work_interval_minutes defaults to 60 and 0 disables periodic open-t
   assert.equal(f.config.policy.memberWorkIntervalMinutes, 0);
   assert.deepEqual(f.db.listDueMembers({ now: at, workIntervalMinutes: 0 }), []);
   const spawned = [];
-  assert.equal(await tick(f.config, {
+  assert.equal(await schedulerPass(f.config, {
     store: f.db,
     clock,
     spawnMember: (_, name) => spawned.push(name),
@@ -111,7 +111,7 @@ test('member_work_interval_minutes defaults to 60 and 0 disables periodic open-t
 
   // An unread inbox message still makes the member due even when periodic interval is 0.
   sayToMember(f.config, f.db, 'Bob', 'Ping', { now: at });
-  assert.equal(await tick(f.config, {
+  assert.equal(await schedulerPass(f.config, {
     store: f.db,
     clock,
     spawnMember: (_, name) => spawned.push(name),

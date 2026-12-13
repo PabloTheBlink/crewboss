@@ -14,7 +14,7 @@ export { FileSync, makeFileSync, renderMarkdown } from './file.js';
 const MINUTES = 60_000;
 /**
  * Retry backoff in minutes by attempt count (0-indexed before increment):
- * - 1st failure (from caller best-effort push) -> 0 min so the next `tick` retries immediately.
+ * - 1st failure (from caller best-effort push) -> 0 min so the next the scheduler retries immediately.
  * - 2nd failure -> 5 min, 3rd -> 15 min, 4th+ -> 60 min.
  */
 const RETRY_BACKOFF_MINUTES = [0, 5, 15, 60];
@@ -82,7 +82,7 @@ function findingsWithExtensionRefs(payload, store, extension) {
 
 /**
  * Best-effort delivery of due outbox entries. Never throws: extension errors are logged to
- * `stderr` and recorded on the outbox row for retry by `tick`.
+ * `stderr` and recorded on the outbox row for retry by the scheduler.
  * Returns `{ delivered, failed, reportRef, reportRefs }`.
  */
 export async function flushOutbox(config, store, {

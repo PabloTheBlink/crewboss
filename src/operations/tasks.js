@@ -363,6 +363,7 @@ export const TASK_OPERATIONS = [
   },
   {
     name: 'task.add',
+    scheduleAfterWrite: true,
     mcp: 'task_add',
     description: 'Create a one-off task, or a recurring task when --every, --schedule, or --adaptive is set.',
     inputSchema: schema({
@@ -450,6 +451,7 @@ export const TASK_OPERATIONS = [
   },
   {
     name: 'task.update',
+    scheduleAfterWrite: true,
     mcp: 'task_update',
     description: 'Update one-off or store-owned recurring task fields.',
     inputSchema: schema({
@@ -663,6 +665,7 @@ export const TASK_OPERATIONS = [
   },
   {
     name: 'task.wake',
+    scheduleAfterWrite: true,
     mcp: 'task_wake',
     description: 'Wake an open recurring task now, optionally leaving a reason for its next round.',
     inputSchema: schema({ id: taskId, reason: str('Why it is being woken.') }, ['id']),
@@ -723,6 +726,7 @@ export const TASK_OPERATIONS = [
   },
   {
     name: 'task.say',
+    scheduleAfterWrite: true,
     mcp: 'task_say',
     description: 'Send a message to a recurring task.',
     inputSchema: schema({
@@ -754,6 +758,7 @@ export const TASK_OPERATIONS = [
   },
   {
     name: 'task.run',
+    scheduleAfterWrite: true,
     mcp: 'task_run',
     description: 'Start a detached recurring task run.',
     inputSchema: schema({ id: taskId, dry_run: bool('Show candidate and prompt only.') }, ['id']),

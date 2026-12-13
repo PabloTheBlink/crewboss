@@ -4,11 +4,11 @@ import { test } from 'node:test';
 
 import { recordFinished } from '../src/events.js';
 import { openStore } from '../src/store.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { loadConfig } from '../src/config.js';
 import { makeWorkspace, sink } from './helpers.js';
 
-test('tick launches pending child-agent runs oldest first and respects max_parallel_agents', async () => {
+test('scheduler pass launches pending child-agent runs oldest first and respects max_parallel_agents', async () => {
   const ws = makeWorkspace({ policy: { max_parallel_agents: 2 } });
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
@@ -26,11 +26,11 @@ test('tick launches pending child-agent runs oldest first and respects max_paral
   };
   const options = { store, agentSpawn: spawn, env: {}, clock: () => Date.parse('2026-12-07T12:00:00Z'), stdout: sink(), stderr: sink() };
   try {
-    await tick(config, options);
+    await schedulerPass(config, options);
     assert.equal(calls.length, 2);
     assert.deepEqual(calls.map((call) => call[1][call[1].indexOf('--run-id') + 1]), [String(ids[0]), String(ids[1])]);
     assert.equal(store.countLaunchedQueuedAgents(), 2);
-    await tick(config, options);
+    await schedulerPass(config, options);
     assert.equal(calls.length, 2);
   } finally { store.close(); }
 });

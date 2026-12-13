@@ -18,11 +18,10 @@ import { memberView, syncConfigTasks, taskView, teamView } from './recurring.js'
 import { runMember, runRecurringTask, runTeam } from './round.js';
 import { manageSchedules } from './schedule.js';
 import {
-  DEFAULT_HOST, DEFAULT_PORT, exposureWarning, isLoopback, isWildcard, noTokenWarning, parsePublicUrl, startServer,
+  exposureWarning, isLoopback, noTokenWarning, startServer,
 } from './server.js';
 import { resolveNotify } from './session.js';
 import { isRecurringTask, NOTIFY_KINDS, openStore } from './store.js';
-import { tick } from './tick.js';
 
 export const USAGE = `usage: crewboss [--config PATH] <command> ...
 
@@ -38,19 +37,17 @@ commands:
   events [--follow] [--since ID] [--run ID] [--session ADDR | --all-sessions] [--all] [--limit N] [--json]
                                                                               (for the launcher: watch the agents of this session)
   presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for main session hooks)
-  install | uninstall                                                         (tick timer, optional tidy unit, mod services)
+  install | uninstall                                                         (one serve service)
   task run <id> [--dry-run] [--json]
   team run <id> [--dry-run] [--json]
   member run <id> [--dry-run] [--json]
-  tick
   mod add <source> [--ref REF] [--yes] [--json]
   mod search [query] [--json] [--limit N]
   mod list [--json]
   mod update <name> [--ref REF] [--yes] [--json]
   mod remove <name> [--yes]
   mod install [--json]
-  serve [--port 4317] [--host 127.0.0.1] [--public-url URL] [--ui DIR] [--no-token]
-        (--public-url is required with --host 0.0.0.0 or ::)
+  serve [--no-token]
   mcp                                                                         (stdio MCP server)
 
 operations (shared with MCP and HTTP; generated from src/operations.js):
@@ -258,28 +255,12 @@ function parsePresence(rest) {
 
 function parseServe(rest) {
   const { values, positionals } = parseArgs({
-    args: rest,
-    options: {
-      port: { type: 'string' }, host: { type: 'string' }, 'public-url': { type: 'string' },
-      ui: { type: 'string' }, 'no-token': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
-    },
+    args: rest, options: { 'no-token': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
     allowPositionals: true, strict: true,
   });
   if (values.help) return { help: true };
   if (positionals.length) throw new UsageError('serve takes no arguments');
-  const port = values.port ?? String(DEFAULT_PORT);
-  if (!/^[0-9]+$/.test(port) || Number(port) > 65535) throw new UsageError('--port must be a number between 0 and 65535');
-  const host = values.host ?? DEFAULT_HOST;
-  if (!host.trim() || /[\s/]/.test(host)) throw new UsageError('--host must be a host name or address');
-  const publicUrl = values['public-url'] ?? null;
-  if (publicUrl !== null) {
-    try { parsePublicUrl(publicUrl); }
-    catch (err) { throw new UsageError(`--public-url: ${err.message}`); }
-  } else if (isWildcard(host)) {
-    throw new UsageError(`--host ${host} listens on every interface; add --public-url with the address people will open, `
-      + `e.g. --public-url http://192.168.1.10:${port}`);
-  }
-  return { port: Number(port), host, publicUrl, ui: values.ui, noToken: values['no-token'] ?? false };
+  return { noToken: values['no-token'] ?? false };
 }
 
 function untilStopped() {
@@ -303,10 +284,6 @@ function parseCommand(argv) {
   if (global.command === 'task') return { ...global, ...parseTaskRun(global.rest) };
   if (global.command === 'team') return { ...global, ...parseTeamRun(global.rest) };
   if (global.command === 'member') return { ...global, ...parseMemberRun(global.rest) };
-  if (global.command === 'tick') {
-    if (global.rest.length) throw new UsageError('tick takes no arguments');
-    return global;
-  }
   if (global.command === 'mod') return { ...global, ...parseMod(global.rest) };
   if (global.command === 'serve') return { ...global, ...parseServe(global.rest) };
   if (global.command === 'mcp') {
@@ -423,8 +400,7 @@ export async function main(argv, {
     }
     // Before the config: an agent without a run should be told that, not about a missing config.
     if (parsed.command === 'notify' || parsed.command === 'inbox') resolveRunId(parsed.eventsArgs.run, env);
-    const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }),
-      parsed.command === 'serve' ? { ui: parsed.ui, uiBase: cwd } : { skipMods: parsed.command === 'mod' });
+    const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }), { skipMods: parsed.command === 'mod' });
     if (parsed.command === 'operation') {
       return await runCliOperation(config, parsed, { env, stdout, stderr, deps });
     }
@@ -449,7 +425,6 @@ export async function main(argv, {
     if (parsed.command === 'install' || parsed.command === 'uninstall') {
       return runInstallCommand(config, parsed.uninstall, { ...deps, stdout, stderr });
     }
-    if (parsed.command === 'tick') return await tick(config, { ...deps, env, stdout, stderr });
     if (parsed.command === 'task') {
       const db = deps.store ?? openStore(config.root);
       try {
@@ -486,16 +461,16 @@ export async function main(argv, {
       } finally { if (!deps.store) db.close(); }
     }
     if (parsed.command === 'serve') {
-      const warning = exposureWarning(parsed.host);
+      const { host, port, public_url: publicUrl } = config.server;
+      const warning = exposureWarning(host);
       if (warning) stderr.write(`crewboss: ${warning}\n`);
       const noToken = parsed.noToken || env.CREWBOSS_NO_TOKEN === '1';
-      if (noToken && (parsed.publicUrl || !isLoopback(parsed.host))) stderr.write(`crewboss: ${noTokenWarning()}\n`);
+      if (noToken && (publicUrl || !isLoopback(host))) stderr.write(`crewboss: ${noTokenWarning()}\n`);
       if (noToken && (parsed.noToken || env.CREWBOSS_NO_TOKEN === '1') && env.CREWBOSS_TOKEN) {
         stderr.write('crewboss: --no-token / CREWBOSS_NO_TOKEN=1 disables the configured CREWBOSS_TOKEN\n');
       }
       const server = await startServer(config, {
-        host: parsed.host, port: parsed.port, publicUrl: parsed.publicUrl,
-        noToken, ui: parsed.ui, uiBase: cwd, env, stderr, ...deps.serve,
+        noToken, env, stderr, ...deps.serve,
       });
       stdout.write(`crewboss serve: open ${server.url}\n`);
       stdout.write(server.uiPath ? `Serving UI from ${server.uiPath}.\n` : 'No UI configured; serving JSON API only.\n');

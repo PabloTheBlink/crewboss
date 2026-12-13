@@ -16,7 +16,7 @@ export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'sync', 'quota', 'channel', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods', 'policy',
+  'tiers', 'sync', 'quota', 'channel', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods', 'policy', 'server',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
@@ -515,6 +515,27 @@ export function validateUi(value, base, mods = {}) {
   return resolved;
 }
 
+export function loadServer(value) {
+  if (value === undefined) return { host: '127.0.0.1', port: 4317, public_url: null };
+  if (!isObject(value)) throw new ConfigError('server must be an object');
+  const unknown = unknownKeys(value, new Set(['host', 'port', 'public_url']));
+  if (unknown.length) throw new ConfigError(`server: unknown keys: ${unknown.join(', ')}`);
+  const host = 'host' in value ? value.host : '127.0.0.1';
+  const port = 'port' in value ? value.port : 4317;
+  const publicUrl = value.public_url ?? null;
+  if (typeof host !== 'string' || !host.trim() || /[\s/]/.test(host)) throw new ConfigError('server.host must be a host name or address');
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new ConfigError('server.port must be an integer from 0 to 65535');
+  if (publicUrl !== null) {
+    if (typeof publicUrl !== 'string') throw new ConfigError('server.public_url must be an http or https origin');
+    let url;
+    try { url = new URL(publicUrl); } catch { throw new ConfigError('server.public_url must be an http or https origin'); }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/')
+      throw new ConfigError('server.public_url must be an http or https origin');
+  }
+  if (['0.0.0.0', '::', '[::]'].includes(host) && !publicUrl) throw new ConfigError('server.public_url is required for a wildcard host');
+  return { host, port, public_url: publicUrl };
+}
+
 /** Load and validate a config file; relative paths resolve against the root (see resolveRoot). */
 export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipMods = false } = {}) {
   const configPath = path.resolve(file);
@@ -552,6 +573,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
   return {
     path: configPath,
     root,
+    server: loadServer(data.server),
     uiValue: ui === undefined ? data.ui : ui,
     uiPath: skipMods && String(ui === undefined ? data.ui : ui).startsWith('mod:') ? null
       : resolveUi(ui === undefined ? data.ui : ui, ui === undefined ? root : uiBase, mods),

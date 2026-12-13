@@ -36,6 +36,21 @@ test('every registry operation is exposed by MCP, HTTP REST routes, and CLI', ()
   } finally { store.close(); }
 });
 
+test('due-work scheduler triggers come from operation metadata for every HTTP route', () => {
+  const expected = new Set([
+    'agent.start', 'task.add', 'task.update', 'task.wake', 'task.say', 'task.run',
+    'team.say', 'team.run', 'member.say', 'member.run',
+  ]);
+  const routes = makeRoutes({});
+  for (const op of OPERATIONS) {
+    const url = sampleUrl(op.http);
+    const route = routes.find(([method, pattern]) => method === op.http.method && pattern.test(url));
+    assert.ok(route, op.name);
+    assert.equal(op.scheduleAfterWrite === true, expected.has(op.name), op.name);
+    assert.equal(route[3], expected.has(op.name), `${op.name} HTTP route`);
+  }
+});
+
 test('MCP tools/list and CLI USAGE are generated from the registry', async () => {
   const ws = makeWorkspace();
   const stdin = new PassThrough();

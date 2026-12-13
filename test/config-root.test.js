@@ -93,12 +93,11 @@ test('the store, file sync, logs and the units resolve against the root', async 
 
   assert.equal(makeSyncExtension({ name: 'file', type: 'file', dir: 'reports' }, config.root).dir, path.join(ws, 'reports'));
 
-  const tickEntry = { name: 'tick', tick: true, schedule: '*-*-* *:00/5:00' };
-  const { service } = renderUnits(config, tickEntry, { env: {} });
+  const { service } = renderUnits(config, { env: {} });
   assert.ok(service.includes(`WorkingDirectory=${ws}\n`));
-  assert.ok(service.includes(path.join(ws, 'logs/crewboss/tick.log')));
+  assert.ok(service.includes(path.join(ws, 'logs/crewboss/serve.log')));
   assert.ok(service.includes(configPath));
-  const plist = renderPlist(config, tickEntry, { env: {} });
+  const plist = renderPlist(config, { env: {} });
   assert.ok(plist.includes(`<key>WorkingDirectory</key><string>${ws}</string>`));
   assert.ok(plist.includes(`<string>${configPath}</string>`));
 });

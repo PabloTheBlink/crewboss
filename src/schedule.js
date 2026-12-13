@@ -5,11 +5,11 @@ import { manageUnits } from './units.js';
 export function schedulerFor(platform) {
   if (platform === 'linux') return 'systemd';
   if (platform === 'darwin') return 'launchd';
-  throw new Error(`install is not supported on ${platform}; run "crewboss tick" from your own scheduler`);
+  throw new Error(`install is not supported on ${platform}; run "crewboss serve" under your own supervisor`);
 }
 
 /**
- * Install (or with uninstall remove) the tick timer, optional tidy unit, and activated mod services.
+ * Install (or remove) the single serve service.
  * options: {uninstall, platform, unitDir, systemctl} for systemd, {agentsDir, launchctl, uid} for launchd.
  */
 export function manageSchedules(config, { platform = process.platform, unitDir, systemctl, agentsDir, launchctl, uid, uninstall = false } = {}) {

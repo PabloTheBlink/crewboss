@@ -10,7 +10,7 @@ import { sayToTask, sayToTeam } from '../src/recurring.js';
 import { runRecurringTask } from '../src/round.js';
 import { ownerFromAddress } from '../src/session.js';
 import { openStore } from '../src/store.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { answerWith, makeWorkspace, sink } from './helpers.js';
 
 const T0 = Date.parse('2026-12-03T10:00:00.000Z');
@@ -144,12 +144,12 @@ test('crewboss notify from an agent wakes the recurring task that launched it', 
 });
 
 // 9. ten agents finishing together make ten reasons but a single round
-test('ten agents finishing together make ten reasons, one tick spawn, and a single round', async () => {
+test('ten agents finishing together make ten reasons, one scheduler spawn, and a single round', async () => {
   const f = fixture();
   for (let i = 0; i < 10; i += 1) recordFinished(f.db, agentRun(f.db, `task:${f.task.id}`));
   assert.equal(f.db.getTask(f.task.id).wake_reasons.length, 10);
   const spawned = [];
-  assert.equal(await tick(f.config, {
+  assert.equal(await schedulerPass(f.config, {
     store: f.db, clock: () => Date.now(), spawnTask: (_, id) => spawned.push(id), stdout: sink(), stderr: sink(),
   }), 0);
   assert.deepEqual(spawned, [f.task.id]);

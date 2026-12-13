@@ -94,7 +94,7 @@ function finishHttpResult(value, status, format, ctx, req) {
   return value && typeof value.then === 'function' ? value.then(apply) : apply(value);
 }
 
-/** Generate `[method, regex, handler]` HTTP routes from the registry; static paths first. */
+/** Generate `[method, regex, handler, scheduleAfterWrite]` HTTP routes from the registry; static paths first. */
 export function buildHttpRoutes(makeCtx) {
   const entries = OPERATIONS.filter((op) => op.http).map((op) => {
     const { regex, paramNames } = compileHttpPath(op.http);
@@ -120,7 +120,7 @@ export function buildHttpRoutes(makeCtx) {
       const result = executeOperation(op.mcp, input, ctx);
       return finishHttpResult(result, status, op.http.format, ctx, req);
     };
-    return { staticPath: paramNames.length === 0, route: [op.http.method, regex, handler] };
+    return { staticPath: paramNames.length === 0, route: [op.http.method, regex, handler, op.scheduleAfterWrite === true] };
   });
   return [
     ...entries.filter((e) => e.staticPath).map((e) => e.route),

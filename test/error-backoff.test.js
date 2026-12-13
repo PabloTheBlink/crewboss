@@ -3,7 +3,7 @@ import { test } from 'node:test';
 
 import { loadConfig } from '../src/config.js';
 import { openStore } from '../src/store.js';
-import { tick } from '../src/tick.js';
+import { schedulerPass } from '../src/scheduler.js';
 import { makeWorkspace, sink } from './helpers.js';
 
 const t0 = Date.parse('2026-12-08T00:00:00.000Z');
@@ -25,7 +25,7 @@ function round(f, status, startMin) {
 const dueNames = (f, min, base) => f.db.listDueMembers({ now: iso(min), errorBackoffMinutes: base }).map((m) => m.name);
 const say = (f, min, origin = 'agent') => f.db.deliver('member', f.bob.id, { text: 'hi', author: 'x', origin, at: iso(min) });
 
-test('error round: member not due on next tick despite unread messages', async () => {
+test('error round: member not due on next scheduler pass despite unread messages', async () => {
   const f = fixture();
   say(f, 0);
   assert.deepEqual(dueNames(f, 1), ['Bob']);
@@ -34,7 +34,7 @@ test('error round: member not due on next tick despite unread messages', async (
   const calls = [];
   const spawn = (...a) => { calls.push(a); return { unref() {} }; };
   const clock = () => t0 + 7 * 60_000;
-  assert.equal(await tick(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
+  assert.equal(await schedulerPass(f.config, { store: f.db, clock, spawn, stdout: sink() }), 0);
   assert.equal(calls.length, 0);
   f.db.close();
 });
