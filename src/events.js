@@ -59,9 +59,9 @@ export function eventView(db, event, run = db.getRun(event.run_id)) {
 
 /** Reply to a run and retain the answer in that run's task, member, or persona memory. */
 export function sayToRun(store, run, message, {
-  remember = true, memoryMaxBytes = 8192, warn = () => {}, origin = process.env[RUN_ID_ENV] ? 'agent' : 'user',
+  remember = true, memoryMaxBytes = 8192, warn = () => {}, origin = process.env[RUN_ID_ENV] ? 'agent' : 'user', author = null,
 } = {}) {
-  const event = runEvent(store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: message, origin }));
+  const event = runEvent(store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: message, origin, author }));
   let remembered = false;
   let memoryId;
   if (remember && memoryMaxBytes > 0) {
@@ -71,7 +71,7 @@ export function sayToRun(store, run, message, {
       const previous = store.listRunEvents({ runId: run.id, direction: 'out' })
         .reverse().find((item) => item.kind === 'question' || item.kind === 'blocked');
       const text = `${previous ? `Q: ${previous.message} ` : ''}A: ${message}`;
-      const note = store.addMemory({ scope, text, author: 'say' });
+      const note = store.addMemory({ scope, text, author: author || 'say' });
       remembered = true;
       memoryId = note.id;
     } catch (err) {

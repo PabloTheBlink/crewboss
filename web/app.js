@@ -1,12 +1,15 @@
 /**
- * Integrated web panel bootstrap: fetches GET /api/schema and config_get, builds
- * navigation (including active mod UIs) and routes from the schema model, opens
- * one shared EventSource to /api/stream, and mounts views.
+ * Integrated web panel bootstrap: checks current session via /api/whoami (showing a
+ * dedicated Login page when unauthenticated), fetches /api/schema and config_get,
+ * filters navigation and controls by viewer role, opens one EventSource to /api/stream,
+ * and mounts views.
  */
 import { createApiClient } from './api.js';
+import { createAuthController, isGroupVisible, visibleGroups } from './auth.js';
 import { clearEl, el } from './forms.js';
 import { buildUiModel } from './schema.js';
 import { createEventStreamClient } from './stream.js';
+import { renderApprovalsView } from './views/approvals.js';
 import { renderConfigView } from './views/config.js';
 import { renderDetailView, renderGroupView } from './views/generic.js';
 import { renderModUiView } from './views/mod-ui.js';
@@ -15,6 +18,7 @@ import { renderOverviewView } from './views/overview.js';
 import { renderRunDetailView } from './views/run-detail.js';
 import { renderTeamChatView } from './views/team-chat.js';
 import { renderUsageView } from './views/usage.js';
+import { renderUsersView } from './views/users.js';
 
 export function parseHashRoute(rawHash) {
   const cleaned = String(rawHash ?? '').replace(/^#/, '');
@@ -47,14 +51,18 @@ export function parseHashRoute(rawHash) {
 }
 
 function initWebPanel() {
+  const loginScreen = document.getElementById('login-screen');
+  const shellEl = document.getElementById('app-shell');
   const navEl = document.getElementById('sidebar-nav');
   const mainEl = document.getElementById('main');
   const menuBtn = document.getElementById('menu-toggle');
+  const viewerBadge = document.getElementById('viewer-badge');
+  const logoutBtn = document.getElementById('logout-btn');
   const streamBadge = document.getElementById('stream-status');
   const authBanner = document.getElementById('auth-banner');
-  const shellEl = document.getElementById('app-shell');
 
   let model = null;
+  let viewer = null;
   let modUis = [];
   let coordinatorTeam = null;
   let activeCleanup = null;
@@ -81,36 +89,19 @@ function initWebPanel() {
     if (ev.target.closest('a')) setMenuOpen(false);
   });
 
-  const showAuthBanner = (message) => {
-    clearEl(authBanner);
-    const tokenInput = el('input', {
-      id: 'auth-token-input',
-      type: 'password',
-      className: 'input',
-      placeholder: 'Bearer token',
-      autocomplete: 'off',
-    });
-    const form = el('form', { className: 'auth-form' },
-      el('label', { for: 'auth-token-input', className: 'field-label', textContent: 'Token' }),
-      tokenInput,
-      el('button', { type: 'submit', className: 'btn btn-primary btn-sm', textContent: 'Authenticate' }),
-    );
-    form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      api.setBearerToken(tokenInput.value);
-      authBanner.hidden = true;
-      await bootstrap();
-    });
-    authBanner.append(
-      el('p', { className: 'auth-msg', textContent: `Authentication required (${message}). Open the tokenized URL printed by crewboss serve, or enter a Bearer token:` }),
-      form,
-    );
-    authBanner.hidden = false;
-  };
-
   const api = createApiClient({
-    onAuthError: (err) => showAuthBanner(err.message),
+    onAuthError: (err) => {
+      if (viewer) {
+        stream.close();
+        viewer = null;
+        showLoginScreen({
+          message: err.message,
+          bootstrap: Boolean(err.payload?.bootstrap_required),
+        });
+      }
+    },
   });
+  const auth = createAuthController({ api });
 
   const stream = createEventStreamClient({ url: '/api/stream' });
   stream.onStatus((state) => {
@@ -124,6 +115,92 @@ function initWebPanel() {
     const [text, cls] = map[state] ?? ['Idle', 'badge badge-neutral'];
     streamBadge.textContent = text;
     streamBadge.className = cls;
+  });
+
+  const teardownActiveView = () => {
+    if (activeCleanup) {
+      try { activeCleanup(); } catch { /* ignore */ }
+      activeCleanup = null;
+    }
+    activeView = null;
+  };
+
+  const showLoginScreen = ({ message = null, bootstrap = false } = {}) => {
+    teardownActiveView();
+    shellEl.hidden = true;
+    loginScreen.hidden = false;
+    clearEl(loginScreen);
+
+    const tokenInput = el('input', {
+      id: 'login-token-input',
+      type: 'password',
+      className: 'input',
+      placeholder: 'Paste your API token',
+      autocomplete: 'off',
+      required: true,
+    });
+    const errorEl = el('div', {
+      className: 'alert alert-error',
+      role: 'alert',
+      hidden: !message,
+      textContent: message ?? '',
+    });
+    const submitBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Sign in' });
+    const form = el('form', { className: 'op-form login-form', novalidate: true },
+      el('div', { className: 'field' },
+        el('label', { for: 'login-token-input', className: 'field-label', textContent: 'API token' }),
+        tokenInput,
+      ),
+      errorEl,
+      el('div', { className: 'form-actions' }, submitBtn),
+    );
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      errorEl.hidden = true;
+      submitBtn.disabled = true;
+      const outcome = await auth.login(tokenInput.value);
+      submitBtn.disabled = false;
+      if (!outcome.ok) {
+        errorEl.textContent = outcome.state.error ?? 'Invalid token';
+        errorEl.hidden = false;
+        return;
+      }
+      viewer = outcome.state.user;
+      await enterApp();
+    });
+
+    const card = el('section', { className: 'card login-card' },
+      el('h1', { className: 'page-title', textContent: 'crewboss' }),
+      bootstrap
+        ? el('div', { className: 'alert alert-warn', role: 'status' },
+          el('p', { textContent: 'No users exist yet. Create the first owner from the terminal:' }),
+          el('pre', { className: 'code-block mono', textContent: 'crewboss user add <name> --role owner' }),
+        )
+        : el('p', { className: 'muted', textContent: 'Sign in with your user API token.' }),
+      form,
+    );
+    loginScreen.appendChild(card);
+    tokenInput.focus();
+  };
+
+  const updateViewerBar = () => {
+    if (!viewer) {
+      viewerBadge.hidden = true;
+      logoutBtn.hidden = true;
+      return;
+    }
+    viewerBadge.textContent = `${viewer.name} (${viewer.role})`;
+    viewerBadge.hidden = false;
+    logoutBtn.hidden = false;
+  };
+
+  logoutBtn.addEventListener('click', async () => {
+    stream.close();
+    await auth.logout();
+    viewer = null;
+    model = null;
+    updateViewerBar();
+    showLoginScreen();
   });
 
   const navigate = (hash, { silent = false } = {}) => {
@@ -144,6 +221,7 @@ function initWebPanel() {
 
   const renderNav = () => {
     clearEl(navEl);
+    const viewerRole = viewer?.role ?? 'read';
     const topList = el('ul', { className: 'nav-list' },
       el('li', {}, el('a', { href: '#/', className: 'nav-link', dataset: { navKey: 'overview' }, textContent: 'Overview' })),
       el('li', {}, el('a', { href: '#/chat', className: 'nav-link', dataset: { navKey: 'chat' }, textContent: 'Conversation' })),
@@ -174,7 +252,7 @@ function initWebPanel() {
     const groupHeading = el('div', { className: 'nav-section-title', textContent: 'Groups' });
     const groupList = el('ul', { className: 'nav-list' });
 
-    for (const group of model.groups) {
+    for (const group of visibleGroups(model, viewerRole)) {
       groupList.appendChild(
         el('li', {},
           el('a', {
@@ -209,10 +287,7 @@ function initWebPanel() {
   };
 
   const mountView = (view, kind = null) => {
-    if (activeCleanup) {
-      try { activeCleanup(); } catch { /* ignore */ }
-      activeCleanup = null;
-    }
+    teardownActiveView();
     clearEl(mainEl);
     mainEl.classList.toggle('main-full', Boolean(view.fullBleed));
     mainEl.appendChild(view.element);
@@ -221,9 +296,10 @@ function initWebPanel() {
   };
 
   const renderRoute = () => {
-    if (!model) return;
+    if (!model || !viewer) return;
     updateNavHighlight();
     const route = parseHashRoute(window.location.hash);
+    const viewerRole = viewer.role;
 
     if (route.kind === 'chat' && activeView?.kind === 'chat' && typeof activeView.view.onRouteChange === 'function') {
       activeView.view.onRouteChange(route.threadId);
@@ -231,13 +307,14 @@ function initWebPanel() {
     }
 
     if (route.kind === 'overview') {
-      mountView(renderOverviewView({ model, api, stream }), 'overview');
+      mountView(renderOverviewView({ model, api, stream, viewer }), 'overview');
       return;
     }
     if (route.kind === 'chat') {
       mountView(renderTeamChatView({
         threadId: route.threadId,
         coordinatorTeam,
+        viewer,
         model,
         api,
         stream,
@@ -251,27 +328,35 @@ function initWebPanel() {
       return;
     }
     if (route.kind === 'run') {
-      mountView(renderRunDetailView({ runId: route.runId, model, api, stream }), 'run');
+      mountView(renderRunDetailView({ runId: route.runId, model, api, stream, viewer }), 'run');
       return;
     }
     if (route.kind === 'detail') {
       if (route.groupId === 'run') {
-        mountView(renderRunDetailView({ runId: route.itemId, model, api, stream }), 'run');
+        mountView(renderRunDetailView({ runId: route.itemId, model, api, stream, viewer }), 'run');
         return;
       }
       const group = model.groupsById.get(route.groupId);
       const detailOp = (route.opMcp ? model.operationsByMcp.get(route.opMcp) : null) ?? group?.primaryDetail;
-      if (!group || !detailOp) {
-        mountView({ element: el('div', { className: 'alert alert-error', role: 'alert', textContent: `Unknown detail view for group "${route.groupId}".` }) });
+      if (!group || !detailOp || !isGroupVisible(group, viewerRole)) {
+        mountView({ element: el('div', { className: 'alert alert-error', role: 'alert', textContent: `Unknown or forbidden detail view for group "${route.groupId}".` }) });
         return;
       }
-      mountView(renderDetailView({ group, detailOp, itemId: route.itemId, api, navigate }), 'detail');
+      mountView(renderDetailView({ group, detailOp, itemId: route.itemId, api, viewer, navigate }), 'detail');
       return;
     }
     if (route.kind === 'group') {
       const group = model.groupsById.get(route.groupId);
-      if (!group) {
-        mountView({ element: el('div', { className: 'alert alert-error', role: 'alert', textContent: `Unknown group "${route.groupId}".` }) });
+      if (!group || !isGroupVisible(group, viewerRole)) {
+        mountView({ element: el('div', { className: 'alert alert-error', role: 'alert', textContent: `Unknown or forbidden group "${route.groupId}".` }) });
+        return;
+      }
+      if (group.id === 'user') {
+        mountView(renderUsersView({ group, model, api, viewer }), 'group');
+        return;
+      }
+      if (group.id === 'approval') {
+        mountView(renderApprovalsView({ group, model, api, stream, viewer }), 'group');
         return;
       }
       if (group.id === 'config') {
@@ -279,6 +364,7 @@ function initWebPanel() {
           group,
           model,
           api,
+          viewer,
           onConfigUpdated: (payload) => {
             applyConfigSummary(payload);
             renderNav();
@@ -287,23 +373,26 @@ function initWebPanel() {
         return;
       }
       if (group.id === 'mod') {
-        mountView(renderModsView({ group, model, api }), 'group');
+        mountView(renderModsView({ group, model, api, viewer }), 'group');
         return;
       }
       if (group.id === 'usage') {
-        mountView(renderUsageView({ group, model, api }), 'group');
+        mountView(renderUsageView({ group, model, api, viewer }), 'group');
         return;
       }
-      mountView(renderGroupView({ group, api, navigate, activeListMcp: route.opMcp }), 'group');
+      mountView(renderGroupView({ group, api, viewer, navigate, activeListMcp: route.opMcp }), 'group');
     }
   };
 
-  const bootstrap = async () => {
+  const enterApp = async () => {
+    loginScreen.hidden = true;
+    shellEl.hidden = false;
+    authBanner.hidden = true;
+    updateViewerBar();
     clearEl(mainEl);
     mainEl.appendChild(el('p', { className: 'muted', textContent: 'Loading schema…' }));
     try {
       const rawSchema = await api.getSchema();
-      authBanner.hidden = true;
       model = buildUiModel(rawSchema);
       const configOp = model.operationsByMcp.get('config_get');
       if (configOp) {
@@ -317,6 +406,10 @@ function initWebPanel() {
       stream.connect();
       renderRoute();
     } catch (err) {
+      if (err?.status === 401) {
+        showLoginScreen({ message: err.message, bootstrap: Boolean(err.payload?.bootstrap_required) });
+        return;
+      }
       clearEl(mainEl);
       mainEl.appendChild(el('div', {
         className: 'alert alert-error',
@@ -324,6 +417,19 @@ function initWebPanel() {
         textContent: `Could not load /api/schema: ${err.message ?? err}`,
       }));
     }
+  };
+
+  const bootstrap = async () => {
+    const state = await auth.checkSession();
+    if (state.status !== 'authenticated') {
+      showLoginScreen({
+        message: state.status === 'bootstrap' ? null : (state.error === 'authentication required' ? null : state.error),
+        bootstrap: state.status === 'bootstrap',
+      });
+      return;
+    }
+    viewer = state.user;
+    await enterApp();
   };
 
   window.addEventListener('hashchange', renderRoute);

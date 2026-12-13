@@ -2,6 +2,8 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 
+import { hasRole, localOwnerActor, operationRole } from './auth.js';
+import { APPROVAL_OPERATIONS } from './operations/approvals.js';
 import { CONFIG_OPERATIONS } from './operations/config.js';
 import { TEAM_OPERATIONS } from './operations/teams.js';
 import { MEMBER_OPERATIONS } from './operations/members.js';
@@ -10,11 +12,12 @@ import { MOD_OPERATIONS } from './operations/mods.js';
 import { PROPOSAL_OPERATIONS } from './operations/proposals.js';
 import { RUN_OPERATIONS } from './operations/runs.js';
 import {
-  isObject, OperationError, ParamsError, parseIntParam, typedOperationError, validateInput,
+  forbidden, isObject, OperationError, ParamsError, parseIntParam, typedOperationError, validateInput,
 } from './operations/schema.js';
 import { SYSTEM_OPERATIONS } from './operations/system.js';
 import { TASK_OPERATIONS } from './operations/tasks.js';
 import { USAGE_OPERATIONS } from './operations/usage.js';
+import { USER_OPERATIONS } from './operations/users.js';
 import { WATCH_OPERATIONS } from './operations/watches.js';
 
 export { OperationError, ParamsError, validateInput };
@@ -31,6 +34,8 @@ export const OPERATIONS = [
   ...MEMBER_OPERATIONS,
   ...WATCH_OPERATIONS,
   ...PROPOSAL_OPERATIONS,
+  ...USER_OPERATIONS,
+  ...APPROVAL_OPERATIONS,
 ];
 
 export const TOOLS = OPERATIONS.map(({ mcp: name, description, inputSchema, annotations }) => ({ name, description, inputSchema, annotations }));
@@ -48,6 +53,7 @@ export function buildRegistrySchema() {
       cli: op.cli?.words ?? null,
       group: op.group,
       view: op.view ?? null,
+      role: operationRole(op),
       description: op.description,
       inputSchema: op.inputSchema,
       annotations: op.annotations,
@@ -57,10 +63,20 @@ export function buildRegistrySchema() {
   };
 }
 
-/** Validate input and run a registered operation, mapping domain errors once. */
+/** Assert that `actor` has at least the minimum role required for `operation`. */
+export function assertAuthorized(operation, actor) {
+  const requiredRole = operationRole(operation);
+  const effectiveActor = actor ?? localOwnerActor();
+  if (!hasRole(effectiveActor.role, requiredRole)) {
+    throw forbidden(`forbidden: ${operation.mcp} requires role '${requiredRole}' (current role: '${effectiveActor.role}')`);
+  }
+}
+
+/** Validate input, enforce role authorization, and run a registered operation, mapping domain errors once. */
 export function executeOperation(mcpName, input, ctx) {
   const operation = OPERATION_BY_MCP.get(mcpName);
   if (!operation) throw new ParamsError(`unknown operation: ${mcpName}`);
+  assertAuthorized(operation, ctx?.actor);
   const valid = validateInput(input, operation.inputSchema, operation.mcp, operation.validate);
   try {
     const result = operation.handler(ctx, valid);
@@ -83,7 +99,7 @@ export function executeScheduledOperation(mcpName, input, ctx, triggerScheduler 
 }
 
 /** Shared execution context for serve's HTTP and channel operation adapters. */
-export function serveOperationContext(ctx) {
+export function serveOperationContext(ctx, extra = {}) {
   const now = new Date(ctx.clock?.() ?? Date.now());
   return {
     config: ctx.config, store: ctx.store,
@@ -96,8 +112,10 @@ export function serveOperationContext(ctx) {
     git: ctx.git, fetch: ctx.fetch, lock: ctx.lock,
     which: ctx.which, platform: ctx.platform, unitDir: ctx.unitDir, agentsDir: ctx.agentsDir,
     binPath: ctx.binPath, checkWritable: ctx.checkWritable, serveStatus: ctx.serveStatus,
+    approvalPollTimeoutMs: ctx.approvalPollTimeoutMs, approvalPollIntervalMs: ctx.approvalPollIntervalMs,
     env: ctx.env ?? process.env, stderr: ctx.stderr ?? process.stderr,
     triggerScheduler: ctx.triggerScheduler,
+    actor: extra.actor ?? ctx.actor,
     now, nowIso: now.toISOString(), clock: () => now,
   };
 }
@@ -211,7 +229,7 @@ function formatCliSignature(op) {
     }
     const flag = flagFor(cli, key);
     const clear = clearByField.get(key);
-    const val = rule.type === 'boolean' ? '' : ` ${rule.enum ? rule.enum.filter((v) => v !== null).join('|') : rule.type === 'object' ? 'JSON' : 'VAL'}`;
+    const val = rule.type === 'boolean' ? '' : ` ${rule.enum ? rule.enum.filter((v) => v !== null).join('|') : rule.type === 'object' ? 'JSON' : rule.type === 'array' ? 'LIST' : 'VAL'}`;
     parts.push(clear ? `[--${flag}${val}|--${clear}]` : `[--${flag}${val}]`);
   }
   if (!cli.surfaceOnly) parts.push('[--json]');
@@ -297,6 +315,19 @@ export function parseCliOperation(command, rest, { extraGroupActions = {} } = {}
       } catch {
         throw new ParamsError(`${key} must be a JSON object`);
       }
+    }
+    if (rule?.type === 'array') {
+      const trimmed = String(rawValue).trim();
+      if (trimmed.startsWith('[')) {
+        try {
+          const arr = JSON.parse(trimmed);
+          if (!Array.isArray(arr)) throw new Error('not an array');
+          return arr;
+        } catch {
+          throw new ParamsError(`${key} must be a JSON array or comma-separated list`);
+        }
+      }
+      return trimmed ? trimmed.split(',').map((s) => s.trim()).filter(Boolean) : [];
     }
     return rawValue;
   };

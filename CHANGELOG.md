@@ -4,7 +4,22 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **Users and roles replace the single shared token.** Store-backed users (`read` < `operator` < `owner`) with hashed 32-byte per-user API tokens replace `CREWBOSS_TOKEN`, `--no-token`, `CREWBOSS_NO_TOKEN`, and the auto-generated shared token. There is no anonymous HTTP access anywhere (including loopback), except `GET /health` and the static login assets at `/`. Existing installs must create an initial owner with `crewboss user add <name> --role owner`.
+- **Channel protocol now requires `from: {id, name}`** on every channel→core `message` and `call` frame (no optional path). Core maps `<channel>:<from.id>` against `user_identities`, refuses unknown senders with the exact identity to add, records the mapped user's name as `author`, and enforces that user's role on messages and calls.
+
 ### Added
+
+- **Store-backed users, roles, and external identities** (migration 37: `users`, `user_identities`): registry operations `user_add`, `user_list`, `user_update`, `user_remove`, `user_token_reset`, `user_identity_add`, `user_identity_remove`, and `whoami`; automatic role derivation for every operation (`readOnlyHint` → `read`, mutating → `operator`, explicit `owner` on `config_set`, `mod_*`, `user_*`), exposed in `GET /api/schema` and enforced across HTTP, MCP (`--user` / `--token`), and channels.
+- **HTTP auth pipeline with loopback-only trusted proxy identity**: checks `Authorization: Bearer <token>` or per-user session cookie (`GET /?token=` or `POST /api/auth/login`, `POST /api/auth/logout`), then optional `server.trusted_identity_header` ONLY when the TCP peer is loopback (`proxy:<header>`). Every write records the acting user's name as author/decider.
+- **Risky-action approvals** (migration 38: `approvals` with `updated_seq` SSE triggers, `members.approval`, `tasks.approval`): `approval: [patterns]` on personas, members, tasks, and `policy.approval` (with `policy.approval_timeout_minutes`, default 30 min → denied by `system`); registry operations `approval_request` (long-poll), `approval_answer`, `approval_list`, `approval_show`; live `event: approval` on `/api/stream`; outbound `approval_requested` events with `Yes`/`No` choices on channels plus reply-to and `approval_answer` call handling.
+- **Native runner tool restrictions and approval wiring**:
+  - `claude`: `--allowedTools`, `--disallowedTools`, plus native `--mcp-config` + `--permission-prompt-tool mcp__crewboss__permission_prompt` + `--settings '{"permissions":{"ask":[...]}}'` bridging tool permission prompts directly to `approval_request`.
+  - `opencode`: native `OPENCODE_CONFIG_CONTENT` JSON env with `permission` rules (`allow`/`deny` per tool and `bash` globs); prompt-instruction approvals.
+  - `agy`: native `--mode accept-edits --settings '{"permissions":{"allow":[...],"deny":[...]}}'` (`command(...)` syntax) or `--sandbox --mode plan` when `Edit`+`Write` are disallowed; prompt-instruction approvals.
+  - `codex`: native `-s read-only` (when `Edit`+`Write` disallowed), `-c features.shell_tool=false` (when `Bash` disallowed), and per-run temporary `$CODEX_HOME/rules/crewboss.rules` Starlark `prefix_rule(...)` entries; prompt-instruction approvals; per-pattern warnings only for unmappable patterns.
+- **Web panel authentication, Approvals, Users, and role-based UI**: login screen (paste token) and 0-user bootstrap instructions, top-bar user/role badge and logout, **Approvals** page plus live approval banners in **Run** and **Conversation**, **Users** management page (owner only), and hiding/disabling of navigation items and forms above the viewer's role.
 
 - Unified runner session interface across all four CLIs (`claude`, `codex`, `opencode`, `agy`), removing the Claude-only special case: each runner exports `CAPABILITIES`, `buildStartCommand`, `buildResumeCommand`, `extractSessionIdFromLine`, and `parseOutput`, stores `runs.session_id` (migration 34), and resumes the same session when answering a finished run (`say <run>`, `@persona#N` in the panel) or continuing recurring/team rounds (falling back to a transcript summary when session resume is unavailable).
 - Live streaming of runner stdout and stderr directly to `agent.log` as output is produced (no buffering until exit), incremental byte-offset reading via `run_log --since` / `GET /api/runs/:run_id/log?since=`, and throttled `run_output` SSE events (at most once per second per active run) powering zero-polling live tailing in the web panel's Run view.
@@ -12,7 +27,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Per-run token usage, actual model, and USD cost tracking (migration 35: `input_tokens`, `output_tokens`, `cached_tokens`, `cost_usd`, `actual_model`), parsed from each CLI's structured output (`NULL` when absent, never guessed), with cost taken from the CLI when reported or computed from a validated `prices` config table (`{"tool:model": {"input": ..., "output": ..., "cached"?: ...}}`, no hard-coded prices).
 - New shared read operation `usage_summary` (`GET /api/usage`, `crewboss usage summary [--since] [--until] [--group-by tool|model|member|team|persona]`), purpose-built **Usage** page in the web panel, cost/tokens on the Run view, `usage_today` in `status` (and Overview), and dynamically summed team/team-round usage (`run_show.accumulated_usage`, `team_show.usage`, `team_overview.usage_today`) without duplicated storage.
 - Integrated web panel shipped in `web/` and served directly at `/`, under `Host`, `Origin`, self-only CSP (`frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`), and token authentication rules. Navigation, list tables (with collapsible *Filters* disclosure on narrow screens and generic `paused`/`active` derived status), detail views, and write forms are generated from `GET /api/schema`, updated live over a single `/api/stream` EventSource.
-- Full **Conversation** view in the web panel replacing the standalone `crewboss-chat` mod: ordered thread list (coordinator team first, other teams by latest activity, then interactive sessions with events in the last 24 h), mobile list-to-thread hash navigation, `localStorage` unread markers with *Mark all read*, create team (`+`), editable viewer display name, team header via `team_overview` (goal, metric latest vs previous, members' completed work today, pending questions, inline role proposal Approve/Reject, Pause/Resume, and working count), per-thread *Activity* toggle, team question Yes/No buttons, live SSE updates, and parsed composer syntax (`plain text`, `@Member`, `@Team`, `@persona`, `@persona#id`, replies, and read-only session enforcement).
+- Full **Conversation** view in the web panel replacing the standalone `crewboss-chat` mod: ordered thread list (coordinator team first, other teams by latest activity, then interactive sessions with events in the last 24 h), mobile list-to-thread hash navigation, `localStorage` unread markers with *Mark all read*, create team (`+`), team header via `team_overview` (goal, metric latest vs previous, members' completed work today, pending questions, inline role proposal Approve/Reject, Pause/Resume, and working count), per-thread *Activity* toggle, team question Yes/No buttons, live SSE updates, and parsed composer syntax (`plain text`, `@Member`, `@Team`, `@persona`, `@persona#id`, replies, and read-only session enforcement). Messages use the authenticated user's name as author.
 - New shared registry read operation `team_overview` (`GET /api/teams/:id/overview`, CLI `team overview <id>`, MCP `team_overview`) returning the complete team conversation header in one call, plus optional `notify` on `agent_start`.
 - Active mod UIs (`"mods": {"<mod>": {"ui": true}}`) are validated like channels/services, mounted at `/mods/<mod>/` (with `/mods/<mod>` redirecting to `/mods/<mod>/`), exposed through `config_get` (`resolved.uis`), and rendered in the panel navigation inside a full-height same-origin iframe with an *Open full screen* link.
 - `GET /api/schema` returns the machine-readable operations registry derived directly from `OPERATIONS` (including `group` and `view` hints).
@@ -37,6 +52,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Removed
 
+- `--no-token`, `CREWBOSS_NO_TOKEN`, `CREWBOSS_TOKEN`, auto-generated shared server tokens, and anonymous loopback API access.
+- The panel's `localStorage` "User" display-name setting (replaced by the authenticated user's name).
 - The top-level `ui` config key (including `ui: "mod:<name>"`) and `/admin` / `/admin/` routes — the integrated panel is now served directly at `/` and mod UIs are activated via `mods.<mod>.ui: true` at `/mods/<mod>/`.
 - The top-level `channel` config key and listener-only `task say --ref` routing flag.
 - The `tick` command and the `serve` flags `--host`, `--port`, `--public-url`, and `--ui`.
@@ -44,6 +61,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Migration notes
 
+- Store migration 38 adds `approvals` (with `updated_seq` triggers for live SSE), plus `members.approval` and `tasks.approval` (default `'[]'`).
+- Store migration 37 adds `users` and `user_identities` (with `ON DELETE CASCADE` on `user_name`). Existing installs start with 0 users and must create the first owner via `crewboss user add <name> --role owner`.
 - Store migration 35 adds `runs.input_tokens`, `runs.output_tokens`, `runs.cached_tokens`, `runs.cost_usd`, and `runs.actual_model` (all nullable; existing runs keep `NULL`).
 - Store migration 34 adds `runs.session_id` (nullable, indexed) to store runner session IDs across all runners.
 - Store migration 33 adds `runs.ended_seq` and `message_deliveries.updated_seq` with indexes and triggers for cross-process indexed SSE polling.

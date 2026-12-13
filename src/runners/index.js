@@ -23,6 +23,72 @@ export const MODES = new Set(['read', 'write']);
 export const STARTUP_ERROR_STRINGS = ['429', 'model_not_found', 'Free usage limit', 'quota'];
 const STARTUP_WINDOW_SECONDS = 60;
 
+/**
+ * Persistent Codex state linked from a per-run temporary `CODEX_HOME` back to the source home.
+ * - `sessions` and `log` are ensured in `sourceHome` so `codex exec resume` and logs survive cleanup.
+ * - Optional persistent dirs and files are linked when present in `sourceHome`.
+ * - Excluded intentionally: `auth.json` (copied + atomic write-back), `config.toml` (isolated copy),
+ *   `rules/` (per-run execpolicy), SQLite files (`*.sqlite*`, unsafe to symlink without WAL/SHM),
+ *   and ephemeral lock/tmp/daemon entries.
+ */
+const CODEX_ENSURED_PERSISTENT_DIRS = ['sessions', 'log'];
+const CODEX_OPTIONAL_PERSISTENT_DIRS = [
+  'skills',
+  'cache',
+  'plugins',
+  'packages',
+  'shell_snapshots',
+  'generated_images',
+];
+const CODEX_OPTIONAL_PERSISTENT_FILES = [
+  'history.jsonl',
+  'session_index.jsonl',
+  'models_cache.json',
+  'installation_id',
+  'version.json',
+];
+
+function linkCodexPersistentState(sourceHome, temporaryHome, warn) {
+  for (const name of CODEX_ENSURED_PERSISTENT_DIRS) {
+    const source = path.join(sourceHome, name);
+    try {
+      let stat;
+      try {
+        stat = fs.statSync(source);
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+        fs.mkdirSync(source, { recursive: true, mode: 0o700 });
+        stat = fs.statSync(source);
+      }
+      if (stat.isDirectory()) {
+        fs.symlinkSync(source, path.join(temporaryHome, name), 'dir');
+      }
+    } catch (err) {
+      warn(`could not link Codex ${name}: ${err.message}`);
+    }
+  }
+  for (const name of CODEX_OPTIONAL_PERSISTENT_DIRS) {
+    const source = path.join(sourceHome, name);
+    try {
+      if (fs.statSync(source).isDirectory()) {
+        fs.symlinkSync(source, path.join(temporaryHome, name), 'dir');
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') warn(`could not link Codex ${name}: ${err.message}`);
+    }
+  }
+  for (const name of CODEX_OPTIONAL_PERSISTENT_FILES) {
+    const source = path.join(sourceHome, name);
+    try {
+      if (fs.statSync(source).isFile()) {
+        fs.symlinkSync(source, path.join(temporaryHome, name), 'file');
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') warn(`could not link Codex ${name}: ${err.message}`);
+    }
+  }
+}
+
 export function getRunner(tool) {
   const runner = RUNNERS[tool];
   if (!runner) throw new Error(`unknown tool '${tool}', expected one of ${[...TOOLS].sort().join(', ')}`);
@@ -34,29 +100,45 @@ export function runnerCapabilities(tool) {
 }
 
 export function buildCommand(candidate, prompt, {
-  runDir, workDir, storeDir = null, mode = 'write', attachment = null, allowedTools = [], disallowedTools = [], notify = null,
-  session = null,
+  runDir, workDir, storeDir = null, mode = 'write', attachment = null,
+  allowedTools = [], disallowedTools = [], approval = [], notify = null,
+  session = null, configPath = null,
 } = {}) {
   if (!MODES.has(mode)) throw new Error(`invalid mode '${mode}'`);
   const resolvedStoreDir = storeDir ?? (
     candidate.tool === 'codex' && mode === 'write' && workDir ? path.dirname(storePath(workDir)) : null
   );
   return getRunner(candidate.tool).buildCommand(candidate, prompt, {
-    runDir, workDir, storeDir: resolvedStoreDir, mode, attachment, allowedTools, disallowedTools, notify, session,
+    runDir, workDir, storeDir: resolvedStoreDir, mode, attachment,
+    allowedTools, disallowedTools, approval, notify, session, configPath,
   });
 }
 
-/** Notes for agent.log: the runner's own warnings plus tool lists it cannot honour. */
-export function launchWarnings(candidate, { mode = 'write', allowedTools = [], disallowedTools = [] } = {}) {
+/** Extra environment variables produced by the runner (e.g. OPENCODE_CONFIG_CONTENT for opencode). */
+export function buildEnv(candidate, {
+  mode = 'write', allowedTools = [], disallowedTools = [], approval = [], notify = null, configPath = null,
+} = {}) {
+  const runner = getRunner(candidate.tool);
+  return typeof runner.buildEnv === 'function'
+    ? runner.buildEnv(candidate, { mode, allowedTools, disallowedTools, approval, notify, configPath })
+    : {};
+}
+
+/** Notes for agent.log: the runner's own warnings, unmappable tool patterns, and approval mechanism notes. */
+export function launchWarnings(candidate, { mode = 'write', allowedTools = [], disallowedTools = [], approval = [] } = {}) {
   const runner = getRunner(candidate.tool);
   const notes = [...runner.warnings(candidate)];
   const channel = runner.communicationNote(mode);
   if (channel) notes.push(channel);
-  if (runner.SUPPORTS_TOOL_LISTS) notes.push(...communicationNotes(disallowedTools));
-  if (!runner.SUPPORTS_TOOL_LISTS) {
+  if (candidate.tool === 'claude') notes.push(...communicationNotes(disallowedTools));
+  if (typeof runner.toolListWarnings === 'function') {
+    notes.push(...runner.toolListWarnings({ mode, allowedTools, disallowedTools, approval }));
+  } else if (!runner.SUPPORTS_TOOL_LISTS) {
     if (allowedTools.length) notes.push(`warning: allowed_tools is not supported by ${candidate.tool} and was ignored`);
     if (disallowedTools.length) notes.push(`warning: disallowed_tools is not supported by ${candidate.tool} and was ignored`);
   }
+  const appNote = typeof runner.approvalNote === 'function' ? runner.approvalNote(approval) : null;
+  if (appNote) notes.push(appNote);
   return notes;
 }
 
@@ -71,8 +153,10 @@ export async function launch(candidate, prompt, runDir, workDir, {
   attachment = null,
   allowedTools = [],
   disallowedTools = [],
+  approval = [],
   notify = null,
   storeDir = null,
+  configPath = null,
   env = {},
   timeoutSeconds = null,
   session = null,
@@ -87,8 +171,15 @@ export async function launch(candidate, prompt, runDir, workDir, {
   if (!binary) {
     throw new Error(`Required binary '${candidate.tool}' not found in PATH: ${process.env.PATH ?? ''}`);
   }
-  const cmd = buildCommand(candidate, prompt, { runDir, workDir, storeDir, mode, attachment, allowedTools, disallowedTools, notify, session });
+  const effectiveConfigPath = configPath ?? env.CREWBOSS_CONFIG ?? null;
+  const cmd = buildCommand(candidate, prompt, {
+    runDir, workDir, storeDir, mode, attachment,
+    allowedTools, disallowedTools, approval, notify, session, configPath: effectiveConfigPath,
+  });
   cmd[0] = binary;
+  const runnerEnv = buildEnv(candidate, {
+    mode, allowedTools, disallowedTools, approval, notify, configPath: effectiveConfigPath,
+  });
 
   const answerPath = path.join(runDir, 'answer.md');
   const logPath = path.join(runDir, 'agent.log');
@@ -101,10 +192,10 @@ export async function launch(candidate, prompt, runDir, workDir, {
     }
   };
   try {
-    for (const note of launchWarnings(candidate, { mode, allowedTools, disallowedTools })) fs.writeSync(logFd, `${note}\n`);
+    for (const note of launchWarnings(candidate, { mode, allowedTools, disallowedTools, approval })) fs.writeSync(logFd, `${note}\n`);
     const stdio = ['ignore', 'pipe', 'pipe'];
     const start = performance.now();
-    const childEnv = withoutSessionCredentials({ ...process.env, ...env });
+    const childEnv = withoutSessionCredentials({ ...process.env, ...env, ...runnerEnv });
     let temporaryHome = null;
     let sourceHome = null;
     let originalAuth = null;
@@ -127,11 +218,14 @@ export async function launch(candidate, prompt, runDir, workDir, {
       try { fs.writeSync(logFd, chunk); } catch { /* ignore log write errors after close */ }
     };
     try {
-      if (candidate.tool === 'codex' && childEnv.CREWBOSS_TEMPORARY_CODEX_HOME === '1') {
+      const codexRules = candidate.tool === 'codex'
+        ? codex.buildCodexPolicy({ mode, allowedTools, disallowedTools, approval }).execpolicyRules
+        : null;
+      if (candidate.tool === 'codex' && (childEnv.CREWBOSS_TEMPORARY_CODEX_HOME === '1' || codexRules)) {
         delete childEnv.CREWBOSS_TEMPORARY_CODEX_HOME;
         temporaryHome = fs.mkdtempSync(path.join(os.tmpdir(), 'crewboss-codex-'));
         fs.chmodSync(temporaryHome, 0o700);
-        sourceHome = childEnv.CODEX_HOME || path.join(os.homedir(), '.codex');
+        sourceHome = path.resolve(childEnv.CODEX_HOME || path.join(os.homedir(), '.codex'));
         for (const name of ['auth.json', 'config.toml']) {
           const source = path.join(sourceHome, name);
           try {
@@ -145,6 +239,12 @@ export async function launch(candidate, prompt, runDir, workDir, {
           } catch (err) {
             if (err.code !== 'ENOENT') throw err;
           }
+        }
+        linkCodexPersistentState(sourceHome, temporaryHome, warn);
+        if (codexRules) {
+          const rulesDir = path.join(temporaryHome, 'rules');
+          fs.mkdirSync(rulesDir, { mode: 0o700 });
+          fs.writeFileSync(path.join(rulesDir, 'crewboss.rules'), codexRules, { encoding: 'utf8', mode: 0o600 });
         }
         childEnv.CODEX_HOME = temporaryHome;
       }
@@ -343,8 +443,10 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
   attachment = null,
   allowedTools = [],
   disallowedTools = [],
+  approval = [],
   notify = null,
   storeDir = null,
+  configPath = null,
   env = {},
   timeoutSeconds = null,
   session = null,
@@ -374,7 +476,7 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     let error = null;
     try {
       proc = await launcher(candidate, prompt, runDir, workDir, {
-        mode, attachment, allowedTools, disallowedTools, notify, storeDir, env, timeoutSeconds,
+        mode, attachment, allowedTools, disallowedTools, approval, notify, storeDir, configPath, env, timeoutSeconds,
         session: candidateSession,
         onSessionId,
         onSpawn,

@@ -260,6 +260,8 @@ export function renderOperationForm(op, {
   submitLabel = null,
   compact = false,
   skipConfirm = false,
+  disabled = false,
+  disabledReason = null,
   onSuccess = null,
   showResult = true,
 } = {}) {
@@ -272,6 +274,7 @@ export function renderOperationForm(op, {
   const fieldContainer = el('div', { className: compact ? 'field-grid-compact' : 'field-grid' });
   for (const field of op.fields) {
     const built = buildFieldControl(field, prefill[field.name]);
+    if (disabled && built.input) built.input.disabled = true;
     controls.set(field.name, built);
     fieldContainer.appendChild(built.wrapper);
   }
@@ -279,15 +282,25 @@ export function renderOperationForm(op, {
 
   const btnText = submitLabel ?? (op.readOnly ? 'Run' : op.label);
   const btnClass = op.destructive ? 'btn btn-danger' : op.readOnly ? 'btn' : 'btn btn-primary';
-  const submitBtn = el('button', { type: 'submit', className: btnClass, textContent: btnText });
+  const submitBtn = el('button', {
+    type: 'submit',
+    className: btnClass,
+    textContent: btnText,
+    disabled,
+    title: disabled ? (disabledReason ?? `Requires role: ${op.role ?? 'operator'}`) : null,
+  });
 
   const errorBox = el('div', { className: 'alert alert-error', role: 'alert', hidden: true });
   const resultBox = el('div', { className: 'op-result', 'aria-live': 'polite', hidden: true });
 
-  const actionRow = el('div', { className: 'form-actions' }, submitBtn);
+  const roleHint = disabled
+    ? el('span', { className: 'muted small', textContent: disabledReason ?? `Requires role: ${op.role ?? 'operator'}` })
+    : null;
+  const actionRow = el('div', { className: 'form-actions' }, submitBtn, roleHint);
   form.append(actionRow, errorBox, resultBox);
 
   form.addEventListener('submit', async (ev) => {
+    if (disabled) { ev.preventDefault(); return; }
     ev.preventDefault();
     errorBox.hidden = true;
     errorBox.textContent = '';

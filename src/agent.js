@@ -10,6 +10,7 @@ import { agentScopes, memorySection } from './memory.js';
 import { buildPrompt, loadConfiguredPersona, PERSONA_MODES } from './personas.js';
 import { executeRound, finishRound, skippedReasons } from './round.js';
 import * as runners from './runners/index.js';
+import { mergeApprovalPatterns } from './runners/patterns.js';
 import { openStore, storePath } from './store.js';
 
 function printSkipped(stderr, header, skipped) {
@@ -65,13 +66,13 @@ export async function runAgent(config, personaName, task, {
         if (!steer && !resumeSession) throw err;
         persona = {
           name: effectivePersonaName, mod: null, skillsRoot: config.root, size: 'medium', mode: 'write',
-          skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], body: '',
+          skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], approval: [], body: '',
         };
       }
     } else {
       persona = {
         name: memberRow.name, mod: null, skillsRoot: config.root, size: 'medium', mode: 'write',
-        skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], body: '',
+        skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], approval: [], body: '',
       };
     }
     const workDir = path.resolve(config.root, dir || persona.dir);
@@ -87,7 +88,14 @@ export async function runAgent(config, personaName, task, {
     const logSlug = effectivePersonaName ? persona.name : memberRow.id;
     const memberId = memberRow?.id ?? null;
     const base = { tier, mode: runMode, forced: forced !== null };
-    const toolLists = { allowedTools: persona.allowedTools, disallowedTools: persona.disallowedTools, notify };
+    const approval = mergeApprovalPatterns(config.policy?.approval, persona.approval, memberRow?.approval);
+    const toolLists = {
+      allowedTools: persona.allowedTools,
+      disallowedTools: persona.disallowedTools,
+      approval,
+      notify,
+      configPath: config.path,
+    };
 
     if (parentRunId !== null && runId === null) {
       const owner = notify ?? `run:${parentRunId}`;
@@ -129,6 +137,7 @@ export async function runAgent(config, personaName, task, {
       selection: { tier, forced, allowPaid },
       allowedTools: persona.allowedTools,
       disallowedTools: persona.disallowedTools,
+      approval,
       toolsWhere: `persona '${persona.name}' disallowed_tools`,
       notify,
       preflightRequired,

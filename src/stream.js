@@ -5,22 +5,23 @@ export const STREAM_POLL_INTERVAL_MS = 1_000;
 export const STREAM_HEARTBEAT_MS = 25_000;
 export const STREAM_OUTPUT_THROTTLE_MS = 1_000;
 const BATCH_LIMIT = 200;
-const CURSOR_RE = /^(\d+):(\d+):(\d+):(\d+)$/;
+const CURSOR_RE = /^(\d+):(\d+):(\d+):(\d+):(\d+)$/;
 
 export function formatCursor(cursor) {
-  return `${cursor.message}:${cursor.runStart}:${cursor.runEnd}:${cursor.delivery}`;
+  return `${cursor.message}:${cursor.runStart}:${cursor.runEnd}:${cursor.delivery}:${cursor.approval ?? 0}`;
 }
 
 export function parseCursor(raw) {
   if (typeof raw !== 'string') return null;
   const match = CURSOR_RE.exec(raw.trim());
   if (!match) return null;
-  const [, message, runStart, runEnd, delivery] = match;
+  const [, message, runStart, runEnd, delivery, approval] = match;
   const parsed = {
     message: Number(message),
     runStart: Number(runStart),
     runEnd: Number(runEnd),
     delivery: Number(delivery),
+    approval: Number(approval),
   };
   if (!Object.values(parsed).every((n) => Number.isSafeInteger(n) && n >= 0)) return null;
   return parsed;
@@ -116,11 +117,14 @@ export function startEventStream(store, {
     const minRunStart = Math.min(...targetClients.map((c) => c.cursor.runStart));
     const minRunEnd = Math.min(...targetClients.map((c) => c.cursor.runEnd));
     const minDelivery = Math.min(...targetClients.map((c) => c.cursor.delivery));
+    const minApproval = Math.min(...targetClients.map((c) => c.cursor.approval ?? 0));
 
+    store.expireApprovals?.(new Date(clock()).toISOString());
     const messages = store.listStreamMessages(minMessage, BATCH_LIMIT);
     const runStarts = store.listStreamRunStarts(minRunStart, BATCH_LIMIT);
     const runEnds = store.listStreamRunEnds(minRunEnd, BATCH_LIMIT);
     const deliveries = store.listStreamDeliveries(minDelivery, BATCH_LIMIT);
+    const approvals = store.listStreamApprovals?.(minApproval, BATCH_LIMIT) ?? [];
 
     for (const row of messages) {
       for (const client of targetClients) {
@@ -156,10 +160,20 @@ export function startEventStream(store, {
       }
     }
 
+    for (const row of approvals) {
+      for (const client of targetClients) {
+        if (client.closed || row.updated_seq <= (client.cursor.approval ?? 0)) continue;
+        client.cursor.approval = row.updated_seq;
+        const { updated_seq: _seq, ...payload } = row;
+        writeClient(client, formatSseFrame(formatCursor(client.cursor), 'approval', payload));
+      }
+    }
+
     return messages.length === BATCH_LIMIT
       || runStarts.length === BATCH_LIMIT
       || runEnds.length === BATCH_LIMIT
-      || deliveries.length === BATCH_LIMIT;
+      || deliveries.length === BATCH_LIMIT
+      || approvals.length === BATCH_LIMIT;
   }
 
   function checkRunOutputs(targetClients) {

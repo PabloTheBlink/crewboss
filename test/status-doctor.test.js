@@ -7,12 +7,12 @@ import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
-import { SERVE_HEALTHY_MAX_AGE_MS } from '../src/doctor.js';
+import { runDoctor, SERVE_HEALTHY_MAX_AGE_MS } from '../src/doctor.js';
 import { renderPlist } from '../src/launchd.js';
 import { startServer } from '../src/server.js';
 import { MIGRATIONS, openStore, Store, storePath } from '../src/store.js';
 import { BIN_PATH, renderUnits } from '../src/units.js';
-import { fakeHttpServer, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { fakeHttpServer, makeWorkspace, seedOwner, sink, tmpDir } from './helpers.js';
 
 function createMod(root, name, manifest) {
   const dir = path.join(root, '.crewboss', 'mods', name);
@@ -70,6 +70,7 @@ test('serve persists status snapshot on passes and supervisor changes, and CLI r
   store.recordMessageDelivery(msg.id, 'helper-chat', { error: 'channel offline', now: new Date(now - 10_000).toISOString() });
   store.enqueueSync('file', 'upsert_task', { taskId: null, payload: { test: true } }, new Date(now).toISOString());
 
+  const { token } = seedOwner(store);
   const cfg = loadConfig(ws.configPath);
   const srv = await startServer(cfg, {
     createServer: fakeHttpServer,
@@ -102,7 +103,7 @@ test('serve persists status snapshot on passes and supervisor changes, and CLI r
   restartEntry.fn();
 
   // Check HTTP /api/status (live serve state).
-  const httpRes = await srv.server.dispatch('GET', '/api/status');
+  const httpRes = await srv.server.dispatch('GET', '/api/status', { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(httpRes.status, 200);
   const live = httpRes.json;
   assert.ok(live.serve.uptime_ms >= 15_000);
@@ -299,4 +300,31 @@ test('doctor reports failures with fix hints and non-zero exit code for every ch
   assert.equal(ro.code, 1);
   assert.equal(find(ro.report, 'logs_dir').ok, false);
   assert.match(find(ro.report, 'logs_dir').detail, /not writable/);
+});
+
+test('doctor runner check awaits async binary resolution without blocking the event loop', async () => {
+  const ws = makeWorkspace();
+  const cfg = loadConfig(ws.configPath);
+  fs.mkdirSync(cfg.logsDir, { recursive: true });
+
+  let timerRanDuringDoctor = false;
+  const asyncWhich = async (tool) => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return `/usr/bin/${tool}`;
+  };
+
+  const doctorPromise = runDoctor({
+    configPath: ws.configPath,
+    which: asyncWhich,
+    platform: 'linux',
+    unitDir: tmpDir(),
+  });
+  await new Promise((resolve) => setTimeout(() => {
+    timerRanDuringDoctor = true;
+    resolve();
+  }, 5));
+  const report = await doctorPromise;
+
+  assert.equal(timerRanDuringDoctor, true, 'event loop remained responsive during doctor checks');
+  assert.equal(report.checks.find((c) => c.check === 'runners').ok, true);
 });

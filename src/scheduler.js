@@ -77,6 +77,7 @@ export async function schedulerPass(config, options = {}) {
     const nowIso = now.toISOString();
 
     db.reapOrphanRounds(config.logsDir, options.lock ?? {});
+    db.expireApprovals?.(nowIso);
     syncConfigTasks(db, config, now);
     if (config.tidy?.stale_after_days !== undefined) {
       const day = localDay(now);

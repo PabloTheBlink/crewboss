@@ -296,8 +296,9 @@ export const TEAM_OPERATIONS = [
     },
     handler(ctx, a) {
       const team = needTeam(ctx.store, a.id);
+      const author = a.author ?? (ctx.actor?.authenticated ? ctx.actor.name : undefined);
       return sayToTeam(ctx.config, ctx.store, team.id, a.text, {
-        now: ctx.nowIso, author: a.author, spawnTeam: ctx.spawnTeam, spawn: ctx.spawn, env: ctx.env, lock: ctx.lock,
+        now: ctx.nowIso, author, spawnTeam: ctx.spawnTeam, spawn: ctx.spawn, env: ctx.env, lock: ctx.lock,
       });
     },
   },

@@ -13,7 +13,7 @@ import {
 import { startServer } from '../src/server.js';
 import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
 import {
-  answerWith, fakeLaunch, makeWorkspace, fakeHttpServer, sink, tmpDir,
+  answerWith, fakeLaunch, makeWorkspace, fakeHttpServer, seedOwner, sink, tmpDir,
 } from './helpers.js';
 
 const MIN = 60_000;
@@ -221,7 +221,9 @@ async function get(srv, pathname, { token = srv.token, host = `127.0.0.1:${srv.p
 
 test('GET /api/presence: live presences with the running agents that have them as notify and their events', async (t) => {
   const { config, store, root } = workspaceWithConfig();
-  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: 'tok', stderr: sink(), store });
+  const { token } = seedOwner(store);
+  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, stderr: sink(), store });
+  srv.token = token;
   t.after(() => srv.close());
   assert.deepEqual((await get(srv, '/api/presence')).json, []);
 
@@ -257,9 +259,12 @@ test('GET /api/presence: live presences with the running agents that have them a
   assert.deepEqual((await get(srv, '/api/presence')).json.map((p) => p.session), ['lonely']);
 });
 
-test('GET /api/presence needs the token like the rest of the API', async (t) => {
+test('GET /api/presence needs a user token like the rest of the API', async (t) => {
   const { config, store } = workspaceWithConfig();
-  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: 'http://api.example.test:4317' } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: 'tok', stderr: sink(), store });
+  const { token } = seedOwner(store);
+  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: 'http://api.example.test:4317' } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, stderr: sink(), store });
+  srv.token = token;
   t.after(() => srv.close());
   assert.equal((await get(srv, '/api/presence', { token: null, host: 'api.example.test:4317' })).status, 401);
+  assert.equal((await get(srv, '/api/presence', { host: 'api.example.test:4317' })).status, 200);
 });

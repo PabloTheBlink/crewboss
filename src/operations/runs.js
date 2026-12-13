@@ -690,6 +690,7 @@ export const RUN_OPERATIONS = [
         kind: 'reply',
         text: `STEER: ${msg}`,
         origin: env?.CREWBOSS_RUN_ID ? 'agent' : 'user',
+        author: ctx.actor?.authenticated ? ctx.actor.name : null,
       });
 
       // Clear PID and runner_pgid before signalling so the preempted turn exits without finalizing the run.
@@ -830,6 +831,7 @@ export const RUN_OPERATIONS = [
         remember: a.remember !== false && config.rememberAnswers,
         memoryMaxBytes: config.memoryMaxBytes,
         origin: ctx.env?.CREWBOSS_RUN_ID ? 'agent' : 'user',
+        author: ctx.actor?.authenticated ? ctx.actor.name : null,
         warn: (message) => { warning = message; stderr?.write(`Warning: ${message}\n`); },
       });
       const base = { ...eventViews(store, [result])[0], ...(warning ? { warning } : {}) };

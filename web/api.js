@@ -66,6 +66,18 @@ export function createApiClient({
     return request('GET', '/api/schema');
   }
 
+  async function whoami() {
+    return request('GET', '/api/whoami');
+  }
+
+  async function login(token) {
+    return request('POST', '/api/auth/login', { token });
+  }
+
+  async function logout() {
+    return request('POST', '/api/auth/logout', {});
+  }
+
   async function callOperation(op, values = {}) {
     const req = buildOperationRequest(op, values);
     return request(req.method, req.url, req.body);
@@ -78,6 +90,9 @@ export function createApiClient({
   return {
     request,
     getSchema,
+    whoami,
+    login,
+    logout,
     callOperation,
     setBearerToken,
   };

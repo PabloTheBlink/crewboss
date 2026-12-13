@@ -13,7 +13,7 @@ import {
 } from '../src/session.js';
 import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
 import {
-  answerWith, fakeLaunch, fakeSpawn, makeWorkspace, fakeHttpServer, sink, tmpDir,
+  answerWith, fakeLaunch, fakeSpawn, makeWorkspace, fakeHttpServer, seedOwner, sink, tmpDir,
 } from './helpers.js';
 
 const SOCKET = '/tmp/cc-socks/61164.sock';
@@ -117,12 +117,13 @@ test('presence stores the label: --label, else folder·suffix, and the column su
 test('GET /api/presence gives every presence a label, also the rows saved before the column existed', async (t) => {
   const ws = setup();
   const config = loadConfig(ws.configPath);
-  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: 'tok', stderr: sink(), store: ws.store });
+  const { token } = seedOwner(ws.store);
+  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, stderr: sink(), store: ws.store });
   t.after(() => srv.close());
   ws.store.setPresence(UDS, { state: 'busy', cwd: '/Users/p/Workspace', label: 'Workspace·61164' });
   ws.store.setPresence('uds:/tmp/cc-socks/999.sock', { state: 'idle', cwd: '/Users/p/other' }); // no label stored
   const json = (await srv.server.dispatch('GET', '/api/presence', {
-    headers: { Host: `127.0.0.1:${srv.port}`, Authorization: 'Bearer tok' },
+    headers: { Host: `127.0.0.1:${srv.port}`, Authorization: `Bearer ${token}` },
   })).json;
   assert.deepEqual(json.map((p) => p.label).sort(), ['Workspace·61164', 'other·999']);
 });

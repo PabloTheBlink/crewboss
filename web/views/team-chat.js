@@ -12,14 +12,15 @@
  * - Composer: pure parsed syntax for plain text, @Member, @Team, @persona, @persona#id,
  *   replies, team question Yes/No buttons, session read-only enforcement, and viewer name.
  */
+import { canUseOperation } from '../auth.js';
 import { clearEl, el } from '../forms.js';
+import { createApprovalBanner } from './approvals.js';
 import {
   buildTeamHeaderModel,
   buildThreadList,
   filterThreadItems,
   getActivityPref,
   getReadCursor,
-  getViewerName,
   isConversationItem,
   isInteractiveSessionNotify,
   isThreadUnread,
@@ -35,7 +36,6 @@ import {
   parseComposerInput,
   parseThreadId,
   setActivityPref,
-  setViewerName,
   sessionThreadId,
   teamThreadId,
 } from '../chat-model.js';
@@ -74,12 +74,15 @@ function threadHash(threadId) {
 export function renderTeamChatView({
   threadId = null,
   coordinatorTeam = null,
+  viewer = null,
   model,
   api,
   stream,
   navigate,
 }) {
   const storage = getStorage();
+  const viewerRole = viewer?.role ?? 'owner';
+  const viewerName = viewer?.name ?? 'user';
 
   const teamListOp = model.operationsByMcp.get('team_list');
   const teamAddOp = model.operationsByMcp.get('team_add');
@@ -116,7 +119,6 @@ export function renderTeamChatView({
   let activeItems = [];
   let showActivity = false;
   let replyTarget = null;
-  let viewerName = getViewerName(storage);
   let switchToken = 0;
   let sysSeq = 0;
   let teamActionBusy = false;
@@ -131,12 +133,15 @@ export function renderTeamChatView({
   const root = el('div', { className: 'conv-shell' });
 
   // Sidebar: threads list + "+" create team + Mark all read + Viewer name setting
+  const canAddTeam = canUseOperation(teamAddOp, viewerRole);
+  const canOperate = canUseOperation(teamSayOp, viewerRole);
   const addTeamBtn = el('button', {
     type: 'button',
     className: 'btn btn-sm btn-primary',
     'aria-label': 'Create team',
-    title: 'Create team',
+    title: canAddTeam ? 'Create team' : 'Requires role: operator',
     textContent: '+',
+    disabled: !canAddTeam,
   });
   const markAllReadBtn = el('button', {
     type: 'button',
@@ -148,40 +153,10 @@ export function renderTeamChatView({
     'aria-label': 'Conversation threads',
   });
 
-  const viewerNameDisplay = el('span', { className: 'conv-viewer-value', textContent: viewerName });
-  const viewerEditBtn = el('button', {
-    type: 'button',
-    className: 'btn btn-sm',
-    textContent: 'Edit',
-    'aria-label': 'Edit your display name',
-  });
-  const viewerInput = el('input', {
-    id: 'conv-viewer-input',
-    type: 'text',
-    className: 'input conv-viewer-input',
-    maxlength: '80',
-    value: viewerName,
-    'aria-label': 'Your display name',
-  });
-  const viewerForm = el('form', { className: 'conv-viewer-form', hidden: true },
-    el('label', { for: 'conv-viewer-input', className: 'sr-only', textContent: 'Display name' }),
-    viewerInput,
-    el('button', { type: 'submit', className: 'btn btn-sm btn-primary', textContent: 'Save' }),
-    el('button', {
-      type: 'button',
-      className: 'btn btn-sm',
-      textContent: 'Cancel',
-      onClick: () => {
-        viewerForm.hidden = true;
-        viewerSummaryRow.hidden = false;
-      },
-    }),
-  );
   const viewerSummaryRow = el('div', { className: 'conv-viewer-row' },
-    el('span', { className: 'muted small' }, 'Posting as ', viewerNameDisplay),
-    viewerEditBtn,
+    el('span', { className: 'muted small' }, 'Posting as ', el('strong', { textContent: viewerName }), ` (${viewerRole})`),
   );
-  const sidebarFooter = el('div', { className: 'conv-sidebar-footer' }, viewerSummaryRow, viewerForm);
+  const sidebarFooter = el('div', { className: 'conv-sidebar-footer' }, viewerSummaryRow);
 
   const sidebar = el('aside', { className: 'conv-sidebar' },
     el('header', { className: 'conv-sidebar-header' },
@@ -202,7 +177,14 @@ export function renderTeamChatView({
   const threadTitleEl = el('h2', { className: 'conv-thread-title', textContent: 'Select a thread' });
   const threadSubtitleEl = el('span', { className: 'conv-thread-subtitle muted small' });
   const workingBadgeEl = el('span', { className: 'badge badge-warn conv-working-badge', hidden: true });
-  const pauseBtn = el('button', { type: 'button', className: 'btn btn-sm', hidden: true, textContent: 'Pause' });
+  const pauseBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-sm',
+    hidden: true,
+    disabled: !canUseOperation(teamPauseOp, viewerRole),
+    title: canUseOperation(teamPauseOp, viewerRole) ? null : 'Requires role: operator',
+    textContent: 'Pause',
+  });
   const activityBtn = el('button', {
     type: 'button',
     className: 'btn btn-sm',
@@ -276,8 +258,9 @@ export function renderTeamChatView({
     className: 'input conv-textarea',
     rows: 2,
     maxlength: '10000',
-    placeholder: 'Message team… Use @Member, @persona, or @persona#id',
+    placeholder: canOperate ? 'Message team… Use @Member, @persona, or @persona#id' : 'Read-only access (operator role required to send messages)',
     'aria-label': 'Message',
+    disabled: !canOperate,
   });
   const sendBtn = el('button', {
     type: 'submit',
@@ -295,8 +278,20 @@ export function renderTeamChatView({
     ),
   );
 
+  const approvalBanner = createApprovalBanner({
+    model,
+    api,
+    stream,
+    viewer,
+    getTeamId: () => {
+      const parsed = parseThreadId(activeThreadId);
+      return parsed?.kind === 'team' ? parsed.teamId : null;
+    },
+  });
+
   const threadPane = el('section', { className: 'conv-pane', 'aria-label': 'Selected conversation' },
     threadHeaderBar,
+    approvalBanner.element,
     teamSummaryDetails,
     workingBar,
     errorBox,
@@ -1154,21 +1149,6 @@ export function renderTeamChatView({
 
   cancelReplyBtn.addEventListener('click', clearReply);
 
-  viewerEditBtn.addEventListener('click', () => {
-    viewerInput.value = viewerName;
-    viewerSummaryRow.hidden = true;
-    viewerForm.hidden = false;
-    viewerInput.focus();
-  });
-
-  viewerForm.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    viewerName = setViewerName(storage, viewerInput.value);
-    viewerNameDisplay.textContent = viewerName;
-    viewerForm.hidden = true;
-    viewerSummaryRow.hidden = false;
-  });
-
   markAllReadBtn.addEventListener('click', () => {
     liveUnreadBump.clear();
     markAllThreadsRead(storage, threads);
@@ -1516,6 +1496,7 @@ export function renderTeamChatView({
     },
     cleanup: () => {
       disposed = true;
+      approvalBanner.cleanup();
       unsubMessage();
       unsubRun();
     },

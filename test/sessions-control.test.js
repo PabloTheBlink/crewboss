@@ -21,7 +21,7 @@ import * as opencode from '../src/runners/opencode.js';
 import { startServer } from '../src/server.js';
 import { openStore } from '../src/store.js';
 import { startEventStream, STREAM_OUTPUT_THROTTLE_MS, STREAM_POLL_INTERVAL_MS } from '../src/stream.js';
-import { answerWith, cleanTestEnv, fakeHttpServer, fakeLaunch, fakeSpawn, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { answerWith, cleanTestEnv, fakeHttpServer, fakeLaunch, fakeSpawn, makeWorkspace, seedOwner, sink, tmpDir } from './helpers.js';
 
 const CREWBOSS_BIN = fileURLToPath(new URL('../bin/crewboss.js', import.meta.url));
 
@@ -448,6 +448,8 @@ test('run_stop sends SIGINT then SIGTERM after grace period to the process group
   let alive = true;
   const signals2 = [];
   const run2 = store.startRun({ kind: 'agent', name: 'dev', pid: 43211 });
+  const { token } = seedOwner(store);
+  const auth = { Authorization: `Bearer ${token}` };
   const srv = await startServer(config, {
     createServer: fakeHttpServer,
     store,
@@ -464,7 +466,7 @@ test('run_stop sends SIGINT then SIGTERM after grace period to the process group
   });
 
   const httpStop = await srv.server.dispatch('POST', `/api/runs/${run2}/stop`, {
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...auth },
     body: '{}',
   });
   assert.equal(httpStop.status, 200);
@@ -472,7 +474,7 @@ test('run_stop sends SIGINT then SIGTERM after grace period to the process group
   assert.deepEqual(httpStop.json.signals, ['SIGINT']);
 
   const httpSecond = await srv.server.dispatch('POST', `/api/runs/${run2}/stop`, {
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...auth },
     body: '{}',
   });
   assert.equal(httpSecond.status, 409);
@@ -551,6 +553,8 @@ test('run_log with since returns incremental byte-offset slices over registry an
   const ws = makeWorkspace({ server: { host: '127.0.0.1', port: 0, public_url: null } });
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
+  const { token } = seedOwner(store);
+  const auth = { headers: { Authorization: `Bearer ${token}` } };
   const srv = await startServer(config, {
     createServer: fakeHttpServer,
     store,
@@ -568,7 +572,7 @@ test('run_log with since returns incremental byte-offset slices over registry an
   fs.writeFileSync(logFile, 'line 1\nline 2\n', 'utf8');
   const runId = store.startRun({ kind: 'agent', name: 'dev', logDir: runDir });
 
-  const initial = await srv.server.dispatch('GET', `/api/runs/${runId}/log`);
+  const initial = await srv.server.dispatch('GET', `/api/runs/${runId}/log`, auth);
   assert.equal(initial.status, 200);
   assert.equal(initial.json.log, 'line 1\nline 2\n');
   assert.equal(initial.json.log_offset, 0);
@@ -577,7 +581,7 @@ test('run_log with since returns incremental byte-offset slices over registry an
 
   // Append more bytes and read only from `since=14`.
   fs.appendFileSync(logFile, 'line 3\nline 4\n', 'utf8');
-  const delta = await srv.server.dispatch('GET', `/api/runs/${runId}/log?since=14`);
+  const delta = await srv.server.dispatch('GET', `/api/runs/${runId}/log?since=14`, auth);
   assert.equal(delta.status, 200);
   assert.equal(delta.json.log, 'line 3\nline 4\n');
   assert.equal(delta.json.log_offset, 14);
@@ -585,14 +589,14 @@ test('run_log with since returns incremental byte-offset slices over registry an
   assert.equal(delta.json.log_truncated, false);
 
   // Bounded chunk with `since` + `tail_bytes`.
-  const capped = await srv.server.dispatch('GET', `/api/runs/${runId}/log?since=14&tail_bytes=7`);
+  const capped = await srv.server.dispatch('GET', `/api/runs/${runId}/log?since=14&tail_bytes=7`, auth);
   assert.equal(capped.status, 200);
   assert.equal(capped.json.log, 'line 3\n');
   assert.equal(capped.json.next_offset, 21);
   assert.equal(capped.json.log_truncated, true);
 
   // Offset at or past EOF returns empty string cleanly.
-  const eof = await srv.server.dispatch('GET', `/api/runs/${runId}/log?since=9999`);
+  const eof = await srv.server.dispatch('GET', `/api/runs/${runId}/log?since=9999`, auth);
   assert.equal(eof.status, 200);
   assert.equal(eof.json.log, '');
   assert.equal(eof.json.next_offset, 28);
@@ -604,6 +608,7 @@ test('run_output SSE stream event emits new log size and is throttled to at most
   const ws = makeWorkspace({ server: { host: '127.0.0.1', port: 0, public_url: null } });
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
+  const { token } = seedOwner(store);
 
   let nowMs = Date.parse('2026-12-13T13:00:00.000Z');
   const timers = {
@@ -633,7 +638,7 @@ test('run_output SSE stream event emits new log size and is throttled to at most
   fs.writeFileSync(logFile, '', 'utf8');
   const runId = store.startRun({ kind: 'agent', name: 'dev', logDir: runDir });
 
-  const sse = await srv.server.openStream('GET', '/api/stream');
+  const sse = await srv.server.openStream('GET', '/api/stream', { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(sse.status, 200);
 
   // First growth at t = 0 -> emits run_output.

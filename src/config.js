@@ -194,9 +194,10 @@ const POLICY_NUMERIC_KEYS = {
   member_work_interval_minutes: { prop: 'memberWorkIntervalMinutes', min: 0, max: 7 * 24 * 60, default: 60 },
   error_backoff_minutes: { prop: 'errorBackoffMinutes', min: 1, max: 240, default: 30 },
   max_parallel_agents: { prop: 'maxParallelAgents', min: 1, max: 100, default: 3 },
+  approval_timeout_minutes: { prop: 'approvalTimeoutMinutes', min: 1, max: 1440, default: 30 },
 };
 const POLICY_KEYS = new Set([...Object.keys(POLICY_NUMERIC_KEYS), 'brief_text', 'deep_round_text',
-  'coordinator_team', 'ops_team', 'max_proactive_user_messages_per_day']);
+  'coordinator_team', 'ops_team', 'max_proactive_user_messages_per_day', 'approval']);
 
 function validateDeepRoundText(value) {
   if (!isObject(value)) throw new ConfigError('policy deep_round_text must be an object');
@@ -251,6 +252,11 @@ export function loadPolicy(data = {}) {
     throw new ConfigError('policy max_proactive_user_messages_per_day must be a nonnegative integer or null');
   }
   result.maxProactiveUserMessagesPerDay = cap;
+  const approval = data.approval ?? [];
+  if (!Array.isArray(approval) || !approval.every(nonEmptyString)) {
+    throw new ConfigError('policy approval must be a list of tool/command patterns');
+  }
+  result.approval = approval;
   return result;
 }
 
@@ -258,7 +264,7 @@ const CONFIG_TASK_KEYS = new Set([
   'name', 'title', 'enabled', 'member', 'role', 'team', 'schedule', 'every_minutes',
   'goal', 'prompt', 'collect', 'collect_timeout_minutes', 'timeout_minutes', 'mode',
   'size', 'tool', 'model', 'effort', 'project',
-  'allowed_tools', 'disallowed_tools', 'options', 'temporary_codex_home',
+  'allowed_tools', 'disallowed_tools', 'approval', 'options', 'temporary_codex_home',
   'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
 ]);
 export const TASK_MODES = ['read', 'write'];
@@ -361,6 +367,7 @@ function validateConfigTask(task, seen, root) {
   };
   const allowedTools = toolList('allowed_tools');
   const disallowedTools = toolList('disallowed_tools');
+  const approval = toolList('approval');
   if ('options' in task && !isObject(task.options)) throw new ConfigError(`${where}: options must be an object`);
   return {
     ...task,
@@ -369,6 +376,7 @@ function validateConfigTask(task, seen, root) {
     mode,
     allowed_tools: allowedTools,
     disallowed_tools: disallowedTools,
+    approval,
   };
 }
 
@@ -545,13 +553,14 @@ export function resolveRoot(data, configPath) {
 }
 
 export function loadServer(value) {
-  if (value === undefined) return { host: '127.0.0.1', port: 4317, public_url: null };
+  if (value === undefined) return { host: '127.0.0.1', port: 4317, public_url: null, trusted_identity_header: null };
   if (!isObject(value)) throw new ConfigError('server must be an object');
-  const unknown = unknownKeys(value, new Set(['host', 'port', 'public_url']));
+  const unknown = unknownKeys(value, new Set(['host', 'port', 'public_url', 'trusted_identity_header']));
   if (unknown.length) throw new ConfigError(`server: unknown keys: ${unknown.join(', ')}`);
   const host = 'host' in value ? value.host : '127.0.0.1';
   const port = 'port' in value ? value.port : 4317;
   const publicUrl = value.public_url ?? null;
+  const trustedIdentityHeader = value.trusted_identity_header ?? null;
   if (typeof host !== 'string' || !host.trim() || /[\s/]/.test(host)) throw new ConfigError('server.host must be a host name or address');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new ConfigError('server.port must be an integer from 0 to 65535');
   if (publicUrl !== null) {
@@ -561,8 +570,13 @@ export function loadServer(value) {
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/')
       throw new ConfigError('server.public_url must be an http or https origin');
   }
+  if (trustedIdentityHeader !== null) {
+    if (typeof trustedIdentityHeader !== 'string' || !/^[A-Za-z0-9-]+$/.test(trustedIdentityHeader)) {
+      throw new ConfigError('server.trusted_identity_header must be an HTTP header name or null');
+    }
+  }
   if (['0.0.0.0', '::', '[::]'].includes(host) && !publicUrl) throw new ConfigError('server.public_url is required for a wildcard host');
-  return { host, port, public_url: publicUrl };
+  return { host, port, public_url: publicUrl, trusted_identity_header: trustedIdentityHeader };
 }
 
 /** Load and validate a config file; relative paths resolve against the root (see resolveRoot). */

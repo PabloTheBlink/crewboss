@@ -16,7 +16,7 @@ export function createEventStreamClient({
   clearTimeoutImpl = globalThis.clearTimeout,
   baseRetryMs = 1000,
   maxRetryMs = 30000,
-  eventTypes = ['message', 'run', 'delivery', 'run_output'],
+  eventTypes = ['message', 'run', 'delivery', 'run_output', 'approval'],
 } = {}) {
   const listeners = new Map();
   const statusListeners = new Set();

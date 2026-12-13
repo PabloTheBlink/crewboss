@@ -8,9 +8,7 @@ import { buildRegistrySchema, OPERATIONS } from '../src/operations.js';
 import { startServer } from '../src/server.js';
 import { openStore } from '../src/store.js';
 import { startEventStream, STREAM_HEARTBEAT_MS, STREAM_POLL_INTERVAL_MS } from '../src/stream.js';
-import { fakeHttpServer, makeWorkspace, sink } from './helpers.js';
-
-const TOKEN = 'stream-token-42';
+import { fakeHttpServer, makeWorkspace, seedOwner, sink } from './helpers.js';
 
 function fakeTimers() {
   let nextId = 1;
@@ -57,10 +55,10 @@ async function startFixture(t, { publicUrl = null, host = '127.0.0.1' } = {}) {
   const ws = makeWorkspace({ server: { host, port: 0, public_url: publicUrl } });
   const config = loadConfig(ws.configPath);
   const store = openStore(ws.root);
+  const { token } = seedOwner(store);
   const timers = fakeTimers();
   const srv = await startServer(config, {
     createServer: fakeHttpServer,
-    token: TOKEN,
     store,
     stderr: sink(),
     schedulerOptions: { pass: async () => 0, timers },
@@ -68,26 +66,27 @@ async function startFixture(t, { publicUrl = null, host = '127.0.0.1' } = {}) {
     serviceOptions: { timers },
     streamOptions: { timers },
   });
+  srv.token = token;
   t.after(async () => {
     await srv.close();
     store.close();
   });
-  return { ...ws, config, store, srv, timers };
+  return { ...ws, config, store, srv, timers, token };
 }
 
 test('GET /api/schema derives every operation, group, view, schema, annotations, and HTTP route from OPERATIONS', async (t) => {
-  const { srv } = await startFixture(t, { publicUrl: 'http://panel.test:4317' });
+  const { srv, token } = await startFixture(t, { publicUrl: 'http://panel.test:4317' });
   const host = { Host: 'panel.test:4317' };
   const unauth = await srv.server.dispatch('GET', '/api/schema', { headers: host });
   assert.equal(unauth.status, 401);
   const wrongMethod = await srv.server.dispatch('POST', '/api/schema', {
-    headers: { ...host, Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+    headers: { ...host, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: '{}',
   });
   assert.equal(wrongMethod.status, 405);
 
   const res = await srv.server.dispatch('GET', '/api/schema', {
-    headers: { ...host, Authorization: `Bearer ${TOKEN}` },
+    headers: { ...host, Authorization: `Bearer ${token}` },
   });
   assert.equal(res.status, 200);
   assert.deepEqual(res.json, buildRegistrySchema());
@@ -119,12 +118,12 @@ test('GET /api/schema derives every operation, group, view, schema, annotations,
 });
 
 test('GET /api/stream enforces auth, Host, Origin, method, and Last-Event-ID validation', async (t) => {
-  const { srv } = await startFixture(t, { publicUrl: 'http://panel.test:4317' });
+  const { srv, token } = await startFixture(t, { publicUrl: 'http://panel.test:4317' });
   const host = { Host: 'panel.test:4317' };
-  const auth = { ...host, Authorization: `Bearer ${TOKEN}` };
+  const auth = { ...host, Authorization: `Bearer ${token}` };
 
   assert.equal((await srv.server.openStream('GET', '/api/stream', { headers: host })).status, 401);
-  assert.equal((await srv.server.openStream('GET', '/api/stream', { headers: { Host: 'evil.test:4317', Authorization: `Bearer ${TOKEN}` } })).status, 403);
+  assert.equal((await srv.server.openStream('GET', '/api/stream', { headers: { Host: 'evil.test:4317', Authorization: `Bearer ${token}` } })).status, 403);
   assert.equal((await srv.server.openStream('GET', '/api/stream', { headers: { ...auth, Origin: 'http://evil.test' } })).status, 403);
   assert.equal((await srv.server.openStream('POST', '/api/stream', { headers: auth })).status, 405);
   const badCursor = await srv.server.openStream('GET', '/api/stream', { headers: { ...auth, 'Last-Event-ID': 'not-a-cursor' } });
@@ -133,8 +132,8 @@ test('GET /api/stream enforces auth, Host, Origin, method, and Last-Event-ID val
 });
 
 test('GET /api/stream emits message, run start/finish, and delivery events observed from the store, plus heartbeat and cleanup', async (t) => {
-  const { root, store, srv, timers } = await startFixture(t);
-  const stream = await srv.server.openStream('GET', '/api/stream', { headers: { Authorization: `Bearer ${TOKEN}` } });
+  const { root, store, srv, timers, token } = await startFixture(t);
+  const stream = await srv.server.openStream('GET', '/api/stream', { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(stream.status, 200);
   assert.match(stream.headers['content-type'], /text\/event-stream/);
   assert.equal(srv.stream.clientCount, 1);
@@ -197,10 +196,11 @@ test('GET /api/stream emits message, run start/finish, and delivery events obser
 });
 
 test('GET /api/stream resumes without loss or duplicates using Last-Event-ID', async (t) => {
-  const { store, srv, timers } = await startFixture(t);
+  const { store, srv, timers, token } = await startFixture(t);
+  const auth = { Authorization: `Bearer ${token}` };
   const team = store.createTeam({ name: 'Ops' });
 
-  const first = await srv.server.openStream('GET', '/api/stream');
+  const first = await srv.server.openStream('GET', '/api/stream', { headers: auth });
   const m1 = store.deliver('team', team.id, { direction: 'out', text: 'First' });
   const r1 = store.startRun({ kind: 'team', teamId: team.id, name: 'Ops' });
   timers.fireInterval(STREAM_POLL_INTERVAL_MS);
@@ -217,7 +217,7 @@ test('GET /api/stream resumes without loss or duplicates using Last-Event-ID', a
   store.recordMessageDelivery(m2.id, 'chat', { ref: 'ref-2' });
 
   // Reconnect with Last-Event-ID: immediately receives missed events and none of the prior ones.
-  const resumed = await srv.server.openStream('GET', '/api/stream', { headers: { 'Last-Event-ID': lastId } });
+  const resumed = await srv.server.openStream('GET', '/api/stream', { headers: { ...auth, 'Last-Event-ID': lastId } });
   assert.equal(resumed.status, 200);
   const replayed = parseSseFrames(resumed.text()).filter((f) => f.event);
   assert.deepEqual(replayed.map((f) => f.event), ['message', 'run', 'delivery']);
@@ -230,10 +230,10 @@ test('GET /api/stream resumes without loss or duplicates using Last-Event-ID', a
 });
 
 test('GET /api/stream flushes headers and writes initial retry and comment bytes immediately before any event exists', async (t) => {
-  const { store, srv } = await startFixture(t);
+  const { store, srv, token } = await startFixture(t);
 
   // 1. Via fakeHttpServer: headers are flushed and initial bytes are written synchronously on connect.
-  const opened = await srv.server.openStream('GET', '/api/stream');
+  const opened = await srv.server.openStream('GET', '/api/stream', { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(opened.status, 200);
   assert.equal(opened.headersFlushed, true);
   assert.match(opened.headers['content-type'], /text\/event-stream/);

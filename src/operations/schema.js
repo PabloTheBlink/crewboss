@@ -11,6 +11,7 @@ export const str = (description, extra) => prop('string', description, extra);
 export const nullableStr = (description, extra) => prop(['string', 'null'], description, extra);
 export const num = (description, extra) => prop('integer', description, extra);
 export const bool = (description) => prop('boolean', description);
+export const strArray = (description) => prop('array', description, { items: { type: 'string' } });
 export const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
 export const id = num('Positive run or memory note ID.', { minimum: 1 });
@@ -41,11 +42,12 @@ export class ParamsError extends OperationError {
 }
 
 export const badRequest = (message) => new OperationError(400, message);
+export const forbidden = (message) => new OperationError(403, message);
 export const notFound = (message) => new OperationError(404, message);
 export const conflict = (message) => new OperationError(409, message);
 export const unsupported = (message) => new OperationError(501, message);
 
-const NONEMPTY_KEYS = ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal', 'team', 'member', 'role', 'lead', 'lead_role', 'collect', 'prompt_file', 'schedule', 'source', 'ref'];
+const NONEMPTY_KEYS = ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal', 'team', 'member', 'role', 'lead', 'lead_role', 'collect', 'prompt_file', 'schedule', 'source', 'ref', 'action', 'identity'];
 const UPDATE_TOOLS = new Set(['task_update', 'team_update', 'watch_update', 'member_update']);
 
 /** Validate an operation's input against its JSON-schema subset and optional extra validator. */
@@ -60,9 +62,13 @@ export function validateInput(input, inputSchema, toolName, extraValidate = null
       t === 'null' ? value === null
         : t === 'integer' ? Number.isSafeInteger(value)
           : t === 'object' ? isObject(value)
-            : typeof value === t
+            : t === 'array' ? Array.isArray(value)
+              : typeof value === t
     ));
     if (!okType) throw new ParamsError(`${key} must be ${types.join(' or ')}`);
+    if (Array.isArray(value) && rule.items?.type === 'string' && !value.every((item) => typeof item === 'string' && item.trim())) {
+      throw new ParamsError(`${key} must be a list of nonempty strings`);
+    }
     if (value !== null && ((rule.minimum !== undefined && value < rule.minimum) || (rule.maximum !== undefined && value > rule.maximum))) {
       if (rule.minimum !== undefined && rule.maximum !== undefined) {
         throw new ParamsError(`${key} must be an integer from ${rule.minimum} to ${rule.maximum}`);
@@ -105,7 +111,7 @@ export function validateInput(input, inputSchema, toolName, extraValidate = null
 export function typedOperationError(error) {
   if (error instanceof OperationError || error instanceof UnsupportedError || error instanceof SyncError) return error;
   const msg = error?.message ?? '';
-  if (/^(?:run|task|memory note|team|member|watch|report|message ref) not found/i.test(msg)) {
+  if (/^(?:run|task|memory note|team|member|watch|report|message ref|user|identity|approval) not found/i.test(msg)) {
     return notFound(msg);
   }
   if (/(?:already |only open|owns |is managed by |cannot remove)/i.test(msg)) return conflict(msg);

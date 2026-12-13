@@ -134,6 +134,7 @@ export function syncConfigTasks(store, config, now = new Date()) {
       effort: cfg.effort ?? null,
       allowed_tools: cfg.allowed_tools ?? [],
       disallowed_tools: cfg.disallowed_tools ?? [],
+      approval: cfg.approval ?? [],
       timeout_minutes: cfg.timeout_minutes ?? null,
       deep_size: cfg.deep_size ?? null,
       deep_allow_paid: cfg.deep_allow_paid ?? false,
@@ -232,7 +233,7 @@ const RECURRING_CLEARABLE_FIELDS = [
 ];
 export const TEAM_UPDATE_FIELDS = ['name', 'goal', 'rules', 'brief_at'];
 const TEAM_CLEARABLE_FIELDS = ['goal', 'rules', 'brief_at'];
-export const MEMBER_UPDATE_FIELDS = ['name', 'team', 'role', 'lead', 'size', 'mode'];
+export const MEMBER_UPDATE_FIELDS = ['name', 'team', 'role', 'lead', 'size', 'mode', 'approval'];
 const MEMBER_CLEARABLE_FIELDS = ['team', 'role', 'size', 'mode'];
 
 function validateRecurringField(key, value, { nullable = false } = {}) {
@@ -467,6 +468,12 @@ function validateMemberField(key, value, { nullable = false } = {}) {
     if (!['read', 'write'].includes(value)) throw new Error('member mode must be read or write');
     return value;
   }
+  if (key === 'approval') {
+    if (!Array.isArray(value) || !value.every((p) => typeof p === 'string' && p.trim())) {
+      throw new Error('member approval must be a list of tool/command patterns');
+    }
+    return value.map((p) => p.trim());
+  }
   if (!validText(value)) throw new Error(`member ${key} must not be empty`);
   return value.trim();
 }
@@ -484,6 +491,7 @@ export function validateMember(input) {
     lead: input.lead !== undefined && input.lead !== null ? validateMemberField('lead', input.lead) : false,
     size: input.size !== undefined && input.size !== null ? validateMemberField('size', input.size) : null,
     mode: input.mode !== undefined && input.mode !== null ? validateMemberField('mode', input.mode) : null,
+    approval: input.approval !== undefined && input.approval !== null ? validateMemberField('approval', input.approval) : [],
   };
 }
 

@@ -24,6 +24,7 @@ import { parseReport } from './report-parser.js';
 import { agentMarkdown, publishTaskReport, reportBody, taskAlert } from './reports.js';
 import { humanStamp, newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
+import { approvalPromptSection, mergeApprovalPatterns } from './runners/patterns.js';
 import { isRecurringTask, openStore, storePath } from './store.js';
 import { flushOutbox, syncExtensionNames } from './sync/index.js';
 import { computeCostUsd } from './usage.js';
@@ -130,9 +131,17 @@ function extractRunMetrics(result, config) {
   };
 }
 
+function appendInstructionApprovalPrompt(prompt, usable, approval = [], preamble = '') {
+  if (!approval?.length) return prompt;
+  const needsInstruction = usable.some((c) => runners.runnerCapabilities(c.tool).approvals === 'instruction');
+  if (!needsInstruction) return prompt;
+  const section = approvalPromptSection(approval, preamble);
+  return section ? `${prompt.trimEnd()}\n\n${section}` : prompt;
+}
+
 async function launchWithSession({
   db = null, runId = null,
-  usable, prompt, runDir, workDir, mode, attachment, allowedTools, disallowedTools, notify = null,
+  usable, prompt, runDir, workDir, mode, attachment, allowedTools, disallowedTools, approval = [], notify = null,
   config, env, timeoutSeconds, checkStartup, session, setSession, launch,
   stdout, stderr, runnerClock, nowMs, ownerLabel,
 }) {
@@ -151,8 +160,10 @@ async function launchWithSession({
       attachment,
       allowedTools,
       disallowedTools,
+      approval,
       notify,
       storeDir: path.dirname(storePath(config.root)),
+      configPath: config.path,
       env,
       timeoutSeconds,
       session: sess,
@@ -222,6 +233,7 @@ async function launchWithSession({
  */
 function routeOutgoingMessages(db, target, {
   messages = [], question = null, status, previousStatus, endedIso, runDir, messageMaxChars = 200, policy = {},
+  isBrief = false,
 }) {
   const { kind, ownerId, title, member, team, lead, languageHint, userReply = false } = target;
   const isNonLead = Boolean(team && member && !member.lead && lead);
@@ -274,7 +286,7 @@ function routeOutgoingMessages(db, target, {
     const proactive = messageKind === 'message' && !userReply && Boolean(policy.coordinatorTeam) &&
       team.id === db.getTeam(policy.coordinatorTeam)?.id;
     outgoing.push(db.deliver('team', team.id, { direction: 'out', kind: messageKind, text, author, origin: 'agent', at: endedIso,
-      proactive, proactiveCap: policy.maxProactiveUserMessagesPerDay, proactiveDay: localDateString(new Date(endedIso)) }));
+      proactive, proactiveCap: isBrief ? null : policy.maxProactiveUserMessagesPerDay, proactiveDay: localDateString(new Date(endedIso)) }));
   };
   const retryError = (text, author = null) => {
     outgoing.push(db.deliver(team ? 'team' : kind === 'task' ? 'task' : 'member',
@@ -464,7 +476,8 @@ export async function executeRound(config, spec, options = {}) {
       }
       recordSkippedCandidates(runDir, skipped);
       const prepared = await spec.prepare({ db, runId: id, runDir, usable, skipped, now: new Date(nowMs()) });
-      const { prompt, attachment = null, session: preparedSession = undefined } = prepared;
+      const { attachment = null, session: preparedSession = undefined } = prepared;
+      const prompt = appendInstructionApprovalPrompt(prepared.prompt, usable, spec.approval ?? [], config.preamble);
       try {
         assertRoundCommunication(usable, spec.disallowedTools ?? [], spec.toolsWhere ?? '');
         if (!spec.steer) writeRoundPrompt(runDir, prompt);
@@ -499,7 +512,7 @@ export async function executeRound(config, spec, options = {}) {
         result = await launchWithSession({
           db, runId: id,
           usable, prompt, runDir, workDir: spec.workDir, mode: spec.mode, attachment,
-          allowedTools: spec.allowedTools ?? [], disallowedTools: spec.disallowedTools ?? [], notify: spec.notify ?? null,
+          allowedTools: spec.allowedTools ?? [], disallowedTools: spec.disallowedTools ?? [], approval: spec.approval ?? [], notify: spec.notify ?? null,
           config, env: spec.env(id), timeoutSeconds: spec.timeoutSeconds,
           checkStartup: spec.checkStartup ?? true, session: agentSession, setSession: null,
           launch, stdout, stderr, runnerClock, nowMs, ownerLabel: spec.ownerLabel,
@@ -593,7 +606,8 @@ export async function executeRound(config, spec, options = {}) {
         db, runId, runDir, usable, skipped, deepCandidates, deepNote,
         now: new Date(nowMs()), collect,
       });
-      const { prompt, attachment = null, session = null, extraDryRun = {} } = promptResult;
+      const { attachment = null, session = null, extraDryRun = {} } = promptResult;
+      const prompt = appendInstructionApprovalPrompt(promptResult.prompt, usable, spec.approval ?? [], config.preamble);
       unreadIds = promptResult.unreadIds ?? [];
       readUpdateIds = promptResult.readUpdateIds ?? [];
       readLeadMessageIds = promptResult.readLeadMessageIds ?? [];
@@ -656,6 +670,7 @@ export async function executeRound(config, spec, options = {}) {
           attachment,
           allowedTools: spec.allowedTools ?? [],
           disallowedTools: spec.disallowedTools ?? [],
+          approval: spec.approval ?? [],
           notify: spec.notify ?? null,
           config,
           env: spec.env(runId),
@@ -786,6 +801,7 @@ export async function executeRound(config, spec, options = {}) {
         runDir,
         messageMaxChars: config.policy?.messageMaxChars ?? 200,
         policy: config.policy,
+        isBrief: Boolean(promptResult?.isBrief),
       });
     }
 
@@ -833,6 +849,7 @@ export async function runRecurringTask(config, task, options = {}) {
     const adaptive = !current.schedule && !current.every_minutes;
     const allowedTools = [...new Set([...(persona?.allowedTools ?? []), ...(current.allowed_tools ?? [])])];
     const disallowedTools = [...new Set([...(persona?.disallowedTools ?? []), ...(current.disallowed_tools ?? [])])];
+    const approval = mergeApprovalPatterns(config.policy?.approval, persona?.approval, member?.approval, current.approval);
     const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
     const allUnread = db.unreadMessages('task', current.id);
     const unread = allUnread.filter((m) => m.kind !== 'wake');
@@ -862,6 +879,7 @@ export async function runRecurringTask(config, task, options = {}) {
       },
       allowedTools,
       disallowedTools,
+      approval,
       toolsWhere: persona ? `persona '${persona.name}' disallowed_tools` : `task '${current.name ?? current.id}' disallowed_tools`,
       notify: `task:${current.id}`,
       startedMessage: `${mode} mode${current.project ? `, project ${current.project}` : ''}`,
@@ -994,6 +1012,7 @@ export async function runMember(config, member, options = {}) {
       selection: { tier: size, allowPaid: false },
       allowedTools: persona?.allowedTools ?? [],
       disallowedTools: persona?.disallowedTools ?? [],
+      approval: mergeApprovalPatterns(config.policy?.approval, persona?.approval, current.approval),
       toolsWhere: persona ? `persona '${persona.name}' disallowed_tools` : '',
       notify: `member:${current.id}`,
       env: (runId) => ({ CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `member:${current.id}` }),
@@ -1111,6 +1130,7 @@ export async function runTeam(config, team, options = {}) {
       selection: { tier: size, allowPaid: false },
       allowedTools: persona?.allowedTools ?? [],
       disallowedTools: persona?.disallowedTools ?? [],
+      approval: mergeApprovalPatterns(config.policy?.approval, persona?.approval, lead?.approval),
       toolsWhere: persona ? `persona '${persona.name}' disallowed_tools` : '',
       notify: `team:${current.id}`,
       env: (runId) => ({ CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `team:${current.id}` }),
@@ -1203,6 +1223,7 @@ export async function runTeam(config, team, options = {}) {
         return {
           prompt,
           session,
+          isBrief,
           unreadIds: allUnread.map((m) => m.id),
           readUpdateIds: updates.map((m) => m.id),
           readLeadMessageIds: leadInbox.map((m) => m.id),

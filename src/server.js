@@ -2,18 +2,20 @@
  * `crewboss serve`: the integrated web panel at `/`, JSON API under `/api`, and active mod UIs at `/mods/<mod>/`.
  *
  * Security, even on localhost (other sites in the browser can reach it):
- * - requests need a token when exposed beyond loopback; loopback token auth is optional;
+ * - all API and mod UI requests require an authenticated store user (Bearer token, session cookie,
+ *   or configured trusted proxy header from loopback only); no anonymous access except /health and login assets;
+ * - every operation enforces its minimum role (read < operator < owner);
  * - the Host header must be exactly the configured host and port (DNS rebinding);
  * - a foreign Origin is refused, and writes must send JSON with its Content-Type;
  * - strict security headers (CSP 'self', same-origin framing only, no sniffing, no referrer).
  */
 import { spawn as nodeSpawn } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isLoopbackAddress } from './auth.js';
 import { loadConfig } from './config.js';
 import { startChannelDelivery } from './channels.js';
 import { SyncError, UnsupportedError } from './errors.js';
@@ -31,7 +33,7 @@ export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
 export const COOKIE_NAME = 'crewboss_token';
 export const WEB_DIR = path.resolve(fileURLToPath(new URL('../web', import.meta.url)));
-/** The session cookie lasts 30 days; a new token (restart without CREWBOSS_TOKEN) invalidates it anyway. */
+/** The session cookie lasts 30 days; resetting or removing the user's token invalidates it immediately. */
 export const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
 const STATIC_TYPES = new Map(Object.entries({
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -68,11 +70,7 @@ export function isLoopback(host) {
 export function exposureWarning(host) {
   if (isLoopback(host)) return null;
   return `warning: crewboss serve listens on ${host} and is reachable from the network; `
-    + 'anyone with the token can read and change tasks and memory and run agents';
-}
-
-export function noTokenWarning() {
-  return 'warning: crewboss serve is running without token authentication; anyone who can reach the URL can control agents, teams, and tasks';
+    + 'anyone with a valid user token can access crewboss according to their role';
 }
 
 /** 0.0.0.0 and :: listen on every interface: no Host can be derived from them. */
@@ -122,18 +120,7 @@ export function allowedAddresses({ host, port, publicUrl = null }) {
   return { hosts: unique, origins: unique.map((h) => `http://${h}`), origin: `http://${own}` };
 }
 
-export function generateToken() {
-  return crypto.randomBytes(24).toString('base64url');
-}
-
 const hostLiteral = (host) => (host.includes(':') ? `[${host}]` : host);
-
-function sameSecret(given, expected) {
-  if (typeof given !== 'string' || typeof expected !== 'string') return false;
-  const a = Buffer.from(given);
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
 
 function cookieValue(header, name) {
   for (const part of (header ?? '').split(';')) {
@@ -203,22 +190,65 @@ async function readJson(req) {
 /** Generate all HTTP API routes directly from the shared operations registry. */
 export function makeRoutes(ctx) {
   const taskCache = ctx.taskCache ?? new Map();
-  return buildHttpRoutes(() => serveOperationContext({ ...ctx, taskCache }));
+  return buildHttpRoutes((req) => serveOperationContext({ ...ctx, taskCache }, { actor: req?.actor }));
 }
 
-function authorized(req, ctx) {
-  if (!ctx.tokenRequired) return true;
-  if (!ctx.token) return false;
-  const header = req.headers.authorization ?? '';
-  if (header.startsWith('Bearer ') && sameSecret(header.slice(7).trim(), ctx.token)) return true;
-  return sameSecret(cookieValue(req.headers.cookie, COOKIE_NAME), ctx.token);
+const BOOTSTRAP_MESSAGE = 'no users configured; create the first owner with: crewboss user add <name> --role owner';
+
+/**
+ * Authenticate an HTTP request in strict order:
+ * 1. `Authorization: Bearer <token>` or per-user session cookie `crewboss_token`;
+ * 2. configured `server.trusted_identity_header` ONLY when TCP peer is loopback (`proxy:<header>`).
+ * Refuses all access when no users exist in the store.
+ */
+export function authenticateRequest(req, ctx) {
+  if (ctx.store.countUsers() === 0) {
+    return { ok: false, status: 401, error: BOOTSTRAP_MESSAGE, bootstrapRequired: true };
+  }
+
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    const user = token ? ctx.store.findUserByToken(token) : null;
+    if (user) return { ok: true, actor: { ...user, auth: 'bearer', authenticated: true } };
+    return { ok: false, status: 401, error: 'invalid token' };
+  }
+
+  const cookieToken = cookieValue(req.headers.cookie, COOKIE_NAME);
+  if (cookieToken) {
+    const user = ctx.store.findUserByToken(cookieToken);
+    if (user) return { ok: true, actor: { ...user, auth: 'cookie', authenticated: true } };
+    // Fall through to trusted proxy header only if configured and loopback; else report invalid cookie.
+  }
+
+  const proxyHeaderName = ctx.config.server?.trusted_identity_header ?? null;
+  if (proxyHeaderName && isLoopbackAddress(req.socket?.remoteAddress)) {
+    const rawHeader = req.headers[proxyHeaderName.toLowerCase()];
+    if (typeof rawHeader === 'string' && rawHeader.trim()) {
+      const identity = `proxy:${rawHeader.trim()}`;
+      const user = ctx.store.getUserByIdentity(identity);
+      if (user) return { ok: true, actor: { ...user, auth: 'proxy', authenticated: true } };
+      return {
+        ok: false,
+        status: 401,
+        error: `unknown proxy identity '${identity}'; add it with: crewboss user identity-add <user> ${identity}`,
+      };
+    }
+  }
+
+  return { ok: false, status: 401, error: cookieToken ? 'invalid or expired session token' : 'authentication required' };
 }
 
-function setSessionCookieRedirect(res, location, ctx) {
-  const secure = ctx.origin.startsWith('https:') ? '; Secure' : '';
+function sessionCookieHeader(token, ctx, { clear = false } = {}) {
+  const secure = ctx.origin?.startsWith('https:') ? '; Secure' : '';
+  if (clear) return `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure}`;
+  return `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${COOKIE_MAX_AGE}${secure}`;
+}
+
+function setSessionCookieRedirect(res, location, token, ctx) {
   return send(res, 303, '', {
     Location: location,
-    'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(ctx.token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${COOKIE_MAX_AGE}${secure}`,
+    'Set-Cookie': sessionCookieHeader(token, ctx),
   });
 }
 
@@ -258,11 +288,20 @@ function resolveModUis(config) {
 function serveStatic(req, res, url, ctx) {
   ctx.refreshConfig();
   const rawPath = req.url.split('?', 1)[0];
-  if (rawPath === '/' && (req.method === 'GET' || req.method === 'HEAD') && sameSecret(url.searchParams.get('token'), ctx.token)) {
-    return setSessionCookieRedirect(res, '/', ctx);
+  if (rawPath === '/' && (req.method === 'GET' || req.method === 'HEAD') && url.searchParams.has('token')) {
+    const rawToken = url.searchParams.get('token');
+    const user = rawToken ? ctx.store.findUserByToken(rawToken) : null;
+    if (!user) return sendJson(res, 401, { error: 'invalid token' });
+    return setSessionCookieRedirect(res, '/', rawToken, ctx);
   }
-  if (!authorized(req, ctx)) return sendJson(res, 401, { error: 'missing or invalid token' });
   if (rawPath.startsWith('/mods/')) {
+    const auth = authenticateRequest(req, ctx);
+    if (!auth.ok) {
+      return sendJson(res, auth.status, {
+        error: auth.error,
+        ...(auth.bootstrapRequired ? { bootstrap_required: true } : {}),
+      });
+    }
     const rest = rawPath.slice('/mods/'.length);
     const slash = rest.indexOf('/');
     const rawMod = slash === -1 ? rest : rest.slice(0, slash);
@@ -276,6 +315,7 @@ function serveStatic(req, res, url, ctx) {
     }
     return serveStaticDir(req, res, rest.slice(slash), modUi.dir, modUi.realDir);
   }
+  // Static login/panel assets are served without auth so the browser can render the login screen.
   return serveStaticDir(req, res, rawPath, ctx.webPath, ctx.webRealPath);
 }
 
@@ -288,15 +328,51 @@ async function handle(req, res, ctx) {
   }
   const rawPath = req.url.split('?', 1)[0];
   const url = new URL(req.url, 'http://crewboss.invalid');
+  if (rawPath === '/health') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
+    return send(res, 200, req.method === 'HEAD' ? '' : `${JSON.stringify({ ok: true })}\n`, {
+      'Content-Type': 'application/json; charset=utf-8',
+    });
+  }
   // Route from the raw path so URL normalization cannot turn traversal into an API call.
   if (!rawPath.startsWith('/api/')) return serveStatic(req, res, url, ctx);
-  if (!authorized(req, ctx)) return sendJson(res, 401, { error: 'missing or invalid token' });
+
   let decodedPath;
   try { decodedPath = decodeURIComponent(rawPath); } catch { return sendJson(res, 404, { error: 'not found' }); }
   if (decodedPath.includes('\\') || decodedPath.split('/').some((segment) => segment.startsWith('.'))) {
     return sendJson(res, 404, { error: 'not found' });
   }
   ctx.refreshConfig();
+
+  if (url.pathname === '/api/auth/login') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+    if (ctx.store.countUsers() === 0) {
+      return sendJson(res, 401, { error: BOOTSTRAP_MESSAGE, bootstrap_required: true });
+    }
+    const body = await readJson(req);
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    const user = token ? ctx.store.findUserByToken(token) : null;
+    if (!user) return sendJson(res, 401, { error: 'invalid token' });
+    return send(res, 200, `${JSON.stringify({ ...user, auth: 'cookie' })}\n`, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Set-Cookie': sessionCookieHeader(token, ctx),
+    });
+  }
+  if (url.pathname === '/api/auth/logout') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+    return send(res, 200, `${JSON.stringify({ ok: true })}\n`, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Set-Cookie': sessionCookieHeader('', ctx, { clear: true }),
+    });
+  }
+
+  const auth = authenticateRequest(req, ctx);
+  if (!auth.ok) {
+    return sendJson(res, auth.status, {
+      error: auth.error,
+      ...(auth.bootstrapRequired ? { bootstrap_required: true } : {}),
+    });
+  }
 
   if (url.pathname === '/api/schema') {
     if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
@@ -316,7 +392,7 @@ async function handle(req, res, ctx) {
   if (!route) return sendJson(res, 405, { error: 'method not allowed' });
   const body = req.method === 'GET' ? {} : await readJson(req);
   const params = route[1].exec(url.pathname).slice(1).map(decodeURIComponent);
-  const result = await route[2](params, url.searchParams, body, {});
+  const result = await route[2](params, url.searchParams, body, { actor: auth.actor });
   const [status, value] = Array.isArray(result) && typeof result[0] === 'number' ? result : [200, result];
   sendJson(res, status, value);
 }
@@ -360,13 +436,10 @@ function errorResponse(res, err, stderr) {
 }
 
 /**
- * Start the server. Resolves with {server, url, origin, port, token, close()}.
- * The token is `token`, else $CREWBOSS_TOKEN, else a random one when required. `publicUrl` (required with
- * 0.0.0.0 or ::) is the address people open: its Host and Origin become the only valid ones.
+ * Start the server. Resolves with {server, stream, url, origin, port, needsBootstrap, close()}.
+ * `publicUrl` (required with 0.0.0.0 or ::) is the address people open: its Host and Origin become the only valid ones.
  */
 export async function startServer(config, {
-  token = null,
-  noToken = false,
   env = process.env,
   store = undefined,
   syncExtensions = undefined,
@@ -390,6 +463,8 @@ export async function startServer(config, {
   agentsDir = undefined,
   binPath = undefined,
   checkWritable = undefined,
+  approvalPollTimeoutMs = undefined,
+  approvalPollIntervalMs = undefined,
   stderr = process.stderr,
   schedulerOptions = {},
   serviceOptions = {},
@@ -406,10 +481,6 @@ export async function startServer(config, {
   const webPath = path.resolve(webDir);
   const webRealPath = fs.realpathSync(webPath);
   const modUis = resolveModUis(config);
-  const tokenDisabled = noToken || env.CREWBOSS_NO_TOKEN === '1';
-  const tokenRequired = !tokenDisabled && (Boolean(publicUrl) || !isLoopback(host));
-  const configuredToken = token || env.CREWBOSS_TOKEN || null;
-  const secret = tokenDisabled ? null : configuredToken || (tokenRequired ? generateToken() : null);
   const publicOrigin = publicUrl ? parsePublicUrl(publicUrl) : null;
   if (!publicOrigin && isWildcard(host)) {
     throw new Error(`listening on ${host} needs a public URL (the address people will open)`);
@@ -446,8 +517,6 @@ export async function startServer(config, {
     syncExtensions,
     syncSpawn,
     syncKill,
-    token: secret,
-    tokenRequired,
     env,
     spawnTask,
     spawnTeam,
@@ -467,6 +536,8 @@ export async function startServer(config, {
     agentsDir,
     binPath,
     checkWritable,
+    approvalPollTimeoutMs,
+    approvalPollIntervalMs,
     serveStatus: buildServeStatus,
     taskCache: new Map(),
     stderr,
@@ -484,7 +555,10 @@ export async function startServer(config, {
         if (next.root !== ctx.config.root) {
           throw new Error(`root changed from ${ctx.config.root} to ${next.root}; restart crewboss serve to use it`);
         }
-        if (JSON.stringify(next.server) !== JSON.stringify(ctx.config.server)) {
+        const sameAddr = next.server?.host === ctx.config.server?.host
+          && next.server?.port === ctx.config.server?.port
+          && next.server?.public_url === ctx.config.server?.public_url;
+        if (!sameAddr) {
           throw new Error('server address changed; restart crewboss serve to use it');
         }
         const nextModUis = resolveModUis(next);
@@ -551,9 +625,9 @@ export async function startServer(config, {
     server,
     stream,
     port: actualPort,
-    token: secret,
     origin: ctx.origin,
-    url: secret && tokenRequired ? `${ctx.origin}/?token=${encodeURIComponent(secret)}` : ctx.origin,
+    url: ctx.origin,
+    needsBootstrap: db.countUsers() === 0,
     close: async () => {
       stream.stop();
       await channels.stop();

@@ -19,7 +19,7 @@ function slugify(name) {
 const TASK_FIELDS = [
   'name', 'goal', 'status', 'recurrence', 'schedule', 'every_minutes', 'persona', 'mode', 'size', 'tool', 'model', 'effort',
   'collect', 'collect_timeout_minutes', 'project', 'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
-  'allowed_tools', 'disallowed_tools',
+  'allowed_tools', 'disallowed_tools', 'approval',
 ];
 
 /** Write `<dir>/team.json`, `<dir>/crewboss-mod.json`, role personas, prompt files, and optional memory.json. */
@@ -234,6 +234,7 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
       persona: t.persona ? (roleNames.get(t.persona) ?? t.persona) : null,
       allowed_tools: t.allowed_tools ?? [],
       disallowed_tools: t.disallowed_tools ?? [],
+      approval: t.approval ?? [],
       collect: t.collect ?? null,
       collect_timeout_minutes: t.collect_timeout_minutes ?? null,
       prompt_file: promptFile,

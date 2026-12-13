@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { loadConfig, TIER_SIZES, validateModManifest } from './config.js';
-import { findBinary, isDir, isFile } from './fsutil.js';
+import { findBinaryAsync, isDir, isFile } from './fsutil.js';
 import { defaultLaunchAgentsDir } from './launchd.js';
 import { spawnGit } from './mods.js';
 import { LATEST_SCHEMA_VERSION, storePath } from './store.js';
@@ -101,10 +101,11 @@ function checkServiceUnit(config, { platform, unitDir, agentsDir, binPath }) {
   return result('service', true, `no built-in service manager on ${platform}`);
 }
 
-function checkRunners(config, { which, env }) {
+async function checkRunners(config, { which, env }) {
   const tools = [...new Set(TIER_SIZES.flatMap((size) => (config.tiers[size] ?? []).map((c) => c.tool)))].sort();
   if (!tools.length) return result('runners', true, 'no tier candidates configured');
-  const missing = tools.filter((tool) => !which(tool, env));
+  const resolved = await Promise.all(tools.map(async (tool) => [tool, await which(tool, env)]));
+  const missing = resolved.filter(([, bin]) => !bin).map(([tool]) => tool);
   if (missing.length) {
     return result(
       'runners',
@@ -279,7 +280,7 @@ export async function runDoctor({
   env = process.env,
   spawn = nodeSpawn,
   git: injectedGit = null,
-  which = findBinary,
+  which = findBinaryAsync,
   platform = process.platform,
   unitDir = undefined,
   agentsDir = undefined,
@@ -322,8 +323,10 @@ export async function runDoctor({
   const nowVal = clock();
   const nowMs = nowVal instanceof Date ? nowVal.getTime() : Number(nowVal);
 
-  const runnersCheck = checkRunners(validConfig, { which, env });
-  const modsCheck = await checkMods(validConfig, { git });
+  const [runnersCheck, modsCheck] = await Promise.all([
+    checkRunners(validConfig, { which, env }),
+    checkMods(validConfig, { git }),
+  ]);
   const serviceCheck = checkServiceUnit(validConfig, { platform, unitDir, agentsDir, binPath });
   const { serveCheck, integrityCheck, schemaCheck } = checkStoreAndServe(validConfig, { store, serveStatus, nowMs });
   const logsCheck = checkLogsDir(validConfig, { checkWritable });

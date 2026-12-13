@@ -8,11 +8,12 @@ import { loadConfig } from '../src/config.js';
 import { OPERATION_BY_MCP } from '../src/operations.js';
 import { startServer } from '../src/server.js';
 import { openStore } from '../src/store.js';
-import { fakeHttpServer, makeWorkspace, sink } from './helpers.js';
+import { fakeHttpServer, makeWorkspace, seedOwner, sink } from './helpers.js';
 
 test('config_get returns raw crewboss.json and resolved summary via HTTP and CLI', async (t) => {
   const ws = makeWorkspace({ server: { host: '127.0.0.1', port: 0, public_url: null } });
   const cfg = loadConfig(ws.configPath);
+  const { token } = seedOwner(ws.root);
   const srv = await startServer(cfg, {
     createServer: fakeHttpServer,
     stderr: sink(),
@@ -20,12 +21,12 @@ test('config_get returns raw crewboss.json and resolved summary via HTTP and CLI
   });
   t.after(() => srv.close());
 
-  const httpRes = await srv.server.dispatch('GET', '/api/config');
+  const httpRes = await srv.server.dispatch('GET', '/api/config', { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(httpRes.status, 200);
   assert.deepEqual(httpRes.json.raw, JSON.parse(fs.readFileSync(ws.configPath, 'utf8')));
   assert.equal(httpRes.json.resolved.root, ws.root);
   assert.equal(httpRes.json.resolved.coordinator_team, null);
-  assert.deepEqual(httpRes.json.resolved.server, { host: '127.0.0.1', port: 0, public_url: null });
+  assert.deepEqual(httpRes.json.resolved.server, { host: '127.0.0.1', port: 0, public_url: null, trusted_identity_header: null });
   assert.deepEqual(httpRes.json.resolved.mods, []);
   assert.deepEqual(httpRes.json.resolved.uis, []);
   assert.deepEqual(httpRes.json.resolved.services, []);
@@ -43,6 +44,8 @@ test('config_set validates atomically, preserves formatting, rejects invalid con
   const ws = makeWorkspace({ server: { host: '127.0.0.1', port: 0, public_url: null } });
   const cfg = loadConfig(ws.configPath);
   const store = openStore(ws.root);
+  const { token } = seedOwner(store);
+  const auth = { Authorization: `Bearer ${token}` };
   const srv = await startServer(cfg, {
     createServer: fakeHttpServer,
     store,
@@ -64,7 +67,7 @@ test('config_set validates atomically, preserves formatting, rejects invalid con
 
   const beforeText = fs.readFileSync(ws.configPath, 'utf8');
   const invalid = await srv.server.dispatch('PUT', '/api/config', {
-    headers: { 'Content-Type': 'application/json' },
+    headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ config: { tiers: cfg.tiers, bogus_key: true } }),
   });
   assert.equal(invalid.status, 400);
@@ -80,7 +83,7 @@ test('config_set validates atomically, preserves formatting, rejects invalid con
     tasks: [{ name: 'check', member: 'Ops', enabled: true, every_minutes: 60, size: 'small', goal: 'Check health' }],
   };
   const ok = await srv.server.dispatch('PUT', '/api/config', {
-    headers: { 'Content-Type': 'application/json' },
+    headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ config: nextRaw }),
   });
   assert.equal(ok.status, 200);
@@ -89,12 +92,12 @@ test('config_set validates atomically, preserves formatting, rejects invalid con
   assert.deepEqual(fs.readdirSync(ws.root).filter((name) => name.endsWith('.tmp')), []);
 
   // Next API request triggers serve's hot reload and reflects the new config/task immediately.
-  const afterGet = await srv.server.dispatch('GET', '/api/config');
+  const afterGet = await srv.server.dispatch('GET', '/api/config', { headers: auth });
   assert.equal(afterGet.status, 200);
   assert.equal(afterGet.json.raw.preamble, 'Updated workspace rules.');
   assert.equal(afterGet.json.resolved.tasks.length, 1);
   assert.equal(afterGet.json.resolved.tasks[0].name, 'check');
-  const status = await srv.server.dispatch('GET', '/api/status');
+  const status = await srv.server.dispatch('GET', '/api/status', { headers: auth });
   assert.equal(status.json.recurringTasks, 1);
 
   // CLI config set works with JSON object argument and rejects non-object.

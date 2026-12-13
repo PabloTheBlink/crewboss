@@ -7,6 +7,7 @@ import { PassThrough, Readable } from 'node:stream';
 import { after } from 'node:test';
 
 import { main } from '../src/cli.js';
+import { openStore } from '../src/store.js';
 
 // Never let tests inherit a real workspace config or run ID from an enclosing crewboss agent.
 delete process.env.CREWBOSS_CONFIG;
@@ -85,6 +86,21 @@ export function sink() {
   return { write: (chunk) => chunks.push(String(chunk)), text: () => chunks.join('') };
 }
 
+/** Create an owner user in the store (or workspace root) and return `{ user, token }`. */
+export function seedOwner(storeOrRoot, name = 'owner') {
+  if (typeof storeOrRoot === 'string') {
+    const db = openStore(storeOrRoot);
+    try {
+      const created = db.createUser({ name, role: 'owner' });
+      return { user: created, token: created.token };
+    } finally {
+      db.close();
+    }
+  }
+  const created = storeOrRoot.createUser({ name, role: 'owner' });
+  return { user: created, token: created.token };
+}
+
 /** In-memory replacement for http.createServer; no socket is opened. */
 export function fakeHttpServer(handler) {
   const server = new EventEmitter();
@@ -99,12 +115,12 @@ export function fakeHttpServer(handler) {
   server.address = () => ({ address: host, port });
   server.close = (callback) => queueMicrotask(callback);
   server.closeAllConnections = () => {};
-  server.dispatch = (method, url, { headers = {}, body } = {}) => new Promise((resolve) => {
+  server.dispatch = (method, url, { headers = {}, body, remoteAddress = '127.0.0.1' } = {}) => new Promise((resolve) => {
     const literal = host.includes(':') ? `[${host}]` : host;
     const normalized = Object.fromEntries(Object.entries({ Host: `${literal}:${port}`, ...headers })
       .map(([key, value]) => [key.toLowerCase(), value]));
     const req = Readable.from(body === undefined ? [] : [Buffer.from(String(body))]);
-    Object.assign(req, { method, url, headers: normalized });
+    Object.assign(req, { method, url, headers: normalized, socket: { remoteAddress } });
     const res = {
       headersSent: false,
       writeHead(status, responseHeaders) {
@@ -123,12 +139,12 @@ export function fakeHttpServer(handler) {
     };
     handler(req, res);
   });
-  server.openStream = (method, url, { headers = {} } = {}) => new Promise((resolve) => {
+  server.openStream = (method, url, { headers = {}, remoteAddress = '127.0.0.1' } = {}) => new Promise((resolve) => {
     const literal = host.includes(':') ? `[${host}]` : host;
     const normalized = Object.fromEntries(Object.entries({ Host: `${literal}:${port}`, ...headers })
       .map(([key, value]) => [key.toLowerCase(), value]));
     const req = new EventEmitter();
-    Object.assign(req, { method, url, headers: normalized });
+    Object.assign(req, { method, url, headers: normalized, socket: { remoteAddress } });
     const chunks = [];
     const res = new EventEmitter();
     let settled = false;

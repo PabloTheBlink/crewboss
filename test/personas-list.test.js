@@ -5,8 +5,7 @@ import { test } from 'node:test';
 
 import { loadConfig } from '../src/config.js';
 import { startServer } from '../src/server.js';
-import { makeWorkspace, runCli, sink } from './helpers.js';
-import { fakeHttpServer } from './helpers.js';
+import { fakeHttpServer, makeWorkspace, runCli, seedOwner, sink } from './helpers.js';
 
 function persona(name, extra = '', body = 'Does things.') {
   return `---\nname: ${name}\nsize: small\n${extra}---\n${body}\n`;
@@ -86,9 +85,10 @@ test('personas needs the list action and takes no arguments', async () => {
 
 test('GET /api/personas returns the same array as --json', async (t) => {
   const ws = fixture();
-  const srv = await startServer({ ...loadConfig(ws.configPath), server: { host: '127.0.0.1', port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: 'tok', stderr: sink() });
+  const { token } = seedOwner(ws.root);
+  const srv = await startServer({ ...loadConfig(ws.configPath), server: { host: '127.0.0.1', port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, stderr: sink() });
   t.after(() => srv.close());
-  const res = await srv.server.dispatch('GET', '/api/personas', { headers: { Authorization: 'Bearer tok' } });
+  const res = await srv.server.dispatch('GET', '/api/personas', { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(res.status, 200);
   const expected = JSON.parse((await run(['personas', 'list', '--json'], ws)).out);
   assert.deepEqual(res.json, expected);

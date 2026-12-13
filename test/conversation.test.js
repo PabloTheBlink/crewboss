@@ -9,7 +9,6 @@ import { buildRegistrySchema, OPERATION_BY_MCP } from '../src/operations.js';
 import { makeRoutes, startServer } from '../src/server.js';
 import { openStore } from '../src/store.js';
 import {
-  DEFAULT_VIEWER_NAME,
   SESSION_WINDOW_MS,
   buildTeamHeaderModel,
   buildThreadList,
@@ -17,7 +16,6 @@ import {
   filterThreadItems,
   getActivityPref,
   getReadCursor,
-  getViewerName,
   isConversationItem,
   isInteractiveSessionNotify,
   isThreadUnread,
@@ -33,11 +31,10 @@ import {
   parseComposerInput,
   setActivityPref,
   setReadCursor,
-  setViewerName,
   sessionThreadId,
   teamThreadId,
 } from '../web/chat-model.js';
-import { fakeHttpServer, makeWorkspace, sink } from './helpers.js';
+import { fakeHttpServer, makeWorkspace, seedOwner, sink } from './helpers.js';
 
 function fakeStorage() {
   const map = new Map();
@@ -411,12 +408,6 @@ test('unread markers persist monotonically per thread, ignore activity items, an
   for (const t of threads) {
     assert.equal(isThreadUnread(t, getReadCursor(storage, t.id)), false, t.id);
   }
-
-  // Viewer display name defaults to "User", sanitizes control chars, and persists in localStorage.
-  assert.equal(getViewerName(storage), DEFAULT_VIEWER_NAME);
-  assert.equal(setViewerName(storage, '  Lead\n  Owner  '), 'Lead Owner');
-  assert.equal(getViewerName(storage), 'Lead Owner');
-  assert.equal(setViewerName(storage, '   '), DEFAULT_VIEWER_NAME);
 });
 
 // ---- Activity filter & message normalization --------------------------------------------
@@ -580,7 +571,9 @@ test('team_overview registry operation exposes schema, annotations, HTTP, CLI, a
   });
 
   // HTTP GET /api/teams/:id/overview
-  const res = await srv.server.dispatch('GET', `/api/teams/${team.id}/overview`);
+  const { token } = seedOwner(store);
+  const authHeaders = { Authorization: `Bearer ${token}` };
+  const res = await srv.server.dispatch('GET', `/api/teams/${team.id}/overview`, { headers: authHeaders });
   assert.equal(res.status, 200);
   const ov = res.json;
   assert.equal(ov.id, team.id);
@@ -607,7 +600,7 @@ test('team_overview registry operation exposes schema, annotations, HTTP, CLI, a
   assert.deepEqual(ov.working.agents.map((a) => a.id), [activeAgent]);
 
   // 404 on unknown team
-  assert.equal((await srv.server.dispatch('GET', '/api/teams/missing0/overview')).status, 404);
+  assert.equal((await srv.server.dispatch('GET', '/api/teams/missing0/overview', { headers: authHeaders })).status, 404);
 
   // CLI `team overview`
   const stdout = sink();

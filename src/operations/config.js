@@ -76,6 +76,7 @@ export const CONFIG_OPERATIONS = [
     name: 'config.set',
     mcp: 'config_set',
     group: 'config',
+    role: 'owner',
     description: 'Validate and atomically replace crewboss.json with a full JSON config object.',
     needsStore: false,
     inputSchema: schema({

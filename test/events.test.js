@@ -17,7 +17,7 @@ import { withoutSessionCredentials } from '../src/session.js';
 import { makeRoutes, startServer } from '../src/server.js';
 import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
 import {
-  RECURRING_TASK, answerWith, fakeLaunch, fakeSpawn, makeTaskWorkspace, makeWorkspace, fakeHttpServer, sink, tmpDir,
+  RECURRING_TASK, answerWith, fakeLaunch, fakeSpawn, makeTaskWorkspace, makeWorkspace, fakeHttpServer, seedOwner, sink, tmpDir,
 } from './helpers.js';
 
 const COMM = ['Bash(crewboss notify:*)', 'Bash(crewboss inbox:*)'];
@@ -636,8 +636,6 @@ test('communicationSection names the live session only for claude', () => {
 
 // ---- Web API ----------------------------------------------------------------------------
 
-const TOKEN = 'events-token';
-
 async function request(srv, method, pathname, { headers = {}, body, auth = true, contentType = 'application/json' } = {}) {
   const h = { Host: `127.0.0.1:${srv.port}`, ...headers };
   if (auth) h.Authorization = `Bearer ${srv.token}`;
@@ -649,10 +647,12 @@ async function request(srv, method, pathname, { headers = {}, body, auth = true,
 async function serve(t, { publicUrl = null, ...options } = {}) {
   const ws = makeTaskWorkspace([RECURRING_TASK]);
   const config = loadConfig(ws.configPath);
-  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: publicUrl } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: TOKEN, stderr: sink(), spawnTask: () => 1, ...options });
-  t.after(() => srv.close());
   const store = openStore(ws.root);
   t.after(() => store.close());
+  const { token } = seedOwner(store);
+  const srv = await startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: publicUrl } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, store, stderr: sink(), spawnTask: () => 1, ...options });
+  srv.token = token;
+  t.after(() => srv.close());
   const logDir = path.join(config.logsDir, 'agents', 'dev', '20260101-0000');
   fs.mkdirSync(logDir, { recursive: true });
   const runId = store.startRun({ kind: 'agent', name: 'dev', logDir, workDir: path.join(ws.root, 'repos', 'shop') });
@@ -678,7 +678,7 @@ test('GET /api/events lists events with run name and repo, filtered by since, ru
   for (const bad of ['since=x', 'run=0', 'direction=up', 'limit=0']) {
     assert.equal((await request(srv, 'GET', `/api/events?${bad}`)).status, 400, bad);
   }
-  assert.equal((await request(srv, 'GET', '/api/events', { auth: false })).status, 200, 'loopback does not require a token');
+  assert.equal((await request(srv, 'GET', '/api/events', { auth: false })).status, 401, 'loopback requires user auth too');
   assert.equal((await request(srv, 'GET', '/api/events', { auth: false, headers: { Origin: 'http://evil.example' } })).status, 403, 'foreign Origin is still rejected');
 });
 

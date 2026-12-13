@@ -96,15 +96,18 @@ crewboss events --follow               # watch for questions while agents work
 
 Message the team directly at any time — `crewboss team say Platform "What shipped this week?"` wakes Alice's team round immediately — and hand Bob a task with `crewboss task add "<title>" --project PROJ --member Bob`.
 
-### 6. Run it continuously
+### 6. Create your owner user and run it continuously
 
 ```bash
-crewboss install   # Linux (systemd) or macOS (launchd): installs one always-on `serve` service
+crewboss user add alice --role owner   # save the printed one-time API token
+crewboss install                       # Linux (systemd) or macOS (launchd): installs one always-on `serve` service
 ```
 
-`serve` checks due work at startup and every 60 seconds, and immediately after API writes that create work. It also supervises activated mod services and channels, delivers outbound messages every 2 seconds, and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them. Use `crewboss status`, `crewboss usage summary`, and `crewboss doctor` to inspect serve health, today's usage/cost, and workspace diagnostics; the HTTP API also exposes `/api/schema` (derived from the operations registry), `/api/stream` (live SSE for messages, runs, deliveries, and throttled `run_output`), `/api/usage`, `/api/config`, `/api/mods`, and `/api/runs/:id/{log,stop,steer}`.
+Every HTTP/API request requires authentication (even on loopback, except `/health` and static login assets) — either a per-user `Authorization: Bearer <token>` / session cookie (paste your token on the login screen or open `/?token=<token>` once) or a loopback reverse proxy header (`server.trusted_identity_header`) mapped to `proxy:<value>` via `crewboss user identity-add`. The local CLI always acts as `owner`.
 
-Open `<url>/` in your browser to use the built-in web panel — including the mobile-friendly **Conversation** view (team and 24-hour interactive session threads, team overview header with metrics, daily member progress, inline role proposal approval, pause/resume, Stop buttons on active runs, live SSE updates, and `@Member` / `@persona` / `@persona#id` composer syntax), Overview diagnostics, live-tailed Run logs (with Stop, Steer, and cost details), Usage & Cost breakdown, Config editor, and Mods manager. Activate any mod's UI with `"mods": {"<mod>": {"ui": true}}` to mount it at `/mods/<mod>/` and open it right inside the panel navigation.
+`serve` checks due work at startup and every 60 seconds, expires timed-out approvals, and wakes immediately after API writes that create work. It also supervises activated mod services and channels, delivers outbound messages and approval requests every 2 seconds, and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them. Use `crewboss status`, `crewboss usage summary`, and `crewboss doctor` to inspect serve health, today's usage/cost, and workspace diagnostics; the HTTP API also exposes `/api/schema` (derived from the operations registry, including per-operation roles), `/api/stream` (live SSE for messages, runs, deliveries, approvals, and throttled `run_output`), `/api/approvals`, `/api/users`, `/api/usage`, `/api/config`, `/api/mods`, and `/api/runs/:id/{log,stop,steer}`.
+
+Open `<url>/` in your browser and sign in with your user token to use the built-in web panel — including role-aware navigation, the mobile-friendly **Conversation** view (team and 24-hour interactive session threads, team overview header with metrics, daily member progress, inline role proposal approval, live approval banners, pause/resume, Stop buttons on active runs, live SSE updates, and `@Member` / `@persona` / `@persona#id` composer syntax), **Approvals** queue, **Users** management (owner only), Overview diagnostics, live-tailed Run logs (with Stop, Steer, and cost details), Usage & Cost breakdown, Config editor, and Mods manager. Activate any mod's UI with `"mods": {"<mod>": {"ui": true}}` to mount it at `/mods/<mod>/` and open it right inside the panel navigation.
 
 ## Mods: a tiny channel
 
@@ -115,18 +118,22 @@ Put this manifest in `.crewboss/mods/echo/crewboss-mod.json` and the script besi
 ```
 
 ```js
-// channel.mjs: send incoming messages to stderr for this minimal local example.
+// channel.mjs: log outbound messages & approval requests to stderr.
+// Inbound `message` and `call` frames MUST include `from: { id, name }`,
+// mapped to a crewboss user via `crewboss user identity-add <user> echo-stdout:<id>`.
 import readline from 'node:readline';
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   if (request.type === 'send') {
     process.stderr.write(`${request.message.text}\n`);
     process.stdout.write(`${JSON.stringify({ type: 'sent', id: request.id, ref: null })}\n`);
+  } else if (request.type === 'event' && request.event?.kind === 'approval_requested') {
+    process.stderr.write(`APPROVAL ${request.event.ref}: ${request.event.action} [${request.event.choices.join('/')}]\n`);
   }
 }
 ```
 
-Activate it with `"mods": {"echo": {"channels": ["stdout"]}}` in `crewboss.json`. Channel stdout carries protocol JSON only; stderr goes to the channel log.
+Activate it with `"mods": {"echo": {"channels": ["stdout"]}}` in `crewboss.json`, and map each channel sender with `crewboss user identity-add <user> echo-stdout:<sender-id>`. Replies to approval events can be sent either as `{"type":"message","id":1,"from":{"id":"<sender-id>","name":"Alice"},"reply_to":"approval:<id>","text":"Yes"}` or as a `call` to `approval_answer`. Channel stdout carries protocol JSON only; stderr goes to the channel log.
 
 ## Everything else
 

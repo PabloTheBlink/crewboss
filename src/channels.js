@@ -17,6 +17,31 @@ const idInLine = (line) => {
   return validId(id) ? id : null;
 };
 
+const APPROVAL_REF_RE = /^approval:([1-9][0-9]*)$/;
+const APPROVE_TEXT_RE = /^(?:y|yes|approve|approved|ok|si|sí|allow)(?:\s+([\s\S]+))?$/i;
+const DENY_TEXT_RE = /^(?:n|no|deny|denied|reject|rejected|cancel|stop)(?:\s+([\s\S]+))?$/i;
+
+function resolveChannelActor(store, channelName, from) {
+  if (!object(from) || typeof from.id !== 'string' || !from.id.trim() || typeof from.name !== 'string' || !from.name.trim()) {
+    throw new Error('missing or invalid from: expected {id, name}');
+  }
+  const identity = `${channelName}:${from.id.trim()}`;
+  const user = store.getUserByIdentity(identity);
+  if (!user) {
+    throw new Error(`unknown sender identity '${identity}' (${from.name.trim()}); add it with: crewboss user identity-add <user> ${identity}`);
+  }
+  return { ...user, auth: `channel:${channelName}`, authenticated: true };
+}
+
+function parseApprovalReply(text) {
+  const trimmed = text.trim();
+  const yes = APPROVE_TEXT_RE.exec(trimmed);
+  if (yes) return { approve: true, note: yes[1]?.trim() ?? '' };
+  const no = DENY_TEXT_RE.exec(trimmed);
+  if (no) return { approve: false, note: no[1]?.trim() ?? '' };
+  throw new Error('approval reply must start with Yes or No');
+}
+
 export function startChannelDelivery(ctx, { timers = globalThis, clock = Date.now, stderr = process.stderr } = {}) {
   const peers = new Map();
   const inFlight = new Set();
@@ -81,18 +106,33 @@ export function startChannelDelivery(ctx, { timers = globalThis, clock = Date.no
       seen.add(id);
       if (value.type === 'call') {
         if (typeof value.operation !== 'string' || !object(value.input)) throw new Error('invalid call request');
+        const actor = resolveChannelActor(ctx.store, name, value.from);
         ctx.refreshConfig?.();
-        const result = await executeScheduledOperation(value.operation, value.input, serveOperationContext(ctx));
+        const result = await executeScheduledOperation(value.operation, value.input, serveOperationContext(ctx, { actor }));
         answer(id, result);
         return;
       }
       if (value.type === 'message') {
-        if (typeof value.text !== 'string' || !value.text.trim() || typeof value.author !== 'string' || !value.author.trim()) {
+        if (typeof value.text !== 'string' || !value.text.trim()) {
           throw new Error('invalid message request');
         }
         if (value.reply_to !== undefined && value.reply_to !== null &&
           (typeof value.reply_to !== 'string' || !value.reply_to.trim())) throw new Error('invalid reply_to');
+        const actor = resolveChannelActor(ctx.store, name, value.from);
         ctx.refreshConfig?.();
+        if (value.reply_to) {
+          const approvalMatch = APPROVAL_REF_RE.exec(value.reply_to.trim());
+          if (approvalMatch) {
+            const { approve, note } = parseApprovalReply(value.text);
+            const approval = await executeScheduledOperation(
+              'approval_answer',
+              { id: Number(approvalMatch[1]), approve, ...(note ? { note } : {}) },
+              serveOperationContext(ctx, { actor }),
+            );
+            answer(id, { approval_id: approval.id, status: approval.status, approval });
+            return;
+          }
+        }
         let target;
         if (value.reply_to) {
           target = ctx.store.ownerForRef(name, value.reply_to);
@@ -109,8 +149,8 @@ export function startChannelDelivery(ctx, { timers = globalThis, clock = Date.no
         if (!operation) throw new Error('unsupported message owner');
         const input = target.owner_kind === 'run'
           ? { run_id: Number(target.owner_id), message: value.text }
-          : { id: target.owner_id, text: value.text, author: value.author };
-        const result = await executeScheduledOperation(operation, input, serveOperationContext(ctx));
+          : { id: target.owner_id, text: value.text, author: actor.name };
+        const result = await executeScheduledOperation(operation, input, serveOperationContext(ctx, { actor }));
         answer(id, { message_id: result.id });
         return;
       }
@@ -194,6 +234,32 @@ export function startChannelDelivery(ctx, { timers = globalThis, clock = Date.no
           }
           ctx.store.setMeta(key, String(event.id));
         } catch (err) { peer.log(`event ${event.id}: ${err.message}`); break; }
+      }
+      const approvalKey = `channel_approval_cursor:${name}`;
+      const sinceApproval = Number(ctx.store.getMeta(approvalKey) ?? 0);
+      const nowIso = new Date(clock()).toISOString();
+      for (const approval of ctx.store.listApprovals({ status: 'pending', sinceId: sinceApproval, limit: 100, order: 'ASC' }, nowIso)) {
+        if (peers.get(name) !== peer) break;
+        try {
+          peer.write({
+            type: 'event',
+            event: {
+              kind: 'approval_requested',
+              approval_id: approval.id,
+              ref: `approval:${approval.id}`,
+              run_id: approval.run_id,
+              run_name: approval.run_name,
+              member_name: approval.member_name,
+              team: approval.team,
+              action: approval.action,
+              detail: approval.detail,
+              expires_at: approval.expires_at,
+              choices: ['Yes', 'No'],
+              message: `Approval #${approval.id} requested: ${approval.action}`,
+            },
+          });
+          ctx.store.setMeta(approvalKey, String(approval.id));
+        } catch (err) { peer.log(`approval ${approval.id}: ${err.message}`); break; }
       }
       for (const message of ctx.store.undeliveredMessages(name, clock())) {
         const key = `${name}:${message.id}`;

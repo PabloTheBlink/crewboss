@@ -27,20 +27,19 @@ import { createModPlanFlow } from '../web/views/mods.js';
 import { loadConfig } from '../src/config.js';
 import { buildRegistrySchema } from '../src/operations.js';
 import { COOKIE_NAME, startServer, WEB_DIR } from '../src/server.js';
-import { fakeHttpServer, makeWorkspace, sink, tmpDir } from './helpers.js';
-
-const TOKEN = 'admin-panel-token-99';
+import { fakeHttpServer, makeWorkspace, seedOwner, sink, tmpDir } from './helpers.js';
 
 async function startAdminFixture(t, { config = {}, host = '127.0.0.1', publicUrl = null, ...options } = {}) {
   const ws = makeWorkspace({ ...config, server: { host, port: 0, public_url: publicUrl } });
   const cfg = loadConfig(ws.configPath);
+  const { token } = seedOwner(ws.root);
   const srv = await startServer(cfg, {
     createServer: fakeHttpServer,
-    token: TOKEN,
     stderr: sink(),
     schedulerOptions: { pass: async () => 0 },
     ...options,
   });
+  srv.token = token;
   t.after(() => srv.close());
   return { ...ws, config: cfg, srv };
 }
@@ -687,16 +686,21 @@ test('server mounts active mod UIs at /mods/<mod>/ with safe static serving, con
     mods: { office: { ui: true }, dormant: {} },
   }));
 
+  const { token } = seedOwner(ws.root);
   const srv = await startServer(loadConfig(ws.configPath), {
     createServer: fakeHttpServer,
-    token: TOKEN,
     stderr: sink(),
     schedulerOptions: { pass: async () => 0 },
   });
+  srv.token = token;
   t.after(() => srv.close());
 
+  // Unauthenticated access to /api/config and /mods/office/ is refused on loopback too.
+  assert.equal((await dispatch(srv, 'GET', '/api/config', { auth: 'none' })).status, 401);
+  assert.equal((await dispatch(srv, 'GET', '/mods/office/', { auth: 'none' })).status, 401);
+
   // Exposed through registry config_get resolved.uis.
-  const cfgRes = await dispatch(srv, 'GET', '/api/config');
+  const cfgRes = await dispatch(srv, 'GET', '/api/config', { auth: 'bearer' });
   assert.equal(cfgRes.status, 200);
   assert.deepEqual(cfgRes.json.resolved.uis, [{
     mod: 'office',
@@ -706,27 +710,27 @@ test('server mounts active mod UIs at /mods/<mod>/ with safe static serving, con
   }]);
 
   // /mods/office redirects to /mods/office/ so relative URLs resolve inside the mod folder.
-  const redir = await dispatch(srv, 'GET', '/mods/office');
+  const redir = await dispatch(srv, 'GET', '/mods/office', { auth: 'bearer' });
   assert.equal(redir.status, 301);
   assert.equal(redir.headers.location, '/mods/office/');
-  assert.equal((await dispatch(srv, 'POST', '/mods/office')).status, 405);
+  assert.equal((await dispatch(srv, 'POST', '/mods/office', { auth: 'bearer' })).status, 405);
 
   // Serves index and relative assets with SAMEORIGIN framing headers.
-  const modIndex = await dispatch(srv, 'GET', '/mods/office/');
+  const modIndex = await dispatch(srv, 'GET', '/mods/office/', { auth: 'bearer' });
   assert.equal(modIndex.status, 200);
   assert.equal(modIndex.headers['content-type'], 'text/html; charset=utf-8');
   assert.equal(modIndex.headers['x-frame-options'], 'SAMEORIGIN');
   assert.equal(modIndex.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'");
   assert.match(modIndex.text, /Office/);
 
-  const asset = await dispatch(srv, 'GET', '/mods/office/assets/app.js');
+  const asset = await dispatch(srv, 'GET', '/mods/office/assets/app.js', { auth: 'bearer' });
   assert.equal(asset.status, 200);
   assert.equal(asset.headers['content-type'], 'text/javascript; charset=utf-8');
   assert.equal(asset.text, 'export const office = 1;');
 
   // Inactive or unknown mods return 404.
-  assert.equal((await dispatch(srv, 'GET', '/mods/dormant/')).status, 404);
-  assert.equal((await dispatch(srv, 'GET', '/mods/missing/')).status, 404);
+  assert.equal((await dispatch(srv, 'GET', '/mods/dormant/', { auth: 'bearer' })).status, 404);
+  assert.equal((await dispatch(srv, 'GET', '/mods/missing/', { auth: 'bearer' })).status, 404);
 
   // Path traversal, dotfiles, unknown extensions, and escaping symlinks are blocked.
   for (const bad of [
@@ -736,7 +740,7 @@ test('server mounts active mod UIs at /mods/<mod>/ with safe static serving, con
     '/mods/office/blob.bin',
     '/mods/office/linked.txt',
   ]) {
-    assert.equal((await dispatch(srv, 'GET', bad)).status, 404, bad);
+    assert.equal((await dispatch(srv, 'GET', bad, { auth: 'bearer' })).status, 404, bad);
   }
 });
 
@@ -779,31 +783,33 @@ test('server enforces token auth, Host, and Origin on / and /mods/<mod>/ when a 
   const raw = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
   fs.writeFileSync(ws.configPath, JSON.stringify({ ...raw, mods: { office: { ui: true } } }));
 
+  const { token } = seedOwner(ws.root);
   const srv = await startServer(loadConfig(ws.configPath), {
     createServer: fakeHttpServer,
-    token: TOKEN,
     stderr: sink(),
     schedulerOptions: { pass: async () => 0 },
   });
+  srv.token = token;
   t.after(() => srv.close());
   const host = 'panel.example.test';
 
-  // Unauthenticated requests to panel and mod UI are rejected with 401.
-  for (const p of ['/', '/app.js', '/mods/office', '/mods/office/']) {
+  // Static login assets under / load without auth so the login screen renders; /mods and /api require auth.
+  assert.equal((await dispatch(srv, 'GET', '/', { host, auth: 'none' })).status, 200);
+  assert.equal((await dispatch(srv, 'GET', '/app.js', { host, auth: 'none' })).status, 200);
+  for (const p of ['/mods/office', '/mods/office/', '/api/schema', '/api/whoami']) {
     const res = await dispatch(srv, 'GET', p, { host, auth: 'none' });
     assert.equal(res.status, 401, p);
-    assert.deepEqual(res.json, { error: 'missing or invalid token' });
   }
 
   // Wrong Host and foreign Origin are rejected with 403.
   assert.equal((await dispatch(srv, 'GET', '/', { host: 'evil.example.test', auth: 'bearer' })).status, 403);
   assert.equal((await dispatch(srv, 'GET', '/', { host, auth: 'bearer', headers: { Origin: 'https://evil.example.test' } })).status, 403);
 
-  // Token query parameter on / sets HttpOnly SameSite=Strict Secure cookie and redirects to /.
-  const signIn = await dispatch(srv, 'GET', `/?token=${TOKEN}`, { host, auth: 'none' });
+  // Per-user token query parameter on / sets HttpOnly SameSite=Strict Secure cookie and redirects to /.
+  const signIn = await dispatch(srv, 'GET', `/?token=${encodeURIComponent(token)}`, { host, auth: 'none' });
   assert.equal(signIn.status, 303);
   assert.equal(signIn.headers.location, '/');
-  assert.match(signIn.headers['set-cookie'][0], new RegExp(`^${COOKIE_NAME}=${TOKEN}; `));
+  assert.match(signIn.headers['set-cookie'][0], new RegExp(`^${COOKIE_NAME}=${encodeURIComponent(token)}; `));
   assert.match(signIn.headers['set-cookie'][0], /HttpOnly; SameSite=Strict; Path=\/; Max-Age=2592000; Secure$/);
 
   // Wrong token query parameter is rejected with 401.

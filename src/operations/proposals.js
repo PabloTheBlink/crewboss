@@ -29,7 +29,7 @@ function needPending(proposal) {
 
 function decisionActor(ctx, proposal) {
   const runId = ctx.env?.CREWBOSS_RUN_ID;
-  if (!runId) return 'user';
+  if (!runId) return ctx.actor?.authenticated ? ctx.actor.name : 'user';
   const run = ctx.store.getRun(Number(runId));
   const member = ctx.store.getMember(proposal.member_id);
   const lead = member?.team_id ? ctx.store.getTeamLead(member.team_id) : null;

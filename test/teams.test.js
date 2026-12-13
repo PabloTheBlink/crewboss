@@ -16,7 +16,7 @@ import { isValidScope } from '../src/memory.js';
 import { parseReport } from '../src/report-parser.js';
 import { makeRoutes, startServer } from '../src/server.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
-import { answerWith, fakeLaunch, makeWorkspace, runCli, fakeHttpServer, sink, tmpDir } from './helpers.js';
+import { answerWith, fakeLaunch, makeWorkspace, runCli, fakeHttpServer, seedOwner, sink, tmpDir } from './helpers.js';
 
 const parseTeam = (answer, now) => parseReport(answer, { kind: 'team', now });
 const at = '2026-12-03T10:00:00.000Z';
@@ -1063,13 +1063,15 @@ test('MCP team tools and recurring task member parameter work end to end', async
 });
 
 test('HTTP API /api/teams and /api/tasks team routes enforce auth, origin, content-type, and spawn on team messages', async (t) => {
-  const f = fixture(); f.db.close();
+  const f = fixture();
+  const { token } = seedOwner(f.db);
+  f.db.close();
   const spawned = [];
   const srv = await startServer({ ...f.config, server: { host: '127.0.0.1', port: 0, public_url: 'http://api.example.test:4317' } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 },
-    token: 'secret-tok',
     spawnTeam: (_, id, dryRun) => { spawned.push({ id, dryRun }); return 7171; },
     stderr: sink(),
   });
+  srv.token = token;
   t.after(() => srv.close());
   const host = { Host: 'api.example.test:4317' };
 

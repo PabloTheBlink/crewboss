@@ -33,17 +33,22 @@ test('claude passes allowedTools and disallowedTools in both modes', () => {
   assert.deepEqual(write.slice(-4), ['--allowedTools', COMM, '--disallowedTools', 'Edit,Write,NotebookEdit']);
 });
 
-test('runners without tool lists ignore them and note it in agent.log', async () => {
+test('runners natively map supported tool lists and warn only for unmappable patterns in agent.log', async () => {
   const runDir = tmpDir();
-  const opts = { allowedTools: ['Read'], disallowedTools: ['Edit'] };
+  const opts = { allowedTools: ['Read', 'NotebookEdit'], disallowedTools: ['Edit', 'Bash(git push:*)'] };
   const cmd = buildCommand({ tool: 'codex', model: 'm' }, 'P', { mode: 'read', runDir, workDir: runDir, ...opts });
-  assert.ok(!cmd.some((arg) => /allowed|Edit/.test(arg)));
+  assert.ok(cmd.includes('read-only'));
+  const spawn = fakeSpawn({ stdout: 'ok' });
   await launch({ tool: 'opencode', model: 'm' }, 'P', runDir, tmpDir(), {
-    mode: 'read', ...opts, spawn: fakeSpawn({ stdout: 'ok' }), which: () => '/bin/opencode',
+    mode: 'read', ...opts, spawn, which: () => '/bin/opencode',
   });
+  const opencodeConfig = JSON.parse(spawn.calls[0].opts.env.OPENCODE_CONFIG_CONTENT);
+  assert.equal(opencodeConfig.permission.read, 'allow');
+  assert.equal(opencodeConfig.permission.edit, 'deny');
+  assert.equal(opencodeConfig.permission.bash['git push *'], 'deny');
   const log = fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8');
-  assert.match(log, /allowed_tools is not supported by opencode and was ignored/);
-  assert.match(log, /disallowed_tools is not supported by opencode and was ignored/);
+  assert.match(log, /opencode cannot natively enforce allowed_tools entry 'NotebookEdit'/);
+  assert.doesNotMatch(log, /allowed_tools is not supported by opencode/);
 });
 
 test('buildCommand rejects unknown modes and tools', () => {

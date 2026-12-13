@@ -9,12 +9,14 @@ import { executeOperation } from '../src/operations.js';
 import { MAX_RUN_LOG_TAIL_BYTES } from '../src/rundir.js';
 import { startServer } from '../src/server.js';
 import { openStore } from '../src/store.js';
-import { fakeHttpServer, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { fakeHttpServer, makeWorkspace, seedOwner, sink, tmpDir } from './helpers.js';
 
 test('run_log returns prompt.txt, answer.md, and bounded tail of agent.log via registry, HTTP, and CLI', async (t) => {
   const ws = makeWorkspace({ server: { host: '127.0.0.1', port: 0, public_url: null } });
   const cfg = loadConfig(ws.configPath);
   const store = openStore(ws.root);
+  const { token } = seedOwner(store);
+  const auth = { Authorization: `Bearer ${token}` };
   const srv = await startServer(cfg, {
     createServer: fakeHttpServer,
     store,
@@ -36,7 +38,7 @@ test('run_log returns prompt.txt, answer.md, and bounded tail of agent.log via r
   const runId = store.startRun({ kind: 'agent', name: 'dev', logDir: runDir });
   store.finishRun(runId, { status: 'ok', exitCode: 0, summary: 'Done' });
 
-  const httpRes = await srv.server.dispatch('GET', `/api/runs/${runId}/log`);
+  const httpRes = await srv.server.dispatch('GET', `/api/runs/${runId}/log`, { headers: auth });
   assert.equal(httpRes.status, 200);
   assert.equal(httpRes.json.run_id, runId);
   assert.equal(httpRes.json.prompt, 'Prompt body\n');
@@ -47,15 +49,15 @@ test('run_log returns prompt.txt, answer.md, and bounded tail of agent.log via r
   assert.equal(Buffer.byteLength(httpRes.json.log, 'utf8'), MAX_RUN_LOG_TAIL_BYTES);
   assert.ok(httpRes.json.log.endsWith('END_MARKER'));
 
-  const small = await srv.server.dispatch('GET', `/api/runs/${runId}/log?tail_bytes=20`);
+  const small = await srv.server.dispatch('GET', `/api/runs/${runId}/log?tail_bytes=20`, { headers: auth });
   assert.equal(small.status, 200);
   assert.equal(small.json.log, `${'A'.repeat(10)}END_MARKER`);
   assert.equal(small.json.log_truncated, true);
 
-  const outOfRange = await srv.server.dispatch('GET', `/api/runs/${runId}/log?tail_bytes=${MAX_RUN_LOG_TAIL_BYTES + 1}`);
+  const outOfRange = await srv.server.dispatch('GET', `/api/runs/${runId}/log?tail_bytes=${MAX_RUN_LOG_TAIL_BYTES + 1}`, { headers: auth });
   assert.equal(outOfRange.status, 400);
 
-  const missing = await srv.server.dispatch('GET', '/api/runs/9999/log');
+  const missing = await srv.server.dispatch('GET', '/api/runs/9999/log', { headers: auth });
   assert.equal(missing.status, 404);
 
   const stdout = sink();

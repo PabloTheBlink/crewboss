@@ -9,7 +9,7 @@ import {
 import { isLockHeld } from '../lock.js';
 import { PERSONA_MODES } from '../personas.js';
 import {
-  badRequest, bool, conflict, detached, limit, notFound, nullableStr, num, schema, str, text,
+  badRequest, bool, conflict, detached, limit, notFound, nullableStr, num, schema, str, strArray, text,
 } from './schema.js';
 
 const memberId = str('Member ID or name.');
@@ -88,6 +88,7 @@ export const MEMBER_OPERATIONS = [
       lead: bool('Whether this member is the team lead (at most one per team).'),
       size: str('Model tier override.', { enum: TIER_SIZES }),
       mode: str('Mode override.', { enum: PERSONA_MODES }),
+      approval: strArray('Tool/command patterns requiring operator approval (e.g. Bash(git push:*)).'),
     }, ['name']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     validate: (a) => { validateMember(a); },
@@ -100,7 +101,7 @@ export const MEMBER_OPERATIONS = [
       if (member.lead && !team_id) throw badRequest('a lead member must belong to a team');
       try {
         return ctx.store.createMember({
-          name: member.name, team_id, role: member.role, lead: member.lead, size: member.size, mode: member.mode,
+          name: member.name, team_id, role: member.role, lead: member.lead, size: member.size, mode: member.mode, approval: member.approval,
         }, ctx.nowIso);
       } catch (err) {
         if (/already exists|already has a lead/.test(err.message)) throw conflict(err.message);
@@ -158,6 +159,7 @@ export const MEMBER_OPERATIONS = [
       lead: bool('Whether this member is the team lead.'),
       size: nullableStr('Model tier override, or null to clear.', { enum: [...TIER_SIZES, null] }),
       mode: nullableStr('Mode override, or null to clear.', { enum: [...PERSONA_MODES, null] }),
+      approval: strArray('Tool/command patterns requiring operator approval.'),
     }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     validate(a) {
@@ -265,7 +267,8 @@ export const MEMBER_OPERATIONS = [
     },
     handler(ctx, a) {
       const member = needMember(ctx.store, a.id);
-      return sayToMember(ctx.config, ctx.store, member.id, a.text, { now: ctx.nowIso, author: a.author, env: ctx.env });
+      const author = a.author ?? (ctx.actor?.authenticated ? ctx.actor.name : undefined);
+      return sayToMember(ctx.config, ctx.store, member.id, a.text, { now: ctx.nowIso, author, env: ctx.env });
     },
   },
   {

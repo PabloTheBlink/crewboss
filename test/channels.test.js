@@ -281,36 +281,42 @@ test('run events relay in eventView shape and resume from a stored cursor', asyn
   f.store.close();
 });
 
-test('channel messages route by reply ref or target, reject missing routing, and preserve author', async () => {
+test('channel messages route by reply ref or target, reject missing routing, and record mapped user as author', async () => {
   const f = fixture();
+  f.store.createUser({ name: 'alice', role: 'operator' }, at);
+  f.store.addUserIdentity('alice', 'alpha-one:u1', at);
+  const from = { id: 'u1', name: 'Alice Chat' };
   const team = f.store.createTeam({ name: 'Ops' }, at);
   const outgoing = f.store.deliver('team', team.id, { direction: 'out', text: 'Question', at });
   f.store.recordMessageDelivery(outgoing.id, 'alpha-one', { ref: 'external', now: at });
   const proc = child();
   f.manager.attach(f.config.channels[0], proc);
-  proc.receive({ type: 'message', id: 1, text: 'Yes', author: 'User', reply_to: 'external', target: null });
-  proc.receive({ type: 'message', id: 2, text: 'Hello', author: 'User', reply_to: null, target: { team: 'Ops' } });
-  proc.receive({ type: 'message', id: 3, text: 'Lost', author: 'User', reply_to: null, target: null });
+  proc.receive({ type: 'message', id: 1, from, text: 'Yes', reply_to: 'external', target: null });
+  proc.receive({ type: 'message', id: 2, from, text: 'Hello', reply_to: null, target: { team: 'Ops' } });
+  proc.receive({ type: 'message', id: 3, from, text: 'Lost', reply_to: null, target: null });
   await flush();
   assert.equal(proc.out.filter((v) => v.type === 'result' && v.result?.message_id).length, 2);
   assert.match(proc.out.find((v) => v.id === 3).error, /reply_to or target/);
-  assert.deepEqual(f.store.listMessages('team', team.id).slice(-2).map((m) => [m.text, m.author]), [['Yes', 'User'], ['Hello', 'User']]);
+  assert.deepEqual(f.store.listMessages('team', team.id).slice(-2).map((m) => [m.text, m.author]), [['Yes', 'alice'], ['Hello', 'alice']]);
   assert.equal(f.triggers(), 2);
   await f.close();
 });
 
 test('channel message targets reach recurring tasks and running agents through their normal handlers', async () => {
   const f = fixture();
+  f.store.createUser({ name: 'alice', role: 'operator' }, at);
+  f.store.addUserIdentity('alice', 'alpha-one:u1', at);
+  const from = { id: 'u1', name: 'Alice Chat' };
   const member = f.store.createMember({ name: 'Worker' }, at);
   const task = f.store.createTask({ title: 'Review', goal: 'Review', member_id: member.id, recurrence: 'adaptive' }, { now: at });
   const run = f.store.startRun({ kind: 'agent', name: 'dev' });
   f.store.deliver('run', run, { direction: 'out', kind: 'question', text: 'Ready?', at });
   const proc = child();
   f.manager.attach(f.config.channels[0], proc);
-  proc.receive({ type: 'message', id: 1, text: 'Go', author: 'User', reply_to: null, target: { task: task.id } });
-  proc.receive({ type: 'message', id: 2, text: 'Yes', author: 'User', reply_to: null, target: { run } });
-  proc.receive({ type: 'message', id: 3, text: 'No', author: 'User', reply_to: 'unknown', target: { task: task.id } });
-  proc.receive({ type: 'message', id: 4, text: 'RULE: always verify', author: 'User', reply_to: null, target: { member: member.name } });
+  proc.receive({ type: 'message', id: 1, from, text: 'Go', reply_to: null, target: { task: task.id } });
+  proc.receive({ type: 'message', id: 2, from, text: 'Yes', reply_to: null, target: { run } });
+  proc.receive({ type: 'message', id: 3, from, text: 'No', reply_to: 'unknown', target: { task: task.id } });
+  proc.receive({ type: 'message', id: 4, from, text: 'RULE: always verify', reply_to: null, target: { member: member.name } });
   await flush();
   assert.equal(proc.out.find((v) => v.id === 1).result.message_id, f.store.listMessages('task', task.id).at(-1).id);
   assert.equal(proc.out.find((v) => v.id === 2).result.message_id, f.store.listMessages('run', run).at(-1).id);
@@ -324,10 +330,12 @@ test('channel message targets reach recurring tasks and running agents through t
 
 test('channel protocol preserves UTF-8 characters split across stdout chunks', async () => {
   const f = fixture();
+  f.store.createUser({ name: 'alice', role: 'operator' }, at);
+  f.store.addUserIdentity('alice', 'alpha-one:u1', at);
   const team = f.store.createTeam({ name: 'Ops' }, at);
   const proc = child();
   f.manager.attach(f.config.channels[0], proc);
-  const bytes = Buffer.from(`${JSON.stringify({ type: 'message', id: 1, text: 'Sí', author: 'User', target: { team: team.id } })}\n`);
+  const bytes = Buffer.from(`${JSON.stringify({ type: 'message', id: 1, from: { id: 'u1', name: 'Alice' }, text: 'Sí', target: { team: team.id } })}\n`);
   const split = bytes.indexOf(0xc3) + 1;
   proc.stdout.write(bytes.subarray(0, split));
   proc.stdout.write(bytes.subarray(split));
@@ -339,17 +347,20 @@ test('channel protocol preserves UTF-8 characters split across stdout chunks', a
 
 test('channel calls use the registry for reads and flagged writes; malformed lines get errors', async () => {
   const f = fixture();
+  f.store.createUser({ name: 'alice', role: 'operator' }, at);
+  f.store.addUserIdentity('alice', 'alpha-one:u1', at);
+  const from = { id: 'u1', name: 'Alice' };
   const proc = child();
   f.manager.attach(f.config.channels[0], proc);
-  proc.receive({ type: 'call', id: 1, operation: 'team_list', input: {} });
-  proc.receive({ type: 'call', id: 2, operation: 'team_add', input: { name: 'Ops' } });
-  proc.receive({ type: 'call', id: 3, operation: 'no_such_operation', input: {} });
-  proc.receive({ type: 'call', id: 5, operation: 'team_say', input: { id: 'Ops', text: 'Start now' } });
+  proc.receive({ type: 'call', id: 1, from, operation: 'team_list', input: {} });
+  proc.receive({ type: 'call', id: 2, from, operation: 'team_add', input: { name: 'Ops' } });
+  proc.receive({ type: 'call', id: 3, from, operation: 'no_such_operation', input: {} });
+  proc.receive({ type: 'call', id: 5, from, operation: 'team_say', input: { id: 'Ops', text: 'Start now' } });
   proc.stdout.write('{"type":"call","id":4,broken\n');
   proc.stdout.write('not even json\n');
   proc.stdout.write(`{"type":"call","id":6,"pad":"${'x'.repeat(1_050_000)}`);
   proc.stdout.write('still-too-long"}\n');
-  proc.receive({ type: 'call', id: 7, operation: 'team_list', input: {} });
+  proc.receive({ type: 'call', id: 7, from, operation: 'team_list', input: {} });
   await flush();
   assert.deepEqual(proc.out.find((v) => v.id === 1).result, []);
   assert.equal(proc.out.find((v) => v.id === 2).result.name, 'Ops');

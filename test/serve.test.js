@@ -7,24 +7,29 @@ import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import { ConfigError } from '../src/errors.js';
 import {
-  COOKIE_NAME, allowedAddresses, exposureWarning, generateToken, isLoopback, isWildcard, parsePublicUrl,
+  COOKIE_NAME, allowedAddresses, exposureWarning, isLoopback, isWildcard, parsePublicUrl,
   makeRoutes, startServer, taskFromPrompt,
 } from '../src/server.js';
 import { openStore } from '../src/store.js';
-import { RECURRING_TASK, fakeHttpServer, makeTaskWorkspace, sink, tmpDir } from './helpers.js';
-
-const TOKEN = 'test-token-123';
+import { RECURRING_TASK, fakeHttpServer, makeTaskWorkspace, seedOwner, sink, tmpDir } from './helpers.js';
 
 /** In-memory HTTP handler with injected scheduler and no listening socket. */
-async function serve(t, { config = {}, host = '127.0.0.1', publicUrl = null, ...options } = {}) {
+async function serve(t, { config = {}, host = '127.0.0.1', publicUrl = null, seedUser = true, ...options } = {}) {
   const ws = makeTaskWorkspace([RECURRING_TASK], { ...config, server: { host, port: 0, public_url: publicUrl } });
   const cfg = loadConfig(ws.configPath);
+  let token = null;
+  if (seedUser) {
+    const db = openStore(ws.root);
+    ({ token } = seedOwner(db));
+    db.close();
+  }
   const spawned = [];
   const srv = await startServer(cfg, {
-    createServer: fakeHttpServer, token: TOKEN, stderr: sink(), schedulerOptions: { pass: async () => 0 }, spawnTask: (c, id, dryRun) => { spawned.push({ id, dryRun }); return 4242; }, ...options,
+    createServer: fakeHttpServer, stderr: sink(), schedulerOptions: { pass: async () => 0 }, spawnTask: (c, id, dryRun) => { spawned.push({ id, dryRun }); return 4242; }, ...options,
   });
+  srv.token = token;
   t.after(() => srv.close());
-  return { ...ws, config: cfg, srv, spawned };
+  return { ...ws, config: cfg, srv, spawned, token };
 }
 
 /** Send a request with full control of the headers. auth: 'bearer' (default), 'cookie' or 'none'. */
@@ -279,8 +284,8 @@ test('static serving rejects unknown extensions, traversal, dotfiles, directorie
 });
 
 test('token URL redirects and sets the cookie for the integrated panel', async (t) => {
-  const { srv } = await serve(t);
-  const signed = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none' });
+  const { srv, token } = await serve(t);
+  const signed = await request(srv, 'GET', `/?token=${encodeURIComponent(token)}`, { auth: 'none' });
   assert.equal(signed.status, 303);
   assert.equal(signed.headers.location, '/');
   assert.match(signed.headers['set-cookie'][0], /HttpOnly; SameSite=Strict/);
@@ -288,15 +293,15 @@ test('token URL redirects and sets the cookie for the integrated panel', async (
 });
 
 test('the API refuses a missing or wrong token and accepts it by cookie or Bearer header when exposed', async (t) => {
-  const { srv } = await serve(t, { publicUrl: 'http://api.example.test:4317' });
+  const { srv, token } = await serve(t, { publicUrl: 'http://api.example.test:4317' });
   const host = { Host: 'api.example.test:4317' };
   assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: host })).status, 401);
   assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { ...host, Cookie: `${COOKIE_NAME}=wrong` } })).status, 401);
   assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { ...host, Authorization: 'Bearer wrong' } })).status, 401);
-  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { ...host, Authorization: `Basic ${TOKEN}` } })).status, 401);
+  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { ...host, Authorization: `Basic ${token}` } })).status, 401);
   const missing = await request(srv, 'POST', '/api/memory', { auth: 'none', body: { text: 'x' }, headers: host });
   assert.equal(missing.status, 401);
-  assert.deepEqual(missing.json, { error: 'missing or invalid token' });
+  assert.deepEqual(missing.json, { error: 'authentication required' });
   const byCookie = await request(srv, 'GET', '/api/status', { auth: 'cookie', headers: host });
   assert.equal(byCookie.status, 200);
   assert.deepEqual(byCookie.json.sync, []);
@@ -312,38 +317,20 @@ test('the API refuses a missing or wrong token and accepts it by cookie or Beare
   assert.equal((await request(srv, 'GET', '/api/status', { headers: host })).status, 200);
 });
 
-test('loopback without a configured token allows API requests', async (t) => {
-  const { srv } = await serve(t, { token: null, env: {} });
-  assert.equal(srv.token, null);
-  assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none' })).status, 200);
-});
-
-test('loopback without a token still rejects foreign Origin, wrong Host, and non-JSON writes', async (t) => {
-  const { srv } = await serve(t, { token: null, env: {} });
-  const foreign = await request(srv, 'POST', '/api/memory', {
-    auth: 'none', body: { text: 'x' }, headers: { Origin: 'http://evil.example' },
-  });
-  assert.equal(foreign.status, 403);
-  const wrongHost = await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Host: `evil.example:${srv.port}` } });
-  assert.equal(wrongHost.status, 403);
-  const nonJson = await request(srv, 'POST', '/api/memory', { auth: 'none', body: { text: 'x' }, contentType: 'text/plain' });
-  assert.equal(nonJson.status, 415);
-});
-
-test('opening the printed URL sets an HttpOnly SameSite=Strict cookie and drops the token from the address', async (t) => {
-  const { srv } = await serve(t);
+test('opening /?token= sets an HttpOnly SameSite=Strict cookie and drops the token from the address', async (t) => {
+  const { srv, token } = await serve(t);
   assert.equal(srv.url, `http://127.0.0.1:${srv.port}`);
-  const signIn = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none' });
+  const signIn = await request(srv, 'GET', `/?token=${encodeURIComponent(token)}`, { auth: 'none' });
   assert.equal(signIn.status, 303);
   assert.equal(signIn.headers.location, '/');
   const [cookie] = signIn.headers['set-cookie'];
-  assert.match(cookie, new RegExp(`^${COOKIE_NAME}=${TOKEN}; `));
+  assert.match(cookie, new RegExp(`^${COOKIE_NAME}=${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}; `));
   assert.match(cookie, /HttpOnly/);
   assert.match(cookie, /SameSite=Strict/);
   assert.match(cookie, /Path=\//);
   assert.match(cookie, /Max-Age=2592000/, 'the cookie survives closing the browser for 30 days');
   const wrong = await request(srv, 'GET', '/?token=wrong', { auth: 'none' });
-  assert.equal(wrong.status, 200);
+  assert.equal(wrong.status, 401);
   assert.equal(wrong.headers['set-cookie'], undefined);
 });
 
@@ -397,9 +384,9 @@ test('tasks can be created, listed, read, edited and commented through the API',
   assert.equal(edited.json.member_name, 'ana');
   const comment = await request(srv, 'POST', `/api/tasks/${id}/comments`, { body: { body: 'On it' } });
   assert.equal(comment.status, 201);
-  assert.equal(comment.json.author, 'web');
+  assert.equal(comment.json.author, 'owner');
   const shown = await request(srv, 'GET', `/api/tasks/${id}`);
-  assert.deepEqual(shown.json.comments.map((c) => [c.author, c.body]), [['web', 'On it']]);
+  assert.deepEqual(shown.json.comments.map((c) => [c.author, c.body]), [['owner', 'On it']]);
   await request(srv, 'PATCH', `/api/tasks/${id}`, { body: { status: 'done' } });
   assert.deepEqual((await request(srv, 'GET', '/api/tasks')).json, []);
 });
@@ -502,11 +489,16 @@ test('serve hot reload keeps the last good config when an active mod UI disappea
   fs.writeFileSync(path.join(modDir, 'crewboss-mod.json'), JSON.stringify({ name: 'office', description: '3D office', ui: 'dist' }));
   const initial = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
   fs.writeFileSync(ws.configPath, JSON.stringify({ ...initial, mods: { office: { ui: true } } }));
+  const db = openStore(ws.root);
+  const { token } = seedOwner(db);
+  db.close();
   const srv = await startServer(loadConfig(ws.configPath), {
-    createServer: fakeHttpServer, token: TOKEN, stderr, schedulerOptions: { pass: async () => 0 },
+    createServer: fakeHttpServer, stderr, schedulerOptions: { pass: async () => 0 },
   });
+  srv.token = token;
   t.after(() => srv.close());
-  assert.equal((await request(srv, 'GET', '/mods/office/', { auth: 'none' })).status, 200);
+  assert.equal((await request(srv, 'GET', '/mods/office/', { auth: 'none' })).status, 401);
+  assert.equal((await request(srv, 'GET', '/mods/office/')).status, 200);
   fs.rmSync(path.join(modDir, 'dist'), { recursive: true });
   const data = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
   data.tasks.push({ ...RECURRING_TASK, name: 'second', enabled: false });
@@ -693,7 +685,7 @@ test('memory can be listed, searched, added and deleted through the API', async 
   const { srv } = await serve(t);
   const added = await request(srv, 'POST', '/api/memory', { body: { scope: 'task:a1b2c3d4', text: 'The API is rate limited' } });
   assert.equal(added.status, 201);
-  assert.equal(added.json.author, 'web');
+  assert.equal(added.json.author, 'owner');
   await request(srv, 'POST', '/api/memory', { body: { text: 'Deploy on Tuesdays' } });
   assert.equal((await request(srv, 'GET', '/api/memory')).json.length, 2);
   assert.deepEqual((await request(srv, 'GET', '/api/memory?scope=global')).json.map((n) => n.text), ['Deploy on Tuesdays']);
@@ -712,15 +704,6 @@ test('unknown API paths are 404 and wrong methods 405', async (t) => {
   assert.equal((await request(srv, 'GET', '/api/tasks/rt-audit001/run')).status, 405);
 });
 
-test('loopback accepts CREWBOSS_TOKEN when configured and does not generate a required token', async (t) => {
-  const fromEnv = await serve(t, { token: null, env: { CREWBOSS_TOKEN: 'from-env' } });
-  assert.equal(fromEnv.srv.token, 'from-env');
-  const generated = await serve(t, { token: null, env: {} });
-  assert.equal(generated.srv.token, null);
-  assert.notEqual(generateToken(), generateToken());
-  assert.equal(generated.srv.url, `http://127.0.0.1:${generated.srv.port}`);
-});
-
 test('listening beyond loopback prints a warning', () => {
   for (const host of ['127.0.0.1', '127.0.0.2', 'localhost', '::1']) {
     assert.equal(isLoopback(host), true, host);
@@ -734,58 +717,25 @@ test('listening beyond loopback prints a warning', () => {
 
 test('crewboss serve prints a plain loopback URL and stops cleanly', async () => {
   const { root } = makeTaskWorkspace([], { server: { port: 0 } });
+  const db = openStore(root);
+  seedOwner(db);
+  db.close();
   const stdout = sink();
   const stderr = sink();
   const code = await main(['serve'], {
-    cwd: root, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout, stderr, serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve(),
+    cwd: root, env: {}, stdout, stderr, serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve(),
   });
   assert.equal(code, 0);
   assert.match(stdout.text(), /^crewboss serve: open http:\/\/127\.0\.0\.1:\d+\n/);
   assert.equal(stderr.text(), '');
 });
 
-test('serve --no-token on an exposed URL prints a plain URL and warns even when CREWBOSS_TOKEN is set', async () => {
-  const { root } = makeTaskWorkspace([], { server: { public_url: 'http://api.example.test:4317' } });
-  const stdout = sink();
-  const stderr = sink();
-  const code = await main(['serve', '--no-token'], {
-    cwd: root, env: { CREWBOSS_TOKEN: 'ignored' }, stdout, stderr, serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve(),
-  });
-  assert.equal(code, 0);
-  assert.match(stdout.text(), /^crewboss serve: open http:\/\/api\.example\.test:4317\n/);
-  assert.match(stderr.text(), /without token authentication; anyone who can reach the URL can control agents, teams, and tasks/);
-  assert.match(stderr.text(), /disables the configured CREWBOSS_TOKEN/);
-});
-
-test('CREWBOSS_NO_TOKEN=1 disables token auth for an exposed URL and warns at startup', async () => {
-  const { root } = makeTaskWorkspace([], { server: { public_url: 'http://api.example.test:4317' } });
-  const stdout = sink();
-  const stderr = sink();
-  const code = await main(['serve'], {
-    cwd: root, env: { CREWBOSS_NO_TOKEN: '1' }, stdout, stderr, serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve(),
-  });
-  assert.equal(code, 0);
-  assert.match(stdout.text(), /^crewboss serve: open http:\/\/api\.example\.test:4317\n/);
-  assert.match(stderr.text(), /without token authentication; anyone who can reach the URL can control agents, teams, and tasks/);
-});
-
-test('no-token modes allow exposed API requests without accepting a configured token', async (t) => {
-  for (const options of [
-    { noToken: true, env: { CREWBOSS_TOKEN: 'ignored' } },
-    { env: { CREWBOSS_NO_TOKEN: '1', CREWBOSS_TOKEN: 'ignored' } },
-  ]) {
-    const { srv } = await serve(t, { publicUrl: 'http://api.example.test:4317', token: null, ...options });
-    assert.equal(srv.token, null);
-    assert.equal(srv.url, 'http://api.example.test:4317');
-    assert.equal((await request(srv, 'GET', '/api/status', { auth: 'none', headers: { Host: 'api.example.test:4317' } })).status, 200);
-  }
-});
-
 test('serve rejects removed CLI flags', async () => {
   const { root } = makeTaskWorkspace();
-  for (const flag of ['--host', '--port', '--public-url', '--ui']) {
+  for (const flag of ['--host', '--port', '--public-url', '--ui', '--no-token']) {
     const stderr = sink();
-    assert.equal(await main(['serve', flag, 'value'], { cwd: root, env: {}, stdout: sink(), stderr }), 2);
+    const argv = flag === '--no-token' ? ['serve', flag] : ['serve', flag, 'value'];
+    assert.equal(await main(argv, { cwd: root, env: {}, stdout: sink(), stderr }), 2);
     assert.match(stderr.text(), /Run crewboss --help for usage/);
   }
 });
@@ -822,7 +772,7 @@ test('listening on ::1 accepts [::1] and localhost as Host', async (t) => {
 
 test('with a public URL, only its Host and Origin are valid and it is the printed URL', async (t) => {
   const { srv } = await serve(t, { publicUrl: 'http://192.168.1.10:4317' });
-  assert.equal(srv.url, `http://192.168.1.10:4317/?token=${TOKEN}`);
+  assert.equal(srv.url, 'http://192.168.1.10:4317');
   assert.equal(srv.origin, 'http://192.168.1.10:4317');
   const host = { Host: '192.168.1.10:4317' };
   assert.equal((await request(srv, 'GET', '/api/status', { headers: host })).status, 200);
@@ -834,13 +784,13 @@ test('with a public URL, only its Host and Origin are valid and it is the printe
 });
 
 test('an https public URL makes the session cookie Secure', async (t) => {
-  const { srv } = await serve(t, { publicUrl: 'https://crewboss.example.com' });
-  assert.equal(srv.url, `https://crewboss.example.com/?token=${TOKEN}`);
-  const signIn = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none', headers: { Host: 'crewboss.example.com' } });
+  const { srv, token } = await serve(t, { publicUrl: 'https://crewboss.example.com' });
+  assert.equal(srv.url, 'https://crewboss.example.com');
+  const signIn = await request(srv, 'GET', `/?token=${encodeURIComponent(token)}`, { auth: 'none', headers: { Host: 'crewboss.example.com' } });
   assert.equal(signIn.status, 303);
   assert.match(signIn.headers['set-cookie'][0], /HttpOnly; SameSite=Strict; Path=\/; Max-Age=2592000; Secure$/);
   const plain = await serve(t);
-  const local = await request(plain.srv, 'GET', `/?token=${TOKEN}`, { auth: 'none' });
+  const local = await request(plain.srv, 'GET', `/?token=${encodeURIComponent(plain.token)}`, { auth: 'none' });
   assert.ok(!local.headers['set-cookie'][0].includes('Secure'));
 });
 
@@ -849,7 +799,7 @@ test('a wildcard host needs a public URL and then accepts only that address', as
   const config = loadConfig(configPath);
   for (const host of ['0.0.0.0', '::']) {
     assert.equal(isWildcard(host), true);
-    await assert.rejects(startServer({ ...config, server: { host, port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 }, token: TOKEN }), /listening on .* needs a public URL/);
+    await assert.rejects(startServer({ ...config, server: { host, port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }), /listening on .* needs a public URL/);
     assert.throws(() => allowedAddresses({ host, port: 4317 }), /needs a public URL/);
     assert.deepEqual(allowedAddresses({ host, port: 4317, publicUrl: 'http://192.168.1.10:4317' }),
       { hosts: ['192.168.1.10:4317'], origins: ['http://192.168.1.10:4317'], origin: 'http://192.168.1.10:4317' });
@@ -869,11 +819,14 @@ test('public URLs must be plain http or https origins', () => {
 
 test('crewboss serve reads public URL from config', async () => {
   const { root } = makeTaskWorkspace([], { server: { public_url: 'https://crewboss.example.com' } });
+  const db = openStore(root);
+  seedOwner(db);
+  db.close();
   const stdout = sink();
-  const code = await main(['serve'], { cwd: root, env: { CREWBOSS_TOKEN: 'cli-token' }, stdout,
+  const code = await main(['serve'], { cwd: root, env: {}, stdout,
     stderr: sink(), serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve() });
   assert.equal(code, 0);
-  assert.match(stdout.text(), /^crewboss serve: open https:\/\/crewboss\.example\.com\/\?token=cli-token\n/);
+  assert.match(stdout.text(), /^crewboss serve: open https:\/\/crewboss\.example\.com\n/);
 });
 
 test('crewboss serve rejects a bad port or host', async () => {

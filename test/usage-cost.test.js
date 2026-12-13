@@ -17,7 +17,7 @@ import { startServer } from '../src/server.js';
 import { LATEST_SCHEMA_VERSION, MIGRATIONS, openStore, Store, storePath } from '../src/store.js';
 import { computeCostUsd, formatUsageCost } from '../src/usage.js';
 import { formatUsageCost as webFormatUsageCost, formatUsageCostCard } from '../web/schema.js';
-import { fakeHttpServer, fakeLaunch, makeWorkspace, sink, tmpDir } from './helpers.js';
+import { fakeHttpServer, fakeLaunch, makeWorkspace, seedOwner, sink, tmpDir } from './helpers.js';
 
 // ---- 1. Usage parsing per runner from fixtures, with NULL when absent -------------------
 
@@ -247,7 +247,10 @@ test('usage_summary groups by tool, model, member, team, and persona; status rep
   store.finishRun(betaRun, { status: 'ok', tool: 'claude', model: 'sonnet', actualModel: 'claude-sonnet-4-6', inputTokens: 400, outputTokens: 100, cachedTokens: 0, costUsd: 0.015, endedAt: '2026-12-13T13:31:00.000Z' });
 
   // 1. Grouping by tool (bounded to 2026-12-13)
-  const byTool = await srv.server.dispatch('GET', '/api/usage?since=2026-12-13T00:00:00Z&until=2026-12-13T23:59:59Z&group_by=tool');
+  const { token } = seedOwner(store);
+  const byTool = await srv.server.dispatch('GET', '/api/usage?since=2026-12-13T00:00:00Z&until=2026-12-13T23:59:59Z&group_by=tool', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   assert.equal(byTool.status, 200);
   assert.deepEqual(byTool.json.totals, {
     runs: 4, input_tokens: 3900, output_tokens: 1000, cached_tokens: 550, cost_usd: 0.07, known_cost_runs: 4, unknown_cost_runs: 0,
@@ -284,7 +287,9 @@ test('usage_summary groups by tool, model, member, team, and persona; status rep
   }]);
 
   // 6. Team round accumulated usage (sum of own run + delegated child run, without duplicating stored columns)
-  const shownTeamRun = await srv.server.dispatch('GET', `/api/runs/${teamRun}`);
+  const shownTeamRun = await srv.server.dispatch('GET', `/api/runs/${teamRun}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   assert.equal(shownTeamRun.status, 200);
   assert.equal(shownTeamRun.json.cost_usd, 0.03); // own stored cost untouched
   assert.deepEqual(shownTeamRun.json.accumulated_usage, {
@@ -302,7 +307,9 @@ test('usage_summary groups by tool, model, member, team, and persona; status rep
   assert.equal(teamOverview(store, config, alpha.id, { now: new Date(nowMs) }).usage_today.cost_usd, 0.035);
 
   // 7. `status` exposes today's totals
-  const statusRes = await srv.server.dispatch('GET', '/api/status');
+  const statusRes = await srv.server.dispatch('GET', '/api/status', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   assert.equal(statusRes.status, 200);
   assert.deepEqual(statusRes.json.usage_today, {
     runs: 4, input_tokens: 3900, output_tokens: 1000, cached_tokens: 550, cost_usd: 0.07, known_cost_runs: 4, unknown_cost_runs: 0,
@@ -415,7 +422,7 @@ test('migrations 34, 35, and 36 upgrade a v33 database cleanly and preserve exis
 
   const upgraded = openStore(root);
   assert.equal(upgraded.version, LATEST_SCHEMA_VERSION);
-  assert.equal(upgraded.version, 36);
+  assert.ok(upgraded.version >= 36);
 
   const cols = upgraded.db.prepare('PRAGMA table_info(runs)').all().map((c) => c.name);
   for (const col of ['session_id', 'input_tokens', 'output_tokens', 'cached_tokens', 'cost_usd', 'actual_model', 'runner_pgid']) {

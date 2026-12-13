@@ -1510,3 +1510,42 @@ a:hover {
     padding: 0 10px 8px;
   }
 }
+
+/* Login screen, user management, and approval banners */
+.login-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+}
+
+.login-card {
+  width: 100%;
+  max-width: 420px;
+}
+
+.login-form {
+  margin-top: 16px;
+}
+
+.approval-banner {
+  border-left: 4px solid var(--warn, #d97706);
+}
+
+.approval-banner-item + .approval-banner-item {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.user-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.token-reveal pre {
+  margin-top: 8px;
+  user-select: all;
+}

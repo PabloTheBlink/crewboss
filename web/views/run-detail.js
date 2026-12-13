@@ -3,8 +3,10 @@
  * (no polling), Stop button (`run_stop`), Steer input (`run_steer`), Reply/Continue (`say`),
  * token usage and cost metadata, and run events.
  */
+import { canUseOperation } from '../auth.js';
 import { clearEl, el, renderDataTable, renderOperationForm } from '../forms.js';
 import { formatUsageCost } from '../schema.js';
+import { createApprovalBanner } from './approvals.js';
 
 function formatCost(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
@@ -19,8 +21,9 @@ function formatTokens(run) {
   return parts.length ? parts.join(' / ') : '—';
 }
 
-export function renderRunDetailView({ runId, model, api, stream }) {
+export function renderRunDetailView({ runId, model, api, stream, viewer = null }) {
   const numericId = Number(runId);
+  const viewerRole = viewer?.role ?? 'owner';
   const runShowOp = model.operationsByMcp.get('run_show');
   const runLogOp = model.operationsByMcp.get('run_log');
   const runStopOp = model.operationsByMcp.get('run_stop');
@@ -31,7 +34,15 @@ export function renderRunDetailView({ runId, model, api, stream }) {
   const backLink = el('a', { href: '#/group/run', className: 'back-link', textContent: '← Back to Runs' });
   const titleNode = el('h1', { className: 'page-title', textContent: `Run #${runId}` });
   const statusBadge = el('span', { className: 'badge badge-neutral', textContent: 'loading' });
-  const stopBtn = el('button', { type: 'button', className: 'btn btn-danger btn-sm', textContent: 'Stop', hidden: true });
+  const canStop = canUseOperation(runStopOp, viewerRole);
+  const stopBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-danger btn-sm',
+    textContent: 'Stop',
+    hidden: true,
+    disabled: !canStop,
+    title: canStop ? null : 'Requires role: operator',
+  });
   const refreshBtn = el('button', { type: 'button', className: 'btn btn-sm', textContent: 'Refresh' });
 
   const header = el('div', { className: 'page-header' },
@@ -68,7 +79,9 @@ export function renderRunDetailView({ runId, model, api, stream }) {
     ),
   );
 
-  root.append(backLink, header, errorBox, noticeBox, metaHost, steerHost, sayHost, eventsCard, answerCard, logCard, promptCard);
+  const approvalBanner = createApprovalBanner({ model, api, stream, viewer, runId: numericId });
+
+  root.append(backLink, header, approvalBanner.element, errorBox, noticeBox, metaHost, steerHost, sayHost, eventsCard, answerCard, logCard, promptCard);
 
   let disposed = false;
   let isRunning = false;
@@ -140,16 +153,18 @@ export function renderRunDetailView({ runId, model, api, stream }) {
     stopBtn.hidden = !(isRunning && runStopOp);
 
     clearEl(steerHost);
+    const canSteer = canUseOperation(runSteerOp, viewerRole);
     if (isRunning && runSteerOp) {
       steerHost.hidden = false;
       const steerInput = el('input', {
         id: 'run-steer-input',
         type: 'text',
         className: 'input',
-        placeholder: 'Send steering instruction to stop this turn and resume the session…',
+        placeholder: canSteer ? 'Send steering instruction to stop this turn and resume the session…' : 'Requires role: operator',
         'aria-label': 'Steer message',
+        disabled: !canSteer,
       });
-      const steerSubmit = el('button', { type: 'submit', className: 'btn btn-primary btn-sm', textContent: 'Steer' });
+      const steerSubmit = el('button', { type: 'submit', className: 'btn btn-primary btn-sm', textContent: 'Steer', disabled: !canSteer });
       const steerForm = el('form', { className: 'inline-actions' },
         el('label', { for: 'run-steer-input', className: 'sr-only', textContent: 'Steer' }),
         steerInput,
@@ -193,6 +208,7 @@ export function renderRunDetailView({ runId, model, api, stream }) {
         renderOperationForm(sayOp, {
           api,
           prefill: { run_id: numericId },
+          disabled: !canUseOperation(sayOp, viewerRole),
           onSuccess: async () => { await loadAll(); },
         }),
       );
@@ -326,6 +342,7 @@ export function renderRunDetailView({ runId, model, api, stream }) {
     element: root,
     cleanup: () => {
       disposed = true;
+      approvalBanner.cleanup();
       unsubRun();
       unsubOutput();
       unsubMsg();

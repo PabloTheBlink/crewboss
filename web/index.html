@@ -8,13 +8,16 @@
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to main content</a>
-  <div id="app-shell" class="app-shell">
+  <div id="login-screen" class="login-screen" hidden></div>
+  <div id="app-shell" class="app-shell" hidden>
     <header class="topbar">
       <div class="topbar-left">
         <button id="menu-toggle" type="button" class="btn btn-sm menu-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
         <a href="#/" class="brand">crewboss</a>
       </div>
       <div class="topbar-right">
+        <span id="viewer-badge" class="badge badge-neutral" hidden></span>
+        <button id="logout-btn" type="button" class="btn btn-sm" hidden>Log out</button>
         <span id="stream-status" class="badge badge-neutral" aria-live="polite">Connecting…</span>
       </div>
     </header>

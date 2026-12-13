@@ -616,8 +616,10 @@ export const TASK_OPERATIONS = [
       method: 'POST',
       path: '/api/tasks/:id/comments',
       status: 201,
-      input: ([id], _, body) => {
-        const out = { id, author: body.author ?? 'web' };
+      input: ([id], _, body, ctx) => {
+        const out = { id };
+        if (body.author !== undefined) out.author = body.author;
+        else if (ctx?.actor?.authenticated) out.author = ctx.actor.name;
         if (body.text !== undefined) out.text = body.text;
         else if (body.body !== undefined) out.text = body.body;
         for (const key of Object.keys(body)) {
@@ -634,7 +636,8 @@ export const TASK_OPERATIONS = [
     async handler(ctx, a) {
       const existing = needTask(ctx.store, a.id);
       const syncExts = isRecurringTask(existing) ? [] : activeSyncNames(ctx);
-      const comment = ctx.store.addComment(existing.id, { author: a.author ?? ctx.env?.USER ?? '', body: a.text }, {
+      const author = a.author ?? (ctx.actor?.authenticated ? ctx.actor.name : (ctx.env?.USER ?? ''));
+      const comment = ctx.store.addComment(existing.id, { author, body: a.text }, {
         now: ctx.nowIso,
         syncExtensions: syncExts,
       });
@@ -772,7 +775,8 @@ export const TASK_OPERATIONS = [
     },
     handler(ctx, a) {
       const task = needRecurringTask(ctx.store, a.id);
-      return sayToTask(ctx.config, ctx.store, task.id, a.text, { now: ctx.nowIso, author: a.author, env: ctx.env });
+      const author = a.author ?? (ctx.actor?.authenticated ? ctx.actor.name : undefined);
+      return sayToTask(ctx.config, ctx.store, task.id, a.text, { now: ctx.nowIso, author, env: ctx.env });
     },
   },
   {

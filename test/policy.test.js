@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { loadConfig, loadPolicy } from '../src/config.js';
 import { ConfigError } from '../src/errors.js';
 import { isDurableNote, memorySection } from '../src/memory.js';
-import { buildMemberPrompt, buildTaskPrompt, buildTeamPrompt, messageStyle, roundKindSection } from '../src/prompts.js';
+import { buildMemberPrompt, buildTaskPrompt, buildTeamPrompt, isBriefDue, localDateString, messageStyle, roundKindSection } from '../src/prompts.js';
 import { parseReport } from '../src/report-parser.js';
 import { planSession, sayToMember, sayToTeam } from '../src/recurring.js';
 import { runMember, runRecurringTask, runTeam } from '../src/round.js';
@@ -61,11 +61,13 @@ test('loadPolicy defaults match today\'s hardcoded values and rejects bad input'
     memberWorkIntervalMinutes: 60,
     errorBackoffMinutes: 30,
     maxParallelAgents: 3,
+    approvalTimeoutMinutes: 30,
     briefText: null,
     deepRoundText: null,
     coordinatorTeam: null,
     opsTeam: null,
     maxProactiveUserMessagesPerDay: null,
+    approval: [],
   });
   assert.throws(() => loadPolicy({ surprise: 1 }), /policy: unknown keys: surprise/);
   assert.throws(() => loadPolicy({ message_max_chars: 'x' }), ConfigError);
@@ -272,6 +274,57 @@ test('daily proactive cap holds excess updates for the next brief while answers 
   assert.match(briefLaunch.calls[0].prompt, /Held proactive updates for this brief[\s\S]*Held/);
   assert.equal(f.db.undeliveredMessages().at(-1).text, 'Daily brief');
   assert.equal(f.db.heldTeamMessages(coord.id).length, 0);
+  f.db.close();
+});
+
+test('same-day daily brief bypasses proactiveCap, marks last_brief_on and held messages read, and does not loop', async () => {
+  const f = fixture({ policy: { coordinator_team: 'Coord', max_proactive_user_messages_per_day: 1 } });
+  const day = new Date(2026, 11, 6, 9, 0, 0, 0);
+  const coord = f.db.createTeam({ name: 'Coord', lead: 'Casey', brief_at: '10:00' }, day.toISOString());
+  let time = day.getTime();
+  const run = async (answer) => {
+    const result = await runTeam(f.config, coord, { store: f.db, clock: () => time,
+      launch: fakeLaunch({ answer: answerWith({ summary: 'Done', status: 'active', ...answer }) }), stdout: sink() });
+    time += 60_000;
+    return result;
+  };
+  await run({ messages: ['First proactive'] });
+  await run({ messages: ['Held proactive'] });
+  assert.deepEqual(f.db.heldTeamMessages(coord.id).map((m) => m.text), ['Held proactive']);
+
+  // Same local day at 10:00: proactive cap is already reached and brief is due.
+  const briefAt = new Date(2026, 11, 6, 10, 0, 0, 0);
+  assert.equal(isBriefDue(f.db.getTeam(coord.id), briefAt), true);
+  const briefLaunch = fakeLaunch({ answer: answerWith({ summary: 'Briefed', messages: ['Same-day brief'], status: 'active' }) });
+  await runTeam(f.config, coord, { store: f.db, clock: () => briefAt.getTime(), launch: briefLaunch, stdout: sink() });
+
+  assert.match(briefLaunch.calls[0].prompt, /Held proactive updates for this brief[\s\S]*Held proactive/);
+  const delivered = f.db.undeliveredMessages().filter((m) => m.owner_id === coord.id);
+  assert.equal(delivered.at(-1).text, 'Same-day brief');
+  assert.equal(delivered.at(-1).kind, 'message');
+  assert.equal(f.db.heldTeamMessages(coord.id).length, 0);
+  const updated = f.db.getTeam(coord.id);
+  assert.equal(updated.last_brief_on, localDateString(briefAt));
+  assert.equal(isBriefDue(updated, new Date(briefAt.getTime() + 2 * 60_000)), false);
+  f.db.close();
+});
+
+test('daily brief still delivers and does not loop when max_proactive_user_messages_per_day is 0', async () => {
+  const f = fixture({ policy: { coordinator_team: 'Coord', max_proactive_user_messages_per_day: 0 } });
+  const morning = new Date(2026, 11, 6, 9, 0, 0, 0);
+  const coord = f.db.createTeam({ name: 'Coord', lead: 'Casey', brief_at: '10:00' }, morning.toISOString());
+  await runTeam(f.config, coord, { store: f.db, clock: () => morning.getTime(),
+    launch: fakeLaunch({ answer: answerWith({ summary: 'Done', messages: ['Held under zero cap'], status: 'active' }) }), stdout: sink() });
+  assert.deepEqual(f.db.heldTeamMessages(coord.id).map((m) => m.text), ['Held under zero cap']);
+
+  const briefTime = new Date(2026, 11, 6, 10, 0, 0, 0);
+  await runTeam(f.config, coord, { store: f.db, clock: () => briefTime.getTime(),
+    launch: fakeLaunch({ answer: answerWith({ summary: 'Briefed', messages: ['Zero-cap brief'], status: 'active' }) }), stdout: sink() });
+  assert.deepEqual(f.db.undeliveredMessages().map((m) => m.text), ['Zero-cap brief']);
+  assert.equal(f.db.heldTeamMessages(coord.id).length, 0);
+  const updated = f.db.getTeam(coord.id);
+  assert.equal(updated.last_brief_on, localDateString(briefTime));
+  assert.equal(isBriefDue(updated, new Date(briefTime.getTime() + 2 * 60_000)), false);
   f.db.close();
 });
 

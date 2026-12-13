@@ -9,11 +9,13 @@ export const GROUP_ORDER = [
   'task',
   'watch',
   'run',
+  'approval',
   'usage',
   'memory',
   'proposal',
   'mod',
   'config',
+  'user',
   'system',
 ];
 
@@ -23,11 +25,13 @@ const GROUP_LABELS = {
   task: 'Tasks',
   watch: 'Watches',
   run: 'Runs',
+  approval: 'Approvals',
   usage: 'Usage',
   memory: 'Memory',
   proposal: 'Proposals',
   mod: 'Mods',
   config: 'Config',
+  user: 'Users',
   system: 'System',
 };
 
@@ -183,6 +187,7 @@ export function buildOperationModel(op) {
     cli: op.cli ?? null,
     group: op.group,
     view: op.view ?? null,
+    role: op.role ?? (readOnly ? 'read' : 'operator'),
     label: operationLabel(op),
     description: op.description ?? '',
     http: op.http ? { method: op.http.method, path: op.http.path } : null,

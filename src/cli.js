@@ -5,6 +5,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
+import { localOwnerActor } from './auth.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { ConfigError, UnsupportedError } from './errors.js';
 import { resolveRunId, runEventsCommand } from './events.js';
@@ -16,9 +17,7 @@ import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from
 import { memberView, syncConfigTasks, taskView, teamView } from './recurring.js';
 import { runMember, runRecurringTask, runTeam } from './round.js';
 import { manageSchedules } from './schedule.js';
-import {
-  exposureWarning, isLoopback, noTokenWarning, startServer,
-} from './server.js';
+import { exposureWarning, startServer } from './server.js';
 import { resolveNotify } from './session.js';
 import { isRecurringTask, NOTIFY_KINDS, openStore } from './store.js';
 
@@ -40,13 +39,14 @@ cli-only commands (local process, hooks, or service lifecycle; not in MCP or HTT
   task run <id> [--dry-run] [--json]
   team run <id> [--dry-run] [--json]
   member run <id> [--dry-run] [--json]
-  serve [--no-token]
-  mcp                                                                         (stdio MCP server)
+  serve
+  mcp [--user NAME | --token TOKEN | --permission-prompt]                     (stdio MCP server)
 
 registry commands (shared with MCP and HTTP; generated from src/operations.js):
 ${operationUsage()}
 
 All tasks (one-off and recurring) live in the store with 8-hex IDs (config/mod recurring tasks also match by name).
+The local CLI acts as owner (filesystem access = owner). Create the first user with: crewboss user add <name> --role owner.
 Memory scopes: global (default for add), persona:<name>, project:<id>, task:<id>, team:<id>, member:<id>.
 presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
 uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
@@ -242,12 +242,35 @@ function parsePresence(rest) {
 
 function parseServe(rest) {
   const { values, positionals } = parseArgs({
-    args: rest, options: { 'no-token': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+    args: rest, options: { help: { type: 'boolean', short: 'h' } },
     allowPositionals: true, strict: true,
   });
   if (values.help) return { help: true };
   if (positionals.length) throw new UsageError('serve takes no arguments');
-  return { noToken: values['no-token'] ?? false };
+  return {};
+}
+
+function parseMcp(rest) {
+  const { values, positionals } = parseArgs({
+    args: rest,
+    options: {
+      user: { type: 'string' },
+      token: { type: 'string' },
+      'permission-prompt': { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    allowPositionals: true, strict: true,
+  });
+  if (values.help) return { help: true };
+  if (positionals.length) throw new UsageError('mcp takes no positional arguments');
+  if (values.user && values.token) throw new UsageError('mcp: use either --user or --token, not both');
+  return {
+    mcpArgs: {
+      user: values.user ?? null,
+      token: values.token ?? null,
+      permissionPrompt: Boolean(values['permission-prompt']),
+    },
+  };
 }
 
 function untilStopped() {
@@ -272,10 +295,7 @@ function parseCommand(argv) {
   if (global.command === 'team') return { ...global, ...parseTeamRun(global.rest) };
   if (global.command === 'member') return { ...global, ...parseMemberRun(global.rest) };
   if (global.command === 'serve') return { ...global, ...parseServe(global.rest) };
-  if (global.command === 'mcp') {
-    if (global.rest.length) throw new UsageError('mcp takes no arguments');
-    return global;
-  }
+  if (global.command === 'mcp') return { ...global, ...parseMcp(global.rest) };
   if (global.command === 'presence') return { ...global, ...parsePresence(global.rest) };
   if (CLI_ONLY_EVENTS.includes(global.command)) return { ...global, ...parseEvents(global.command, global.rest) };
   throw new UsageError(`unknown command '${global.command}'`);
@@ -324,6 +344,7 @@ async function runCliOperation(config, parsed, { cwd, env, stdin, stdout, stderr
       checkWritable: deps.checkWritable,
       env,
       stderr,
+      actor: localOwnerActor(env),
       now,
       nowIso: now.toISOString(),
       clock: currentDate,
@@ -427,6 +448,7 @@ export async function main(argv, {
       await startMcpServer(config, {
         stdin, stdout, stderr, env, spawn: deps.spawn, store: deps.store,
         syncExtensions: deps.syncExtensions, syncSpawn: deps.syncSpawn, syncKill: deps.syncKill,
+        ...(parsed.mcpArgs ?? {}),
       });
       return 0;
     }
@@ -476,17 +498,16 @@ export async function main(argv, {
       } finally { if (!deps.store) db.close(); }
     }
     if (parsed.command === 'serve') {
-      const { host, port, public_url: publicUrl } = config.server;
+      const { host } = config.server;
       const warning = exposureWarning(host);
       if (warning) stderr.write(`crewboss: ${warning}\n`);
-      const noToken = parsed.noToken || env.CREWBOSS_NO_TOKEN === '1';
-      if (noToken && (publicUrl || !isLoopback(host))) stderr.write(`crewboss: ${noTokenWarning()}\n`);
-      if (noToken && (parsed.noToken || env.CREWBOSS_NO_TOKEN === '1') && env.CREWBOSS_TOKEN) {
-        stderr.write('crewboss: --no-token / CREWBOSS_NO_TOKEN=1 disables the configured CREWBOSS_TOKEN\n');
-      }
       const server = await startServer(config, {
-        noToken, env, stderr, ...deps.serve,
+        env, stderr, ...deps.serve,
       });
+      if (server.needsBootstrap) {
+        stderr.write('crewboss serve: no users configured; API access is refused until you create an owner:\n');
+        stderr.write('  crewboss user add <name> --role owner\n');
+      }
       stdout.write(`crewboss serve: open ${server.url}\n`);
       stdout.write('Press Ctrl+C to stop.\n');
       await (deps.untilStopped ?? untilStopped)();

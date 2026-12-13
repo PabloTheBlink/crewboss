@@ -3,6 +3,7 @@
  * and config_set with exact inline validation error.
  * Pure parse/save guard exports have zero top-level DOM dependencies so node:test can import them.
  */
+import { canUseOperation } from '../auth.js';
 import { clearEl, el, renderDefinitionList } from '../forms.js';
 import { renderExtraOperationsSection } from './generic.js';
 
@@ -45,9 +46,11 @@ export async function saveConfigGuarded(rawText, saveFn) {
   }
 }
 
-export function renderConfigView({ group, model, api, onConfigUpdated = null }) {
+export function renderConfigView({ group, model, api, viewer = null, onConfigUpdated = null }) {
   const getOp = model.operationsByMcp.get('config_get');
   const setOp = model.operationsByMcp.get('config_set');
+  const viewerRole = viewer?.role ?? 'owner';
+  const canEdit = canUseOperation(setOp, viewerRole);
 
   const root = el('div', { className: 'view-stack' });
   const reloadBtn = el('button', { type: 'button', className: 'btn btn-sm', textContent: 'Reload' });
@@ -65,10 +68,17 @@ export function renderConfigView({ group, model, api, onConfigUpdated = null }) 
     className: 'input textarea mono config-editor',
     rows: 22,
     spellcheck: 'false',
+    disabled: !canEdit,
   });
   const parseErrorBox = el('div', { className: 'alert alert-error', role: 'alert', hidden: true });
   const saveOkBox = el('div', { className: 'alert alert-ok', 'aria-live': 'polite', hidden: true });
-  const saveBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Save config' });
+  const saveBtn = el('button', {
+    type: 'submit',
+    className: 'btn btn-primary',
+    textContent: 'Save config',
+    disabled: !canEdit,
+    title: canEdit ? null : 'Requires role: owner',
+  });
 
   const form = el('form', { className: 'card view-stack', novalidate: true },
     el('div', { className: 'field' },
@@ -90,7 +100,7 @@ export function renderConfigView({ group, model, api, onConfigUpdated = null }) 
 
   const updateGuard = () => {
     const check = parseConfigJson(editor.value);
-    saveBtn.disabled = !check.ok;
+    saveBtn.disabled = !canEdit || !check.ok;
     if (!check.ok) {
       parseErrorBox.textContent = check.error;
       parseErrorBox.hidden = false;
@@ -138,7 +148,7 @@ export function renderConfigView({ group, model, api, onConfigUpdated = null }) 
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     saveOkBox.hidden = true;
-    if (!setOp) return;
+    if (!setOp || !canEdit) return;
     const prevDisabled = saveBtn.disabled;
     saveBtn.disabled = true;
     const outcome = await saveConfigGuarded(editor.value, (config) => api.callOperation(setOp, { config }));
@@ -159,7 +169,7 @@ export function renderConfigView({ group, model, api, onConfigUpdated = null }) 
 
   // Render any newly added registry operations in the config group automatically.
   const extraOps = (group?.operations ?? []).filter((op) => op.mcp !== 'config_get' && op.mcp !== 'config_set');
-  const extraSection = renderExtraOperationsSection({ operations: extraOps, api });
+  const extraSection = renderExtraOperationsSection({ operations: extraOps, api, viewerRole });
   if (extraSection) root.appendChild(extraSection);
 
   loadConfig();

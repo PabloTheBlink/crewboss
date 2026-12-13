@@ -236,6 +236,123 @@ test('Codex auth copy-back failure preserves child exit code and removes tempora
   assert.equal(fs.existsSync(temporaryHome), false);
 });
 
+test('temporary Codex home symlinks sessions and persistent state to source home and preserves them after cleanup', async () => {
+  const parent = tmpDir();
+  const sourceHome = path.join(parent, 'codex-home');
+  // Intentionally do not pre-create sourceHome/sessions or sourceHome/log to verify they are created.
+  fs.mkdirSync(path.join(sourceHome, 'skills', 'demo'), { recursive: true });
+  fs.writeFileSync(path.join(sourceHome, 'auth.json'), '{"token":"orig"}');
+  fs.writeFileSync(path.join(sourceHome, 'config.toml'), 'model = "gpt-5-codex"\n');
+  fs.writeFileSync(path.join(sourceHome, 'history.jsonl'), '{"ts":1}\n');
+  fs.writeFileSync(path.join(sourceHome, 'session_index.jsonl'), '{"id":"prev"}\n');
+  fs.writeFileSync(path.join(sourceHome, 'models_cache.json'), '{"models":[]}');
+  fs.writeFileSync(path.join(sourceHome, 'skills', 'demo', 'SKILL.md'), '# demo');
+  // SQLite databases must NOT be symlinked individually (WAL/SHM split-brain risk).
+  fs.writeFileSync(path.join(sourceHome, 'state_5.sqlite'), 'sqlite-bytes');
+
+  let temporaryHome;
+  const childSpawn = fakeSpawn({ stdout: 'ok' });
+  const spawn = (...args) => {
+    temporaryHome = args[2].env.CODEX_HOME;
+    assert.equal(fs.lstatSync(path.join(temporaryHome, 'sessions')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(temporaryHome, 'log')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(temporaryHome, 'skills')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(temporaryHome, 'history.jsonl')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(temporaryHome, 'session_index.jsonl')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(temporaryHome, 'models_cache.json')).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(path.join(temporaryHome, 'state_5.sqlite')), false);
+
+    const rolloutDir = path.join(temporaryHome, 'sessions', '2026', '12', '13');
+    fs.mkdirSync(rolloutDir, { recursive: true });
+    fs.writeFileSync(path.join(rolloutDir, 'rollout-test.jsonl'), '{"type":"session_meta"}\n');
+    fs.writeFileSync(path.join(temporaryHome, 'log', 'codex.log'), 'run log\n');
+    fs.appendFileSync(path.join(temporaryHome, 'history.jsonl'), '{"ts":2}\n');
+    return childSpawn(...args);
+  };
+
+  await launch({ tool: 'codex', model: 'gpt-5-codex' }, 'Prompt', tmpDir(), tmpDir(), {
+    env: { CODEX_HOME: sourceHome, CREWBOSS_TEMPORARY_CODEX_HOME: '1' },
+    spawn, which: () => '/bin/codex',
+  });
+
+  assert.equal(fs.existsSync(temporaryHome), false);
+  assert.equal(
+    fs.readFileSync(path.join(sourceHome, 'sessions', '2026', '12', '13', 'rollout-test.jsonl'), 'utf8'),
+    '{"type":"session_meta"}\n',
+  );
+  assert.equal(fs.readFileSync(path.join(sourceHome, 'log', 'codex.log'), 'utf8'), 'run log\n');
+  assert.equal(fs.readFileSync(path.join(sourceHome, 'history.jsonl'), 'utf8'), '{"ts":1}\n{"ts":2}\n');
+  assert.equal(fs.readFileSync(path.join(sourceHome, 'skills', 'demo', 'SKILL.md'), 'utf8'), '# demo');
+});
+
+test('codex run started with execpolicy rules can be resumed and both runs see the same sessions path', async () => {
+  const parent = tmpDir();
+  // Start with a non-existent source CODEX_HOME to verify creation of source dir + sessions.
+  const sourceHome = path.join(parent, 'fresh-codex-home');
+  const candidate = { tool: 'codex', model: 'gpt-5-codex' };
+  const sessionId = '0195a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
+  const rolloutRel = path.join('2026', '12', '13', `rollout-2026-12-13T10-00-00-${sessionId}.jsonl`);
+
+  const runDir1 = tmpDir();
+  const workDir = tmpDir();
+  let startCodexHome = null;
+  let startSessionsReal = null;
+  const startSpawn = (cmd, args, opts) => {
+    startCodexHome = opts.env.CODEX_HOME;
+    assert.ok(fs.existsSync(path.join(startCodexHome, 'rules', 'crewboss.rules')));
+    startSessionsReal = fs.realpathSync(path.join(startCodexHome, 'sessions'));
+    const rolloutFile = path.join(startCodexHome, 'sessions', rolloutRel);
+    fs.mkdirSync(path.dirname(rolloutFile), { recursive: true });
+    fs.writeFileSync(rolloutFile, `{"type":"session_meta","payload":{"id":"${sessionId}"}}\n`, 'utf8');
+    fs.writeFileSync(path.join(runDir1, 'answer.md'), 'first turn', 'utf8');
+    return fakeSpawn({ stdout: `${JSON.stringify({ type: 'thread.started', thread_id: sessionId })}\n` })(cmd, args, opts);
+  };
+
+  const first = await launch(candidate, 'Start task', runDir1, workDir, {
+    mode: 'write',
+    disallowedTools: ['Bash(git push:*)'],
+    env: { CODEX_HOME: sourceHome },
+    spawn: startSpawn,
+    which: () => '/bin/codex',
+  });
+  assert.equal(first.returncode, 0);
+  assert.equal(first.sessionId, sessionId);
+  assert.equal(fs.existsSync(startCodexHome), false);
+
+  const runDir2 = tmpDir();
+  let resumeCodexHome = null;
+  let resumeSessionsReal = null;
+  let seenRolloutOnResume = null;
+  const resumeSpawn = (cmd, args, opts) => {
+    assert.ok(args.includes('resume'));
+    assert.ok(args.includes(sessionId));
+    resumeCodexHome = opts.env.CODEX_HOME;
+    assert.ok(fs.existsSync(path.join(resumeCodexHome, 'rules', 'crewboss.rules')));
+    resumeSessionsReal = fs.realpathSync(path.join(resumeCodexHome, 'sessions'));
+    seenRolloutOnResume = fs.readFileSync(path.join(resumeCodexHome, 'sessions', rolloutRel), 'utf8');
+    fs.writeFileSync(path.join(runDir2, 'answer.md'), 'resumed turn', 'utf8');
+    return fakeSpawn({ stdout: `${JSON.stringify({ type: 'thread.started', thread_id: sessionId })}\n` })(cmd, args, opts);
+  };
+
+  const resumed = await launch(candidate, 'Continue task', runDir2, workDir, {
+    mode: 'write',
+    disallowedTools: ['Bash(git push:*)'],
+    session: { id: first.sessionId, resume: true, tool: 'codex' },
+    env: { CODEX_HOME: sourceHome },
+    spawn: resumeSpawn,
+    which: () => '/bin/codex',
+  });
+
+  assert.equal(resumed.returncode, 0);
+  assert.equal(resumed.sessionId, sessionId);
+  assert.notEqual(startCodexHome, resumeCodexHome);
+  assert.equal(startSessionsReal, fs.realpathSync(path.join(sourceHome, 'sessions')));
+  assert.equal(resumeSessionsReal, startSessionsReal);
+  assert.match(seenRolloutOnResume, new RegExp(sessionId));
+  assert.equal(fs.existsSync(resumeCodexHome), false);
+  assert.equal(fs.existsSync(path.join(sourceHome, 'sessions', rolloutRel)), true);
+});
+
 test('agy and opencode launches close stdin and capture stdout as the answer', async () => {
   for (const tool of ['agy', 'opencode']) {
     const runDir = tmpDir();

@@ -1,15 +1,12 @@
 /**
  * Pure, DOM-free conversation model: composer parser, thread list ordering,
- * 24h session thread window, unread markers, activity filtering, viewer name
- * settings, and team header model.
+ * 24h session thread window, unread markers, activity filtering, and team header model.
  */
 
 export const SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
-export const DEFAULT_VIEWER_NAME = 'User';
 
 const READ_PREFIX = 'crewboss:chat:read:';
 const ACTIVITY_PREFIX = 'crewboss:chat:activity:';
-const VIEWER_KEY = 'crewboss:chat:viewer_name';
 const INTERNAL_NOTIFY_RE = /^(run|task|team|member):/;
 
 export function teamThreadId(teamId) {
@@ -44,35 +41,6 @@ export function formatSessionTitle(notify) {
   segment = segment.split(/[\\/]/).filter(Boolean).at(-1) ?? segment;
   segment = segment.replace(/\.[^.]*$/, '').replace(/^claude-/, '');
   return `Session ${segment || 'interactive'}`.slice(0, 28);
-}
-
-export function sanitizeViewerName(raw) {
-  const cleaned = String(raw ?? '')
-    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 80)
-    .trim();
-  return cleaned || DEFAULT_VIEWER_NAME;
-}
-
-export function getViewerName(storage) {
-  try {
-    const stored = storage?.getItem?.(VIEWER_KEY);
-    return stored ? sanitizeViewerName(stored) : DEFAULT_VIEWER_NAME;
-  } catch {
-    return DEFAULT_VIEWER_NAME;
-  }
-}
-
-export function setViewerName(storage, raw) {
-  const value = sanitizeViewerName(raw);
-  try {
-    storage?.setItem?.(VIEWER_KEY, value);
-  } catch {
-    /* Storage may be unavailable. */
-  }
-  return value;
 }
 
 // ---- Unread & activity storage helpers -------------------------------------------------
@@ -541,7 +509,7 @@ export function parseComposerInput({
   members = [],
   personas = [],
   sessionRunIds = null,
-  viewerName = DEFAULT_VIEWER_NAME,
+  viewerName = 'user',
 } = {}) {
   const raw = String(text ?? '');
   const trimmed = raw.trim();
@@ -552,7 +520,7 @@ export function parseComposerInput({
     return { ok: false, error: 'Select a thread first.' };
   }
 
-  const author = sanitizeViewerName(viewerName);
+  const author = String(viewerName ?? '').trim() || 'user';
   const found = findMentions(raw, { members, teams, personas });
   const body = stripMentions(raw, found);
   const allowedSessionRuns = sessionRunIds instanceof Set

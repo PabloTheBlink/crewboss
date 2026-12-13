@@ -127,8 +127,9 @@ export function loadPersona(name, personasDir, root, { mod = null, skillsRoot = 
   };
   const allowedTools = toolList('allowed_tools');
   const disallowedTools = toolList('disallowed_tools');
+  const approval = toolList('approval');
 
-  return { name: mod ? `${mod}/${name}` : personaName, mod, skillsRoot, size: metadata.size, mode, skills, preflight, dir, allowedTools, disallowedTools, body };
+  return { name: mod ? `${mod}/${name}` : personaName, mod, skillsRoot, size: metadata.size, mode, skills, preflight, dir, allowedTools, disallowedTools, approval, body };
 }
 
 /** Replace a persona file's body, keeping its front matter block exactly as it was. */

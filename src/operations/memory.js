@@ -17,10 +17,10 @@ export const MEMORY_OPERATIONS = [
       method: 'POST',
       path: '/api/memory',
       status: 201,
-      input: (_, __, body) => ({
+      input: (_, __, body, ctx) => ({
         ...body,
         ...(typeof body.text === 'string' ? { text: body.text.trim() } : {}),
-        ...(body.author === undefined ? { author: 'web' } : {}),
+        ...(body.author === undefined && ctx?.actor?.authenticated ? { author: ctx.actor.name } : {}),
       }),
     },
     cli: {
@@ -29,7 +29,9 @@ export const MEMORY_OPERATIONS = [
       format: (note) => `${note.id}\n`,
     },
     handler: (ctx, a) => ctx.store.addMemory({
-      scope: a.scope ?? 'global', text: a.text, author: a.author ?? ctx.env?.USER ?? '',
+      scope: a.scope ?? 'global',
+      text: a.text,
+      author: a.author ?? (ctx.actor?.authenticated ? ctx.actor.name : (ctx.env?.USER ?? '')),
     }),
   },
   {
