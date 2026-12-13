@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { loadConfig, validateUi } from './config.js';
 import { startChannelDelivery } from './channels.js';
@@ -29,6 +30,7 @@ export { MAX_ANSWER_BYTES, readCapped, taskFromPrompt };
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
 export const COOKIE_NAME = 'crewboss_token';
+export const ADMIN_DIR = path.resolve(fileURLToPath(new URL('../admin', import.meta.url)));
 /** The session cookie lasts 30 days; a new token (restart without CREWBOSS_TOKEN) invalidates it anyway. */
 export const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
 const STATIC_TYPES = new Map(Object.entries({
@@ -212,22 +214,17 @@ function authorized(req, ctx) {
   return sameSecret(cookieValue(req.headers.cookie, COOKIE_NAME), ctx.token);
 }
 
-function serveStatic(req, res, url, ctx) {
-  ctx.refreshConfig();
-  const rawPath = req.url.split('?', 1)[0];
-  if (rawPath === '/' && (req.method === 'GET' || req.method === 'HEAD') && sameSecret(url.searchParams.get('token'), ctx.token)) {
-    const secure = ctx.origin.startsWith('https:') ? '; Secure' : '';
-    return send(res, 303, '', {
-      Location: '/',
-      'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(ctx.token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${COOKIE_MAX_AGE}${secure}`,
-    });
-  }
-  if (!ctx.uiPath) {
-    if (rawPath === '/' && req.method === 'GET') return sendJson(res, 200, { name: 'crewboss', api: '/api/', ui: null });
-    return sendJson(res, 404, { error: 'not found' });
-  }
+function setSessionCookieRedirect(res, location, ctx) {
+  const secure = ctx.origin.startsWith('https:') ? '; Secure' : '';
+  return send(res, 303, '', {
+    Location: location,
+    'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(ctx.token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${COOKIE_MAX_AGE}${secure}`,
+  });
+}
+
+function serveStaticDir(req, res, rawSubPath, rootPath, realRootPath) {
   let pathname;
-  try { pathname = decodeURIComponent(rawPath); } catch { return sendJson(res, 404, { error: 'not found' }); }
+  try { pathname = decodeURIComponent(rawSubPath); } catch { return sendJson(res, 404, { error: 'not found' }); }
   const segments = pathname.split('/').slice(1);
   if (!pathname.startsWith('/') || pathname.includes('\\') || segments.some((s) => s.startsWith('.') || s === '')) {
     if (pathname !== '/') return sendJson(res, 404, { error: 'not found' });
@@ -235,18 +232,46 @@ function serveStatic(req, res, url, ctx) {
   const relative = pathname === '/' ? 'index.html' : segments.join('/');
   const type = STATIC_TYPES.get(path.extname(relative).toLowerCase());
   if (!type) return sendJson(res, 404, { error: 'not found' });
-  const file = path.resolve(ctx.uiPath, relative);
-  if (!file.startsWith(`${ctx.uiPath}${path.sep}`)) return sendJson(res, 404, { error: 'not found' });
+  const file = path.resolve(rootPath, relative);
+  if (!file.startsWith(`${rootPath}${path.sep}`)) return sendJson(res, 404, { error: 'not found' });
   let real;
   try {
     real = fs.realpathSync(file);
-    if (!real.startsWith(`${ctx.uiRealPath}${path.sep}`) || !fs.statSync(real).isFile()) {
+    if (!real.startsWith(`${realRootPath}${path.sep}`) || !fs.statSync(real).isFile()) {
       return sendJson(res, 404, { error: 'not found' });
     }
   } catch { return sendJson(res, 404, { error: 'not found' }); }
   if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
   const body = fs.readFileSync(real);
   return send(res, 200, req.method === 'HEAD' ? '' : body, { 'Content-Type': type });
+}
+
+function serveAdmin(req, res, rawPath, url, ctx) {
+  if ((rawPath === '/admin' || rawPath === '/admin/') && (req.method === 'GET' || req.method === 'HEAD') && sameSecret(url.searchParams.get('token'), ctx.token)) {
+    return setSessionCookieRedirect(res, '/admin/', ctx);
+  }
+  if (!authorized(req, ctx)) return sendJson(res, 401, { error: 'missing or invalid token' });
+  if (rawPath === '/admin') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
+    return send(res, 301, '', { Location: '/admin/' });
+  }
+  return serveStaticDir(req, res, rawPath.slice('/admin'.length), ctx.adminPath, ctx.adminRealPath);
+}
+
+function serveStatic(req, res, url, ctx) {
+  ctx.refreshConfig();
+  const rawPath = req.url.split('?', 1)[0];
+  if (rawPath === '/admin' || rawPath.startsWith('/admin/')) {
+    return serveAdmin(req, res, rawPath, url, ctx);
+  }
+  if (rawPath === '/' && (req.method === 'GET' || req.method === 'HEAD') && sameSecret(url.searchParams.get('token'), ctx.token)) {
+    return setSessionCookieRedirect(res, '/', ctx);
+  }
+  if (!ctx.uiPath) {
+    if (rawPath === '/' && req.method === 'GET') return sendJson(res, 200, { name: 'crewboss', api: '/api/', ui: null });
+    return sendJson(res, 404, { error: 'not found' });
+  }
+  return serveStaticDir(req, res, rawPath, ctx.uiPath, ctx.uiRealPath);
 }
 
 async function handle(req, res, ctx) {
@@ -361,6 +386,7 @@ export async function startServer(config, {
   channelOptions = {},
   streamOptions = {},
   clock = undefined,
+  adminDir = ADMIN_DIR,
   createServer = http.createServer,
 } = {}) {
   const effectiveClock = clock ?? channelOptions.clock ?? schedulerOptions.clock ?? serviceOptions.clock ?? Date.now;
@@ -368,6 +394,8 @@ export async function startServer(config, {
   const port = config.server?.port ?? DEFAULT_PORT;
   const publicUrl = config.server?.public_url ?? null;
   const uiPath = validateUi(config.uiValue, config.root, config.mods);
+  const adminPath = path.resolve(adminDir);
+  const adminRealPath = fs.realpathSync(adminPath);
   const tokenDisabled = noToken || env.CREWBOSS_NO_TOKEN === '1';
   const tokenRequired = !tokenDisabled && (Boolean(publicUrl) || !isLoopback(host));
   const configuredToken = token || env.CREWBOSS_TOKEN || null;
@@ -403,6 +431,8 @@ export async function startServer(config, {
     config,
     uiPath,
     uiRealPath: uiPath ? fs.realpathSync(uiPath) : null,
+    adminPath,
+    adminRealPath,
     store: db,
     syncExtensions,
     syncSpawn,

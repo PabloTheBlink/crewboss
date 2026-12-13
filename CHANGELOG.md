@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Built-in admin panel shipped in `admin/` and served always at `/admin/` (`/admin` redirects to `/admin/`), independent of the optional `ui` setting, under the same `Host`, `Origin`, self-only CSP, and token authentication rules. Navigation, list tables, detail views, and write forms are generated from `GET /api/schema`, with purpose-built views for Overview (`status`, `doctor`, and live running rounds), Team conversation, Run logs/events, Config JSON editing, and two-step Mod plan/apply, updated live over a single `/api/stream` EventSource.
 - `GET /api/schema` returns the machine-readable operations registry derived directly from `OPERATIONS` (including `group` and `view` hints).
 - `GET /api/stream` serves live Server-Sent Events (`message`, `run`, `delivery`) from a shared 1-second store poller with monotonic `Last-Event-ID` resume and 25-second heartbeats.
 - Registry operations (CLI, MCP, and HTTP): `config_get`/`config_set`, `run_log`, `doctor`, and `mod_list`/`mod_search`/`mod_add`/`mod_update`/`mod_remove`/`mod_install` (with explicit `confirm: true` for mutating mod operations).

@@ -28,6 +28,7 @@
     "crewboss": "bin/crewboss.js"
   },
   "files": [
+    "admin",
     "bin",
     "src"
   ],

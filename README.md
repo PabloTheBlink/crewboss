@@ -103,6 +103,8 @@ crewboss install   # Linux (systemd) or macOS (launchd): installs one always-on 
 
 `serve` checks due work at startup and every 60 seconds, and immediately after API writes that create work. It also supervises activated mod services and channels, delivers outbound messages every 2 seconds, and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them. Use `crewboss status` and `crewboss doctor` to inspect serve health and workspace diagnostics; the HTTP API also exposes `/api/schema` (derived from the operations registry), `/api/stream` (live SSE for messages, runs, and deliveries), and `/api/config`, `/api/mods`, and `/api/runs/:id/log`.
 
+To use the built-in admin panel, open `<url>/admin/` in your browser (available whenever `crewboss serve` is running, whether or not a custom `ui` is configured).
+
 ## Mods: a tiny channel
 
 Put this manifest in `.crewboss/mods/echo/crewboss-mod.json` and the script beside it:
