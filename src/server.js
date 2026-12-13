@@ -14,8 +14,9 @@ import http from 'node:http';
 import path from 'node:path';
 
 import { loadConfig, validateUi } from './config.js';
+import { startChannelDelivery } from './channels.js';
 import { SyncError, UnsupportedError } from './errors.js';
-import { buildHttpRoutes, OperationError, ParamsError } from './operations.js';
+import { buildHttpRoutes, OperationError, ParamsError, serveOperationContext } from './operations.js';
 import { spawnMemberRun, spawnTaskRun, spawnTeamRun, syncConfigTasks } from './recurring.js';
 import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './rundir.js';
 import { openStore } from './store.js';
@@ -198,21 +199,8 @@ async function readJson(req) {
 
 /** Generate all HTTP API routes directly from the shared operations registry. */
 export function makeRoutes(ctx) {
-  const taskCache = new Map();
-  return buildHttpRoutes(() => ({
-    config: ctx.config,
-    store: ctx.store,
-    syncExtensions: ctx.syncExtensions,
-    syncSpawn: ctx.syncSpawn,
-    syncKill: ctx.syncKill,
-    taskCache,
-    spawn: ctx.spawn ?? nodeSpawn,
-    spawnTask: ctx.spawnTask,
-    spawnTeam: ctx.spawnTeam,
-    spawnMember: ctx.spawnMember,
-    env: ctx.env ?? process.env,
-    stderr: ctx.stderr ?? process.stderr,
-  }));
+  const taskCache = ctx.taskCache ?? new Map();
+  return buildHttpRoutes(() => serveOperationContext({ ...ctx, taskCache }));
 }
 
 function authorized(req, ctx) {
@@ -288,7 +276,6 @@ async function handle(req, res, ctx) {
   const result = await route[2](params, url.searchParams, body, {});
   const [status, value] = Array.isArray(result) && typeof result[0] === 'number' ? result : [200, result];
   sendJson(res, status, value);
-  if (status < 400 && route[3]) ctx.triggerScheduler?.();
 }
 
 function configMtime(file) {
@@ -348,6 +335,7 @@ export async function startServer(config, {
   stderr = process.stderr,
   schedulerOptions = {},
   serviceOptions = {},
+  channelOptions = {},
   createServer = http.createServer,
 } = {}) {
   const host = config.server?.host ?? DEFAULT_HOST;
@@ -366,6 +354,7 @@ export async function startServer(config, {
   syncConfigTasks(db, config);
   let scheduler;
   let services;
+  let channels;
   let configStamp = configMtime(config.path);
   const ctx = {
     config,
@@ -382,7 +371,9 @@ export async function startServer(config, {
     spawnTeam,
     spawnMember,
     spawn,
+    taskCache: new Map(),
     stderr,
+    clock: channelOptions.clock ?? Date.now,
     /**
      * Reload crewboss.json when it changed on disk, so new recurring tasks or sync config show up
      * without restarting. An invalid file keeps the last good config and is reported once.
@@ -426,7 +417,9 @@ export async function startServer(config, {
     if (!store) db.close();
     throw err;
   }
-  services = superviseServices(config, { env, stderr, ...serviceOptions });
+  channels = startChannelDelivery(ctx, { stderr, ...channelOptions });
+  services = superviseServices(config, { env, stderr, ...serviceOptions,
+    onChannelStart: (channel, child) => channels.attach(channel, child) });
   scheduler = startScheduler(config, { store: db, env, stderr, beforePass: ctx.refreshConfig, ...schedulerOptions });
   const actualPort = server.address().port;
   const addresses = allowedAddresses({ host, port: actualPort, publicUrl: publicOrigin });
@@ -441,6 +434,7 @@ export async function startServer(config, {
     uiPath: ctx.uiPath,
     url: secret && tokenRequired ? `${ctx.origin}/?token=${encodeURIComponent(secret)}` : ctx.origin,
     close: async () => {
+      await channels.stop();
       await scheduler.stop();
       await services.stop();
       await new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });

@@ -6,7 +6,7 @@ import { recordFinished } from './events.js';
 import { acquireLock, isLockHeld } from './lock.js';
 import { isBriefDue } from './prompts.js';
 import {
-  deliverMessages, isTaskDue, spawnMemberRun, spawnTaskRun, spawnTeamRun, syncConfigTasks,
+  isTaskDue, spawnMemberRun, spawnTaskRun, spawnTeamRun, syncConfigTasks,
 } from './recurring.js';
 import { openStore } from './store.js';
 import { flushOutbox, pullSync } from './sync/index.js';
@@ -83,8 +83,6 @@ export async function schedulerPass(config, options = {}) {
         db.setMeta('last_tidy_at', nowIso);
       }
     }
-    await deliverMessages(config, db, options);
-
     // Child agents queued from a sandboxed run are launched by the unsandboxed scheduler.
     launchQueuedAgents(config, db, { spawn: options.agentSpawn ?? options.spawn, env: options.env, stderr, now });
 

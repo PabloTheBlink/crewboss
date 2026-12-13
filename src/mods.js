@@ -154,6 +154,7 @@ function summary(dir, manifest, sha, source) {
       ...(t.schedule ? { schedule: t.schedule } : t.every_minutes ? { every_minutes: t.every_minutes } : {}),
       mode: t.mode ?? 'read', ...(t.collect ? { collect: t.collect, runsCommands: true } : {}) })),
     services: (manifest.services ?? []).map((s) => ({ name: s.name, description: s.description ?? '', command: s.command, runsCommands: true })),
+    channels: (manifest.channels ?? []).map((c) => ({ name: c.name, description: c.description ?? '', command: c.command, runsCommands: true })),
     ui: manifest.ui ?? null };
 }
 function displaySummary(item, stdout) {
@@ -165,6 +166,8 @@ function displaySummary(item, stdout) {
   }
   stdout.write('Services:\n');
   for (const service of item.services) stdout.write(`  ${service.name}: ${service.description}\n    runs commands: ${JSON.stringify(service.command)}\n`);
+  stdout.write('Channels:\n');
+  for (const channel of item.channels) stdout.write(`  ${channel.name}: ${channel.description}\n    runs commands: ${JSON.stringify(channel.command)}\n`);
   stdout.write(`UI: ${item.ui ?? 'none'}\n`);
 }
 async function confirm({ yes, stdin, stderr, action = 'Install' }) {
@@ -230,8 +233,13 @@ function diffManifest(oldManifest, next) {
   const changedServices = (next.services ?? []).filter((service) => oldServices.includes(service.name) &&
     JSON.stringify(oldManifest.services.find((old) => old.name === service.name).command) !== JSON.stringify(service.command))
     .map((service) => ({ name: service.name, from: oldManifest.services.find((old) => old.name === service.name).command, to: service.command, runsCommands: true }));
+  const oldChannels = (oldManifest.channels ?? []).map((c) => c.name);
+  const newChannels = (next.channels ?? []).map((c) => c.name);
+  const changedChannels = (next.channels ?? []).filter((channel) => oldChannels.includes(channel.name) &&
+    JSON.stringify(oldManifest.channels.find((old) => old.name === channel.name).command) !== JSON.stringify(channel.command))
+    .map((channel) => ({ name: channel.name, from: oldManifest.channels.find((old) => old.name === channel.name).command, to: channel.command, runsCommands: true }));
   return { personas: diff(oldManifest._personas ?? [], next._personas ?? []), tasks: diff(oldNames, newNames),
-    services: diff(oldServices, newServices), changedCollect, changedServices };
+    services: diff(oldServices, newServices), channels: diff(oldChannels, newChannels), changedCollect, changedServices, changedChannels };
 }
 
 export async function runModCommand(config, action, args, {
@@ -254,10 +262,10 @@ export async function runModCommand(config, action, args, {
         const dir = path.join(base, name);
         const installed = isFile(path.join(dir, 'crewboss-mod.json'));
         return { name, source: entry.source ?? null, commit: entry.commit?.slice(0, 12) ?? null,
-          installed, description: installed ? manifestAt(dir).description ?? '' : '', enabledTasks: entry.tasks ?? [], enabledServices: entry.services ?? [] };
+          installed, description: installed ? manifestAt(dir).description ?? '' : '', enabledTasks: entry.tasks ?? [], enabledServices: entry.services ?? [], enabledChannels: entry.channels ?? [] };
       });
       if (args.json) emit(items);
-      else for (const item of items) emit(`${item.name}  ${item.commit ?? '-'}  ${item.installed ? 'installed' : 'missing'}  ${item.source ?? '-'}  ${item.description}  tasks: ${item.enabledTasks.join(', ') || 'none'}  services: ${item.enabledServices.join(', ') || 'none'}`);
+      else for (const item of items) emit(`${item.name}  ${item.commit ?? '-'}  ${item.installed ? 'installed' : 'missing'}  ${item.source ?? '-'}  ${item.description}  tasks: ${item.enabledTasks.join(', ') || 'none'}  services: ${item.enabledServices.join(', ') || 'none'}  channels: ${item.enabledChannels.join(', ') || 'none'}`);
       return 0;
     }
     if (action === 'add') {
@@ -281,7 +289,7 @@ export async function runModCommand(config, action, args, {
         catch (err) { fs.renameSync(target, temp); throw err; }
         const team = importExportedTeam(config, target);
         emit(args.json ? { status: 'installed', ...review, ...(team ? { team: team.team.name } : {}) }
-          : `Installed ${name} at ${sha}.${team ? ` Imported team ${team.team.name}.` : ''} Tasks and services are disabled. To enable them, add names to mods.${name}.tasks or mods.${name}.services in crewboss.json, then run crewboss install.`);
+          : `Installed ${name} at ${sha}.${team ? ` Imported team ${team.team.name}.` : ''} Tasks, services, and channels are disabled. Enable them in mods.${name}.tasks, mods.${name}.services, or mods.${name}.channels in crewboss.json, then run crewboss install.`);
         return 0;
       } finally { fs.rmSync(temp, { recursive: true, force: true }); }
     }
@@ -328,6 +336,7 @@ export async function runModCommand(config, action, args, {
       if (data.ui === `mod:${name}`) throw new Error(`mod ${name} is used by ui; change ui first`);
       if (mods[name].tasks?.length) throw new Error(`mod ${name} has enabled tasks; remove mods.${name}.tasks first`);
       if (mods[name].services?.length) throw new Error(`mod ${name} has enabled services; remove mods.${name}.services first`);
+      if (mods[name].channels?.length) throw new Error(`mod ${name} has enabled channels; remove mods.${name}.channels first`);
       if (!await confirm({ ...args, stdin, stderr, action: 'Remove' })) { emit('Cancelled.'); return 0; }
       const retired = path.join(base, `.remove-${name}-${process.pid}`);
       if (fs.existsSync(dir)) fs.renameSync(dir, retired);
@@ -364,14 +373,18 @@ export async function runModCommand(config, action, args, {
     const changes = diffManifest(oldManifest, nextManifest);
     const commits = await git(['log', '--oneline', `${old}..${sha}`], dir);
     const review = { name, source: mods[name].source, from: old, to: sha, commits, changes,
-      services: (nextManifest.services ?? []).map((service) => ({ name: service.name, description: service.description ?? '', command: service.command, runsCommands: true })) };
+      services: (nextManifest.services ?? []).map((service) => ({ name: service.name, description: service.description ?? '', command: service.command, runsCommands: true })),
+      channels: (nextManifest.channels ?? []).map((channel) => ({ name: channel.name, description: channel.description ?? '', command: channel.command, runsCommands: true })) };
     if (args.json) emit({ review }); else {
       stdout.write(`Update ${name}: ${old} -> ${sha}\n${commits}\n`);
       stdout.write(`Personas: +${changes.personas.added.join(', ')} -${changes.personas.removed.join(', ')}\n`);
       stdout.write(`Tasks: +${changes.tasks.added.join(', ')} -${changes.tasks.removed.join(', ')}\n`);
       stdout.write(`Services: +${changes.services.added.join(', ')} -${changes.services.removed.join(', ')}\n`);
       for (const service of review.services) stdout.write(`  ${service.name}: runs commands: ${JSON.stringify(service.command)}\n`);
+      stdout.write(`Channels: +${changes.channels.added.join(', ')} -${changes.channels.removed.join(', ')}\n`);
+      for (const channel of review.channels) stdout.write(`  ${channel.name}: runs commands: ${JSON.stringify(channel.command)}\n`);
       for (const service of changes.changedServices) stdout.write(`Changed service ${service.name}: ${JSON.stringify(service.from)} -> ${JSON.stringify(service.to)} (runs commands)\n`);
+      for (const channel of changes.changedChannels) stdout.write(`Changed channel ${channel.name}: ${JSON.stringify(channel.from)} -> ${JSON.stringify(channel.to)} (runs commands)\n`);
       for (const item of changes.changedCollect) stdout.write(`Changed collect ${item.name}: ${item.from ?? '(none)'} -> ${item.to ?? '(none)'} (runs commands)\n`);
     }
     if (!await confirm({ ...args, stdin, stdout, stderr })) { emit(args.json ? { status: 'cancelled' } : 'Cancelled.'); return 0; }

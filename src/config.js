@@ -16,12 +16,12 @@ export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'sync', 'quota', 'channel', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods', 'policy', 'server',
+  'tiers', 'sync', 'quota', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods', 'policy', 'server',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
-const MOD_KEYS = new Set(['name', 'description', 'personas', 'tasks', 'services', 'ui']);
-const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'tasks', 'services']);
+const MOD_KEYS = new Set(['name', 'description', 'personas', 'tasks', 'services', 'channels', 'ui']);
+const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'tasks', 'services', 'channels']);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v === undefined ? 'undefined' : JSON.stringify(v));
@@ -148,17 +148,6 @@ export function loadQuota(data) {
     command: validateCommand(data.command, 'quota'),
     timeout_seconds: validateTimeout(data.timeout_seconds, 30, 'quota'),
   };
-}
-
-export function loadChannel(data) {
-  if (data == null) return null;
-  if (!isObject(data)) throw new ConfigError('channel must be null or an object');
-  const unknown = unknownKeys(data, new Set(['command', 'options', 'timeout_seconds']));
-  if (unknown.length) throw new ConfigError(`channel: unknown keys: ${unknown.join(', ')}`);
-  const options = data.options ?? {};
-  if (!isObject(options)) throw new ConfigError('channel: options must be an object');
-  return { command: validateCommand(data.command, 'channel'), options,
-    timeout_seconds: validateTimeout(data.timeout_seconds, 30, 'channel') };
 }
 
 // ---- Policy (today's hardcoded prompt/round numbers, configurable with the same defaults) ----
@@ -374,13 +363,15 @@ function insideMod(modDir, value, where, { directory = false } = {}) {
   return resolved;
 }
 
-/** Load installed mods and activate only the tasks and services named in crewboss.json. */
+/** Load installed mods and activate only the named tasks, services, and channels. */
 export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) {
   if (!isObject(data)) throw new ConfigError('mods must be an object');
   const mods = {};
   const tasks = [...workspaceTasks];
   const services = [];
+  const channels = [];
   const serviceUnits = new Set();
+  const channelNames = new Set();
   const names = new Set(tasks.map((task) => task.name));
   for (const [name, settings] of Object.entries(data)) {
     if (!NAME_RE.test(name)) throw new ConfigError(`invalid mod name: ${show(name)}`);
@@ -393,19 +384,20 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
     const selection = (key) => {
       const selected = key in settings ? settings[key] : [];
       if (!Array.isArray(selected) || !selected.every((item) => typeof item === 'string' && NAME_RE.test(item)) || new Set(selected).size !== selected.length) {
-        throw new ConfigError(`mod ${name}: ${key} must be a list of unique ${key === 'tasks' ? 'task' : 'service'} names`);
+        throw new ConfigError(`mod ${name}: ${key} must be a list of unique ${key.slice(0, -1)} names`);
       }
       return selected;
     };
     const selected = selection('tasks');
     const selectedServices = selection('services');
+    const selectedChannels = selection('channels');
     if (skipMods) continue;
     const dir = path.join(root, '.crewboss', 'mods', name);
     const manifestPath = path.join(dir, 'crewboss-mod.json');
     if (!isDir(dir) || !isFile(manifestPath)) {
       throw new ConfigError(`mod ${name} is not installed at ${dir}; run \`crewboss mod install\``);
     }
-    const { manifest, personasDir, uiDir, declared, declaredServices } = validateModManifest(dir, name);
+    const { manifest, personasDir, uiDir, declared, declaredServices, declaredChannels } = validateModManifest(dir, name);
     for (const item of selected) {
       const task = declared.find((entry) => entry.name === item);
       if (!task) throw new ConfigError(`mod ${name}: unknown task ${show(item)}`);
@@ -428,10 +420,18 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
       serviceUnits.add(qualified);
       services.push({ ...service, name: qualified, mod: name, modDir: dir });
     }
+    for (const item of selectedChannels) {
+      const channel = declaredChannels.find((entry) => entry.name === item);
+      if (!channel) throw new ConfigError(`mod ${name}: unknown channel ${show(item)}`);
+      const qualified = `${name}-${item}`;
+      if (channelNames.has(qualified)) throw new ConfigError(`mod ${name}: channel name clash: ${qualified}`);
+      channelNames.add(qualified);
+      channels.push({ ...channel, name: qualified, mod: name, modDir: dir });
+    }
     mods[name] = { name, dir, description: manifest.description ?? '', personasDir, uiDir, tasks: declared,
-      services: declaredServices, source: settings.source ?? null, commit: settings.commit ?? null };
+      services: declaredServices, channels: declaredChannels, source: settings.source ?? null, commit: settings.commit ?? null };
   }
-  return { mods, tasks, services };
+  return { mods, tasks, services, channels };
 }
 
 /** Validate one installed checkout with the same rules used by loadConfig. */
@@ -458,23 +458,28 @@ export function validateModManifest(dir, name) {
   for (const task of declared) {
     if (task.prompt) insideMod(dir, task.prompt, `mod ${name}: task '${task.name}' prompt`);
   }
-  const rawServices = 'services' in manifest ? manifest.services : [];
-  if (!Array.isArray(rawServices)) throw new ConfigError(`mod ${name}: services must be a list`);
-  const serviceNames = new Set();
-  const declaredServices = rawServices.map((service) => {
-    if (!isObject(service)) throw new ConfigError(`mod ${name}: service must be an object`);
-    const unknownService = unknownKeys(service, new Set(['name', 'description', 'command']));
-    if (unknownService.length) throw new ConfigError(`mod ${name}: unknown service keys: ${unknownService.join(', ')}`);
-    if (typeof service.name !== 'string' || !NAME_RE.test(service.name) || serviceNames.has(service.name)) {
-      throw new ConfigError(`mod ${name}: invalid or duplicate service name: ${show(service.name)}`);
-    }
-    serviceNames.add(service.name);
-    if ('description' in service && typeof service.description !== 'string') throw new ConfigError(`mod ${name}: service ${service.name}: description must be a string`);
-    const command = validateCommand(service.command, `mod ${name}: service ${service.name}`).map((arg) =>
-      arg.startsWith('./') ? insideMod(dir, arg, `mod ${name}: service ${service.name} command`) : arg);
-    return { ...service, command };
-  });
-  return { manifest, personasDir, uiDir, declared, declaredServices };
+  const declarations = (kind) => {
+    const entries = kind in manifest ? manifest[kind] : [];
+    if (!Array.isArray(entries)) throw new ConfigError(`mod ${name}: ${kind} must be a list`);
+    const seen = new Set();
+    return entries.map((entry) => {
+      const label = kind.slice(0, -1);
+      if (!isObject(entry)) throw new ConfigError(`mod ${name}: ${label} must be an object`);
+      const unknown = unknownKeys(entry, new Set(['name', 'description', 'command']));
+      if (unknown.length) throw new ConfigError(`mod ${name}: unknown ${label} keys: ${unknown.join(', ')}`);
+      if (typeof entry.name !== 'string' || !NAME_RE.test(entry.name) || seen.has(entry.name)) {
+        throw new ConfigError(`mod ${name}: invalid or duplicate ${label} name: ${show(entry.name)}`);
+      }
+      seen.add(entry.name);
+      if ('description' in entry && typeof entry.description !== 'string') throw new ConfigError(`mod ${name}: ${label} ${entry.name}: description must be a string`);
+      const command = validateCommand(entry.command, `mod ${name}: ${label} ${entry.name}`).map((arg) =>
+        arg.startsWith('./') ? insideMod(dir, arg, `mod ${name}: ${label} ${entry.name} command`) : arg);
+      return { ...entry, command };
+    });
+  };
+  const declaredServices = declarations('services');
+  const declaredChannels = declarations('channels');
+  return { manifest, personasDir, uiDir, declared, declaredServices, declaredChannels };
 }
 
 /**
@@ -555,7 +560,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
   const root = resolveRoot(data, configPath);
   const unitPrefix = optionalString(data, 'unit_prefix', 'crewboss-');
   if (!/^[A-Za-z0-9_.-]+$/.test(unitPrefix)) throw new ConfigError(`unit_prefix has invalid characters: ${show(unitPrefix)}`);
-  const { mods, tasks, services } = loadMods(data.mods ?? {}, root, loadTasks(data.tasks ?? [], root), { skipMods });
+  const { mods, tasks, services, channels } = loadMods(data.mods ?? {}, root, loadTasks(data.tasks ?? [], root), { skipMods });
   const memoryMaxBytes = data.memory_max_bytes ?? 8192;
   if (!Number.isInteger(memoryMaxBytes) || memoryMaxBytes < 0 || memoryMaxBytes > MAX_MEMORY_BYTES) {
     throw new ConfigError(`memory_max_bytes must be an integer between 0 and ${MAX_MEMORY_BYTES}`);
@@ -587,8 +592,8 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     tasks,
     tidy: data.tidy ?? {},
     quota: loadQuota(data.quota),
-    channel: loadChannel(data.channel),
     services,
+    channels,
     mods,
     memoryMaxBytes,
     rememberAnswers: data.memory?.remember_answers ?? true,

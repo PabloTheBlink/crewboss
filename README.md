@@ -101,7 +101,29 @@ Message the team directly at any time — `crewboss team say Platform "What ship
 crewboss install   # Linux (systemd) or macOS (launchd): installs one always-on `serve` service
 ```
 
-`serve` checks due work at startup and every 60 seconds, and immediately after API writes that create work. It also supervises activated mod services and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them.
+`serve` checks due work at startup and every 60 seconds, and immediately after API writes that create work. It also supervises activated mod services and channels, delivers outbound messages every 2 seconds, and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them.
+
+## Mods: a tiny channel
+
+Put this manifest in `.crewboss/mods/echo/crewboss-mod.json` and the script beside it:
+
+```json
+{"name":"echo","channels":[{"name":"stdout","command":["node","./channel.mjs"]}]}
+```
+
+```js
+// channel.mjs: send incoming messages to stderr for this minimal local example.
+import readline from 'node:readline';
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const request = JSON.parse(line);
+  if (request.type === 'send') {
+    process.stderr.write(`${request.message.text}\n`);
+    process.stdout.write(`${JSON.stringify({ type: 'sent', id: request.id, ref: null })}\n`);
+  }
+}
+```
+
+Activate it with `"mods": {"echo": {"channels": ["stdout"]}}` in `crewboss.json`. Channel stdout carries protocol JSON only; stderr goes to the channel log.
 
 ## Everything else
 

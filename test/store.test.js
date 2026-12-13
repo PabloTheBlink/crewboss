@@ -21,7 +21,7 @@ test('migration 31 defaults existing messages to system origin', () => {
   const team = db.createTeam({ name: 'Research' }, '2026-12-07T10:00:00.000Z');
   db.db.prepare(`INSERT INTO messages (owner_kind, owner_id, direction, kind, text, at)
     VALUES ('team', ?, 'in', 'message', 'Existing message', '2026-12-07T10:00:00.000Z')`).run(team.id);
-  assert.equal(migrate(db.db, MIGRATIONS), 31);
+  assert.equal(migrate(db.db, MIGRATIONS), MIGRATIONS.at(-1).version);
   assert.equal(db.db.prepare("SELECT origin FROM messages WHERE text = 'Existing message'").get().origin, 'system');
   db.close();
 });

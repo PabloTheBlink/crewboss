@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 import { runAgent } from '../src/agent.js';
-import { loadChannel, loadConfig } from '../src/config.js';
+import { loadConfig } from '../src/config.js';
 import { ConfigError } from '../src/errors.js';
 import { deliverToOwner } from '../src/events.js';
 import { renderPlist } from '../src/launchd.js';
@@ -22,7 +22,7 @@ import { MIGRATIONS, ORPHAN_SUMMARY, isRecurringTask, migrate, openStore } from 
 import { schedulerPass } from '../src/scheduler.js';
 import { renderUnits } from '../src/units.js';
 import {
-  RECURRING_TASK, answerWith, fakeLaunch, fakeSyncExtension, json, makeTaskWorkspace, makeWorkspace, pluginSpawn, runCli, sink, tmpDir,
+  RECURRING_TASK, answerWith, fakeLaunch, fakeSyncExtension, makeTaskWorkspace, makeWorkspace, runCli, sink, tmpDir,
 } from './helpers.js';
 
 const at = '2026-12-06T10:00:00.000Z';
@@ -1287,22 +1287,17 @@ test('task messages after returns only newer messages in order and respects limi
   f.db.close();
 });
 
-// 50. duty say --ref routes replies and rejects unknown refs
-test('task say --ref routes replies and rejects unknown refs', async () => {
-  const f = taskFixture(); const first = addTask(f.db, f.member); const second = addTask(f.db, f.member);
-  const outbound = f.db.deliver('task', second.id, { direction: 'out', kind: 'question', text: 'Continue?', at });
-  f.db.markMessageDelivered(outbound.id, 'external-2', at);
+// 50. Listener-only routing flags are rejected.
+test('task say rejects removed --ref routing flag', async () => {
+  const f = taskFixture(); const task = addTask(f.db, f.member);
+  const stderr = sink();
+  assert.equal(await runCli(['task', 'say', '--ref', 'external-2', 'Yes'],
+    { cwd: f.root, store: f.db, stdout: sink(), stderr }), 2);
+  assert.match(stderr.text(), /Unknown option|unknown option/i);
+  assert.equal(await runCli(['team', 'say', '--ref', 'external-2', 'Yes'],
+    { cwd: f.root, store: f.db, stdout: sink(), stderr: sink() }), 2);
+  assert.equal(f.db.listMessages('task', task.id).length, 0);
   f.db.close();
-  const stdout = sink(); const stderr = sink();
-  assert.equal(await runCli(['task', 'say', '--ref', 'external-2', 'Yes', '--json'],
-    { cwd: f.root, stdout, stderr, now: clock }), 0, stderr.text());
-  assert.equal(JSON.parse(stdout.text()).owner_id, second.id);
-  const bad = sink();
-  assert.equal(await runCli(['task', 'say', '--ref', 'missing', 'No'], { cwd: f.root, stdout: sink(), stderr: bad }), 1);
-  assert.match(bad.text(), /ref not found/);
-  const db = openStore(f.root);
-  assert.equal(db.listMessages('task', first.id).length, 0);
-  db.close();
 });
 
 // 51. duty reports create outbound messages and questions suspend scheduler pass until say
@@ -1382,63 +1377,34 @@ test('recurring task reply during a run stays due and appears in the next round 
   f.db.close();
 });
 
-// 55. duty channel sends, stores refs, retries failures, and stays idle when absent
-test('recurring task channel sends, stores refs, retries failures, and stays idle when absent', async () => {
+// 55. Only serve delivers outbound messages.
+test('scheduler pass leaves outbound messages pending for serve channels', async () => {
   const f = taskFixture(); const task = addTask(f.db, f.member);
   f.db.setTaskStatus(task.id, 'paused', { now: at });
-  f.config.channel = { command: ['channel'], options: { room: 'test' }, timeout_seconds: 30 };
-  const message = f.db.deliver('task', task.id, { direction: 'out', kind: 'message', text: 'Hello', at });
-  let fails = true;
-  const spawn = pluginSpawn(() => (fails ? json({ error: 'unavailable' }) : json({ result: { ref: 'ref-1' } })));
-  const warning = sink();
-  await schedulerPass(f.config, { store: f.db, clock, channelSpawn: spawn, stderr: warning, stdout: sink() });
-  assert.match(warning.text(), /channel warning: unavailable/);
-  assert.equal(f.db.listMessages('task', task.id)[0].delivered_at, null);
-  fails = false;
-  await schedulerPass(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
-  const delivered = f.db.listMessages('task', task.id)[0];
-  assert.equal(delivered.ref, 'ref-1');
-  assert.equal(delivered.delivered_at, at);
-  assert.deepEqual(JSON.parse(spawn.calls[0].input), {
-    op: 'send', options: { room: 'test' },
-    args: { task: { id: task.id, title: task.title }, team: null, kind: 'message', text: 'Hello', message_id: message.id },
+  f.db.deliver('task', task.id, { direction: 'out', kind: 'message', text: 'Hello', at });
+  await schedulerPass(f.config, { store: f.db, clock, stdout: sink() });
+  assert.equal(f.db.undeliveredMessages().length, 1);
+  assert.equal(f.db.db.prepare('SELECT COUNT(*) AS n FROM message_deliveries').get().n, 0);
+  f.db.close();
+});
+
+// 56. Rounds persist outbound messages without delivering them.
+test('recurring task run stores outgoing messages for serve delivery', async () => {
+  const f = taskFixture(); const task = addTask(f.db, f.member);
+  await runRecurringTask(f.config, task, {
+    store: f.db, clock, launch: fakeLaunch({ answer: response({ messages: ['A finding'] }) }), stdout: sink(),
   });
-  f.config.channel = null;
-  f.db.deliver('task', task.id, { direction: 'out', kind: 'message', text: 'Stored only', at });
-  await schedulerPass(f.config, { store: f.db, clock, channelSpawn: spawn, stdout: sink() });
-  assert.equal(spawn.calls.length, 2);
+  assert.equal(f.db.listMessages('task', task.id)[0].text, 'A finding');
   assert.equal(f.db.undeliveredMessages().length, 1);
   f.db.close();
 });
 
-// 56. duty run delivers newly reported messages through the channel
-test('recurring task run delivers newly reported messages through the channel', async () => {
+// 57. Long outgoing text remains intact for serve delivery.
+test('long outgoing messages are logged and stored intact', async () => {
   const f = taskFixture(); const task = addTask(f.db, f.member);
-  f.config.channel = { command: ['channel'], options: {}, timeout_seconds: 30 };
-  const spawn = pluginSpawn(({ args }) => json({ result: { ref: `ref-${args.message_id}` } }));
-  await runRecurringTask(f.config, task, {
-    store: f.db, clock, launch: fakeLaunch({ answer: response({ messages: ['A finding'] }) }),
-    channelSpawn: spawn, stdout: sink(),
-  });
-  assert.equal(spawn.calls.length, 1);
-  const message = f.db.listMessages('task', task.id)[0];
-  assert.equal(message.ref, `ref-${message.id}`);
-  assert.equal(message.delivered_at, at);
-  f.db.close();
-});
-
-// 57. long outgoing messages are logged and delivered intact
-test('long outgoing messages are logged and delivered intact', async () => {
-  const f = taskFixture(); const task = addTask(f.db, f.member);
-  f.config.channel = { command: ['channel'], options: {}, timeout_seconds: 30 };
   const longText = 'x'.repeat(301);
-  const spawn = pluginSpawn(({ args }) => {
-    assert.equal(args.text, longText);
-    return json({ result: { ref: 'long-ref' } });
-  });
   await runRecurringTask(f.config, task, {
-    store: f.db, clock, launch: fakeLaunch({ answer: response({ messages: [longText] }) }),
-    channelSpawn: spawn, stdout: sink(),
+    store: f.db, clock, launch: fakeLaunch({ answer: response({ messages: [longText] }) }), stdout: sink(),
   });
   const run = f.db.listRuns({ kind: 'task', taskId: task.id })[0];
   assert.match(fs.readFileSync(path.join(run.log_dir, 'agent.log'), 'utf8'), /long message: 301 chars/);
@@ -1446,15 +1412,10 @@ test('long outgoing messages are logged and delivered intact', async () => {
   f.db.close();
 });
 
-// 58. channel config validates command options timeout and unknown keys
-test('channel config validates command, options, timeout, and unknown keys', () => {
-  assert.deepEqual(loadChannel({ command: ['channel'] }), { command: ['channel'], options: {}, timeout_seconds: 30 });
-  assert.throws(() => loadChannel({ command: ['channel'], extra: true }), /unknown keys/);
-  assert.throws(() => loadChannel({ command: ['channel'], options: [] }), /options must be an object/);
-  assert.throws(() => loadChannel({ command: [] }), /command must be a nonempty/);
-  assert.throws(() => loadChannel({ command: ['channel'], timeout_seconds: 0 }), /positive integer/);
-  const ws = makeWorkspace({ channel: { command: ['channel'], options: { room: 'x' } } });
-  assert.deepEqual(loadConfig(ws.configPath).channel.options, { room: 'x' });
+// 58. Removed top-level channel config fails validation.
+test('top-level channel config is rejected', () => {
+  const ws = makeWorkspace({ channel: { command: ['channel'] } });
+  assert.throws(() => loadConfig(ws.configPath), /unknown config keys: channel/);
 });
 
 // 59. duty MCP say and messages expose the stored conversation

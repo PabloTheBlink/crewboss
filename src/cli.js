@@ -11,7 +11,7 @@ import { resolveRunId, runEventsCommand } from './events.js';
 import { initWorkspace } from './init.js';
 import { startMcpServer } from './mcp.js';
 import { runModCommand } from './mods.js';
-import { executeOperation, OPERATION_BY_MCP, operationUsage, ParamsError, parseCliOperation } from './operations.js';
+import { executeOperation, operationUsage, ParamsError, parseCliOperation } from './operations.js';
 import { PERSONA_MODES } from './personas.js';
 import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from './presence.js';
 import { memberView, syncConfigTasks, taskView, teamView } from './recurring.js';
@@ -296,7 +296,7 @@ function parseCommand(argv) {
 }
 
 async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
-  const { operation, operationInput, operationRef, operationJson } = parsed;
+  const { operation, operationInput, operationJson } = parsed;
   const needMode = typeof operation.needsStore === 'function' ? operation.needsStore(operationInput) : operation.needsStore;
   const openLocalStore = needMode === false ? false : deps.store === undefined;
   const db = openLocalStore ? openStore(config.root, { reap: !env.CREWBOSS_RUN_ID }) : deps.store;
@@ -307,16 +307,8 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
     };
     const now = currentDate();
     if (db) syncConfigTasks(db, config, now);
-    let activeOperation = operation;
-    let input = operationInput;
-    if (operationRef !== null) {
-      const target = db.ownerForRef(operationRef);
-      if (!target || (target.owner_kind !== 'task' && target.owner_kind !== 'team')) {
-        throw new Error(`message ref not found: ${operationRef}`);
-      }
-      activeOperation = OPERATION_BY_MCP.get(target.owner_kind === 'team' ? 'team_say' : 'task_say');
-      input = { ...input, id: target.owner_id };
-    }
+    const activeOperation = operation;
+    const input = operationInput;
     const opCtx = {
       config,
       store: db,

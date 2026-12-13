@@ -28,9 +28,13 @@ export function renderUnits(config, { env = process.env, nodeCommand = stableNod
   ].join('\n');
   return { unit, service };
 }
-export function runSystemctl(args, { check = true } = {}) {
-  const result = spawnSync('systemctl', args, { stdio: ['ignore', 'inherit', 'inherit'] });
-  if (check && (result.error || result.status !== 0)) throw new Error(`systemctl ${args.join(' ')} failed: ${result.error?.message ?? `exit ${result.status}`}`);
+export function runSystemctl(args, { check = true, spawn = spawnSync } = {}) {
+  const result = spawn('systemctl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (check && (result.error || result.status !== 0)) {
+    const detail = [result.stdout, result.stderr].map((s) => String(s ?? '').trim()).filter(Boolean).join('\n');
+    const reason = result.error ? result.error.message : detail ? `exit ${result.status}: ${detail}` : `exit ${result.status}`;
+    throw new Error(`systemctl ${args.join(' ')} failed: ${reason}`);
+  }
   return result.status;
 }
 export function manageUnits(config, { uninstall = false, unitDir = defaultUnitDir(), systemctl = runSystemctl,

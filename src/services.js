@@ -1,4 +1,4 @@
-/** Supervise activated mod services as children of serve. */
+/** Supervise activated mod services and channels as children of serve. */
 import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,7 +6,7 @@ import { stableNodeCommand } from './node-command.js';
 import { serviceCommand } from './service-command.js';
 
 export function superviseServices(config, { spawn = nodeSpawn, timers = globalThis, clock = Date.now,
-  env = process.env, stderr = process.stderr, nodeCommand = stableNodeCommand({ env }) } = {}) {
+  env = process.env, stderr = process.stderr, nodeCommand = stableNodeCommand({ env }), onChannelStart = () => () => {} } = {}) {
   const active = new Map();
   const pendingStops = new Set();
   let currentConfig = config;
@@ -16,17 +16,22 @@ export function superviseServices(config, { spawn = nodeSpawn, timers = globalTh
     if (stopped || state.stopping) return;
     let fd;
     try {
-      const logDir = path.join(currentConfig.logsDir, 'services');
+      const channel = state.kind === 'channel';
+      const logDir = path.join(currentConfig.logsDir, channel ? 'channels' : 'services');
       fs.mkdirSync(logDir, { recursive: true });
       fd = fs.openSync(path.join(logDir, `${service.name}.log`), 'a');
       const [command, ...args] = serviceCommand(service, { env, nodeCommand });
       state.startedAt = clock();
       state.child = spawn(command, args, { cwd: currentConfig.root,
-        env: { ...env, CREWBOSS_CONFIG: currentConfig.path, CREWBOSS_MOD_DIR: service.modDir },
-        stdio: ['ignore', fd, fd] });
+        env: { ...env, CREWBOSS_CONFIG: currentConfig.path, CREWBOSS_MOD_DIR: service.modDir,
+          ...(channel ? { CREWBOSS_CHANNEL: service.name } : {}) },
+        stdio: channel ? ['pipe', 'pipe', fd] : ['ignore', fd, fd] });
       const child = state.child;
+      if (channel) state.dispose = onChannelStart(service, child, currentConfig) ?? (() => {});
       const ended = () => {
         if (state.child !== child) return;
+        state.dispose?.();
+        state.dispose = null;
         state.child = null;
         if (stopped || state.stopping) return;
         const uptime = clock() - state.startedAt;
@@ -35,11 +40,11 @@ export function superviseServices(config, { spawn = nodeSpawn, timers = globalTh
         state.restartTimer = timers.setTimeout(() => { state.restartTimer = null; start(service, state); }, delay);
         state.restartTimer?.unref?.();
       };
-      child.once('error', (err) => { stderr.write(`service ${service.name}: ${err.message}\n`); ended(); });
+      child.once('error', (err) => { stderr.write(`${state.kind} ${service.name}: ${err.message}\n`); ended(); });
       child.once('exit', ended);
       child.once('close', ended);
     } catch (err) {
-      stderr.write(`service ${service.name}: ${err.message}\n`);
+      stderr.write(`${state.kind} ${service.name}: ${err.message}\n`);
       const delay = state.delay;
       state.delay = Math.min(state.delay * 2, 300_000);
       state.restartTimer = timers.setTimeout(() => { state.restartTimer = null; start(service, state); }, delay);
@@ -49,6 +54,8 @@ export function superviseServices(config, { spawn = nodeSpawn, timers = globalTh
 
   function stopState(state) {
     state.stopping = true;
+    state.dispose?.();
+    state.dispose = null;
     if (state.restartTimer) timers.clearTimeout(state.restartTimer);
     if (!state.child) return Promise.resolve();
     return new Promise((resolve) => {
@@ -65,7 +72,10 @@ export function superviseServices(config, { spawn = nodeSpawn, timers = globalTh
 
   function reconcile(next = currentConfig) {
     currentConfig = next;
-    const desired = new Map((next.services ?? []).map((service) => [service.name, service]));
+    const desired = new Map([
+      ...(next.services ?? []).map((service) => [`service:${service.name}`, { ...service, kind: 'service' }]),
+      ...(next.channels ?? []).map((channel) => [`channel:${channel.name}`, { ...channel, kind: 'channel' }]),
+    ]);
     const stopping = [];
     const replacements = new Map();
     for (const [name, state] of active) {
@@ -81,7 +91,7 @@ export function superviseServices(config, { spawn = nodeSpawn, timers = globalTh
     for (const [name, service] of desired) {
       if (active.has(name)) continue;
       const state = { signature: JSON.stringify([service.command, service.modDir, next.path, next.root]),
-        delay: 10_000, child: null, restartTimer: null, stopping: false };
+        kind: service.kind, delay: 10_000, child: null, restartTimer: null, stopping: false, dispose: null };
       active.set(name, state);
       if (replacements.has(name)) {
         stopping.push(replacements.get(name).then(() => { if (active.get(name) === state) start(service, state); }));

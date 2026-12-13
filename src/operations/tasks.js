@@ -748,7 +748,6 @@ export const TASK_OPERATIONS = [
     cli: {
       words: 'task say',
       positionals: ['id', 'text'],
-      refFlag: true,
       format: (message, input) => `Message #${message.id} sent to task ${input.id}\n`,
     },
     handler(ctx, a) {

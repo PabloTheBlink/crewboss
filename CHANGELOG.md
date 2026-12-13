@@ -4,16 +4,27 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Mod manifests can declare `channels`, activated through `mods.<name>.channels`.
+
 ### Changed
 
+- Activated mod channels now run as supervised, two-way newline-JSON processes under `serve`; delivery and run-event cursors are durable per channel, and channel operation calls use the shared registry.
+- `crewboss install|uninstall` capture unit-manager output and print only crewboss status lines on success.
 - `crewboss serve` is the single always-on process: it schedules due work every 60 seconds and after relevant API writes, performs daily tidy, and supervises activated mod services.
 - `crewboss install|uninstall` manage one systemd service or LaunchAgent and reconcile prefixed units.
 - Server address options now live in the optional `server` config key (`host`, `port`, `public_url`).
 
 ### Removed
 
+- The top-level `channel` config key and listener-only `task say --ref` routing flag.
 - The `tick` command and the `serve` flags `--host`, `--port`, `--public-url`, and `--ui`.
 - Timer, tidy, and per-mod-service units.
+
+### Migration notes
+
+- Store migration 32 creates `message_deliveries` and drops `messages.ref` and `messages.delivered_at` while keeping all other data. Old external message refs are discarded, so replies to messages sent before this version cannot be routed.
 
 ## [0.5.0] — 2026-12-12
 

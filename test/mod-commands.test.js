@@ -88,7 +88,7 @@ test('mod add expands github source and pins the full commit', async () => {
   assert.equal(result.code, 0);
   assert.equal(f.calls[0].args[2], 'https://github.com/owner/repo.git');
   assert.deepEqual(config(f).mods.alpha, { source: 'github:owner/repo', commit: OLD });
-  assert.match(result.out, /Tasks and services are disabled/);
+  assert.match(result.out, /Tasks, services, and channels are disabled/);
 });
 
 test('mod add accepts HTTPS and local path sources', async () => {
@@ -114,6 +114,14 @@ test('mod add review lists service commands and activation hint', async () => {
   assert.equal(result.code, 0);
   assert.match(result.out, /Services:\n  listen:.*runs commands: \["node","listen.mjs"\]/s);
   assert.match(result.out, /mods\.alpha\.services/);
+});
+
+test('mod add review lists channel commands and activation hint', async () => {
+  const f = setup({ initialManifest: manifest('alpha', { channels: [{ name: 'chat', command: ['node', 'chat.mjs'] }] }) });
+  const result = await f.run(['add', 'github:owner/repo', '--yes']);
+  assert.equal(result.code, 0);
+  assert.match(result.out, /Channels:\n  chat:.*runs commands: \["node","chat.mjs"\]/s);
+  assert.match(result.out, /mods\.alpha\.channels/);
 });
 
 test('mod add accepts TTY yes and cancels TTY no', async () => {
@@ -231,6 +239,13 @@ test('mod remove refuses enabled services', async () => {
   const result = await f.run(['remove', 'alpha', '--yes']);
   assert.equal(result.code, 1);
   assert.match(result.err, /remove mods\.alpha\.services first/);
+});
+
+test('mod remove refuses enabled channels', async () => {
+  const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, channels: ['chat'] } } });
+  const result = await f.run(['remove', 'alpha', '--yes']);
+  assert.equal(result.code, 1);
+  assert.match(result.err, /remove mods\.alpha\.channels first/);
 });
 
 test('mod remove confirms and deletes folder and config entry', async () => {

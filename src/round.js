@@ -18,7 +18,7 @@ import {
 } from './prompts.js';
 import { makeQuotaChecker } from './quota.js';
 import {
-  computeNextCheckAt, DEFAULT_ROUND_TIMEOUT_MINUTES, deliverMessages, planRound, planSession,
+  computeNextCheckAt, DEFAULT_ROUND_TIMEOUT_MINUTES, planRound, planSession,
 } from './recurring.js';
 import { parseReport } from './report-parser.js';
 import { agentMarkdown, publishTaskReport, reportBody, taskAlert } from './reports.js';
@@ -328,7 +328,7 @@ function routeOutgoingMessages(db, target, {
  * Owns: locking, candidate selection (tier/forced/fixed/deep/quota/paid), run dir, prompt.txt,
  * communication permission check, launch with fallback & session resume, answer reading, shared report
  * parsing, memory notes, findings -> store tasks + report + best-effort sync outbox flush, run recording,
- * outgoing message routing, error streak notices, and channel delivery.
+ * outgoing message routing and error streak notices.
  */
 export async function executeRound(config, spec, options = {}) {
   const {
@@ -346,7 +346,6 @@ export async function executeRound(config, spec, options = {}) {
     dryRun = false,
     stdout = process.stdout,
     stderr = process.stderr,
-    channelSpawn = undefined,
   } = options;
 
   const nowMs = typeof clock === 'function' ? clock : Date.now;
@@ -662,7 +661,7 @@ export async function executeRound(config, spec, options = {}) {
       endedAt: endedIso,
     }, { event: Boolean(spec.recordEvents), answerPath: fs.existsSync(answerPath) ? answerPath : null });
 
-    // 7. Outgoing messages, alerts, error streak notice, and channel delivery.
+    // 7. Store outgoing messages, alerts, and error streak notices for serve.
     const outgoingTexts = [...(report.messages ?? [])];
     if (spec.kind === 'task' && !outgoingTexts.length && status !== 'error' && status !== 'skipped') {
       const alert = taskAlert(report, publishedReference);
@@ -689,7 +688,6 @@ export async function executeRound(config, spec, options = {}) {
       outgoing,
     });
 
-    await deliverMessages(config, db, { clock: nowMs, stderr, channelSpawn });
     return status === 'error' ? 1 : 0;
   } finally {
     release?.();

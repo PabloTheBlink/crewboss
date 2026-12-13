@@ -1354,6 +1354,29 @@ export const MIGRATIONS = [
     version: 31,
     sql: "ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'system' CHECK (origin IN ('user', 'agent', 'system'));",
   },
+  {
+    // Track outbound deliveries per channel in message_deliveries instead of single-channel columns on messages.
+    // Old refs are discarded: replies to messages sent before this version cannot be routed.
+    version: 32,
+    sql: `CREATE TABLE message_deliveries (
+      message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      channel TEXT NOT NULL,
+      ref TEXT,
+      delivered_at TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      last_attempt_at TEXT,
+      PRIMARY KEY (message_id, channel)
+    );
+    CREATE INDEX message_deliveries_ref ON message_deliveries (channel, ref);
+    CREATE INDEX message_deliveries_pending ON message_deliveries (channel, delivered_at, last_attempt_at);
+    DROP INDEX messages_ref;
+    DROP INDEX messages_undelivered;
+    ALTER TABLE messages DROP COLUMN ref;
+    ALTER TABLE messages DROP COLUMN delivered_at;
+    CREATE INDEX messages_outbound ON messages (direction, owner_kind, kind, id);
+    CREATE INDEX messages_run_events ON messages (owner_kind, direction, id);`,
+  },
 ];
 
 export const PRESENCE_STATES = ['busy', 'idle'];
@@ -1633,7 +1656,7 @@ export class Store {
   // Unified mailbox (run events, duty conversations, team conversations, and wake signals).
 
   /** Deliver a message to a run, task, team, or member. Waking an owner is delivering an `in` message. */
-  deliver(ownerKind, ownerId, { direction = 'in', kind = 'message', text = '', author = null, ref = null, origin = 'system',
+  deliver(ownerKind, ownerId, { direction = 'in', kind = 'message', text = '', author = null, origin = 'system',
     at = isoNow(), readAt = null, proactive = false, proactiveCap = null, proactiveDay = null } = {}) {
     if (!MESSAGE_OWNER_KINDS.includes(ownerKind)) throw new StoreError(`invalid message owner kind: ${ownerKind}`);
     if (!MESSAGE_DIRECTIONS.includes(direction)) throw new StoreError(`invalid message direction: ${direction}`);
@@ -1677,8 +1700,8 @@ export class Store {
         proactiveCap !== null && this.countProactiveTeamMessages(idStr, proactiveDay) >= proactiveCap
         ? 'update' : kind;
       const { lastInsertRowid } = this.db.prepare(`INSERT INTO messages
-        (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at, proactive, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(ownerKind, idStr, direction, storedKind, text, author, ref, at, readAt, proactive ? 1 : 0, origin);
+        (owner_kind, owner_id, direction, kind, text, author, at, read_at, proactive, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(ownerKind, idStr, direction, storedKind, text, author, at, readAt, proactive ? 1 : 0, origin);
       return { ...this.db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(lastInsertRowid)) };
     });
   }
@@ -1797,33 +1820,66 @@ export class Store {
     });
   }
 
-  ownerForRef(ref) {
-    const row = this.db.prepare("SELECT owner_kind, owner_id FROM messages WHERE direction = 'out' AND ref = ? ORDER BY id DESC LIMIT 1").get(ref);
+  ownerForRef(channel, ref) {
+    const row = this.db.prepare(`SELECT m.owner_kind, m.owner_id FROM message_deliveries d
+      JOIN messages m ON m.id = d.message_id
+      WHERE d.channel = ? AND d.ref = ? AND m.direction = 'out' ORDER BY m.id DESC LIMIT 1`).get(channel, ref);
     return row ? { owner_kind: row.owner_kind, owner_id: row.owner_id } : null;
   }
 
-  undeliveredMessages() {
-    return this.db.prepare(`SELECT m.*,
+  /** Initialize per-channel cursors on first attach so historical messages and events are not replayed. */
+  initChannel(channel) {
+    return inTransaction(this.db, () => {
+      const startKey = `channel_message_start:${channel}`;
+      const eventKey = `channel_event_cursor:${channel}`;
+      let messageStart = this.getMeta(startKey);
+      if (messageStart === undefined) {
+        messageStart = String(this.lastMessageId());
+        this.setMeta(startKey, messageStart);
+      }
+      let eventCursor = this.getMeta(eventKey);
+      if (eventCursor === undefined) {
+        eventCursor = String(this.lastRunEventId());
+        this.setMeta(eventKey, eventCursor);
+      }
+      return { messageStart: Number(messageStart), eventCursor: Number(eventCursor) };
+    });
+  }
+
+  undeliveredMessages(channel = null, now = Date.now()) {
+    const start = channel ? Number(this.getMeta(`channel_message_start:${channel}`) ?? 0) : 0;
+    const rows = this.db.prepare(`SELECT m.*, d.attempts, d.last_error, d.last_attempt_at,
       tk.title AS task_title,
       COALESCE(t.id, dt.id) AS team_id,
       COALESCE(t.name, dt.name) AS team_name
       FROM messages m
+      LEFT JOIN message_deliveries d ON d.message_id = m.id AND d.channel = ?
       LEFT JOIN teams t ON m.owner_kind = 'team' AND t.id = m.owner_id
       LEFT JOIN tasks tk ON m.owner_kind = 'task' AND tk.id = m.owner_id
       LEFT JOIN members dm ON dm.id = tk.member_id
       LEFT JOIN teams dt ON dt.id = dm.team_id
       WHERE m.owner_kind IN ('team', 'task')
         AND m.direction = 'out'
-        AND m.delivered_at IS NULL
+        AND m.id > ?
+        AND d.delivered_at IS NULL
         AND m.kind IN ('message', 'question')
         AND NOT (m.owner_kind = 'task' AND dm.team_id IS NOT NULL)
         AND ((m.owner_kind = 'team' AND t.id IS NOT NULL) OR (m.owner_kind = 'task' AND tk.id IS NOT NULL))
-      ORDER BY m.id`).all().map((row) => ({ ...row }));
+      ORDER BY m.id`).all(channel ?? '', start).filter((row) => {
+        if (!channel || !row.last_attempt_at) return true;
+        const delay = Math.min(300_000, 2_000 * 2 ** Math.max(0, row.attempts - 1));
+        return now - Date.parse(row.last_attempt_at) >= delay;
+      }).slice(0, 500);
+    return rows.map((row) => ({ ...row }));
   }
 
-  markMessageDelivered(id, ref, now = new Date().toISOString()) {
-    this.db.prepare("UPDATE messages SET delivered_at = ?, ref = ? WHERE id = ? AND direction = 'out' AND delivered_at IS NULL")
-      .run(now, ref, id);
+  recordMessageDelivery(id, channel, { ref = null, error = null, now = new Date().toISOString() } = {}) {
+    this.db.prepare(`INSERT INTO message_deliveries (message_id, channel, ref, delivered_at, attempts, last_error, last_attempt_at)
+      VALUES (?, ?, ?, ?, 1, ?, ?)
+      ON CONFLICT (message_id, channel) DO UPDATE SET
+        ref = excluded.ref, delivered_at = excluded.delivered_at, attempts = attempts + 1,
+        last_error = excluded.last_error, last_attempt_at = excluded.last_attempt_at`)
+      .run(id, channel, error ? null : ref, error ? null : now, error, now);
   }
 
   /** Run events with id > `since`, oldest first, optionally filtered by run, direction, or launcher session. */
@@ -1838,6 +1894,11 @@ export class Store {
       ? this.db.prepare(`${sql} ORDER BY id`).all(...params)
       : this.db.prepare(`SELECT * FROM (${sql} ORDER BY id DESC LIMIT ?) ORDER BY id`).all(...params, limit);
     return rows.map(runEventRow);
+  }
+
+  /** Id of the newest message (0 when there are none). */
+  lastMessageId() {
+    return Number(this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM messages').get().id);
   }
 
   /** Id of the newest run event (0 when there are none). */
@@ -1883,8 +1944,8 @@ export class Store {
   #notifyTaskAssignedTx(memberId, taskId, title, at) {
     if (!memberId || this.version < 23) return;
     this.db.prepare(`INSERT INTO messages
-      (owner_kind, owner_id, direction, kind, text, author, ref, at, read_at)
-      VALUES ('member', ?, 'in', 'message', ?, NULL, NULL, ?, NULL)`)
+      (owner_kind, owner_id, direction, kind, text, author, at, read_at)
+      VALUES ('member', ?, 'in', 'message', ?, NULL, ?, NULL)`)
       .run(memberId, `New task assigned: ${title} (${taskId})`, at);
   }
 

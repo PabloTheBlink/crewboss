@@ -5,11 +5,19 @@ import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
-import { manageLaunchd, nextRunAt, onCalendarToLaunchd, renderPlist } from '../src/launchd.js';
+import { manageLaunchd, nextRunAt, onCalendarToLaunchd, renderPlist, runLaunchctl } from '../src/launchd.js';
 import { schedulerFor } from '../src/schedule.js';
 import { RECURRING_TASK, makeTaskWorkspace, sink, tmpDir } from './helpers.js';
 
 const PATHS = { env: { PATH: '/opt/homebrew/bin:/usr/bin', HOME: '/Users/test' }, nodeCommand: ['/opt/homebrew/bin/node'], binPath: '/opt/crewboss/bin/crewboss.js' };
+test('launchctl output is captured on success and included only in checked failures', () => {
+  const calls = [];
+  const spawn = (_command, _args, options) => { calls.push(options); return { status: 0, stdout: 'noisy output', stderr: 'unit paragraph' }; };
+  assert.equal(runLaunchctl(['list'], { spawn }), 0);
+  assert.deepEqual(calls[0].stdio, ['ignore', 'pipe', 'pipe']);
+  assert.throws(() => runLaunchctl(['bootstrap'], { spawn: () => ({ status: 1, stdout: 'detail\n', stderr: 'failure\n' }) }), /exit 1: detail\nfailure$/);
+  assert.throws(() => runLaunchctl(['bootstrap'], { spawn: () => ({ status: 1, stdout: '', stderr: '' }) }), /exit 1$/);
+});
 
 test('without a nodeCommand the plist uses a stable node', () => {
   const ws = makeTaskWorkspace();

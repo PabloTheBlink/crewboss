@@ -16,7 +16,7 @@ import { startMcpServer } from '../src/mcp.js';
 import { isValidScope } from '../src/memory.js';
 import { makeRoutes } from '../src/server.js';
 import { MIGRATIONS, migrate, openStore } from '../src/store.js';
-import { answerWith, fakeLaunch, json, makeWorkspace, pluginSpawn, runCli, sink, tmpDir } from './helpers.js';
+import { answerWith, fakeLaunch, makeWorkspace, runCli, sink, tmpDir } from './helpers.js';
 
 const at = '2026-12-06T10:00:00.000Z';
 const clock = () => Date.parse(at);
@@ -390,16 +390,15 @@ test('member shift reads inbox and open tasks, saves memory, and delivers update
   f.db.close();
 });
 
-test('messages addressed to a lead enter the team thread and lead output goes to the channel', async () => {
-  const f = fixture({ channel: { command: ['channel'] } });
+test('messages addressed to a lead enter the team thread and lead output queues for channels', async () => {
+  const f = fixture();
   const team = f.db.createTeam({ name: 'Ops', lead: 'Alice', lead_role: 'dev' }, at);
   const inbound = sayToMember(f.config, f.db, 'Alice', 'Give me a quick status check', { now: at, author: 'User' });
   assert.equal(inbound.owner_kind, 'team');
   assert.deepEqual(f.db.listDueMembers().map((m) => m.name), []);
 
-  const channelSpawn = pluginSpawn(({ args }) => json({ result: { ref: `ext-${args.message_id}` } }));
   const launch = fakeLaunch({ answer: answerWith({ summary: 'Checked status', messages: ['All services healthy.'] }) });
-  assert.equal(await runMember(f.config, team.lead, { store: f.db, clock, launch, channelSpawn, stdout: sink() }), 0);
+  assert.equal(await runMember(f.config, team.lead, { store: f.db, clock, launch, stdout: sink() }), 0);
 
   const teamMsgs = f.db.listMessages('team', team.id, { conversationOnly: true });
   assert.equal(teamMsgs.length, 2);
@@ -407,8 +406,7 @@ test('messages addressed to a lead enter the team thread and lead output goes to
     ['in', 'message', 'User', 'Give me a quick status check'],
     ['out', 'message', 'Alice', 'All services healthy.'],
   ]);
-  assert.equal(channelSpawn.calls.length, 1);
-  assert.equal(JSON.parse(channelSpawn.calls[0].input).args.text, 'All services healthy.');
+  assert.deepEqual(f.db.undeliveredMessages().map((m) => m.text), ['All services healthy.']);
   f.db.close();
 });
 

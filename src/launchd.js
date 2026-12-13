@@ -175,10 +175,11 @@ export function renderPlist(config, { env = process.env, nodeCommand = stableNod
 }
 
 /** Run `launchctl args`; with check, a failure throws. */
-export function runLaunchctl(args, { check = true } = {}) {
-  const result = spawnSync('launchctl', args, { stdio: ['ignore', 'inherit', 'pipe'] });
+export function runLaunchctl(args, { check = true, spawn = spawnSync } = {}) {
+  const result = spawn('launchctl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   if (check && (result.error || result.status !== 0)) {
-    const reason = result.error ? result.error.message : `exit ${result.status}: ${String(result.stderr ?? '').trim()}`;
+    const detail = [result.stdout, result.stderr].map((s) => String(s ?? '').trim()).filter(Boolean).join('\n');
+    const reason = result.error ? result.error.message : detail ? `exit ${result.status}: ${detail}` : `exit ${result.status}`;
     throw new Error(`launchctl ${args.join(' ')} failed: ${reason}`);
   }
   return result.status;

@@ -3,10 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
-import { manageUnits, renderUnits } from '../src/units.js';
+import { manageUnits, renderUnits, runSystemctl } from '../src/units.js';
 import { makeTaskWorkspace, tmpDir } from './helpers.js';
 
 const PATHS = { env: { PATH: '/tools/bin', HOME: '/home/test' }, nodeCommand: ['/usr/bin/node'], binPath: '/opt/crewboss/bin/crewboss.js' };
+test('systemctl output is captured on success and included only in checked failures', () => {
+  const calls = [];
+  const spawn = (_command, _args, options) => { calls.push(options); return { status: 0, stdout: 'noisy output', stderr: 'unit paragraph' }; };
+  assert.equal(runSystemctl(['--user', 'daemon-reload'], { spawn }), 0);
+  assert.deepEqual(calls[0].stdio, ['ignore', 'pipe', 'pipe']);
+  assert.throws(() => runSystemctl(['--user', 'enable'], { spawn: () => ({ status: 1, stdout: 'detail\n', stderr: 'failure\n' }) }), /exit 1: detail\nfailure$/);
+  assert.throws(() => runSystemctl(['--user', 'enable'], { spawn: () => ({ status: 1, stdout: '', stderr: '' }) }), /exit 1$/);
+});
 function setup(configData = {}) {
   const ws = makeTaskWorkspace([], configData);
   return { ...ws, config: loadConfig(ws.configPath), unitDir: tmpDir() };

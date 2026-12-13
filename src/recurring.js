@@ -9,7 +9,6 @@ import { nextRunAt, onCalendarToLaunchd } from './launchd.js';
 import { isLockHeld } from './lock.js';
 import { isDurableNote } from './memory.js';
 import { loadConfiguredPersona } from './personas.js';
-import { runPlugin } from './plugin.js';
 import { isRecurringTask, TASK_STATUSES } from './store.js';
 import { BIN_PATH } from './units.js';
 
@@ -643,7 +642,7 @@ export function spawnMemberRun(config, memberRef, { dryRun = false, spawn = node
   return child.pid ?? null;
 }
 
-// ---- Messaging & channel delivery -------------------------------------------------------
+// ---- Messaging -------------------------------------------------------------------------
 
 /** A user message starting with RULE:/PREFERENCE:/APPROVED:/DENIED: is also stored right away as a durable note, so it is always injected even before the agent's next round. */
 function captureRuleFromMessage(db, scope, text, now) {
@@ -692,34 +691,4 @@ export function sayToTeam(config, db, teamId, text, {
     else spawnTeamRun(config, team.id, { spawn, env });
   }
   return message;
-}
-
-export async function deliverMessages(config, db, { clock = Date.now, stderr = process.stderr, channelSpawn = undefined } = {}) {
-  if (!config.channel) return;
-  for (const message of db.undeliveredMessages()) {
-    try {
-      const response = await runPlugin(config.channel.command, {
-        op: 'send',
-        options: config.channel.options,
-        args: {
-          task: message.owner_kind === 'task' ? { id: message.owner_id, title: message.task_title } : null,
-          team: message.team_id ? { id: message.team_id, name: message.team_name } : null,
-          kind: message.kind,
-          text: message.text,
-          message_id: message.id,
-        },
-      }, {
-        cwd: config.root,
-        timeoutSeconds: config.channel.timeout_seconds,
-        ...(channelSpawn ? { spawn: channelSpawn } : {}),
-      });
-      if (typeof response?.error === 'string') throw new Error(response.error);
-      if (!response || !response.result || !(response.result.ref === null || typeof response.result.ref === 'string')) {
-        throw new Error('invalid channel result');
-      }
-      db.markMessageDelivered(message.id, response.result.ref, new Date(clock()).toISOString());
-    } catch (err) {
-      stderr.write(`${message.owner_kind} ${message.owner_id}: channel warning: ${err.message}\n`);
-    }
-  }
 }

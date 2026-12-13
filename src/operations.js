@@ -1,4 +1,5 @@
 /** Single operations registry shared by CLI, MCP, and HTTP adapters. */
+import { spawn as nodeSpawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 
 import { TEAM_OPERATIONS } from './operations/teams.js';
@@ -44,6 +45,30 @@ export function executeOperation(mcpName, input, ctx) {
   } catch (error) {
     throw typedOperationError(error);
   }
+}
+
+/** Execute an operation and wake due work after a successful flagged write. */
+export function executeScheduledOperation(mcpName, input, ctx, triggerScheduler = ctx.triggerScheduler) {
+  const result = executeOperation(mcpName, input, ctx);
+  const after = (resolved) => {
+    if (OPERATION_BY_MCP.get(mcpName)?.scheduleAfterWrite) triggerScheduler?.();
+    return resolved;
+  };
+  return result && typeof result.then === 'function' ? result.then(after) : after(result);
+}
+
+/** Shared execution context for serve's HTTP and channel operation adapters. */
+export function serveOperationContext(ctx) {
+  const now = new Date(ctx.clock?.() ?? Date.now());
+  return {
+    config: ctx.config, store: ctx.store,
+    syncExtensions: ctx.syncExtensions, syncSpawn: ctx.syncSpawn, syncKill: ctx.syncKill,
+    taskCache: ctx.taskCache, spawn: ctx.spawn ?? nodeSpawn,
+    spawnTask: ctx.spawnTask, spawnTeam: ctx.spawnTeam, spawnMember: ctx.spawnMember,
+    env: ctx.env ?? process.env, stderr: ctx.stderr ?? process.stderr,
+    triggerScheduler: ctx.triggerScheduler,
+    now, nowIso: now.toISOString(), clock: () => now,
+  };
 }
 
 // ---- HTTP route generation --------------------------------------------------------------
@@ -103,7 +128,7 @@ export function buildHttpRoutes(makeCtx) {
       const ctx = makeCtx(req);
       if (op.http.dispatch) {
         const redirected = op.http.dispatch(params, query, body, ctx);
-        if (redirected) return executeOperation(redirected.mcp, redirected.input, ctx);
+        if (redirected) return executeScheduledOperation(redirected.mcp, redirected.input, ctx);
       }
       let input;
       if (op.http.input) {
@@ -117,7 +142,7 @@ export function buildHttpRoutes(makeCtx) {
           input[key] = isIntegerRule(rule) ? parseIntParam(params[index], key) : params[index];
         });
       }
-      const result = executeOperation(op.mcp, input, ctx);
+      const result = executeScheduledOperation(op.mcp, input, ctx);
       return finishHttpResult(result, status, op.http.format, ctx, req);
     };
     return { staticPath: paramNames.length === 0, route: [op.http.method, regex, handler, op.scheduleAfterWrite === true] };
@@ -158,7 +183,6 @@ function formatCliSignature(op) {
     const val = rule.type === 'boolean' ? '' : ` ${rule.enum ? rule.enum.filter((v) => v !== null).join('|') : 'VAL'}`;
     parts.push(clear ? `[--${flag}${val}|--${clear}]` : `[--${flag}${val}]`);
   }
-  if (cli.refFlag) parts.push('[--ref REF]');
   if (!cli.surfaceOnly) parts.push('[--json]');
   return parts.join(' ');
 }
@@ -219,7 +243,6 @@ export function parseCliOperation(command, rest, { extraGroupActions = {} } = {}
     options[noFlag] = { type: 'boolean' };
   }
   for (const flag of Object.keys(negatedBooleans)) options[flag] = { type: 'boolean' };
-  if (cli.refFlag) options.ref = { type: 'string' };
 
   let parsed;
   try { parsed = parseArgs({ args, options, allowPositionals: true, strict: true }); }
@@ -227,13 +250,11 @@ export function parseCliOperation(command, rest, { extraGroupActions = {} } = {}
   const { values, positionals } = parsed;
   if (values.help) return { help: true };
 
-  const usingRef = Boolean(cli.refFlag && values.ref !== undefined);
-  const expectedRequired = usingRef ? requiredPosSpec.filter((k) => k !== 'id') : requiredPosSpec;
-  const expectedAll = usingRef ? positionalsSpec.filter((k) => k !== 'id') : positionalsSpec;
+  const expectedRequired = requiredPosSpec;
+  const expectedAll = positionalsSpec;
   if (positionals.length < expectedRequired.length || positionals.length > expectedAll.length) {
     throw new ParamsError(`${cli.words} needs ${expectedRequired.map((k) => `<${k.replaceAll('_', '-')}>`).join(' ') || 'no arguments'}`);
   }
-  if (usingRef && !values.ref.trim()) throw new ParamsError('--ref must not be empty');
 
   const input = {};
   positionals.forEach((rawValue, index) => {
@@ -264,13 +285,12 @@ export function parseCliOperation(command, rest, { extraGroupActions = {} } = {}
   }
 
   // Validate syntax/schema right away so usage errors exit 2 before opening config/store.
-  validateInput(usingRef ? { ...input, id: 'ref' } : input, inputSchema, operation.mcp, operation.validate);
+  validateInput(input, inputSchema, operation.mcp, operation.validate);
 
   return {
     command: 'operation',
     operation,
     operationInput: input,
-    operationRef: usingRef ? values.ref : null,
     operationJson: Boolean(values.json),
   };
 }
