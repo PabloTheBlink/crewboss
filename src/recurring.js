@@ -9,6 +9,7 @@ import { nextRunAt, onCalendarToLaunchd } from './launchd.js';
 import { isLockHeld } from './lock.js';
 import { isDurableNote } from './memory.js';
 import { loadConfiguredPersona } from './personas.js';
+import { ownerFromAddress } from './session.js';
 import { isRecurringTask, TASK_STATUSES } from './store.js';
 import { BIN_PATH } from './units.js';
 
@@ -614,6 +615,153 @@ export function teamView(db, idOrName) {
   }));
   const messages = db.listMessages('team', team.id, { limit: 10, conversationOnly: true });
   return { ...team, members, tasks, messages, watches: db.listWatches({ teamId: team.id }), proposals };
+}
+
+/**
+ * Full team conversation header snapshot: goal, metric (latest vs previous),
+ * members' completed work today, pending questions, pending role proposals,
+ * pause state, and currently running rounds and agents for the team.
+ */
+export function teamOverview(db, config, idOrName, { now = new Date() } = {}) {
+  const team = db.getTeam(idOrName);
+  if (!team) return null;
+
+  const refDate = now instanceof Date ? now : new Date(now);
+  const midnight = new Date(refDate);
+  midnight.setHours(0, 0, 0, 0);
+  const midnightMs = midnight.getTime();
+  const midnightIso = midnight.toISOString();
+
+  const rawMembers = db.listMembers({ teamId: team.id });
+  const memberIds = rawMembers.map((m) => m.id);
+  const memberIdSet = new Set(memberIds);
+
+  const rawTasks = db.listTasks({ recurring: true, status: 'all', teamId: team.id, includeRetired: false });
+  const taskIds = rawTasks.map((t) => t.id);
+  const taskIdSet = new Set(taskIds);
+
+  const watches = db.listWatches({ teamId: team.id });
+  const metricWatch = watches.find((w) => w.metric) ?? null;
+  const metric = metricWatch ? {
+    id: metricWatch.id,
+    name: metricWatch.name,
+    latest: metricWatch.last_output ?? null,
+    previous: metricWatch.previous_output ?? null,
+    last_change_at: metricWatch.last_change_at ?? null,
+    last_error: metricWatch.last_error ?? null,
+  } : null;
+
+  const todayFeed = db.listRunsFeed({ teamId: team.id, changedSince: midnightIso, limit: 500 })
+    .filter((run) => run.ended_at && Date.parse(run.ended_at) >= midnightMs);
+  const recentMemberRuns = db.listRunsByMemberBatch(memberIds, { limitPerMember: 20 });
+  const recentTeamRuns = db.listRuns({ kind: 'team', teamId: team.id, limit: 20 })
+    .filter((run) => run.ended_at);
+
+  const members = rawMembers.map((m) => {
+    const today = todayFeed
+      .filter((run) => (m.lead ? (run.kind === 'team' || run.member?.id === m.id) : (run.kind !== 'team' && run.member?.id === m.id)))
+      .map((run) => ({
+        id: run.id,
+        kind: run.kind,
+        status: run.status,
+        summary: run.summary || '',
+        task: run.task?.title ?? null,
+        ended_at: run.ended_at,
+      }));
+    if (!m.lead) {
+      return { id: m.id, name: m.name, role: m.role, lead: false, paused_at: m.paused_at, today };
+    }
+    const combinedMap = new Map();
+    for (const run of [...recentTeamRuns, ...(recentMemberRuns.get(m.id) ?? []), ...todayFeed.filter((r) => r.kind === 'team' || r.member?.id === m.id)]) {
+      combinedMap.set(run.id, run);
+    }
+    const combined = [...combinedMap.values()]
+      .sort((a, b) => Date.parse(a.ended_at || a.started_at) - Date.parse(b.ended_at || b.started_at));
+    const last = combined.at(-1) ?? null;
+    const lastSuccessful = [...combined].reverse().find((r) => r.status === 'ok' || r.status === 'issues') ?? null;
+    const latestFailedAt = last && !['ok', 'issues', 'running', 'skipped'].includes(last.status)
+      ? (last.ended_at || last.started_at)
+      : null;
+    return {
+      id: m.id,
+      name: m.name,
+      role: m.role,
+      lead: true,
+      paused_at: m.paused_at,
+      today,
+      last_successful: lastSuccessful
+        ? { id: lastSuccessful.id, status: lastSuccessful.status, summary: lastSuccessful.summary || '', ended_at: lastSuccessful.ended_at }
+        : null,
+      latest_failed_at: latestFailedAt,
+    };
+  });
+
+  const recentMessages = db.listMessages('team', team.id, { limit: 50, conversationOnly: true });
+  const lastInboundId = Math.max(0, ...recentMessages.filter((m) => m.direction === 'in').map((m) => m.id));
+  const waitingQuestions = db.listWaitingTaskQuestions(taskIds);
+  const questions = [
+    ...recentMessages
+      .filter((m) => m.direction === 'out' && m.kind === 'question' && m.id > lastInboundId)
+      .map((m) => ({ id: m.id, source: 'team', task_id: null, task: null, text: m.text, at: m.at })),
+    ...rawTasks
+      .filter((t) => t.awaiting_reply && waitingQuestions.has(t.id))
+      .map((t) => {
+        const q = waitingQuestions.get(t.id);
+        return { id: q.id, source: 'task', task_id: t.id, task: t.title, text: q.text, at: q.at };
+      }),
+  ];
+
+  const proposals = db.listRoleProposals({ teamId: team.id, status: 'pending' });
+
+  const belongsToTeam = (run) => {
+    if (run.team_id === team.id) return true;
+    if (run.member_id && memberIdSet.has(run.member_id)) return true;
+    if (run.task_id && taskIdSet.has(run.task_id)) return true;
+    const owner = ownerFromAddress(run.notify);
+    if (!owner) return false;
+    if (owner.kind === 'team' && owner.id === team.id) return true;
+    if (owner.kind === 'member' && memberIdSet.has(owner.id)) return true;
+    if (owner.kind === 'task' && taskIdSet.has(owner.id)) return true;
+    return false;
+  };
+  const activeRuns = db.listRunningRounds().filter(belongsToTeam);
+  const rounds = activeRuns.filter((r) => r.kind !== 'agent');
+  const agents = activeRuns.filter((r) => r.kind === 'agent');
+
+  const coord = config?.policy?.coordinatorTeam ?? null;
+  const isCoordinator = Boolean(coord && (
+    coord.toLowerCase() === team.name.toLowerCase()
+    || coord.toLowerCase() === team.id.toLowerCase()
+  ));
+
+  const lastMsg = recentMessages.at(-1) ?? null;
+  const lastMessage = lastMsg
+    ? { id: lastMsg.id, at: lastMsg.at, direction: lastMsg.direction, kind: lastMsg.kind, origin: lastMsg.origin, author: lastMsg.author, text: lastMsg.text }
+    : null;
+  const activityDates = [lastMessage?.at, team.status_at, team.updated_at].filter(Boolean);
+  activityDates.sort((a, b) => Date.parse(b) - Date.parse(a));
+
+  return {
+    id: team.id,
+    name: team.name,
+    goal: team.goal,
+    paused: Boolean(team.paused_at),
+    paused_at: team.paused_at ?? null,
+    status: team.status ?? null,
+    status_at: team.status_at ?? null,
+    is_coordinator: isCoordinator,
+    metric,
+    members,
+    questions,
+    proposals,
+    working: {
+      count: rounds.length + agents.length,
+      rounds,
+      agents,
+    },
+    last_message: lastMessage,
+    last_activity_at: activityDates[0] ?? null,
+  };
 }
 
 // ---- Detached spawners ------------------------------------------------------------------

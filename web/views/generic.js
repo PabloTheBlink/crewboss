@@ -13,6 +13,17 @@ import {
 } from '../forms.js';
 import { coerceFieldValue, describeOperationTarget, detailOpForList, extractItemId } from '../schema.js';
 
+/** Pure helper: collapse list filters into a disclosure by default on narrow screens unless fields are required. */
+export function shouldCollapseFilters({ narrow = false, hasRequiredFields = false } = {}) {
+  return Boolean(narrow && !hasRequiredFields);
+}
+
+function isNarrowScreen() {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 767px)').matches
+    : false;
+}
+
 function detailHrefFor(group, detailOp, itemId) {
   if (itemId === null || itemId === undefined || !detailOp) return null;
   const encoded = encodeURIComponent(String(itemId));
@@ -126,7 +137,7 @@ export function renderGroupView({ group, api, navigate, activeListMcp = null }) 
       const extraActions = (group.id === 'team' && isPrimary)
         ? (row, itemId) => (itemId !== null
           ? [
-            el('a', { href: `#/team/${encodeURIComponent(String(itemId))}/chat`, className: 'btn btn-sm', textContent: 'Chat' }),
+            el('a', { href: `#/chat/t/${encodeURIComponent(`team:${itemId}`)}`, className: 'btn btn-sm', textContent: 'Chat' }),
           ]
           : null)
         : singleIdWrites.length
@@ -197,7 +208,7 @@ export function renderGroupView({ group, api, navigate, activeListMcp = null }) 
       }
 
       if (currentListOp.fields.length) {
-        filterHost.appendChild(renderOperationForm(currentListOp, {
+        const filterForm = renderOperationForm(currentListOp, {
           api,
           compact: true,
           submitLabel: 'Run',
@@ -206,7 +217,18 @@ export function renderGroupView({ group, api, navigate, activeListMcp = null }) 
             lastFilterValues = values;
             renderListResult(data);
           },
-        }));
+        });
+        const collapsed = shouldCollapseFilters({
+          narrow: isNarrowScreen(),
+          hasRequiredFields: currentListOp.requiredFields.length > 0,
+        });
+        const disclosure = el('details', {
+          className: 'filters-disclosure',
+          open: !collapsed,
+        },
+        el('summary', { className: 'filters-summary', textContent: 'Filters' }),
+        el('div', { className: 'filters-body' }, filterForm));
+        filterHost.appendChild(disclosure);
       } else {
         const refreshBar = el('div', { className: 'inline-actions' },
           el('button', {
@@ -274,7 +296,7 @@ export function renderDetailView({ group, detailOp, itemId, api, navigate }) {
   const headerActions = el('div', { className: 'inline-actions' });
   if (group.id === 'team') {
     headerActions.appendChild(el('a', {
-      href: `#/team/${encodeURIComponent(String(itemId))}/chat`,
+      href: `#/chat/t/${encodeURIComponent(`team:${itemId}`)}`,
       className: 'btn btn-primary',
       textContent: 'Open conversation',
     }));

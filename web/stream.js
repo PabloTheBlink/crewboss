@@ -6,6 +6,7 @@
  */
 
 const CONNECTING = 0;
+const OPEN = 1;
 const CLOSED = 2;
 
 export function createEventStreamClient({
@@ -109,10 +110,12 @@ export function createEventStreamClient({
 
     es.addEventListener('open', onOpen);
     es.addEventListener('error', onError);
+    if (es.readyState === OPEN) onOpen();
 
     for (const type of eventTypes) {
       es.addEventListener(type, (ev) => {
         if (source !== es || stopped) return;
+        if (state !== 'open') onOpen();
         if (ev.lastEventId) lastEventId = ev.lastEventId;
         let data;
         try {

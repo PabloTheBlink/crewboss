@@ -7,10 +7,12 @@ import {
   NULL_SENTINEL,
   coerceFormValues,
   deriveColumns,
+  deriveRowStatus,
   describeOperationTarget,
   extractItemId,
   formatCellValue,
   humanizeIdentifier,
+  statusBadgeVariant,
 } from './schema.js';
 
 let idCounter = 0;
@@ -389,7 +391,8 @@ export function renderDataTable(rows, {
     const href = rowHref ? rowHref(row, itemId) : null;
 
     cols.forEach((col, index) => {
-      const formatted = formatCellValue(row[col.key]);
+      const cellRaw = col.key === 'status' ? deriveRowStatus(row) : row[col.key];
+      const formatted = formatCellValue(cellRaw);
       const td = el('td', { title: formatted.truncated ? formatted.full : undefined });
       if (index === 0 && href) {
         td.appendChild(el('a', { href, className: 'row-link', textContent: formatted.text }));
@@ -401,7 +404,7 @@ export function renderDataTable(rows, {
           onClick: () => onRowClick(row, itemId),
         }));
       } else if (col.key === 'status') {
-        td.appendChild(el('span', { className: `badge badge-${String(row[col.key] ?? 'neutral')}`, textContent: formatted.text }));
+        td.appendChild(el('span', { className: `badge badge-${statusBadgeVariant(cellRaw)}`, textContent: formatted.text }));
       } else {
         td.textContent = formatted.text;
       }

@@ -219,60 +219,40 @@ test('API task listing falls back to project IDs when project names fail', async
   assert.equal(tasks.json[0].project_name, 'external-id');
 });
 
-test('without a UI, the root gives a JSON hint and other non-API paths return JSON 404', async (t) => {
+test('root serves the integrated web panel and unknown paths return JSON 404', async (t) => {
   const { srv } = await serve(t);
   const page = await request(srv, 'GET', '/', { auth: 'none' });
   assert.equal(page.status, 200);
-  assert.deepEqual(page.json, { name: 'crewboss', api: '/api/', ui: null });
+  assert.equal(page.headers['content-type'], 'text/html; charset=utf-8');
+  assert.match(page.text, /<script type="module" src="\.\/app\.js"><\/script>/);
   assert.equal((await request(srv, 'GET', '/missing', { auth: 'none' })).status, 404);
+  assert.equal((await request(srv, 'GET', '/admin', { auth: 'none' })).status, 404);
+  assert.equal((await request(srv, 'GET', '/admin/', { auth: 'none' })).status, 404);
 });
 
-test('responses use the exact self-only CSP and other security headers', async (t) => {
+test('responses use the exact self-only CSP with same-origin framing and other security headers', async (t) => {
   const { srv } = await serve(t);
   const page = await request(srv, 'GET', '/', { auth: 'none' });
-  assert.equal(page.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  assert.equal(page.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'");
   assert.equal(page.headers['x-content-type-options'], 'nosniff');
-  assert.equal(page.headers['x-frame-options'], 'DENY');
+  assert.equal(page.headers['x-frame-options'], 'SAMEORIGIN');
   assert.equal(page.headers['referrer-policy'], 'no-referrer');
+  const api = await request(srv, 'GET', '/api/status');
+  assert.equal(api.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'");
+  assert.equal(api.headers['x-frame-options'], 'SAMEORIGIN');
 });
 
-function makeUi() {
-  const dir = tmpDir();
-  fs.writeFileSync(path.join(dir, 'index.html'), '<h1>Custom office</h1>');
-  return dir;
-}
-
-test('serve rejects a configured missing UI directory with a ConfigError', async () => {
-  const { root, configPath } = makeTaskWorkspace([], { ui: 'missing-ui' });
-  const config = loadConfig(configPath);
-  await assert.rejects(startServer({ ...config, server: { host: '127.0.0.1', port: 0, public_url: null } }, { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }), (err) => err instanceof ConfigError
-    && err.message.includes('missing-ui')
-    && err.message.includes(path.join(root, 'missing-ui'))
-    && err.message.includes('does not exist'));
-});
-
-test('serve rejects a configured UI file or directory without index.html', async () => {
-  const { root, configPath } = makeTaskWorkspace();
-  const original = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-  fs.writeFileSync(path.join(root, 'file-ui'), 'x');
-  fs.mkdirSync(path.join(root, 'empty-ui'));
-  for (const [ui, reason] of [['file-ui', 'not a directory'], ['empty-ui', 'no index.html']]) {
-    fs.writeFileSync(configPath, JSON.stringify({ ...original, ui }));
-    await assert.rejects(startServer(loadConfig(configPath), { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }), (err) => err instanceof ConfigError
-      && err.message.includes(ui) && err.message.includes(path.join(root, ui)) && err.message.includes(reason));
-  }
-});
-
-test('configured UI serves index, nested files and fixed content types with GET and HEAD', async (t) => {
-  const ui = makeUi();
-  fs.mkdirSync(path.join(ui, 'assets'));
-  fs.writeFileSync(path.join(ui, 'assets', 'app.mjs'), 'export const ok = true;');
+test('static panel serves index, nested files and fixed content types with GET and HEAD', async (t) => {
+  const webDir = tmpDir();
+  fs.writeFileSync(path.join(webDir, 'index.html'), '<h1>Integrated panel</h1>');
+  fs.mkdirSync(path.join(webDir, 'assets'));
+  fs.writeFileSync(path.join(webDir, 'assets', 'app.mjs'), 'export const ok = true;');
   const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.map': 'application/json; charset=utf-8' };
-  for (const ext of Object.keys(types)) fs.writeFileSync(path.join(ui, `asset${ext}`), ext);
-  const { srv } = await serve(t, { config: { ui } });
+  for (const ext of Object.keys(types)) fs.writeFileSync(path.join(webDir, `asset${ext}`), ext);
+  const { srv } = await serve(t, { webDir });
   const page = await request(srv, 'GET', '/', { auth: 'none' });
   assert.equal(page.status, 200);
-  assert.equal(page.text, '<h1>Custom office</h1>');
+  assert.equal(page.text, '<h1>Integrated panel</h1>');
   assert.equal((await request(srv, 'GET', '/assets/app.mjs', { auth: 'none' })).text, 'export const ok = true;');
   assert.equal((await request(srv, 'HEAD', '/assets/app.mjs', { auth: 'none' })).text, '');
   for (const [ext, type] of Object.entries(types)) {
@@ -280,30 +260,31 @@ test('configured UI serves index, nested files and fixed content types with GET 
   }
 });
 
-test('configured UI rejects unknown extensions, traversal, dotfiles, directories and escaping symlinks', async (t) => {
-  const ui = makeUi();
-  fs.writeFileSync(path.join(ui, 'secret.bin'), 'secret');
-  fs.writeFileSync(path.join(ui, '.hidden.txt'), 'secret');
-  fs.mkdirSync(path.join(ui, 'folder'));
-  fs.writeFileSync(path.join(ui, 'folder', '.hidden.txt'), 'secret');
+test('static serving rejects unknown extensions, traversal, dotfiles, directories and escaping symlinks', async (t) => {
+  const webDir = tmpDir();
+  fs.writeFileSync(path.join(webDir, 'index.html'), '<h1>Panel</h1>');
+  fs.writeFileSync(path.join(webDir, 'secret.bin'), 'secret');
+  fs.writeFileSync(path.join(webDir, '.hidden.txt'), 'secret');
+  fs.mkdirSync(path.join(webDir, 'folder'));
+  fs.writeFileSync(path.join(webDir, 'folder', '.hidden.txt'), 'secret');
   const outside = tmpDir();
   fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
-  fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(ui, 'linked.txt'));
-  fs.symlinkSync(outside, path.join(ui, 'linked-dir'));
-  const { srv } = await serve(t, { config: { ui } });
+  fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(webDir, 'linked.txt'));
+  fs.symlinkSync(outside, path.join(webDir, 'linked-dir'));
+  const { srv } = await serve(t, { webDir });
   for (const pathname of ['/secret.bin', '/../secret.txt', '/%2e%2e/secret.txt', '/%2e%2e/api/status', '/folder/%2e%2e/%2e%2e/secret.txt', '/.hidden.txt', '/folder/.hidden.txt', '/folder', '/linked.txt', '/linked-dir/secret.txt']) {
     assert.equal((await request(srv, 'GET', pathname, { auth: 'none' })).status, 404, pathname);
   }
   assert.equal((await request(srv, 'POST', '/', { auth: 'none', body: {} })).status, 405);
 });
 
-test('token URL redirects and sets the cookie with a configured UI', async (t) => {
-  const { srv } = await serve(t, { config: { ui: makeUi() } });
+test('token URL redirects and sets the cookie for the integrated panel', async (t) => {
+  const { srv } = await serve(t);
   const signed = await request(srv, 'GET', `/?token=${TOKEN}`, { auth: 'none' });
   assert.equal(signed.status, 303);
   assert.equal(signed.headers.location, '/');
   assert.match(signed.headers['set-cookie'][0], /HttpOnly; SameSite=Strict/);
-  assert.equal((await request(srv, 'GET', '/', { auth: 'cookie' })).text, '<h1>Custom office</h1>');
+  assert.match((await request(srv, 'GET', '/', { auth: 'cookie' })).text, /crewboss/);
 });
 
 test('the API refuses a missing or wrong token and accepts it by cookie or Bearer header when exposed', async (t) => {
@@ -512,19 +493,28 @@ test('changes to crewboss.json show up without restarting, and a broken file kee
   assert.match(stderr.text(), /keeping the previous configuration/);
 });
 
-test('serve hot reload keeps the last good config when the configured UI disappears', async (t) => {
+test('serve hot reload keeps the last good config when an active mod UI disappears', async (t) => {
   const stderr = sink();
-  const ui = makeUi();
-  const { srv, configPath } = await serve(t, { config: { ui }, stderr });
-  assert.equal((await request(srv, 'GET', '/', { auth: 'none' })).status, 200);
-  fs.rmSync(ui, { recursive: true });
-  const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  const ws = makeTaskWorkspace([RECURRING_TASK], { server: { host: '127.0.0.1', port: 0, public_url: null } });
+  const modDir = path.join(ws.root, '.crewboss', 'mods', 'office');
+  fs.mkdirSync(path.join(modDir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(modDir, 'dist', 'index.html'), '<h1>Office</h1>');
+  fs.writeFileSync(path.join(modDir, 'crewboss-mod.json'), JSON.stringify({ name: 'office', description: '3D office', ui: 'dist' }));
+  const initial = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
+  fs.writeFileSync(ws.configPath, JSON.stringify({ ...initial, mods: { office: { ui: true } } }));
+  const srv = await startServer(loadConfig(ws.configPath), {
+    createServer: fakeHttpServer, token: TOKEN, stderr, schedulerOptions: { pass: async () => 0 },
+  });
+  t.after(() => srv.close());
+  assert.equal((await request(srv, 'GET', '/mods/office/', { auth: 'none' })).status, 200);
+  fs.rmSync(path.join(modDir, 'dist'), { recursive: true });
+  const data = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
   data.tasks.push({ ...RECURRING_TASK, name: 'second', enabled: false });
-  fs.writeFileSync(configPath, JSON.stringify(data));
+  fs.writeFileSync(ws.configPath, JSON.stringify(data));
   const later = new Date(Date.now() + 5000);
-  fs.utimesSync(configPath, later, later);
+  fs.utimesSync(ws.configPath, later, later);
   assert.deepEqual((await request(srv, 'GET', '/api/tasks?recurring=1')).json.map((r) => r.name), ['audit']);
-  assert.match(stderr.text(), /keeping the previous configuration: ui .* does not exist/);
+  assert.match(stderr.text(), /keeping the previous configuration: mod office: ui/);
 });
 
 test('a reloaded crewboss.json that moves the root keeps the last good config', async (t) => {
@@ -751,7 +741,6 @@ test('crewboss serve prints a plain loopback URL and stops cleanly', async () =>
   });
   assert.equal(code, 0);
   assert.match(stdout.text(), /^crewboss serve: open http:\/\/127\.0\.0\.1:\d+\n/);
-  assert.match(stdout.text(), /No UI configured; serving JSON API only/);
   assert.equal(stderr.text(), '');
 });
 
@@ -792,14 +781,6 @@ test('no-token modes allow exposed API requests without accepting a configured t
   }
 });
 
-test('serve reads its UI path from config', async () => {
-  const ui = makeUi();
-  const { root } = makeTaskWorkspace([], { ui, server: { port: 0 } });
-  const stdout = sink();
-  const code = await main(['serve'], { cwd: root, env: {}, stdout, stderr: sink(), serve: { createServer: fakeHttpServer, schedulerOptions: { pass: async () => 0 } }, untilStopped: () => Promise.resolve() });
-  assert.equal(code, 0);
-  assert.ok(stdout.text().includes(`Serving UI from ${ui}.`));
-});
 test('serve rejects removed CLI flags', async () => {
   const { root } = makeTaskWorkspace();
   for (const flag of ['--host', '--port', '--public-url', '--ui']) {

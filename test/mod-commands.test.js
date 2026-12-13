@@ -32,9 +32,9 @@ function files(dir, value) {
   fs.writeFileSync(path.join(dir, 'crewboss-mod.json'), JSON.stringify(value));
 }
 
-function setup({ mods, ui, nextManifest = manifest(), initialManifest = manifest(), badClone = false, missing = false,
+function setup({ mods, nextManifest = manifest(), initialManifest = manifest(), badClone = false, missing = false,
   noManifest = false, invalidJson = false } = {}) {
-  const ws = makeWorkspace({ ...(mods ? { mods } : {}), ...(ui ? { ui } : {}) });
+  const ws = makeWorkspace({ ...(mods ? { mods } : {}) });
   const modDir = path.join(ws.root, '.crewboss/mods/alpha');
   const calls = [];
   let dirty = false;
@@ -173,10 +173,10 @@ test('mod add reports git failure stderr tail and cleans staging', async () => {
 
 test('mod config write preserves other keys and order with normalized JSON', async () => {
   const f = setup();
-  fs.writeFileSync(f.configPath, JSON.stringify({ root: '.', tiers: config(f).tiers, ui: 'office' }));
+  fs.writeFileSync(f.configPath, JSON.stringify({ root: '.', tiers: config(f).tiers, preamble: 'rules' }));
   assert.equal((await f.run(['add', 'github:a/b', '--yes'])).code, 0);
   const raw = fs.readFileSync(f.configPath, 'utf8');
-  assert.deepEqual(Object.keys(config(f)), ['root', 'tiers', 'ui', 'mods']);
+  assert.deepEqual(Object.keys(config(f)), ['root', 'tiers', 'preamble', 'mods']);
   assert.ok(raw.endsWith('\n')); assert.match(raw, /\n  "tiers":/);
 });
 
@@ -230,9 +230,9 @@ test('mod update refuses dirty checkout before fetch', async () => {
   assert.equal(f.calls.some((call) => call.args[0] === 'fetch'), false);
 });
 
-test('mod remove refuses selected UI and enabled tasks', async () => {
-  const ui = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, ui: 'mod:alpha' });
-  assert.match((await ui.run(['remove', 'alpha', '--yes'])).err, /change ui first/);
+test('mod remove refuses enabled UI and enabled tasks', async () => {
+  const ui = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, ui: true } } });
+  assert.match((await ui.run(['remove', 'alpha', '--yes'])).err, /disable mods\.alpha\.ui first/);
   const modTasks = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, tasks: ['audit'] } } });
   assert.match((await modTasks.run(['remove', 'alpha', '--yes'])).err, /remove mods.alpha.tasks first/);
 });

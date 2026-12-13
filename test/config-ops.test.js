@@ -24,9 +24,10 @@ test('config_get returns raw crewboss.json and resolved summary via HTTP and CLI
   assert.equal(httpRes.status, 200);
   assert.deepEqual(httpRes.json.raw, JSON.parse(fs.readFileSync(ws.configPath, 'utf8')));
   assert.equal(httpRes.json.resolved.root, ws.root);
-  assert.equal(httpRes.json.resolved.ui, null);
+  assert.equal(httpRes.json.resolved.coordinator_team, null);
   assert.deepEqual(httpRes.json.resolved.server, { host: '127.0.0.1', port: 0, public_url: null });
   assert.deepEqual(httpRes.json.resolved.mods, []);
+  assert.deepEqual(httpRes.json.resolved.uis, []);
   assert.deepEqual(httpRes.json.resolved.services, []);
   assert.deepEqual(httpRes.json.resolved.channels, []);
   assert.deepEqual(httpRes.json.resolved.tasks, []);

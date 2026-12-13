@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import { Duplex } from 'node:stream';
 import { test } from 'node:test';
 
 import { loadConfig } from '../src/config.js';
 import { buildRegistrySchema, OPERATIONS } from '../src/operations.js';
 import { startServer } from '../src/server.js';
 import { openStore } from '../src/store.js';
-import { STREAM_HEARTBEAT_MS, STREAM_POLL_INTERVAL_MS } from '../src/stream.js';
+import { startEventStream, STREAM_HEARTBEAT_MS, STREAM_POLL_INTERVAL_MS } from '../src/stream.js';
 import { fakeHttpServer, makeWorkspace, sink } from './helpers.js';
 
 const TOKEN = 'stream-token-42';
@@ -222,4 +224,49 @@ test('GET /api/stream resumes without loss or duplicates using Last-Event-ID', a
   assert.equal(replayed[2].data.ref, 'ref-2');
   assert.ok(!replayed.some((f) => f.event === 'message' && f.data.id === m1.id));
   resumed.close();
+});
+
+test('GET /api/stream flushes headers and writes initial retry and comment bytes immediately before any event exists', async (t) => {
+  const { store, srv } = await startFixture(t);
+
+  // 1. Via fakeHttpServer: headers are flushed and initial bytes are written synchronously on connect.
+  const opened = await srv.server.openStream('GET', '/api/stream');
+  assert.equal(opened.status, 200);
+  assert.equal(opened.headersFlushed, true);
+  assert.match(opened.headers['content-type'], /text\/event-stream/);
+  assert.match(opened.text(), /^retry: \d+\n: connected\n\n/);
+  opened.close();
+
+  // 2. Via real node:http ServerResponse over an in-memory Duplex socket (no real port):
+  // verifies wire HTTP headers + initial SSE chunk arrive immediately with zero timers fired.
+  const timers = fakeTimers();
+  const rawStream = startEventStream(store, { timers, stderr: sink() });
+  t.after(() => rawStream.stop());
+
+  let wire = '';
+  let resolveFirstChunk;
+  const firstChunk = new Promise((resolve) => { resolveFirstChunk = resolve; });
+  const socket = new Duplex({
+    read() {},
+    write(chunk, _enc, cb) {
+      wire += chunk.toString('utf8');
+      if (wire.includes(': connected\n\n')) resolveFirstChunk();
+      cb();
+    },
+  });
+  socket.remoteAddress = '127.0.0.1';
+  socket.setNoDelay = () => socket;
+
+  const httpServer = http.createServer((req, res) => {
+    rawStream.attach(req, res, { 'X-Frame-Options': 'SAMEORIGIN' });
+  });
+  httpServer.emit('connection', socket);
+  socket.push('GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1:4317\r\n\r\n');
+
+  await firstChunk;
+  assert.match(wire, /^HTTP\/1\.1 200 OK\r\n/);
+  assert.match(wire, /Content-Type: text\/event-stream; charset=utf-8\r\n/i);
+  assert.match(wire, /retry: \d+\n: connected\n\n/);
+  assert.equal(rawStream.clientCount, 1);
+  socket.destroy();
 });

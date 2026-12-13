@@ -45,7 +45,7 @@ export async function saveConfigGuarded(rawText, saveFn) {
   }
 }
 
-export function renderConfigView({ group, model, api }) {
+export function renderConfigView({ group, model, api, onConfigUpdated = null }) {
   const getOp = model.operationsByMcp.get('config_get');
   const setOp = model.operationsByMcp.get('config_set');
 
@@ -151,6 +151,7 @@ export function renderConfigView({ group, model, api }) {
     parseErrorBox.hidden = true;
     editor.value = `${JSON.stringify(outcome.result.raw, null, 2)}\n`;
     renderResolved(outcome.result.resolved);
+    if (onConfigUpdated) onConfigUpdated(outcome.result);
     saveOkBox.textContent = `Saved ${outcome.result.resolved?.path ?? 'crewboss.json'}.`;
     saveOkBox.hidden = false;
     updateGuard();

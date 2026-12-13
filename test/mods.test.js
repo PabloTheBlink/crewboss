@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 
 import { runAgent } from '../src/agent.js';
-import { loadConfig, validateUi } from '../src/config.js';
+import { loadConfig } from '../src/config.js';
 import { startMcpServer } from '../src/mcp.js';
 import { buildPrompt, listConfiguredPersonas, loadConfiguredPersona } from '../src/personas.js';
 import { buildTaskPrompt } from '../src/prompts.js';
@@ -224,16 +224,40 @@ test('active mod task uses serve with no per-task systemd unit', () => {
   assert.equal(fs.existsSync(path.join(unitDir, 'crewboss-alpha-audit.service')), false);
 });
 
-test('mod UI selector resolves its folder and reports missing mod UI', () => {
+test('mod UI activation validates boolean flag, requires manifest ui folder, and exposes resolved mod UIs', () => {
   const f = fixture();
-  f.saveConfig({ ui: 'mod:alpha' });
+  // Default: ui is not activated even when the manifest declares it.
   let config = loadConfig(f.configPath);
-  assert.equal(config.uiPath, path.join(f.modDir, 'web'));
-  assert.equal(validateUi(config.uiValue, config.root, config.mods), config.uiPath);
+  assert.deepEqual(config.uis, []);
+
+  // Activate via mods.alpha.ui: true.
+  f.saveConfig({ mods: { alpha: { tasks: ['audit'], ui: true } } });
+  config = loadConfig(f.configPath);
+  assert.deepEqual(config.uis, [{
+    mod: 'alpha',
+    name: 'alpha',
+    description: 'Example',
+    dir: path.join(f.modDir, 'web'),
+    path: '/mods/alpha/',
+  }]);
+
+  // Explicit false disables it cleanly.
+  f.saveConfig({ mods: { alpha: { tasks: ['audit'], ui: false } } });
+  assert.deepEqual(loadConfig(f.configPath).uis, []);
+
+  // Non-boolean value is rejected.
+  f.saveConfig({ mods: { alpha: { ui: 'web' } } });
+  assert.throws(() => loadConfig(f.configPath), /mod alpha: ui must be a boolean/);
+
+  // Enabling ui on a mod whose manifest has no ui folder is rejected.
+  f.saveConfig({ mods: { alpha: { ui: true } } });
   f.saveManifest({ ...f.manifest, ui: undefined });
-  assert.throws(() => loadConfig(f.configPath), /has no ui folder/);
-  f.saveConfig({ ui: 'mod:missing' });
-  assert.throws(() => loadConfig(f.configPath), /is not configured/);
+  assert.throws(() => loadConfig(f.configPath), /manifest has no ui folder/);
+
+  // Removed top-level ui: "mod:alpha" is rejected as unknown key.
+  f.saveManifest(f.manifest);
+  f.saveConfig({ ui: 'mod:alpha' });
+  assert.throws(() => loadConfig(f.configPath), /unknown config keys: ui/);
 });
 
 test('persona and recurring task listings expose mod origin via MCP', async () => {

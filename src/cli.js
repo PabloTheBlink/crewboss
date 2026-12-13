@@ -481,7 +481,6 @@ export async function main(argv, {
         noToken, env, stderr, ...deps.serve,
       });
       stdout.write(`crewboss serve: open ${server.url}\n`);
-      stdout.write(server.uiPath ? `Serving UI from ${server.uiPath}.\n` : 'No UI configured; serving JSON API only.\n');
       stdout.write('Press Ctrl+C to stop.\n');
       await (deps.untilStopped ?? untilStopped)();
       await server.close();

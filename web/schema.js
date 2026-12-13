@@ -326,6 +326,33 @@ export function detailOpForList(group, listOp) {
   return null;
 }
 
+const KNOWN_STATUS_BADGES = new Set([
+  'ok', 'open', 'active', 'done',
+  'warn', 'running', 'in_progress', 'issues', 'paused',
+  'danger', 'error', 'failed',
+  'neutral', 'skipped', 'retired',
+]);
+
+/**
+ * Derive a row's display status generically:
+ * - when `paused_at` is set, show "paused";
+ * - else if `status` is present and nonempty, show `status`;
+ * - else if the object has a `paused_at` field, show "active".
+ */
+export function deriveRowStatus(row) {
+  if (!row || typeof row !== 'object') return undefined;
+  if (row.paused_at) return 'paused';
+  if (row.status !== undefined && row.status !== null && row.status !== '') return row.status;
+  if (Object.hasOwn(row, 'paused_at')) return 'active';
+  return row.status;
+}
+
+/** Map a status value to a safe CSS badge variant suffix. */
+export function statusBadgeVariant(value) {
+  const key = String(value ?? '').toLowerCase();
+  return KNOWN_STATUS_BADGES.has(key) ? key : 'neutral';
+}
+
 /**
  * Derive table columns from returned rows.
  * Heuristic: id/name/title/status (and common summary keys) first, scalar columns
@@ -336,9 +363,11 @@ export function deriveColumns(rows, { maxColumns = 8 } = {}) {
   const seen = [];
   const seenSet = new Set();
   const sampleTypes = new Map();
+  let hasPausedAt = false;
 
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
+    if (Object.hasOwn(row, 'paused_at')) hasPausedAt = true;
     for (const [key, val] of Object.entries(row)) {
       if (!seenSet.has(key)) {
         seenSet.add(key);
@@ -348,6 +377,11 @@ export function deriveColumns(rows, { maxColumns = 8 } = {}) {
         sampleTypes.set(key, Array.isArray(val) ? 'array' : typeof val);
       }
     }
+  }
+  if (hasPausedAt && !seenSet.has('status')) {
+    seenSet.add('status');
+    seen.push('status');
+    sampleTypes.set('status', 'string');
   }
 
   const prioritized = [];

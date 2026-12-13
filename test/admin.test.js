@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { createApiClient, ApiError } from '../admin/api.js';
-import { parseHashRoute } from '../admin/app.js';
+import { createApiClient, ApiError } from '../web/api.js';
+import { parseHashRoute } from '../web/app.js';
 import {
   GROUP_ORDER,
   NULL_SENTINEL,
@@ -14,17 +14,19 @@ import {
   coerceFieldValue,
   coerceFormValues,
   deriveColumns,
+  deriveRowStatus,
   describeOperationTarget,
   detailOpForList,
   formatCellValue,
-} from '../admin/schema.js';
-import { createEventStreamClient } from '../admin/stream.js';
-import { canSaveConfig, parseConfigJson, saveConfigGuarded } from '../admin/views/config.js';
-import { createModPlanFlow } from '../admin/views/mods.js';
-import { appendUniqueMessage, isTeamConversationMessage } from '../admin/views/team-chat.js';
+  statusBadgeVariant,
+} from '../web/schema.js';
+import { createEventStreamClient } from '../web/stream.js';
+import { canSaveConfig, parseConfigJson, saveConfigGuarded } from '../web/views/config.js';
+import { shouldCollapseFilters } from '../web/views/generic.js';
+import { createModPlanFlow } from '../web/views/mods.js';
 import { loadConfig } from '../src/config.js';
 import { buildRegistrySchema } from '../src/operations.js';
-import { ADMIN_DIR, COOKIE_NAME, startServer } from '../src/server.js';
+import { COOKIE_NAME, startServer, WEB_DIR } from '../src/server.js';
 import { fakeHttpServer, makeWorkspace, sink, tmpDir } from './helpers.js';
 
 const TOKEN = 'admin-panel-token-99';
@@ -537,20 +539,40 @@ test('mod plan/apply flow plans with confirm:false and only applies after explic
   assert.deepEqual(calls.at(-1), { mcp: 'mod_remove', params: { name: 'demo', confirm: true } });
 });
 
-// ---- Pure helpers: team chat, hash routing, API client ----------------------------------
+// ---- Pure helpers: derived status, filter disclosure, hash routing, API client ----------
 
-test('team chat helpers filter conversation messages and deduplicate by id, and hash routes parse cleanly', () => {
-  assert.equal(isTeamConversationMessage({ owner_kind: 'team', owner_id: 't1', kind: 'message' }, 't1'), true);
-  assert.equal(isTeamConversationMessage({ owner_kind: 'team', owner_id: 't1', kind: 'wake' }, 't1'), false);
-  assert.equal(isTeamConversationMessage({ owner_kind: 'member', owner_id: 't1', kind: 'message' }, 't1'), false);
+test('deriveRowStatus and deriveColumns derive paused/active status generically from paused_at', () => {
+  // Team with paused_at set shows "paused" even if it had a prior summary status or null status.
+  assert.equal(deriveRowStatus({ id: 't1', status: null, paused_at: '2026-12-13T10:00:00Z' }), 'paused');
+  assert.equal(deriveRowStatus({ id: 't1', status: 'All good', paused_at: '2026-12-13T10:00:00Z' }), 'paused');
+  // Active team with null status shows "active"; with a summary status keeps the summary.
+  assert.equal(deriveRowStatus({ id: 't1', status: null, paused_at: null }), 'active');
+  assert.equal(deriveRowStatus({ id: 't1', status: 'All good', paused_at: null }), 'All good');
+  // Member object with paused_at and no status field gets "paused" / "active" and a derived Status column.
+  assert.equal(deriveRowStatus({ id: 'm1', name: 'Bob', paused_at: null }), 'active');
+  assert.equal(deriveRowStatus({ id: 'm1', name: 'Bob', paused_at: '2026-12-13T10:00:00Z' }), 'paused');
+  const memberCols = deriveColumns([{ id: 'm1', name: 'Bob', paused_at: null }]);
+  assert.ok(memberCols.some((c) => c.key === 'status'));
+  // Objects without paused_at keep their own status unchanged.
+  assert.equal(deriveRowStatus({ id: 'k1', status: 'open' }), 'open');
+  assert.equal(statusBadgeVariant('paused'), 'paused');
+  assert.equal(statusBadgeVariant('active'), 'active');
+  assert.equal(statusBadgeVariant('All checks green'), 'neutral');
+});
 
-  const list = appendUniqueMessage([{ id: 1, text: 'hi' }], { id: 1, text: 'hi' });
-  assert.equal(list.length, 1);
-  assert.equal(appendUniqueMessage(list, { id: 2, text: 'next' }).length, 2);
+test('shouldCollapseFilters collapses optional filters on narrow screens and keeps required or desktop filters open', () => {
+  assert.equal(shouldCollapseFilters({ narrow: true, hasRequiredFields: false }), true);
+  assert.equal(shouldCollapseFilters({ narrow: true, hasRequiredFields: true }), false);
+  assert.equal(shouldCollapseFilters({ narrow: false, hasRequiredFields: false }), false);
+  assert.equal(shouldCollapseFilters({ narrow: false, hasRequiredFields: true }), false);
+});
 
+test('hash routes parse overview, conversation threads, mod UIs, runs, groups, and detail views cleanly', () => {
   assert.deepEqual(parseHashRoute('#/'), { kind: 'overview' });
-  assert.deepEqual(parseHashRoute('#/chat'), { kind: 'chat', teamId: null });
-  assert.deepEqual(parseHashRoute('#/team/abc12345/chat'), { kind: 'chat', teamId: 'abc12345' });
+  assert.deepEqual(parseHashRoute('#/chat'), { kind: 'chat', threadId: null });
+  assert.deepEqual(parseHashRoute('#/chat/t/team%3Aabc12345'), { kind: 'chat', threadId: 'team:abc12345' });
+  assert.deepEqual(parseHashRoute('#/chat/t/session%3Auds%3A%2Ftmp%2Fsock'), { kind: 'chat', threadId: 'session:uds:/tmp/sock' });
+  assert.deepEqual(parseHashRoute('#/mods/office'), { kind: 'mod-ui', modName: 'office' });
   assert.deepEqual(parseHashRoute('#/run/42'), { kind: 'run', runId: '42' });
   assert.deepEqual(parseHashRoute('#/group/task/detail/deadbeef?op=task_show'), {
     kind: 'detail',
@@ -585,8 +607,8 @@ test('api.js surfaces 401 auth errors and sends JSON bodies on writes', async ()
   assert.equal(seen[1].init.body, '{"text":"note"}');
 });
 
-test('admin static files obey strict self-only CSP with no inline scripts, inline styles, or external assets', () => {
-  const html = fs.readFileSync(path.join(ADMIN_DIR, 'index.html'), 'utf8');
+test('web static files obey strict self-only CSP with no inline scripts, inline styles, or external assets', () => {
+  const html = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
   assert.ok(!/<style[\s>]/i.test(html), 'no inline <style>');
   assert.ok(!/\sstyle=/i.test(html), 'no inline style attribute');
   assert.ok(!/\son[a-z]+=/i.test(html), 'no inline event handlers');
@@ -597,127 +619,198 @@ test('admin static files obey strict self-only CSP with no inline scripts, inlin
   assert.equal(scripts[0][2].trim(), '');
 });
 
-// ---- Server tests for /admin and /admin/ ------------------------------------------------
+// ---- Server tests for integrated panel at / and mod UIs at /mods/<mod>/ -----------------
 
-test('server serves /admin/ with exact content types and CSP headers even with no ui configured', async (t) => {
+test('server serves the integrated panel at / with SAMEORIGIN framing headers and removes /admin', async (t) => {
   const { srv } = await startAdminFixture(t);
-  assert.equal(srv.uiPath, null);
 
-  const index = await dispatch(srv, 'GET', '/admin/');
+  const index = await dispatch(srv, 'GET', '/');
   assert.equal(index.status, 200);
   assert.equal(index.headers['content-type'], 'text/html; charset=utf-8');
-  assert.equal(index.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  assert.equal(index.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'");
   assert.equal(index.headers['x-content-type-options'], 'nosniff');
-  assert.equal(index.headers['x-frame-options'], 'DENY');
+  assert.equal(index.headers['x-frame-options'], 'SAMEORIGIN');
   assert.equal(index.headers['referrer-policy'], 'no-referrer');
   assert.match(index.text, /<script type="module" src="\.\/app\.js"><\/script>/);
 
-  const head = await dispatch(srv, 'HEAD', '/admin/');
+  const head = await dispatch(srv, 'HEAD', '/');
   assert.equal(head.status, 200);
   assert.equal(head.text, '');
 
-  const js = await dispatch(srv, 'GET', '/admin/app.js');
+  const js = await dispatch(srv, 'GET', '/app.js');
   assert.equal(js.status, 200);
   assert.equal(js.headers['content-type'], 'text/javascript; charset=utf-8');
 
-  const viewJs = await dispatch(srv, 'GET', '/admin/views/overview.js');
+  const viewJs = await dispatch(srv, 'GET', '/views/overview.js');
   assert.equal(viewJs.status, 200);
   assert.equal(viewJs.headers['content-type'], 'text/javascript; charset=utf-8');
 
-  const css = await dispatch(srv, 'GET', '/admin/styles.css');
+  const css = await dispatch(srv, 'GET', '/styles.css');
   assert.equal(css.status, 200);
   assert.equal(css.headers['content-type'], 'text/css; charset=utf-8');
 
-  // Root still returns the JSON hint when ui is not configured.
-  const root = await dispatch(srv, 'GET', '/');
-  assert.equal(root.status, 200);
-  assert.deepEqual(root.json, { name: 'crewboss', api: '/api/', ui: null });
+  // /admin and /admin/ are removed (no redirect, no alias).
+  assert.equal((await dispatch(srv, 'GET', '/admin')).status, 404);
+  assert.equal((await dispatch(srv, 'GET', '/admin/')).status, 404);
+  assert.equal((await dispatch(srv, 'GET', '/admin/app.js')).status, 404);
 
-  // Non-GET/HEAD on /admin/ is rejected with 405.
-  assert.equal((await dispatch(srv, 'POST', '/admin/', { headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 405);
+  // Non-GET/HEAD on / is rejected with 405.
+  assert.equal((await dispatch(srv, 'POST', '/', { headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 405);
 });
 
-test('server redirects /admin to /admin/ and serves /admin/ independently of a configured ui', async (t) => {
-  const ui = tmpDir();
-  fs.writeFileSync(path.join(ui, 'index.html'), '<h1>Custom UI</h1>');
-  const { srv } = await startAdminFixture(t, { config: { ui } });
+test('server mounts active mod UIs at /mods/<mod>/ with safe static serving, config_get exposure, and auth', async (t) => {
+  const ws = makeWorkspace({ server: { host: '127.0.0.1', port: 0, public_url: null } });
+  const modDir = path.join(ws.root, '.crewboss', 'mods', 'office');
+  fs.mkdirSync(path.join(modDir, 'dist', 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(modDir, 'dist', 'index.html'), '<h1>Office</h1><script src="./assets/app.js"></script>');
+  fs.writeFileSync(path.join(modDir, 'dist', 'assets', 'app.js'), 'export const office = 1;');
+  fs.writeFileSync(path.join(modDir, 'dist', '.hidden.txt'), 'nope');
+  fs.writeFileSync(path.join(modDir, 'dist', 'blob.bin'), 'bin');
+  const outside = tmpDir();
+  fs.writeFileSync(path.join(outside, 'escape.txt'), 'escape');
+  fs.symlinkSync(path.join(outside, 'escape.txt'), path.join(modDir, 'dist', 'linked.txt'));
+  fs.writeFileSync(path.join(modDir, 'crewboss-mod.json'), JSON.stringify({
+    name: 'office',
+    description: '3D workspace',
+    ui: 'dist',
+  }));
 
-  const redir = await dispatch(srv, 'GET', '/admin');
+  // Second installed mod with ui NOT enabled in crewboss.json.
+  const inactiveDir = path.join(ws.root, '.crewboss', 'mods', 'dormant');
+  fs.mkdirSync(path.join(inactiveDir, 'web'), { recursive: true });
+  fs.writeFileSync(path.join(inactiveDir, 'web', 'index.html'), '<h1>Hidden</h1>');
+  fs.writeFileSync(path.join(inactiveDir, 'crewboss-mod.json'), JSON.stringify({ name: 'dormant', ui: 'web' }));
+
+  const raw = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
+  fs.writeFileSync(ws.configPath, JSON.stringify({
+    ...raw,
+    mods: { office: { ui: true }, dormant: {} },
+  }));
+
+  const srv = await startServer(loadConfig(ws.configPath), {
+    createServer: fakeHttpServer,
+    token: TOKEN,
+    stderr: sink(),
+    schedulerOptions: { pass: async () => 0 },
+  });
+  t.after(() => srv.close());
+
+  // Exposed through registry config_get resolved.uis.
+  const cfgRes = await dispatch(srv, 'GET', '/api/config');
+  assert.equal(cfgRes.status, 200);
+  assert.deepEqual(cfgRes.json.resolved.uis, [{
+    mod: 'office',
+    name: 'office',
+    description: '3D workspace',
+    path: '/mods/office/',
+  }]);
+
+  // /mods/office redirects to /mods/office/ so relative URLs resolve inside the mod folder.
+  const redir = await dispatch(srv, 'GET', '/mods/office');
   assert.equal(redir.status, 301);
-  assert.equal(redir.headers.location, '/admin/');
+  assert.equal(redir.headers.location, '/mods/office/');
+  assert.equal((await dispatch(srv, 'POST', '/mods/office')).status, 405);
 
-  const headRedir = await dispatch(srv, 'HEAD', '/admin');
-  assert.equal(headRedir.status, 301);
-  assert.equal(headRedir.headers.location, '/admin/');
+  // Serves index and relative assets with SAMEORIGIN framing headers.
+  const modIndex = await dispatch(srv, 'GET', '/mods/office/');
+  assert.equal(modIndex.status, 200);
+  assert.equal(modIndex.headers['content-type'], 'text/html; charset=utf-8');
+  assert.equal(modIndex.headers['x-frame-options'], 'SAMEORIGIN');
+  assert.equal(modIndex.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'");
+  assert.match(modIndex.text, /Office/);
 
-  assert.equal((await dispatch(srv, 'POST', '/admin')).status, 405);
-  assert.equal((await dispatch(srv, 'GET', '/')).text, '<h1>Custom UI</h1>');
-  assert.match((await dispatch(srv, 'GET', '/admin/')).text, /crewboss admin/);
+  const asset = await dispatch(srv, 'GET', '/mods/office/assets/app.js');
+  assert.equal(asset.status, 200);
+  assert.equal(asset.headers['content-type'], 'text/javascript; charset=utf-8');
+  assert.equal(asset.text, 'export const office = 1;');
+
+  // Inactive or unknown mods return 404.
+  assert.equal((await dispatch(srv, 'GET', '/mods/dormant/')).status, 404);
+  assert.equal((await dispatch(srv, 'GET', '/mods/missing/')).status, 404);
+
+  // Path traversal, dotfiles, unknown extensions, and escaping symlinks are blocked.
+  for (const bad of [
+    '/mods/office/../crewboss-mod.json',
+    '/mods/office/%2e%2e/crewboss-mod.json',
+    '/mods/office/.hidden.txt',
+    '/mods/office/blob.bin',
+    '/mods/office/linked.txt',
+  ]) {
+    assert.equal((await dispatch(srv, 'GET', bad)).status, 404, bad);
+  }
 });
 
-test('server rejects path traversal, dotfiles, unknown extensions, directories, and escaping symlinks under /admin/', async (t) => {
-  const fakeAdmin = tmpDir();
-  fs.writeFileSync(path.join(fakeAdmin, 'index.html'), '<h1>Admin</h1>');
-  fs.writeFileSync(path.join(fakeAdmin, '.secret.txt'), 'secret');
-  fs.writeFileSync(path.join(fakeAdmin, 'blob.bin'), 'bin');
-  fs.mkdirSync(path.join(fakeAdmin, 'views'));
+test('server rejects path traversal, dotfiles, unknown extensions, directories, and escaping symlinks under /', async (t) => {
+  const fakeWeb = tmpDir();
+  fs.writeFileSync(path.join(fakeWeb, 'index.html'), '<h1>Panel</h1>');
+  fs.writeFileSync(path.join(fakeWeb, '.secret.txt'), 'secret');
+  fs.writeFileSync(path.join(fakeWeb, 'blob.bin'), 'bin');
+  fs.mkdirSync(path.join(fakeWeb, 'views'));
   const outside = tmpDir();
   fs.writeFileSync(path.join(outside, 'escape.txt'), 'nope');
-  fs.symlinkSync(path.join(outside, 'escape.txt'), path.join(fakeAdmin, 'linked.txt'));
-  fs.symlinkSync(outside, path.join(fakeAdmin, 'linked-dir'));
+  fs.symlinkSync(path.join(outside, 'escape.txt'), path.join(fakeWeb, 'linked.txt'));
+  fs.symlinkSync(outside, path.join(fakeWeb, 'linked-dir'));
 
-  const { srv } = await startAdminFixture(t, { adminDir: fakeAdmin });
+  const { srv } = await startAdminFixture(t, { webDir: fakeWeb });
 
   for (const badPath of [
-    '/admin/../package.json',
-    '/admin/%2e%2e/package.json',
-    '/admin/views/%2e%2e/%2e%2e/package.json',
-    '/admin/..%5cpackage.json',
-    '/admin/.secret.txt',
-    '/admin/blob.bin',
-    '/admin/views',
-    '/admin/views/',
-    '/admin/linked.txt',
-    '/admin/linked-dir/escape.txt',
+    '/../package.json',
+    '/%2e%2e/package.json',
+    '/views/%2e%2e/%2e%2e/package.json',
+    '/..%5cpackage.json',
+    '/.secret.txt',
+    '/blob.bin',
+    '/views',
+    '/views/',
+    '/linked.txt',
+    '/linked-dir/escape.txt',
   ]) {
     const res = await dispatch(srv, 'GET', badPath);
     assert.equal(res.status, 404, `expected 404 for ${badPath}`);
   }
 });
 
-test('server enforces token auth, Host, and Origin on /admin and /admin/ when a token is required', async (t) => {
-  const { srv } = await startAdminFixture(t, { publicUrl: 'https://panel.example.test' });
+test('server enforces token auth, Host, and Origin on / and /mods/<mod>/ when a token is required', async (t) => {
+  const ws = makeWorkspace({ server: { host: '127.0.0.1', port: 0, public_url: 'https://panel.example.test' } });
+  const modDir = path.join(ws.root, '.crewboss', 'mods', 'office');
+  fs.mkdirSync(path.join(modDir, 'web'), { recursive: true });
+  fs.writeFileSync(path.join(modDir, 'web', 'index.html'), '<h1>Office</h1>');
+  fs.writeFileSync(path.join(modDir, 'crewboss-mod.json'), JSON.stringify({ name: 'office', ui: 'web' }));
+  const raw = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
+  fs.writeFileSync(ws.configPath, JSON.stringify({ ...raw, mods: { office: { ui: true } } }));
+
+  const srv = await startServer(loadConfig(ws.configPath), {
+    createServer: fakeHttpServer,
+    token: TOKEN,
+    stderr: sink(),
+    schedulerOptions: { pass: async () => 0 },
+  });
+  t.after(() => srv.close());
   const host = 'panel.example.test';
 
-  // Unauthenticated requests are rejected with 401.
-  for (const p of ['/admin', '/admin/', '/admin/app.js']) {
+  // Unauthenticated requests to panel and mod UI are rejected with 401.
+  for (const p of ['/', '/app.js', '/mods/office', '/mods/office/']) {
     const res = await dispatch(srv, 'GET', p, { host, auth: 'none' });
     assert.equal(res.status, 401, p);
     assert.deepEqual(res.json, { error: 'missing or invalid token' });
   }
 
   // Wrong Host and foreign Origin are rejected with 403.
-  assert.equal((await dispatch(srv, 'GET', '/admin/', { host: 'evil.example.test', auth: 'bearer' })).status, 403);
-  assert.equal((await dispatch(srv, 'GET', '/admin/', { host, auth: 'bearer', headers: { Origin: 'https://evil.example.test' } })).status, 403);
+  assert.equal((await dispatch(srv, 'GET', '/', { host: 'evil.example.test', auth: 'bearer' })).status, 403);
+  assert.equal((await dispatch(srv, 'GET', '/', { host, auth: 'bearer', headers: { Origin: 'https://evil.example.test' } })).status, 403);
 
-  // Token query parameter on /admin or /admin/ sets HttpOnly SameSite=Strict Secure cookie and redirects to /admin/.
-  const signIn = await dispatch(srv, 'GET', `/admin/?token=${TOKEN}`, { host, auth: 'none' });
+  // Token query parameter on / sets HttpOnly SameSite=Strict Secure cookie and redirects to /.
+  const signIn = await dispatch(srv, 'GET', `/?token=${TOKEN}`, { host, auth: 'none' });
   assert.equal(signIn.status, 303);
-  assert.equal(signIn.headers.location, '/admin/');
+  assert.equal(signIn.headers.location, '/');
   assert.match(signIn.headers['set-cookie'][0], new RegExp(`^${COOKIE_NAME}=${TOKEN}; `));
   assert.match(signIn.headers['set-cookie'][0], /HttpOnly; SameSite=Strict; Path=\/; Max-Age=2592000; Secure$/);
 
-  const signInNoSlash = await dispatch(srv, 'GET', `/admin?token=${TOKEN}`, { host, auth: 'none' });
-  assert.equal(signInNoSlash.status, 303);
-  assert.equal(signInNoSlash.headers.location, '/admin/');
-
   // Wrong token query parameter is rejected with 401.
-  assert.equal((await dispatch(srv, 'GET', '/admin/?token=wrong', { host, auth: 'none' })).status, 401);
+  assert.equal((await dispatch(srv, 'GET', '/?token=wrong', { host, auth: 'none' })).status, 401);
 
-  // Authenticated requests via cookie or Bearer succeed.
-  assert.equal((await dispatch(srv, 'GET', '/admin/', { host, auth: 'cookie' })).status, 200);
-  assert.equal((await dispatch(srv, 'GET', '/admin/app.js', { host, auth: 'bearer' })).status, 200);
-  const redir = await dispatch(srv, 'GET', '/admin', { host, auth: 'cookie' });
-  assert.equal(redir.status, 301);
-  assert.equal(redir.headers.location, '/admin/');
+  // Authenticated requests via cookie or Bearer succeed for both / and /mods/office/.
+  assert.equal((await dispatch(srv, 'GET', '/', { host, auth: 'cookie' })).status, 200);
+  assert.equal((await dispatch(srv, 'GET', '/app.js', { host, auth: 'bearer' })).status, 200);
+  assert.equal((await dispatch(srv, 'GET', '/mods/office/', { host, auth: 'cookie' })).status, 200);
 });

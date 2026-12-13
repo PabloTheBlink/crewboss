@@ -6,7 +6,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
-- Built-in admin panel shipped in `admin/` and served always at `/admin/` (`/admin` redirects to `/admin/`), independent of the optional `ui` setting, under the same `Host`, `Origin`, self-only CSP, and token authentication rules. Navigation, list tables, detail views, and write forms are generated from `GET /api/schema`, with purpose-built views for Overview (`status`, `doctor`, and live running rounds), Team conversation, Run logs/events, Config JSON editing, and two-step Mod plan/apply, updated live over a single `/api/stream` EventSource.
+- Integrated web panel shipped in `web/` and served directly at `/`, under `Host`, `Origin`, self-only CSP (`frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`), and token authentication rules. Navigation, list tables (with collapsible *Filters* disclosure on narrow screens and generic `paused`/`active` derived status), detail views, and write forms are generated from `GET /api/schema`, updated live over a single `/api/stream` EventSource.
+- Full **Conversation** view in the web panel replacing the standalone `crewboss-chat` mod: ordered thread list (coordinator team first, other teams by latest activity, then interactive sessions with events in the last 24 h), mobile list-to-thread hash navigation, `localStorage` unread markers with *Mark all read*, create team (`+`), editable viewer display name, team header via `team_overview` (goal, metric latest vs previous, members' completed work today, pending questions, inline role proposal Approve/Reject, Pause/Resume, and working count), per-thread *Activity* toggle, team question Yes/No buttons, live SSE updates, and parsed composer syntax (`plain text`, `@Member`, `@Team`, `@persona`, `@persona#id`, replies, and read-only session enforcement).
+- New shared registry read operation `team_overview` (`GET /api/teams/:id/overview`, CLI `team overview <id>`, MCP `team_overview`) returning the complete team conversation header in one call, plus optional `notify` on `agent_start`.
+- Active mod UIs (`"mods": {"<mod>": {"ui": true}}`) are validated like channels/services, mounted at `/mods/<mod>/` (with `/mods/<mod>` redirecting to `/mods/<mod>/`), exposed through `config_get` (`resolved.uis`), and rendered in the panel navigation inside a full-height same-origin iframe with an *Open full screen* link.
 - `GET /api/schema` returns the machine-readable operations registry derived directly from `OPERATIONS` (including `group` and `view` hints).
 - `GET /api/stream` serves live Server-Sent Events (`message`, `run`, `delivery`) from a shared 1-second store poller with monotonic `Last-Event-ID` resume and 25-second heartbeats.
 - Registry operations (CLI, MCP, and HTTP): `config_get`/`config_set`, `run_log`, `doctor`, and `mod_list`/`mod_search`/`mod_add`/`mod_update`/`mod_remove`/`mod_install` (with explicit `confirm: true` for mutating mod operations).
@@ -15,6 +18,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Security headers now set `frame-ancestors 'self'` in CSP and `X-Frame-Options: SAMEORIGIN` so the panel can embed same-origin `/mods/<mod>/` UIs in iframes while blocking cross-origin framing.
 - CLI `--help` clearly separates CLI-only commands from shared registry commands, and `mod` commands now run through the registry with `--yes` mapped to `confirm`.
 - Activated mod channels now run as supervised, two-way newline-JSON processes under `serve`; delivery and run-event cursors are durable per channel, and channel operation calls use the shared registry.
 - `crewboss install|uninstall` capture unit-manager output and print only crewboss status lines on success.
@@ -22,8 +26,13 @@ All notable changes to this project are documented here. The format follows [Kee
 - `crewboss install|uninstall` manage one systemd service or LaunchAgent and reconcile prefixed units.
 - Server address options now live in the optional `server` config key (`host`, `port`, `public_url`).
 
+### Fixed
+
+- `GET /api/stream` now flushes HTTP response headers immediately (`flushHeaders()`, `setNoDelay(true)`) and writes `retry: 3000` and `: connected` right on connect before any event exists, so clients and `curl -N` do not stall and the panel flips immediately to *Live* on `open`.
+
 ### Removed
 
+- The top-level `ui` config key (including `ui: "mod:<name>"`) and `/admin` / `/admin/` routes — the integrated panel is now served directly at `/` and mod UIs are activated via `mods.<mod>.ui: true` at `/mods/<mod>/`.
 - The top-level `channel` config key and listener-only `task say --ref` routing flag.
 - The `tick` command and the `serve` flags `--host`, `--port`, `--public-url`, and `--ui`.
 - Timer, tidy, and per-mod-service units.

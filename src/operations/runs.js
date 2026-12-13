@@ -62,6 +62,7 @@ export const RUN_OPERATIONS = [
       mode: str('Agent mode.', { enum: PERSONA_MODES }),
       model: str('Forced tool:model[@effort].'),
       dir: str('Working directory relative to the workspace root.'),
+      notify: str('Notification target (e.g. team:<id>, member:<id>, task:<id>, or session name).'),
       allow_paid: bool('Allow paid candidates.'),
       dry_run: bool('Record a dry run without launching an agent runner.'),
     }, ['persona', 'task']),
@@ -88,8 +89,14 @@ export const RUN_OPERATIONS = [
       }
       const runMode = a.mode ?? member?.mode ?? persona.mode;
       const runName = member ? member.name : persona.name;
+      let explicitNotify = null;
+      if (a.notify !== undefined) {
+        const trimmed = String(a.notify).trim();
+        if (!trimmed || /[\r\n]/.test(trimmed)) throw badRequest('notify must be a single nonempty line');
+        explicitNotify = trimmed;
+      }
       if (env.CREWBOSS_RUN_ID) {
-        const notify = env.CREWBOSS_NOTIFY || `run:${env.CREWBOSS_RUN_ID}`;
+        const notify = explicitNotify || env.CREWBOSS_NOTIFY || `run:${env.CREWBOSS_RUN_ID}`;
         const queuedId = store.reserveQueuedAgent({
           name: runName,
           task: a.task,
@@ -113,10 +120,12 @@ export const RUN_OPERATIONS = [
       }
       const runId = store.startRun({
         kind: 'agent', name: runName, memberId: member?.id ?? null, dryRun: a.dry_run ?? false, workDir,
+        notify: explicitNotify,
         preflightRequired: runMode === 'write' && persona.preflight.length > 0, reserved: true,
       });
       const args = ['agent', a.persona, a.task, '--run-id', String(runId)];
       if (member) args.push('--member', member.name);
+      if (explicitNotify) args.push('--notify', explicitNotify);
       for (const [key, flag] of [['size', '--size'], ['mode', '--mode'], ['model', '--model'], ['dir', '--dir']]) {
         if (a[key] !== undefined) args.push(flag, a[key]);
       }

@@ -1506,6 +1506,7 @@ function roundRow(row) {
 
 const TEAM_SELECT = `SELECT t.*, latest.summary AS status, latest.ended_at AS status_at,
   (SELECT MAX(id) FROM messages WHERE owner_kind = 'team' AND owner_id = t.id AND kind <> 'wake') AS last_message_id,
+  (SELECT at FROM messages WHERE owner_kind = 'team' AND owner_id = t.id AND kind <> 'wake' ORDER BY id DESC LIMIT 1) AS last_message_at,
   l.id AS lead_id, l.name AS lead_name, l.role AS lead_role, l.size AS lead_size, l.mode AS lead_mode, l.paused_at AS lead_paused_at
   FROM teams t
   LEFT JOIN members l ON l.team_id = t.id AND l.lead = 1
@@ -1959,14 +1960,14 @@ export class Store {
   }
 
   listStreamRunStarts(sinceId, limit = 200) {
-    return this.db.prepare(`SELECT id, kind, name, status, task_id, team_id, member_id, tool, model,
+    return this.db.prepare(`SELECT id, kind, name, status, task_id, team_id, member_id, notify, tool, model,
       started_at, ended_at, exit_code, duration_ms, summary, ended_seq
       FROM runs WHERE id > ? ORDER BY id ASC LIMIT ?`).all(sinceId, limit).map((row) => ({ ...row }));
   }
 
   listStreamRunEnds(sinceSeq, limit = 200) {
     if (this.version < 33) return [];
-    return this.db.prepare(`SELECT id, kind, name, status, task_id, team_id, member_id, tool, model,
+    return this.db.prepare(`SELECT id, kind, name, status, task_id, team_id, member_id, notify, tool, model,
       started_at, ended_at, exit_code, duration_ms, summary, ended_seq
       FROM runs WHERE ended_seq > ? ORDER BY ended_seq ASC LIMIT ?`).all(sinceSeq, limit).map((row) => ({ ...row }));
   }
@@ -2037,7 +2038,7 @@ export class Store {
 
   /** Currently running (non-dry-run) rounds, oldest first. */
   listRunningRounds() {
-    return this.db.prepare(`SELECT id, kind, name, task_id, team_id, member_id, pid, started_at
+    return this.db.prepare(`SELECT id, kind, name, task_id, team_id, member_id, notify, pid, started_at
       FROM runs WHERE status = 'running' AND dry_run = 0 ORDER BY id ASC`).all().map((row) => ({ ...row }));
   }
 

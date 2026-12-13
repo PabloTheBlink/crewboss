@@ -1,11 +1,11 @@
 /**
- * `crewboss serve`: a JSON API (under /api) with optional static UI hosting.
+ * `crewboss serve`: the integrated web panel at `/`, JSON API under `/api`, and active mod UIs at `/mods/<mod>/`.
  *
  * Security, even on localhost (other sites in the browser can reach it):
- * - API requests need a token when exposed beyond loopback; loopback token auth is optional;
+ * - requests need a token when exposed beyond loopback; loopback token auth is optional;
  * - the Host header must be exactly the configured host and port (DNS rebinding);
  * - a foreign Origin is refused, and writes must send JSON with its Content-Type;
- * - strict security headers (CSP 'self', no framing, no sniffing, no referrer).
+ * - strict security headers (CSP 'self', same-origin framing only, no sniffing, no referrer).
  */
 import { spawn as nodeSpawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -14,7 +14,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { loadConfig, validateUi } from './config.js';
+import { loadConfig } from './config.js';
 import { startChannelDelivery } from './channels.js';
 import { SyncError, UnsupportedError } from './errors.js';
 import { buildHttpRoutes, buildRegistrySchema, OperationError, ParamsError, serveOperationContext } from './operations.js';
@@ -30,7 +30,7 @@ export { MAX_ANSWER_BYTES, readCapped, taskFromPrompt };
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4317;
 export const COOKIE_NAME = 'crewboss_token';
-export const ADMIN_DIR = path.resolve(fileURLToPath(new URL('../admin', import.meta.url)));
+export const WEB_DIR = path.resolve(fileURLToPath(new URL('../web', import.meta.url)));
 /** The session cookie lasts 30 days; a new token (restart without CREWBOSS_TOKEN) invalidates it anyway. */
 export const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
 const STATIC_TYPES = new Map(Object.entries({
@@ -43,9 +43,9 @@ const STATIC_TYPES = new Map(Object.entries({
   '.map': 'application/json; charset=utf-8',
 }));
 const SECURITY_HEADERS = {
-  'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'Content-Security-Policy': "default-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'",
   'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'DENY',
+  'X-Frame-Options': 'SAMEORIGIN',
   'Referrer-Policy': 'no-referrer',
   'Cache-Control': 'no-store',
 };
@@ -246,32 +246,37 @@ function serveStaticDir(req, res, rawSubPath, rootPath, realRootPath) {
   return send(res, 200, req.method === 'HEAD' ? '' : body, { 'Content-Type': type });
 }
 
-function serveAdmin(req, res, rawPath, url, ctx) {
-  if ((rawPath === '/admin' || rawPath === '/admin/') && (req.method === 'GET' || req.method === 'HEAD') && sameSecret(url.searchParams.get('token'), ctx.token)) {
-    return setSessionCookieRedirect(res, '/admin/', ctx);
+function resolveModUis(config) {
+  const map = new Map();
+  for (const ui of config.uis ?? []) {
+    const dir = path.resolve(ui.dir);
+    map.set(ui.mod, { ...ui, dir, realDir: fs.realpathSync(dir) });
   }
-  if (!authorized(req, ctx)) return sendJson(res, 401, { error: 'missing or invalid token' });
-  if (rawPath === '/admin') {
-    if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
-    return send(res, 301, '', { Location: '/admin/' });
-  }
-  return serveStaticDir(req, res, rawPath.slice('/admin'.length), ctx.adminPath, ctx.adminRealPath);
+  return map;
 }
 
 function serveStatic(req, res, url, ctx) {
   ctx.refreshConfig();
   const rawPath = req.url.split('?', 1)[0];
-  if (rawPath === '/admin' || rawPath.startsWith('/admin/')) {
-    return serveAdmin(req, res, rawPath, url, ctx);
-  }
   if (rawPath === '/' && (req.method === 'GET' || req.method === 'HEAD') && sameSecret(url.searchParams.get('token'), ctx.token)) {
     return setSessionCookieRedirect(res, '/', ctx);
   }
-  if (!ctx.uiPath) {
-    if (rawPath === '/' && req.method === 'GET') return sendJson(res, 200, { name: 'crewboss', api: '/api/', ui: null });
-    return sendJson(res, 404, { error: 'not found' });
+  if (!authorized(req, ctx)) return sendJson(res, 401, { error: 'missing or invalid token' });
+  if (rawPath.startsWith('/mods/')) {
+    const rest = rawPath.slice('/mods/'.length);
+    const slash = rest.indexOf('/');
+    const rawMod = slash === -1 ? rest : rest.slice(0, slash);
+    let modName;
+    try { modName = decodeURIComponent(rawMod); } catch { return sendJson(res, 404, { error: 'not found' }); }
+    const modUi = ctx.modUis.get(modName);
+    if (!modUi) return sendJson(res, 404, { error: 'not found' });
+    if (slash === -1) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' });
+      return send(res, 301, '', { Location: `/mods/${encodeURIComponent(modName)}/` });
+    }
+    return serveStaticDir(req, res, rest.slice(slash), modUi.dir, modUi.realDir);
   }
-  return serveStaticDir(req, res, rawPath, ctx.uiPath, ctx.uiRealPath);
+  return serveStaticDir(req, res, rawPath, ctx.webPath, ctx.webRealPath);
 }
 
 async function handle(req, res, ctx) {
@@ -386,16 +391,16 @@ export async function startServer(config, {
   channelOptions = {},
   streamOptions = {},
   clock = undefined,
-  adminDir = ADMIN_DIR,
+  webDir = WEB_DIR,
   createServer = http.createServer,
 } = {}) {
   const effectiveClock = clock ?? channelOptions.clock ?? schedulerOptions.clock ?? serviceOptions.clock ?? Date.now;
   const host = config.server?.host ?? DEFAULT_HOST;
   const port = config.server?.port ?? DEFAULT_PORT;
   const publicUrl = config.server?.public_url ?? null;
-  const uiPath = validateUi(config.uiValue, config.root, config.mods);
-  const adminPath = path.resolve(adminDir);
-  const adminRealPath = fs.realpathSync(adminPath);
+  const webPath = path.resolve(webDir);
+  const webRealPath = fs.realpathSync(webPath);
+  const modUis = resolveModUis(config);
   const tokenDisabled = noToken || env.CREWBOSS_NO_TOKEN === '1';
   const tokenRequired = !tokenDisabled && (Boolean(publicUrl) || !isLoopback(host));
   const configuredToken = token || env.CREWBOSS_TOKEN || null;
@@ -429,10 +434,9 @@ export async function startServer(config, {
   };
   const ctx = {
     config,
-    uiPath,
-    uiRealPath: uiPath ? fs.realpathSync(uiPath) : null,
-    adminPath,
-    adminRealPath,
+    webPath,
+    webRealPath,
+    modUis,
     store: db,
     syncExtensions,
     syncSpawn,
@@ -473,12 +477,10 @@ export async function startServer(config, {
         if (JSON.stringify(next.server) !== JSON.stringify(ctx.config.server)) {
           throw new Error('server address changed; restart crewboss serve to use it');
         }
-        const nextUiPath = validateUi(next.uiValue, next.root, next.mods);
-        const nextUiRealPath = nextUiPath ? fs.realpathSync(nextUiPath) : null;
+        const nextModUis = resolveModUis(next);
         ctx.config = next;
         syncConfigTasks(db, next);
-        ctx.uiPath = nextUiPath;
-        ctx.uiRealPath = nextUiRealPath;
+        ctx.modUis = nextModUis;
         services?.reconcile(next);
         scheduler?.setConfig(next);
       } catch (err) {
@@ -536,7 +538,6 @@ export async function startServer(config, {
     port: actualPort,
     token: secret,
     origin: ctx.origin,
-    uiPath: ctx.uiPath,
     url: secret && tokenRequired ? `${ctx.origin}/?token=${encodeURIComponent(secret)}` : ctx.origin,
     close: async () => {
       stream.stop();

@@ -138,9 +138,11 @@ export function fakeHttpServer(handler) {
       resolve({
         status: res.statusCode,
         headers: res.headers,
+        headersFlushed: res.headersFlushed,
         chunks,
         text: () => chunks.join(''),
         close: () => {
+          req.emit('aborted');
           req.emit('close');
           res.emit('close');
         },
@@ -148,6 +150,7 @@ export function fakeHttpServer(handler) {
     };
     Object.assign(res, {
       headersSent: false,
+      headersFlushed: false,
       ended: false,
       writeHead(status, responseHeaders) {
         this.statusCode = status;
@@ -157,6 +160,9 @@ export function fakeHttpServer(handler) {
         if (status === 200 && String(this.headers['content-type'] ?? '').includes('text/event-stream')) {
           queueMicrotask(finish);
         }
+      },
+      flushHeaders() {
+        this.headersFlushed = true;
       },
       write(chunk) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));

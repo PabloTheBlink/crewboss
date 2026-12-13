@@ -16,12 +16,12 @@ export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'sync', 'quota', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'ui', 'mods', 'policy', 'server',
+  'tiers', 'sync', 'quota', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'mods', 'policy', 'server',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
 const MOD_KEYS = new Set(['name', 'description', 'personas', 'tasks', 'services', 'channels', 'ui']);
-const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'tasks', 'services', 'channels']);
+const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'tasks', 'services', 'channels', 'ui']);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v === undefined ? 'undefined' : JSON.stringify(v));
@@ -363,13 +363,14 @@ function insideMod(modDir, value, where, { directory = false } = {}) {
   return resolved;
 }
 
-/** Load installed mods and activate only the named tasks, services, and channels. */
+/** Load installed mods and activate only the named tasks, services, channels, and UIs. */
 export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) {
   if (!isObject(data)) throw new ConfigError('mods must be an object');
   const mods = {};
   const tasks = [...workspaceTasks];
   const services = [];
   const channels = [];
+  const uis = [];
   const serviceUnits = new Set();
   const channelNames = new Set();
   const names = new Set(tasks.map((task) => task.name));
@@ -381,6 +382,10 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
     for (const key of ['source', 'commit']) {
       if (key in settings && !nonEmptyString(settings[key])) throw new ConfigError(`mod ${name}: ${key} must be a nonempty string`);
     }
+    if ('ui' in settings && typeof settings.ui !== 'boolean') {
+      throw new ConfigError(`mod ${name}: ui must be a boolean`);
+    }
+    const uiEnabled = settings.ui === true;
     const selection = (key) => {
       const selected = key in settings ? settings[key] : [];
       if (!Array.isArray(selected) || !selected.every((item) => typeof item === 'string' && NAME_RE.test(item)) || new Set(selected).size !== selected.length) {
@@ -428,10 +433,20 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
       channelNames.add(qualified);
       channels.push({ ...channel, name: qualified, mod: name, modDir: dir });
     }
-    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, uiDir, tasks: declared,
+    if (uiEnabled) {
+      if (!uiDir) throw new ConfigError(`mod ${name}: manifest has no ui folder`);
+      uis.push({
+        mod: name,
+        name: manifest.name,
+        description: manifest.description ?? '',
+        dir: uiDir,
+        path: `/mods/${name}/`,
+      });
+    }
+    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, uiDir, uiEnabled, tasks: declared,
       services: declaredServices, channels: declaredChannels, source: settings.source ?? null, commit: settings.commit ?? null };
   }
-  return { mods, tasks, services, channels };
+  return { mods, tasks, services, channels, uis };
 }
 
 /** Validate one installed checkout with the same rules used by loadConfig. */
@@ -497,29 +512,6 @@ export function resolveRoot(data, configPath) {
   return root;
 }
 
-/** Resolve an optional static UI path without checking the filesystem. */
-export function resolveUi(value, base, mods = {}) {
-  if (value === undefined) return null;
-  if (typeof value !== 'string' || !value.trim()) throw new ConfigError(`ui must be a nonempty directory path, got ${show(value)}`);
-  if (value.startsWith('mod:')) {
-    const name = value.slice(4);
-    if (!Object.hasOwn(mods, name)) throw new ConfigError(`ui mod ${show(name)} is not configured`);
-    if (!mods[name].uiDir) throw new ConfigError(`ui mod ${show(name)} has no ui folder`);
-    return mods[name].uiDir;
-  }
-  return path.resolve(base, value);
-}
-
-/** Check a UI directory when serve starts or reloads its configuration. */
-export function validateUi(value, base, mods = {}) {
-  const resolved = resolveUi(value, base, mods);
-  if (resolved === null) return null;
-  if (!fs.existsSync(resolved)) throw new ConfigError(`ui ${show(value)} does not exist: ${resolved}`);
-  if (!isDir(resolved)) throw new ConfigError(`ui ${show(value)} is not a directory: ${resolved}`);
-  if (!isFile(path.join(resolved, 'index.html'))) throw new ConfigError(`ui ${show(value)} has no index.html: ${resolved}`);
-  return resolved;
-}
-
 export function loadServer(value) {
   if (value === undefined) return { host: '127.0.0.1', port: 4317, public_url: null };
   if (!isObject(value)) throw new ConfigError('server must be an object');
@@ -542,7 +534,7 @@ export function loadServer(value) {
 }
 
 /** Load and validate a config file; relative paths resolve against the root (see resolveRoot). */
-export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipMods = false } = {}) {
+export function loadConfig(file, { skipMods = false } = {}) {
   const configPath = path.resolve(file);
   let data;
   try {
@@ -560,7 +552,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
   const root = resolveRoot(data, configPath);
   const unitPrefix = optionalString(data, 'unit_prefix', 'crewboss-');
   if (!/^[A-Za-z0-9_.-]+$/.test(unitPrefix)) throw new ConfigError(`unit_prefix has invalid characters: ${show(unitPrefix)}`);
-  const { mods, tasks, services, channels } = loadMods(data.mods ?? {}, root, loadTasks(data.tasks ?? [], root), { skipMods });
+  const { mods, tasks, services, channels, uis } = loadMods(data.mods ?? {}, root, loadTasks(data.tasks ?? [], root), { skipMods });
   const memoryMaxBytes = data.memory_max_bytes ?? 8192;
   if (!Number.isInteger(memoryMaxBytes) || memoryMaxBytes < 0 || memoryMaxBytes > MAX_MEMORY_BYTES) {
     throw new ConfigError(`memory_max_bytes must be an integer between 0 and ${MAX_MEMORY_BYTES}`);
@@ -579,9 +571,6 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     path: configPath,
     root,
     server: loadServer(data.server),
-    uiValue: ui === undefined ? data.ui : ui,
-    uiPath: skipMods && String(ui === undefined ? data.ui : ui).startsWith('mod:') ? null
-      : resolveUi(ui === undefined ? data.ui : ui, ui === undefined ? root : uiBase, mods),
     personasDir: relativeDir(data, 'personas_dir', 'agents', root),
     logsDir: relativeDir(data, 'logs_dir', 'logs/crewboss', root),
     preamble: optionalString(data, 'preamble', ''),
@@ -594,6 +583,7 @@ export function loadConfig(file, { ui = undefined, uiBase = process.cwd(), skipM
     quota: loadQuota(data.quota),
     services,
     channels,
+    uis,
     mods,
     memoryMaxBytes,
     rememberAnswers: data.memory?.remember_answers ?? true,

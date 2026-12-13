@@ -282,6 +282,7 @@ export function listMods(config, { lock } = {}) {
         enabledTasks: entry.tasks ?? [],
         enabledServices: entry.services ?? [],
         enabledChannels: entry.channels ?? [],
+        uiEnabled: entry.ui === true,
       };
     });
   });
@@ -374,7 +375,7 @@ export function removeMod(config, { name, confirm = false }, { lock } = {}) {
     const data = readData(config.path);
     const mods = data.mods ?? {};
     if (!Object.hasOwn(mods, name)) throw new Error(`mod ${name} is not configured`);
-    if (data.ui === `mod:${name}`) throw new Error(`mod ${name} is used by ui; change ui first`);
+    if (mods[name].ui === true) throw new Error(`mod ${name} has enabled ui; disable mods.${name}.ui first`);
     if (mods[name].tasks?.length) throw new Error(`mod ${name} has enabled tasks; remove mods.${name}.tasks first`);
     if (mods[name].services?.length) throw new Error(`mod ${name} has enabled services; remove mods.${name}.services first`);
     if (mods[name].channels?.length) throw new Error(`mod ${name} has enabled channels; remove mods.${name}.channels first`);

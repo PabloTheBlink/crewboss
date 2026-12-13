@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { exportTeam, importTeam } from '../export.js';
 import {
-  resolveTeam, sayToTeam, teamView, validateMemberRole, validateMessage, validateMessageAfter,
+  resolveTeam, sayToTeam, teamOverview, teamView, validateMemberRole, validateMessage, validateMessageAfter,
   validateMessageAuthor, validateTeam, validateTeamUpdate,
 } from '../recurring.js';
 import { isLockHeld } from '../lock.js';
@@ -59,6 +59,32 @@ function formatTeam(view) {
 
 function formatTeamLine(t) {
   return `${t.id} ${t.name}${t.lead ? ` (lead: ${t.lead.name})` : ''}${t.paused_at ? ` paused since ${t.paused_at}` : ''}\n`;
+}
+
+function formatTeamOverview(ov) {
+  const lines = [
+    `${ov.name} (${ov.id})${ov.paused ? ' [paused]' : ''}${ov.is_coordinator ? ' [coordinator]' : ''}`,
+    `Goal: ${ov.goal || 'none'}`,
+    ov.metric
+      ? `Metric (${ov.metric.name}): ${ov.metric.latest ?? 'none'} (previous: ${ov.metric.previous ?? 'none'})`
+      : 'Metric: none',
+    `Working: ${ov.working.count} (${ov.working.rounds.length} rounds, ${ov.working.agents.length} agents)`,
+    'Members today:',
+  ];
+  if (!ov.members.length) lines.push('  none');
+  for (const m of ov.members) {
+    const work = m.today.map((r) => r.summary || r.task || r.status).filter(Boolean).join('; ');
+    lines.push(`  ${m.name}${m.lead ? ' (lead)' : ''}: ${work || 'no completed work today'}`);
+  }
+  if (ov.questions.length) {
+    lines.push('Pending questions:');
+    for (const q of ov.questions) lines.push(`  ${q.task ? `${q.task}: ` : ''}${q.text}`);
+  }
+  if (ov.proposals.length) {
+    lines.push('Pending role proposals:');
+    for (const p of ov.proposals) lines.push(`  #${p.id} ${p.member_name ?? p.member_id}: ${p.text.slice(0, 100)}`);
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 function formatMessages(messages) {
@@ -130,6 +156,23 @@ export const TEAM_OPERATIONS = [
       const team = teamView(ctx.store, a.id);
       if (!team) throw notFound(`team not found: ${a.id}`);
       return team;
+    },
+  },
+  {
+    name: 'team.overview',
+    mcp: 'team_overview',
+    group: 'team',
+    view: 'detail',
+    description: 'Show a team conversation header: goal, metric, members completed work today, pending questions, pending role proposals, and running rounds/agents.',
+    inputSchema: schema({ id: teamId }, ['id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    http: { method: 'GET', path: '/api/teams/:id/overview', input: ([id]) => ({ id }) },
+    cli: { words: 'team overview', positionals: ['id'], format: formatTeamOverview },
+    handler(ctx, a) {
+      const now = ctx.clock ? new Date(ctx.clock()) : new Date();
+      const overview = teamOverview(ctx.store, ctx.config, a.id, { now });
+      if (!overview) throw notFound(`team not found: ${a.id}`);
+      return overview;
     },
   },
   {

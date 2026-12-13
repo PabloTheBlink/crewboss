@@ -42,6 +42,7 @@ function formatRunEvent(row, phase) {
     task_id: row.task_id ?? null,
     team_id: row.team_id ?? null,
     member_id: row.member_id ?? null,
+    notify: row.notify ?? null,
     tool: row.tool ?? null,
     model: row.model ?? null,
     started_at: row.started_at,
@@ -191,6 +192,7 @@ export function startEventStream(store, {
       cursor = store.streamCursor();
     }
 
+    req.socket?.setNoDelay?.(true);
     res.writeHead(200, {
       ...securityHeaders,
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -198,20 +200,21 @@ export function startEventStream(store, {
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
+    res.flushHeaders?.();
 
     const client = { req, res, cursor, closed: false, cleanup: null };
     const onDisconnect = () => removeClient(client);
-    req.on?.('close', onDisconnect);
+    req.on?.('aborted', onDisconnect);
     res.on?.('close', onDisconnect);
     res.on?.('error', onDisconnect);
     client.cleanup = () => {
-      req.off?.('close', onDisconnect);
+      req.off?.('aborted', onDisconnect);
       res.off?.('close', onDisconnect);
       res.off?.('error', onDisconnect);
     };
 
     clients.add(client);
-    if (!writeClient(client, ': connected\n\n')) return true;
+    if (!writeClient(client, 'retry: 3000\n: connected\n\n')) return true;
 
     // If resuming via Last-Event-ID, replay missed events immediately without waiting for the next tick.
     if (rawLastId !== undefined && String(rawLastId).trim() !== '') {

@@ -28,9 +28,9 @@
     "crewboss": "bin/crewboss.js"
   },
   "files": [
-    "admin",
     "bin",
-    "src"
+    "src",
+    "web"
   ],
   "engines": {
     "node": ">=22.13"

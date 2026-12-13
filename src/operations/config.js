@@ -11,9 +11,15 @@ function resolvedSummary(config, configPath = config.path) {
   return {
     path: configPath,
     root: config.root,
-    ui: config.uiPath ?? null,
     server: config.server,
+    coordinator_team: config.policy?.coordinatorTeam ?? null,
     mods: Object.keys(config.mods ?? {}),
+    uis: (config.uis ?? []).map((u) => ({
+      mod: u.mod,
+      name: u.name,
+      description: u.description,
+      path: u.path,
+    })),
     services: (config.services ?? []).map((s) => ({ name: s.name, mod: s.mod, command: s.command })),
     channels: (config.channels ?? []).map((c) => ({ name: c.name, mod: c.mod, command: c.command })),
     tasks: (config.tasks ?? []).map((t) => ({
@@ -36,8 +42,8 @@ function formatConfig(result) {
     `Config: ${r.path}`,
     `Root: ${r.root}`,
     `Server: ${r.server.host}:${r.server.port}${r.server.public_url ? ` (${r.server.public_url})` : ''}`,
-    `UI: ${r.ui ?? 'none'}`,
     `Mods: ${r.mods.length ? r.mods.join(', ') : 'none'}`,
+    `Mod UIs: ${r.uis.length ? r.uis.map((u) => `${u.mod} (${u.path})`).join(', ') : 'none'}`,
     `Services: ${r.services.length ? r.services.map((s) => s.name).join(', ') : 'none'}`,
     `Channels: ${r.channels.length ? r.channels.map((c) => c.name).join(', ') : 'none'}`,
     `Tasks: ${r.tasks.length ? r.tasks.map((t) => t.name).join(', ') : 'none'}`,

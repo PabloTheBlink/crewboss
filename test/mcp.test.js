@@ -257,6 +257,7 @@ test('MCP tools/list exposes four boolean annotations for every tool', async () 
     ['report.show', 'report_show', R],
     ['team.list', 'team_list', R],
     ['team.show', 'team_show', R],
+    ['team.overview', 'team_overview', R],
     ['team.messages', 'team_messages', R],
     ['member.list', 'member_list', R],
     ['member.show', 'member_show', R],
