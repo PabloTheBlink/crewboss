@@ -16,7 +16,7 @@ export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
   'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
-  'tiers', 'sync', 'quota', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'mods', 'policy', 'server',
+  'tiers', 'sync', 'quota', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'mods', 'policy', 'server', 'prices',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
@@ -137,6 +137,38 @@ export function loadSync(data) {
       timeout_seconds: validateTimeout(entry.timeout_seconds, 60, 'sync command'),
     };
   });
+}
+
+const PRICE_KEYS = new Set(['input', 'output', 'cached']);
+
+/** Validate optional `prices` table: {"tool:model": {"input": usd_per_mtok, "output": ..., "cached"?: ...}}. */
+export function loadPrices(data) {
+  if (data === undefined) return {};
+  if (!isObject(data)) throw new ConfigError('prices must be an object');
+  const result = {};
+  for (const [key, entry] of Object.entries(data)) {
+    const colon = key.indexOf(':');
+    const tool = colon > 0 ? key.slice(0, colon) : '';
+    const model = colon > 0 ? key.slice(colon + 1) : '';
+    if (!TOOLS.has(tool) || !validModel(model)) {
+      throw new ConfigError(`prices key ${show(key)} must be "tool:model" with tool in ${[...TOOLS].sort().join(', ')}`);
+    }
+    const where = `prices['${key}']`;
+    if (!isObject(entry)) throw new ConfigError(`${where} must be an object with input and output rates`);
+    const unknown = unknownKeys(entry, PRICE_KEYS);
+    if (unknown.length) throw new ConfigError(`${where}: unknown keys: ${unknown.join(', ')}`);
+    for (const field of ['input', 'output']) {
+      if (!(field in entry) || typeof entry[field] !== 'number' || !Number.isFinite(entry[field]) || entry[field] < 0) {
+        throw new ConfigError(`${where}.${field} must be a non-negative finite number (USD per million tokens)`);
+      }
+    }
+    const cached = 'cached' in entry ? entry.cached : 0;
+    if (typeof cached !== 'number' || !Number.isFinite(cached) || cached < 0) {
+      throw new ConfigError(`${where}.cached must be a non-negative finite number (USD per million tokens)`);
+    }
+    result[key] = { input: entry.input, output: entry.output, cached };
+  }
+  return result;
 }
 
 export function loadQuota(data) {
@@ -588,5 +620,6 @@ export function loadConfig(file, { skipMods = false } = {}) {
     memoryMaxBytes,
     rememberAnswers: data.memory?.remember_answers ?? true,
     policy: loadPolicy(data.policy),
+    prices: loadPrices(data.prices),
   };
 }

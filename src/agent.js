@@ -40,6 +40,8 @@ export async function runAgent(config, personaName, task, {
   dryRun = false,
   runId = null,
   parentRunId = null,
+  resumeSession = null,
+  steer = false,
   attachment = null,
   notify = process.env[NOTIFY_ENV] || null,
   notifySource = null,
@@ -55,12 +57,23 @@ export async function runAgent(config, personaName, task, {
     const memberRow = member ? history.getMember(member) : null;
     if (member && !memberRow) throw new Error(`member not found: ${member}`);
     const effectivePersonaName = personaName ?? memberRow?.role ?? null;
-    const persona = effectivePersonaName
-      ? loadConfiguredPersona(config, effectivePersonaName, { runMode: mode ?? memberRow?.mode ?? null })
-      : {
+    let persona;
+    if (effectivePersonaName) {
+      try {
+        persona = loadConfiguredPersona(config, effectivePersonaName, { runMode: mode ?? memberRow?.mode ?? null });
+      } catch (err) {
+        if (!steer && !resumeSession) throw err;
+        persona = {
+          name: effectivePersonaName, mod: null, skillsRoot: config.root, size: 'medium', mode: 'write',
+          skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], body: '',
+        };
+      }
+    } else {
+      persona = {
         name: memberRow.name, mod: null, skillsRoot: config.root, size: 'medium', mode: 'write',
         skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], body: '',
       };
+    }
     const workDir = path.resolve(config.root, dir || persona.dir);
     if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
     const runMode = mode || memberRow?.mode || persona.mode;
@@ -91,6 +104,7 @@ export async function runAgent(config, personaName, task, {
           ...(allowPaid ? { allowPaid: true } : {}),
           ...(dryRun ? { dryRun: true } : {}),
           ...(attachment ? { attachment } : {}),
+          ...(resumeSession ? { resumeSession } : {}),
         },
         notify: owner,
         workDir,
@@ -108,6 +122,7 @@ export async function runAgent(config, personaName, task, {
       ownerLabel: `agent ${runName}`,
       logBase: path.join(config.logsDir, 'agents', logSlug),
       runId,
+      steer,
       ownerIds: { memberId },
       workDir,
       mode: runMode,
@@ -117,11 +132,18 @@ export async function runAgent(config, personaName, task, {
       toolsWhere: `persona '${persona.name}' disallowed_tools`,
       notify,
       preflightRequired,
-      checkStartup: !forced,
+      checkStartup: !forced && !resumeSession,
       startedMessage: task,
       env: (id) => runEnv(id, config),
       onNoCandidates: (skipped, errStream) => printSkipped(errStream, `No usable agent candidate in tier '${tier}':`, skipped),
       prepare: ({ db, usable }) => {
+        if (resumeSession) {
+          const sid = typeof resumeSession === 'string' ? resumeSession : resumeSession.id;
+          const tool = (typeof resumeSession === 'object' ? resumeSession.tool : null) ?? forced?.tool ?? usable[0]?.tool ?? null;
+          let prompt = task;
+          if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
+          return { prompt, attachment, session: { id: sid, resume: true, tool } };
+        }
         const scopes = memberRow
           ? ['global', `member:${memberRow.id}`, ...(memberRow.team_id ? [`team:${memberRow.team_id}`] : []), ...(effectivePersonaName ? [`persona:${persona.name}`] : [])]
           : agentScopes(persona.name);
@@ -131,12 +153,12 @@ export async function runAgent(config, personaName, task, {
         if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
         return { prompt, attachment };
       },
-      onDryRun: ({ db, runId: id, runDir, usable, skipped, stdout: out }) => {
+      onDryRun: ({ db, runId: id, runDir, usable, skipped, session: drySession, stdout: out }) => {
         const promptPath = path.join(runDir, 'prompt.txt');
         writeJson(path.join(runDir, 'choice.json'), { ...base, chosen: usable[0], skipped, dry_run: true });
         finishRound(db, id, { status: 'ok', tool: usable[0].tool, model: usable[0].model, exitCode: 0, summary: 'dry run' });
         const storeDir = path.dirname(storePath(config.root));
-        const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, storeDir, mode: runMode, attachment, ...toolLists });
+        const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, storeDir, mode: runMode, attachment, session: drySession, ...toolLists });
         for (const item of skipped) out.write(skippedLine(item));
         if (memberRow) out.write(`Member: ${memberRow.name} (${memberRow.id})\n`);
         out.write(`Choice: ${formatCandidateLabel(usable[0])} (tier: ${tier})\n`);
@@ -149,7 +171,7 @@ export async function runAgent(config, personaName, task, {
       beforeLaunch: ({ skipped, stderr: errStream }) => {
         for (const item of skipped) errStream.write(skippedLine(item));
       },
-      afterAgentRun: ({ db, runId: id, runDir, result, skipped, stdout: out, stderr: errStream }) => {
+      afterAgentRun: ({ db, runId: id, runDir, result, metrics = {}, skipped, stdout: out, stderr: errStream }) => {
         const choiceFile = path.join(runDir, 'choice.json');
         const allSkipped = [...skipped, ...result.skipped];
         if (!result.chosen) {
@@ -184,6 +206,7 @@ export async function runAgent(config, personaName, task, {
           start_time: result.startTime,
           end_time: result.endTime,
           exit_code: exitCode,
+          ...(metrics.sessionId ? { session_id: metrics.sessionId } : {}),
         });
         const answerPath = path.join(runDir, 'answer.md');
         finishRound(db, id, {
@@ -192,6 +215,7 @@ export async function runAgent(config, personaName, task, {
           model: result.chosen.model,
           exitCode,
           summary: summary || (exitCode === 0 ? '' : `agent exited ${exitCode}`),
+          ...metrics,
         }, { event: true, answerPath });
         out.write(`Answer: ${answerPath}\n`);
         return exitCode;

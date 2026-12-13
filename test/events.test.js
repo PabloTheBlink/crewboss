@@ -268,17 +268,29 @@ test('memory appears in the next prompt of that persona', async () => {
   store.close();
 });
 
-test('say fails for a run that does not exist or has finished', async () => {
+test('say fails for a run that does not exist and continues a finished run', async () => {
   const { cli, agentEnv, store, runId } = setup();
   const env = { CREWBOSS_CONFIG: agentEnv.CREWBOSS_CONFIG };
   const missing = await cli(['say', '4242', 'hi'], { env });
   assert.equal(missing.code, 1);
   assert.match(missing.err, /run not found: 4242/);
-  store.finishRun(runId, { status: 'ok', exitCode: 0 });
-  const done = await cli(['say', String(runId), 'hi'], { env });
-  assert.equal(done.code, 1);
-  assert.match(done.err, /already finished \(ok\)/);
-  assert.equal(events(store, { direction: 'in' }).length, 0);
+  store.finishRun(runId, { status: 'ok', tool: 'claude', model: 'sonnet', sessionId: 'sess-done-1', exitCode: 0 });
+  const spawned = [];
+  const stdout = sink();
+  const stderr = sink();
+  const code = await main(['say', String(runId), 'follow up', '--json'], {
+    env,
+    stdout,
+    stderr,
+    spawn: (_cmd, args) => { spawned.push(args); return { pid: 5151, unref() {} }; },
+  });
+  assert.equal(code, 0, stderr.text());
+  const payload = JSON.parse(stdout.text());
+  assert.equal(payload.continued, true);
+  assert.equal(payload.resumed_session, true);
+  assert.equal(payload.session_id, 'sess-done-1');
+  assert.ok(spawned[0].includes('--resume-session'));
+  assert.ok(spawned[0].includes('sess-done-1'));
   assert.equal((await cli(['say', 'x', 'hi'], { env })).code, 2);
   store.close();
 });
@@ -717,10 +729,11 @@ test('POST /api/runs/<id>/messages validates the run and the message', async (t)
   assert.equal((await post(runId, { message: 5 })).status, 400);
   assert.equal((await post(runId, { message: 'x'.repeat(10001) })).status, 400);
   store.finishRun(runId, { status: 'ok', exitCode: 0 });
-  const done = await post(runId, { message: 'too late' });
-  assert.equal(done.status, 409);
-  assert.match(done.json.error, /already finished/);
-  assert.equal(store.listRunEvents({ direction: 'in' }).length, 0);
+  const done = await post(runId, { message: 'follow up after finish' });
+  assert.equal(done.status, 201);
+  assert.equal(done.json.continued, true);
+  assert.equal(done.json.resumed_session, false);
+  assert.ok(done.json.continued_run_id);
 });
 
 test('the new write endpoint has the same access control as the rest of the API', async (t) => {

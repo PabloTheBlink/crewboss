@@ -1,4 +1,4 @@
-/** CLI runners: build each tool's command, launch it, and fall back within a tier on startup failure. */
+/** CLI runners: build each tool's command, launch it with live log streaming, and fall back within a tier on startup failure. */
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -8,7 +8,7 @@ import path from 'node:path';
 import { communicationNotes } from '../events.js';
 import { findBinary } from '../fsutil.js';
 import { formatCandidateLabel } from '../label.js';
-import { waitForExit } from '../process.js';
+import { DEFAULT_STOP_GRACE_MS, killGroup, signalGroup, waitForExit } from '../process.js';
 import { isoNow } from '../rundir.js';
 import { withoutSessionCredentials } from '../session.js';
 import { storePath } from '../store.js';
@@ -27,6 +27,10 @@ export function getRunner(tool) {
   const runner = RUNNERS[tool];
   if (!runner) throw new Error(`unknown tool '${tool}', expected one of ${[...TOOLS].sort().join(', ')}`);
   return runner;
+}
+
+export function runnerCapabilities(tool) {
+  return getRunner(tool).CAPABILITIES;
 }
 
 export function buildCommand(candidate, prompt, {
@@ -48,7 +52,7 @@ export function launchWarnings(candidate, { mode = 'write', allowedTools = [], d
   const notes = [...runner.warnings(candidate)];
   const channel = runner.communicationNote(mode);
   if (channel) notes.push(channel);
-  if (candidate.tool === 'claude') notes.push(...communicationNotes(disallowedTools));
+  if (runner.SUPPORTS_TOOL_LISTS) notes.push(...communicationNotes(disallowedTools));
   if (!runner.SUPPORTS_TOOL_LISTS) {
     if (allowedTools.length) notes.push(`warning: allowed_tools is not supported by ${candidate.tool} and was ignored`);
     if (disallowedTools.length) notes.push(`warning: disallowed_tools is not supported by ${candidate.tool} and was ignored`);
@@ -57,9 +61,10 @@ export function launchWarnings(candidate, { mode = 'write', allowedTools = [], d
 }
 
 /**
- * Run the candidate's CLI with stdin closed. agent.log gets stdout and stderr;
- * answer.md gets the answer. `env` is added to the child's environment (crewboss puts
- * CREWBOSS_RUN_ID and CREWBOSS_CONFIG there for every runner). Resolves with {returncode, duration} (seconds).
+ * Run the candidate's CLI with stdin closed. Both stdout and stderr stream live to agent.log
+ * as chunks arrive (no buffering until exit). `answer.md` gets the parsed answer (or codex's `-o`).
+ * `env` is added to the child's environment (crewboss puts CREWBOSS_RUN_ID and CREWBOSS_CONFIG
+ * there for every runner). Resolves with `{returncode, duration, sessionId, usage, costUsd, actualModel}`.
  */
 export async function launch(candidate, prompt, runDir, workDir, {
   mode = 'write',
@@ -71,6 +76,8 @@ export async function launch(candidate, prompt, runDir, workDir, {
   env = {},
   timeoutSeconds = null,
   session = null,
+  onSessionId = null,
+  onSpawn = null,
   spawn = nodeSpawn,
   which = findBinary,
   kill = process.kill.bind(process),
@@ -84,7 +91,8 @@ export async function launch(candidate, prompt, runDir, workDir, {
   cmd[0] = binary;
 
   const answerPath = path.join(runDir, 'answer.md');
-  const logFd = fs.openSync(path.join(runDir, 'agent.log'), 'a');
+  const logPath = path.join(runDir, 'agent.log');
+  const logFd = fs.openSync(logPath, 'a');
   const warn = (message) => {
     try {
       fs.writeSync(logFd, `warning: ${message}\n`);
@@ -92,22 +100,32 @@ export async function launch(candidate, prompt, runDir, workDir, {
       try { process.stderr.write(`warning: ${message}\n`); } catch { /* preserve the child's result */ }
     }
   };
-  let answerFd = null;
   try {
     for (const note of launchWarnings(candidate, { mode, allowedTools, disallowedTools })) fs.writeSync(logFd, `${note}\n`);
-    let stdio;
-    if (runner.ANSWER_ON_STDOUT) {
-      answerFd = fs.openSync(answerPath, 'w');
-      stdio = ['ignore', answerFd, logFd];
-    } else {
-      stdio = ['ignore', logFd, logFd];
-    }
+    const stdio = ['ignore', 'pipe', 'pipe'];
     const start = performance.now();
     const childEnv = withoutSessionCredentials({ ...process.env, ...env });
     let temporaryHome = null;
     let sourceHome = null;
     let originalAuth = null;
     let returncode;
+    let childSignal = null;
+    let parentSignal = null;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let liveSessionId = null;
+    let stdoutLineBuf = '';
+    const inspectLine = (line) => {
+      if (liveSessionId || typeof runner.extractSessionIdFromLine !== 'function') return;
+      const found = runner.extractSessionIdFromLine(line);
+      if (found) {
+        liveSessionId = found;
+        try { onSessionId?.(found); } catch { /* best-effort live callback */ }
+      }
+    };
+    const appendLog = (chunk) => {
+      try { fs.writeSync(logFd, chunk); } catch { /* ignore log write errors after close */ }
+    };
     try {
       if (candidate.tool === 'codex' && childEnv.CREWBOSS_TEMPORARY_CODEX_HOME === '1') {
         delete childEnv.CREWBOSS_TEMPORARY_CODEX_HOME;
@@ -130,10 +148,77 @@ export async function launch(candidate, prompt, runDir, workDir, {
         }
         childEnv.CODEX_HOME = temporaryHome;
       }
+      // Always spawn the runner CLI in its own process group (`detached: true`) so
+      // `run_stop`/`run_steer` and timeout cleanup can reliably signal `-child.pid`
+      // without touching any enclosing shell's process group.
       const child = spawn(cmd[0], cmd.slice(1), {
-        cwd: workDir, stdio, env: childEnv, detached: timeoutSeconds != null,
+        cwd: workDir, stdio, env: childEnv, detached: true,
       });
-      returncode = await waitForExit(child, { timeoutSeconds, kill });
+      if (Number.isSafeInteger(child?.pid) && child.pid > 0) {
+        try { onSpawn?.(child.pid); } catch { /* best-effort live callback */ }
+      }
+      if (child.stdout) {
+        child.stdout.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+          stdoutChunks.push(buf);
+          appendLog(buf);
+          stdoutLineBuf += buf.toString('utf8');
+          let nl;
+          while ((nl = stdoutLineBuf.indexOf('\n')) >= 0) {
+            inspectLine(stdoutLineBuf.slice(0, nl));
+            stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+          }
+        });
+      }
+      if (child.stderr) {
+        child.stderr.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+          stderrChunks.push(buf);
+          appendLog(buf);
+        });
+      }
+      // Forward parent termination signals to the detached runner process group,
+      // and SIGKILL it on process exit so a dying parent never leaves an orphan group.
+      let childClosed = false;
+      let escalationTimer = null;
+      child.once?.('close', (_code, sig) => {
+        childClosed = true;
+        childSignal = sig ?? null;
+      });
+      child.once?.('error', () => {
+        childClosed = true;
+      });
+      const forwardSignal = (signal) => {
+        parentSignal = parentSignal ?? signal;
+        if (childClosed || !child?.pid) return;
+        signalGroup(child.pid, signal, kill);
+        if ((signal === 'SIGTERM' || signal === 'SIGHUP') && !escalationTimer) {
+          escalationTimer = setTimeout(() => {
+            if (!childClosed && child?.pid) killGroup(child.pid, kill);
+          }, DEFAULT_STOP_GRACE_MS);
+          escalationTimer.unref?.();
+        }
+      };
+      const onSigInt = () => forwardSignal('SIGINT');
+      const onSigTerm = () => forwardSignal('SIGTERM');
+      const onSigHup = () => forwardSignal('SIGHUP');
+      const onExit = () => {
+        if (!childClosed && child?.pid) killGroup(child.pid, kill);
+      };
+      process.on('SIGINT', onSigInt);
+      process.on('SIGTERM', onSigTerm);
+      process.on('SIGHUP', onSigHup);
+      process.on('exit', onExit);
+      try {
+        returncode = await waitForExit(child, { timeoutSeconds, kill });
+      } finally {
+        childClosed = true;
+        clearTimeout(escalationTimer);
+        process.off('SIGINT', onSigInt);
+        process.off('SIGTERM', onSigTerm);
+        process.off('SIGHUP', onSigHup);
+        process.off('exit', onExit);
+      }
     } finally {
       if (temporaryHome) {
         try {
@@ -171,17 +256,29 @@ export async function launch(candidate, prompt, runDir, workDir, {
         }
       }
     }
+    if (stdoutLineBuf.trim()) inspectLine(stdoutLineBuf);
     const duration = (performance.now() - start) / 1000;
-    if (answerFd !== null) {
-      fs.closeSync(answerFd);
-      answerFd = null;
-      // Copy stdout to agent.log so it holds both streams.
-      const answer = fs.readFileSync(answerPath, 'utf8');
-      if (answer) fs.writeSync(logFd, `\n${answer}`);
+    const stdoutText = Buffer.concat(stdoutChunks).toString('utf8');
+    const stderrText = Buffer.concat(stderrChunks).toString('utf8');
+    const parsed = runner.parseOutput(stdoutText, { answerPath, logText: `${stdoutText}\n${stderrText}` });
+    if (runner.ANSWER_ON_STDOUT) {
+      fs.writeFileSync(answerPath, parsed.answer ?? stdoutText, 'utf8');
     }
-    return { returncode, duration };
+    const resolvedSessionId = parsed.sessionId
+      ?? liveSessionId
+      ?? (session?.resume && session?.id ? session.id : null)
+      ?? (runner.CAPABILITIES.clientSessionId && session?.id ? session.id : null);
+    const effectiveReturncode = returncode === 0 && parsed.failed ? 1 : returncode;
+    return {
+      returncode: effectiveReturncode,
+      duration,
+      sessionId: resolvedSessionId,
+      usage: parsed.usage ?? null,
+      costUsd: parsed.costUsd ?? null,
+      actualModel: parsed.actualModel ?? null,
+      signal: childSignal ?? parentSignal,
+    };
   } finally {
-    if (answerFd !== null) fs.closeSync(answerFd);
     fs.closeSync(logFd);
   }
 }
@@ -221,6 +318,19 @@ function readLogFrom(logPath, offset) {
   return bytes.subarray(start).toString('utf8');
 }
 
+/** Resolve the session argument to pass to a given candidate based on its declared capabilities. */
+function sessionForCandidate(candidate, session) {
+  if (!session) return null;
+  const caps = getRunner(candidate.tool).CAPABILITIES;
+  if (!caps.resume) return null;
+  if (session.resume) {
+    if (session.tool && session.tool !== candidate.tool) return null;
+    return session;
+  }
+  if (caps.clientSessionId) return session;
+  return { id: null, resume: false, startedAt: session.startedAt ?? null, tool: candidate.tool };
+}
+
 /**
  * Try candidates in order, moving to the next one of the same list only when a
  * candidate fails at startup (and checkStartup is on). A launch exception counts as
@@ -238,6 +348,10 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
   env = {},
   timeoutSeconds = null,
   session = null,
+  onCandidateStart = null,
+  onSessionId = null,
+  onSpawn = null,
+  shouldStop = null,
   checkStartup = true,
   launcher = launch,
   clock = () => performance.now(),
@@ -254,13 +368,16 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     const startTime = isoNow();
     const started = clock();
     fs.writeFileSync(answerPath, '', 'utf8');
+    const candidateSession = sessionForCandidate(candidate, session);
+    try { onCandidateStart?.(candidate, candidateSession); } catch { /* best-effort */ }
     let proc = null;
     let error = null;
     try {
       proc = await launcher(candidate, prompt, runDir, workDir, {
         mode, attachment, allowedTools, disallowedTools, notify, storeDir, env, timeoutSeconds,
-        // Sessions only exist for claude; other fallback candidates start fresh.
-        session: candidate.tool === 'claude' ? session : null,
+        session: candidateSession,
+        onSessionId,
+        onSpawn,
       });
     } catch (err) {
       error = err;
@@ -268,7 +385,8 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     }
     const duration = proc?.duration ?? (clock() - started) / 1000;
     const returncode = proc ? proc.returncode : 1;
-    if (checkStartup) {
+    const interrupted = Boolean(proc?.signal) || Boolean(shouldStop?.());
+    if (checkStartup && !interrupted) {
       const answer = proc ? fs.readFileSync(answerPath, 'utf8') : null;
       const [failed, reason] = isStartupFailure(returncode, duration, readLogFrom(logPath, offset), answer);
       if (failed) {

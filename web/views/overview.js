@@ -3,6 +3,7 @@
  * updated live via SSE run and delivery events.
  */
 import { clearEl, el, renderDataTable } from '../forms.js';
+import { formatUsageCostCard } from '../schema.js';
 
 function formatDuration(ms) {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
@@ -75,11 +76,17 @@ export function renderOverviewView({ model, api, stream }) {
     const serveInfo = data.serve
       ? `PID ${data.serve.pid ?? '?'} · last pass ${data.serve.last_pass_duration_ms ?? 0}ms`
       : 'No status snapshot';
+    const u = data.usage_today ?? null;
+    const usageCard = u ? formatUsageCostCard(u) : null;
+    const usageSub = u
+      ? [`${u.runs} runs`, `${u.input_tokens} in / ${u.output_tokens} out`, usageCard.note].filter(Boolean).join(' · ')
+      : '';
     statsGrid.append(
       renderStatCard('Serve uptime', data.serve ? formatDuration(data.serve.uptime_ms) : '—', serveInfo),
       renderStatCard('Running rounds', (data.running_rounds ?? []).length),
       renderStatCard('Tasks', data.tasks ?? 0, `${data.recurringTasks ?? 0} recurring`),
       renderStatCard('Error backoff', (data.error_backoff ?? []).length, `outbox: ${data.sync_outbox?.pending ?? 0}`),
+      ...(u ? [renderStatCard('Usage today', usageCard.value, usageSub)] : []),
     );
 
     runningRounds = [...(data.running_rounds ?? [])];

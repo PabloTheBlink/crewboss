@@ -159,7 +159,7 @@ test('dry run prints the command it would launch', async () => {
     '---\nname: runner\nsize: medium\ndisallowed_tools: [Edit, Write]\n---\nBody\n');
   assert.equal(await runAgent(config, 'runner', 'Task', { dryRun: true, stdout, stderr }), 0);
   assert.match(stdout.text(), /Choice: claude:sonnet \(tier: medium\)\nMode: write\n/);
-  assert.ok(stdout.text().includes("Command: claude -p '<prompt>' --model sonnet --output-format text --permission-mode acceptEdits "
+  assert.ok(stdout.text().includes("Command: claude -p '<prompt>' --model sonnet --output-format stream-json --verbose --permission-mode acceptEdits "
     + "--allowedTools 'Bash(crewboss notify:*),Bash(crewboss inbox:*)' --disallowedTools Edit,Write\n"));
 });
 

@@ -376,6 +376,11 @@ export async function startServer(config, {
   spawnTeam = spawnTeamProcess,
   spawnMember = spawnMemberProcess,
   spawn = nodeSpawn,
+  kill = undefined,
+  isAlive = undefined,
+  stopGraceMs = undefined,
+  sleep = undefined,
+  getRunner = undefined,
   git = undefined,
   fetch = undefined,
   lock = undefined,
@@ -448,6 +453,11 @@ export async function startServer(config, {
     spawnTeam,
     spawnMember,
     spawn,
+    kill,
+    isAlive,
+    stopGraceMs,
+    sleep,
+    getRunner,
     git,
     fetch,
     lock,
@@ -502,7 +512,12 @@ export async function startServer(config, {
     if (!store) db.close();
     throw err;
   }
-  stream = startEventStream(db, { stderr, ...streamOptions });
+  stream = startEventStream(db, {
+    stderr,
+    clock: effectiveClock,
+    getLogsDir: () => ctx.config.logsDir,
+    ...streamOptions,
+  });
   ctx.stream = stream;
   channels = startChannelDelivery(ctx, { stderr, clock: effectiveClock, ...channelOptions });
   services = superviseServices(config, {

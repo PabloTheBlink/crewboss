@@ -62,9 +62,52 @@ export function readCapped(file, max, { tail = false } = {}) {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) return null;
     const { size } = stat;
-    const buffer = Buffer.alloc(Math.min(size, max));
-    fs.readSync(fd, buffer, 0, buffer.length, tail ? size - buffer.length : 0);
-    return { text: buffer.toString('utf8'), truncated: size > max };
+    const length = Math.min(size, max);
+    const offset = tail ? size - length : 0;
+    const buffer = Buffer.alloc(length);
+    if (length > 0) fs.readSync(fd, buffer, 0, length, offset);
+    return { text: buffer.toString('utf8'), truncated: size > max, size, offset, next_offset: offset + length };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Read up to `max` bytes from `file` starting at byte `since`; null if missing or unsafe. */
+export function readFromOffset(file, since, max = MAX_RUN_LOG_TAIL_BYTES) {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd;
+  try {
+    fd = fs.openSync(file, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return null;
+    const { size } = stat;
+    const offset = Math.min(Math.max(0, since), size);
+    const available = size - offset;
+    const length = Math.min(available, max);
+    const buffer = Buffer.alloc(length);
+    if (length > 0) fs.readSync(fd, buffer, 0, length, offset);
+    return { text: buffer.toString('utf8'), truncated: available > max, size, offset, next_offset: offset + length };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Safely return byte size of a regular non-symlink file, or null if missing/unsafe. */
+export function safeFileSize(file) {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd;
+  try {
+    fd = fs.openSync(file, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    return stat.isFile() ? stat.size : null;
   } finally {
     fs.closeSync(fd);
   }
@@ -92,11 +135,12 @@ export function runFile(run, logsDir, name) {
   return path.join(dir, name);
 }
 
-/** Safely read prompt.txt, answer.md, and agent.log tail for a run inside logsDir. */
+/** Safely read prompt.txt, answer.md, and agent.log (tail or from `since` byte offset) for a run inside logsDir. */
 export function readRunFiles(run, logsDir, {
   maxPromptBytes = MAX_ANSWER_BYTES,
   maxAnswerBytes = MAX_ANSWER_BYTES,
   maxLogBytes = MAX_RUN_LOG_TAIL_BYTES,
+  since = null,
 } = {}) {
   const safeRead = (fileName, max, options) => {
     const file = runFile(run, logsDir, fileName);
@@ -104,10 +148,18 @@ export function readRunFiles(run, logsDir, {
     const content = readCapped(file, max, options);
     return content ? { path: file, ...content } : null;
   };
+  const logFile = runFile(run, logsDir, 'agent.log');
+  let log = null;
+  if (logFile) {
+    const content = since !== null && since !== undefined
+      ? readFromOffset(logFile, since, maxLogBytes)
+      : readCapped(logFile, maxLogBytes, { tail: true });
+    if (content) log = { path: logFile, ...content };
+  }
   return {
     prompt: safeRead('prompt.txt', maxPromptBytes),
     answer: safeRead('answer.md', maxAnswerBytes),
-    log: safeRead('agent.log', maxLogBytes, { tail: true }),
+    log,
   };
 }
 

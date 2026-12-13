@@ -15,7 +15,7 @@ const cmd = (candidate, mode, extra = {}) => buildCommand(candidate, 'My Prompt'
 test('codex write mode command', () => {
   assert.deepEqual(cmd({ tool: 'codex', model: 'gpt-sol', effort: 'high' }, 'write'), [
     'codex', 'exec', '-C', root, '-s', 'workspace-write', '-m', 'gpt-sol', '-c', 'features.apps=false', '--add-dir', path.join(root, '.crewboss'),
-    '-c', 'model_reasoning_effort=high', '-o', path.join(run, 'answer.md'), 'My Prompt',
+    '-c', 'model_reasoning_effort=high', '--json', '-o', path.join(run, 'answer.md'), 'My Prompt',
   ]);
 });
 
@@ -23,7 +23,7 @@ test('codex write mode with network adds the workspace network flag', () => {
   assert.deepEqual(cmd({ tool: 'codex', model: 'gpt-sol', network: true }, 'write'), [
     'codex', 'exec', '-C', root, '-s', 'workspace-write', '-m', 'gpt-sol', '-c', 'features.apps=false',
     '-c', 'sandbox_workspace_write.network_access=true', '--add-dir', path.join(root, '.crewboss'),
-    '-o', path.join(run, 'answer.md'), 'My Prompt',
+    '--json', '-o', path.join(run, 'answer.md'), 'My Prompt',
   ]);
 });
 
@@ -50,14 +50,14 @@ test('codex read mode omits store access', () => {
 
 test('agy write mode command', () => {
   assert.deepEqual(cmd({ tool: 'agy', model: 'flash-high' }, 'write'), [
-    'agy', '--model', 'flash-high', '--output-format', 'text', '--dangerously-skip-permissions', '-p=My Prompt',
+    'agy', '--model', 'flash-high', '--output-format', 'stream-json', '--dangerously-skip-permissions', '-p=My Prompt',
   ]);
   assert.deepEqual(cmd({ tool: 'agy', model: 'm', effort: 'low' }, 'write').slice(5, 7), ['--effort', 'low']);
 });
 
 test('opencode write mode command', () => {
   assert.deepEqual(cmd({ tool: 'opencode', model: 'opencode-go/beam-free' }, 'write'), [
-    'opencode', 'run', '--auto', '--standalone', '-m', 'opencode-go/beam-free', 'My Prompt',
+    'opencode', 'run', '--auto', '--standalone', '--format', 'json', '-m', 'opencode-go/beam-free', 'My Prompt',
   ]);
 });
 
@@ -71,11 +71,11 @@ test('read mode commands for every CLI', () => {
   const agy = cmd({ tool: 'agy', model: 'pro', effort: 'high' }, 'read');
   assert.deepEqual(agy, [
     'agy', '-p', 'My Prompt', '--model', 'pro', '--sandbox', '--settings',
-    '{"permissions":{"allow":["command(*)"]}}', '--output-format', 'text', '--effort', 'high',
+    '{"permissions":{"allow":["command(*)"]}}', '--output-format', 'stream-json', '--effort', 'high',
   ]);
   assert.ok(!agy.includes('--dangerously-skip-permissions'));
   assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read'),
-    ['opencode', 'run', '--standalone', '-m', 'beam-free', '--agent', 'plan', 'My Prompt']);
+    ['opencode', 'run', '--standalone', '--format', 'json', '-m', 'beam-free', '--agent', 'plan', 'My Prompt']);
   assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read', { attachment: '/run/collect.txt' }).slice(-3),
     ['My Prompt', '-f', '/run/collect.txt']);
 });

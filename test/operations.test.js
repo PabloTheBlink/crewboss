@@ -38,7 +38,7 @@ test('every registry operation is exposed by MCP, HTTP REST routes, and CLI', ()
 
 test('due-work scheduler triggers come from operation metadata for every HTTP route', () => {
   const expected = new Set([
-    'agent.start', 'task.add', 'task.update', 'task.wake', 'task.say', 'task.run',
+    'agent.start', 'run.say', 'run.steer', 'task.add', 'task.update', 'task.wake', 'task.say', 'task.run',
     'team.say', 'team.run', 'member.say', 'member.run',
   ]);
   const routes = makeRoutes({});
@@ -140,7 +140,7 @@ test('HTTP watch pause, resume, run and memory search routes close REST gaps', a
   } finally { store.close(); }
 });
 
-test('HTTP typed error mapping returns 400, 404, and 409 consistently', () => {
+test('HTTP typed error mapping returns 400, 404, and 409 consistently', async () => {
   const ws = makeWorkspace();
   const store = openStore(ws.root);
   const runId = store.startRun({ kind: 'agent', name: 'dev' });
@@ -148,7 +148,7 @@ test('HTTP typed error mapping returns 400, 404, and 409 consistently', () => {
   const routes = makeRoutes({ config: loadConfig(ws.configPath), store });
   try {
     assert.throws(() => route(routes, 'GET', '/api/runs/999')(['999']), (err) => err.status === 404);
-    assert.throws(() => route(routes, 'POST', `/api/runs/${runId}/messages`)([String(runId)], new URLSearchParams(), { message: 'late' }),
+    await assert.rejects(() => route(routes, 'POST', `/api/runs/${runId}/stop`)([String(runId)], new URLSearchParams(), {}),
       (err) => err.status === 409);
     assert.throws(() => route(routes, 'POST', '/api/runs')([], new URLSearchParams(), { persona: 'dev' }),
       (err) => err.status === 400);

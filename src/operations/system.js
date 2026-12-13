@@ -4,6 +4,7 @@ import { eventView } from '../events.js';
 import { describeConfiguredPersonas } from '../personas.js';
 import { livePresence, presenceLabel } from '../presence.js';
 import { runView } from '../rundir.js';
+import { formatUsageCost } from '../usage.js';
 import { id, limit, notFound, parseIntParam, schema, str } from './schema.js';
 
 function reportTaskStatuses(ctx, ids) {
@@ -81,6 +82,10 @@ function formatStatus(s) {
   lines.push(`running rounds: ${s.running_rounds.length}`);
   lines.push(`error backoff: ${s.error_backoff.length}`);
   lines.push(`sync outbox backlog: ${s.sync_outbox.pending}`);
+  if (s.usage_today) {
+    const u = s.usage_today;
+    lines.push(`usage today: ${u.runs} runs, in=${u.input_tokens}, out=${u.output_tokens}, cached=${u.cached_tokens}, cost=${formatUsageCost(u)}`);
+  }
   return `${lines.join('\n')}\n`;
 }
 
@@ -148,6 +153,9 @@ export const SYSTEM_OPERATIONS = [
         };
       }
       const configuredChannels = (ctx.config.channels ?? []).map((c) => c.name);
+      const midnight = new Date(nowMs);
+      midnight.setHours(0, 0, 0, 0);
+      const usageToday = ctx.store.usageSummary({ since: midnight.toISOString(), until: nowIso }).totals;
       return {
         sync: ctx.config.sync.map((ext) => ({ name: ext.name, type: ext.type })),
         tasks: ctx.store.listTasks({ recurring: false, status: 'all', includeRetired: false }).length,
@@ -162,6 +170,7 @@ export const SYSTEM_OPERATIONS = [
           baseMinutes: ctx.config.policy?.errorBackoffMinutes ?? 30,
         }),
         sync_outbox: ctx.store.syncOutboxSummary(),
+        usage_today: usageToday,
       };
     },
   },

@@ -9,6 +9,7 @@ export const GROUP_ORDER = [
   'task',
   'watch',
   'run',
+  'usage',
   'memory',
   'proposal',
   'mod',
@@ -22,6 +23,7 @@ const GROUP_LABELS = {
   task: 'Tasks',
   watch: 'Watches',
   run: 'Runs',
+  usage: 'Usage',
   memory: 'Memory',
   proposal: 'Proposals',
   mod: 'Mods',
@@ -590,4 +592,34 @@ export function describeOperationTarget(op, values = {}) {
     }
   }
   return op.group;
+}
+
+/**
+ * Format an aggregated usage cost (`{ cost_usd, unknown_cost_runs }`) for the web panel.
+ * Distinguishes known costs from unknown (null) costs and never renders `$0` for unknown.
+ */
+export function formatUsageCost(usage, { decimals = 4, empty = '—' } = {}) {
+  const cost = usage?.cost_usd;
+  const hasCost = typeof cost === 'number' && Number.isFinite(cost);
+  const unknown = Number(usage?.unknown_cost_runs ?? 0);
+  const runLabel = unknown === 1 ? '1 run without price' : `${unknown} runs without price`;
+  if (hasCost && unknown > 0) return `$${cost.toFixed(decimals)} (+${runLabel})`;
+  if (hasCost) return `$${cost.toFixed(decimals)}`;
+  if (unknown > 0) return `unknown (${runLabel})`;
+  return empty;
+}
+
+/** Format an aggregated usage cost for a stat card (primary value + optional unknown-cost note). */
+export function formatUsageCostCard(usage, { decimals = 4 } = {}) {
+  const cost = usage?.cost_usd;
+  const hasCost = typeof cost === 'number' && Number.isFinite(cost);
+  const unknown = Number(usage?.unknown_cost_runs ?? 0);
+  const runLabel = unknown === 1 ? '1 run without price' : `${unknown} runs without price`;
+  if (hasCost) {
+    return { value: `$${cost.toFixed(decimals)}`, note: unknown > 0 ? `+${runLabel}` : '' };
+  }
+  if (unknown > 0) {
+    return { value: 'unknown', note: runLabel };
+  }
+  return { value: '—', note: '' };
 }

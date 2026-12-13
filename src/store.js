@@ -16,6 +16,7 @@ import { isDue } from './due.js';
 import { isLockHeld, processAlive } from './lock.js';
 import { isoNow } from './rundir.js';
 import { filterDoneSince } from './task-time.js';
+import { roundUsd } from './usage.js';
 
 export const STORE_DIR = '.crewboss';
 export const STORE_FILE = 'crewboss.db';
@@ -1408,6 +1409,26 @@ export const MIGRATIONS = [
       WHERE message_id = NEW.message_id AND channel = NEW.channel;
     END;`,
   },
+  {
+    // Store the runner session ID on every run (for all runners with session resume support).
+    version: 34,
+    sql: `ALTER TABLE runs ADD COLUMN session_id TEXT;
+    CREATE INDEX runs_session_id ON runs (session_id) WHERE session_id IS NOT NULL;`,
+  },
+  {
+    // Record per-run token usage, USD cost, and actual model reported by the CLI.
+    version: 35,
+    sql: `ALTER TABLE runs ADD COLUMN input_tokens INTEGER;
+    ALTER TABLE runs ADD COLUMN output_tokens INTEGER;
+    ALTER TABLE runs ADD COLUMN cached_tokens INTEGER;
+    ALTER TABLE runs ADD COLUMN cost_usd REAL;
+    ALTER TABLE runs ADD COLUMN actual_model TEXT;`,
+  },
+  {
+    // Record the runner child's own process group ID (detached spawn) so run_stop/run_steer can signal it directly.
+    version: 36,
+    sql: 'ALTER TABLE runs ADD COLUMN runner_pgid INTEGER;',
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.at(-1).version;
@@ -2038,7 +2059,8 @@ export class Store {
 
   /** Currently running (non-dry-run) rounds, oldest first. */
   listRunningRounds() {
-    return this.db.prepare(`SELECT id, kind, name, task_id, team_id, member_id, notify, pid, started_at
+    const withSession = this.version >= 34;
+    return this.db.prepare(`SELECT id, kind, name, task_id, team_id, member_id, notify, pid, log_dir, tool, model${withSession ? ', session_id' : ''}, started_at
       FROM runs WHERE status = 'running' AND dry_run = 0 ORDER BY id ASC`).all().map((row) => ({ ...row }));
   }
 
@@ -3125,7 +3147,7 @@ export class Store {
   // History of runs and reports.
 
   startRun({ kind, name, dryRun = false, logDir = null, workDir = null, notify = null, preflightRequired = false,
-    reserved = false, taskId = null, teamId = null, memberId = null, startedAt = isoNow() }) {
+    reserved = false, pid = undefined, sessionId = null, taskId = null, teamId = null, memberId = null, startedAt = isoNow() }) {
     // `notify` needs migration 6; a database opened with older migrations (tests) simply lacks it.
     const withNotify = this.version >= 6;
     const withPreflight = this.version >= 10;
@@ -3133,15 +3155,74 @@ export class Store {
     const withDutyCol = !withTaskCol && this.version >= 21;
     const withTeam = this.version >= 22;
     const withMember = this.version >= 23;
+    const withSession = this.version >= 34;
     const roundKind = kind === 'task' || kind === 'duty' || kind === 'team' || kind === 'member';
-    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''}${withPreflight ? ', preflight_required' : ''}${withTaskCol ? ', task_id' : withDutyCol ? ', duty_id' : ''}${withTeam ? ', team_id' : ''}${withMember ? ', member_id' : ''})
-      VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''}${withPreflight ? ', ?' : ''}${withTaskCol || withDutyCol ? ', ?' : ''}${withTeam ? ', ?' : ''}${withMember ? ', ?' : ''})`)
-      .run(kind, name, dryRun ? 1 : 0, startedAt, logDir, roundKind ? null : reserved ? null : this.pid, workDir,
+    const resolvedPid = pid !== undefined ? pid : (roundKind || reserved ? null : this.pid);
+    const { lastInsertRowid } = this.db.prepare(`INSERT INTO runs (kind, name, dry_run, started_at, log_dir, pid, work_dir${withNotify ? ', notify' : ''}${withPreflight ? ', preflight_required' : ''}${withTaskCol ? ', task_id' : withDutyCol ? ', duty_id' : ''}${withTeam ? ', team_id' : ''}${withMember ? ', member_id' : ''}${withSession ? ', session_id' : ''})
+      VALUES (?, ?, ?, ?, ?, ?, ?${withNotify ? ', ?' : ''}${withPreflight ? ', ?' : ''}${withTaskCol || withDutyCol ? ', ?' : ''}${withTeam ? ', ?' : ''}${withMember ? ', ?' : ''}${withSession ? ', ?' : ''})`)
+      .run(kind, name, dryRun ? 1 : 0, startedAt, logDir, resolvedPid, workDir,
         ...(withNotify ? [notify] : []), ...(withPreflight ? [preflightRequired ? 1 : 0] : []),
-        ...(withTaskCol || withDutyCol ? [taskId] : []), ...(withTeam ? [teamId] : []), ...(withMember ? [memberId] : []));
+        ...(withTaskCol || withDutyCol ? [taskId] : []), ...(withTeam ? [teamId] : []), ...(withMember ? [memberId] : []),
+        ...(withSession ? [sessionId] : []));
     const id = Number(lastInsertRowid);
     this.runStarts.set(id, Date.now());
     return id;
+  }
+
+  /** Record active execution metadata (tool, model, optional session_id, optional pid, optional runner_pgid) while a run is running. */
+  setRunExecution(id, { tool = undefined, model = undefined, sessionId = undefined, pid = undefined, runnerPgid = undefined } = {}) {
+    const sets = [];
+    const params = [];
+    if (tool !== undefined) { sets.push('tool = ?'); params.push(tool); }
+    if (model !== undefined) { sets.push('model = ?'); params.push(model); }
+    if (sessionId !== undefined && this.version >= 34) { sets.push('session_id = ?'); params.push(sessionId); }
+    if (pid !== undefined) { sets.push('pid = ?'); params.push(pid); }
+    if (runnerPgid !== undefined && this.version >= 36) { sets.push('runner_pgid = ?'); params.push(runnerPgid); }
+    if (!sets.length) return;
+    this.db.prepare(`UPDATE runs SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
+  }
+
+  /** Update a run's runner session_id once reported by the CLI. */
+  setRunSession(id, sessionId) {
+    if (this.version < 34) return;
+    this.db.prepare('UPDATE runs SET session_id = ? WHERE id = ?').run(sessionId ?? null, id);
+  }
+
+  /** Record the detached runner child's process group ID (pgid === child.pid) on a running run. */
+  setRunPgid(id, pgid) {
+    if (this.version < 36) return;
+    this.db.prepare("UPDATE runs SET runner_pgid = ? WHERE id = ? AND status = 'running'").run(pgid ?? null, id);
+  }
+
+  /** Mark a running run with a stop reason before signalling so the exiting parent preserves it. */
+  markRunStopping(id, summary = 'stopped by user') {
+    this.db.prepare("UPDATE runs SET summary = ? WHERE id = ? AND status = 'running'").run(summary, id);
+  }
+
+  /** Update a run's PID (e.g. when a detached steer continuation takes over the run). */
+  setRunPid(id, pid) {
+    this.db.prepare('UPDATE runs SET pid = ? WHERE id = ?').run(pid ?? null, id);
+  }
+
+  /** Clear a run's PID and runner_pgid before stopping a steered turn so the dying process will not finalize it. */
+  clearRunPid(id) {
+    const pgidSql = this.version >= 36 ? ', runner_pgid = NULL' : '';
+    this.db.prepare(`UPDATE runs SET pid = NULL${pgidSql} WHERE id = ? AND status = 'running'`).run(id);
+  }
+
+  /** Re-attach a steered continuation process to an existing running run without replacing its log_dir. */
+  claimSteerRun(id) {
+    const row = this.getRun(id);
+    if (!row || row.status !== 'running') {
+      throw new StoreError(`run ${id} is not a running run`);
+    }
+    const pgidSql = this.version >= 36 ? ', runner_pgid = NULL' : '';
+    this.db.prepare(`UPDATE runs SET pid = ?${pgidSql} WHERE id = ? AND status = 'running'`).run(this.pid, id);
+    if (!this.runStarts.has(id)) {
+      const startedMs = Date.parse(row.started_at);
+      this.runStarts.set(id, Number.isFinite(startedMs) ? startedMs : Date.now());
+    }
+    return row;
   }
 
   /** Atomically attach this agent process to an MCP-reserved run. */
@@ -3204,10 +3285,20 @@ export class Store {
 
   finishRun(id, { status, tool = null, model = undefined, exitCode = null, summary = '', logDir = undefined,
     actions = undefined, nextCheckAt = undefined, endedAt = isoNow(), digest = undefined,
+    sessionId = undefined, inputTokens = undefined, outputTokens = undefined, cachedTokens = undefined,
+    costUsd = undefined, actualModel = undefined, force = false,
     readMessageIds = [], readUpdateIds = [], readLeadMessageIds = [] }) {
     const started = this.runStarts.get(id);
     this.runStarts.delete(id);
     const duration = started === undefined ? null : Date.now() - started;
+    const current = this.db.prepare('SELECT status, summary FROM runs WHERE id = ?').get(id);
+    if (!force && current && current.status !== 'running' && current.summary === 'stopped by user') {
+      return false;
+    }
+    if (!force && current && current.status === 'running' && current.summary === 'stopped by user') {
+      status = 'error';
+      summary = 'stopped by user';
+    }
     const owner = this.version >= 24
       ? this.db.prepare('SELECT kind, task_id, team_id, member_id FROM runs WHERE id = ?').get(id)
       : this.version >= 23
@@ -3226,17 +3317,236 @@ export class Store {
       readUpdateIds = [];
       readLeadMessageIds = [];
     }
+    const withSession = this.version >= 34;
+    const withUsage = this.version >= 35;
+    const withPgid = this.version >= 36;
     const finish = () => {
-      this.db.prepare(`UPDATE runs SET status = ?, tool = ?, model = COALESCE(?, model), exit_code = ?, summary = ?, ended_at = ?, duration_ms = ?,
-        log_dir = COALESCE(?, log_dir)${this.version >= 21 ? ', actions = COALESCE(?, actions), next_check_at = ?' : ''} WHERE id = ?`)
-        .run(status, tool, model ?? null, exitCode, summary, endedAt, duration, logDir ?? null,
-          ...(this.version >= 21 ? [actions === undefined ? null : JSON.stringify(actions), nextCheckAt ?? null] : []), id);
+      this.db.prepare(`UPDATE runs SET status = ?, tool = COALESCE(?, tool), model = COALESCE(?, model), exit_code = ?, summary = ?, ended_at = ?, duration_ms = ?,
+        log_dir = COALESCE(?, log_dir)${this.version >= 21 ? ', actions = COALESCE(?, actions), next_check_at = ?' : ''}${withSession ? ', session_id = COALESCE(?, session_id)' : ''}${withUsage ? ', input_tokens = CASE WHEN ? IS NOT NULL THEN COALESCE(input_tokens, 0) + ? ELSE input_tokens END, output_tokens = CASE WHEN ? IS NOT NULL THEN COALESCE(output_tokens, 0) + ? ELSE output_tokens END, cached_tokens = CASE WHEN ? IS NOT NULL THEN COALESCE(cached_tokens, 0) + ? ELSE cached_tokens END, cost_usd = CASE WHEN ? IS NOT NULL THEN COALESCE(cost_usd, 0) + ? ELSE cost_usd END, actual_model = COALESCE(?, actual_model)' : ''}${withPgid ? ', runner_pgid = NULL' : ''} WHERE id = ?`)
+        .run(
+          status, tool ?? null, model ?? null, exitCode, summary, endedAt, duration, logDir ?? null,
+          ...(this.version >= 21 ? [actions === undefined ? null : JSON.stringify(actions), nextCheckAt ?? null] : []),
+          ...(withSession ? [sessionId ?? null] : []),
+          ...(withUsage ? [
+            inputTokens ?? null, inputTokens ?? null,
+            outputTokens ?? null, outputTokens ?? null,
+            cachedTokens ?? null, cachedTokens ?? null,
+            costUsd ?? null, costUsd ?? null,
+            actualModel ?? null,
+          ] : []),
+          id,
+        );
       if (taskId) this.#updateTaskAfterRun(taskId, { status, digest, nextCheckAt, readMessageIds }, endedAt);
       if (teamId) this.#updateTeamAfterRun(teamId, { digest, nextCheckAt, readMessageIds, readUpdateIds, readLeadMessageIds }, endedAt);
       if (memberId) this.#updateMemberAfterRun(memberId, { readMessageIds }, endedAt);
     };
     if (taskId || teamId || memberId) inTransaction(this.db, finish);
     else finish();
+    return true;
+  }
+
+  /** Shape a usage SQL aggregate row with null-safe cost_usd and known/unknown cost run counts. */
+  #usageAggregate(row) {
+    const runs = Number(row?.runs ?? 0);
+    const knownCostRuns = Number(row?.known_cost_runs ?? 0);
+    const unknownCostRuns = Number(row?.unknown_cost_runs ?? 0);
+    const hasCost = knownCostRuns > 0 && row?.cost_usd !== null && row?.cost_usd !== undefined;
+    return {
+      runs,
+      input_tokens: Number(row?.input_tokens ?? 0),
+      output_tokens: Number(row?.output_tokens ?? 0),
+      cached_tokens: Number(row?.cached_tokens ?? 0),
+      cost_usd: hasCost ? roundUsd(Number(row.cost_usd)) : null,
+      known_cost_runs: knownCostRuns,
+      unknown_cost_runs: unknownCostRuns,
+    };
+  }
+
+  /**
+   * Usage and cost summary across non-dry-run runs, optionally bounded by `[since, until]`
+   * and grouped by `tool`, `model`, `member`, `team`, or `persona`.
+   */
+  usageSummary({ since = null, until = null, groupBy = null } = {}) {
+    if (this.version < 35) {
+      return {
+        since,
+        until,
+        group_by: groupBy,
+        totals: this.#usageAggregate(null),
+        groups: [],
+      };
+    }
+    const where = ['r.dry_run = 0'];
+    const params = [];
+    if (since !== null) {
+      where.push('julianday(r.started_at) >= julianday(?)');
+      params.push(since);
+    }
+    if (until !== null) {
+      where.push('julianday(r.started_at) <= julianday(?)');
+      params.push(until);
+    }
+    const whereSql = where.join(' AND ');
+    const aggCols = `COUNT(*) AS runs,
+      COALESCE(SUM(r.input_tokens), 0) AS input_tokens,
+      COALESCE(SUM(r.output_tokens), 0) AS output_tokens,
+      COALESCE(SUM(r.cached_tokens), 0) AS cached_tokens,
+      SUM(r.cost_usd) AS cost_usd,
+      COALESCE(SUM(CASE WHEN r.cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0) AS known_cost_runs,
+      COALESCE(SUM(CASE WHEN r.cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS unknown_cost_runs`;
+    const aggRow = this.db.prepare(`SELECT ${aggCols} FROM runs r WHERE ${whereSql}`).get(...params);
+    const totals = this.#usageAggregate(aggRow);
+
+    let groups = [];
+    if (groupBy === 'tool') {
+      groups = this.db.prepare(`SELECT
+        COALESCE(r.tool, 'unknown') AS key,
+        COALESCE(r.tool, 'unknown') AS label,
+        ${aggCols}
+        FROM runs r WHERE ${whereSql}
+        GROUP BY COALESCE(r.tool, 'unknown')
+        ORDER BY (cost_usd IS NULL) ASC, cost_usd DESC, runs DESC, key ASC`).all(...params);
+    } else if (groupBy === 'model') {
+      groups = this.db.prepare(`SELECT
+        COALESCE(r.actual_model, r.model, 'unknown') AS key,
+        COALESCE(r.actual_model, r.model, 'unknown') AS label,
+        ${aggCols}
+        FROM runs r WHERE ${whereSql}
+        GROUP BY COALESCE(r.actual_model, r.model, 'unknown')
+        ORDER BY (cost_usd IS NULL) ASC, cost_usd DESC, runs DESC, key ASC`).all(...params);
+    } else if (groupBy === 'member') {
+      groups = this.db.prepare(`SELECT
+        COALESCE(m.id, 'unassigned') AS key,
+        COALESCE(m.name, 'Unassigned') AS label,
+        ${aggCols}
+        FROM runs r
+        LEFT JOIN tasks tk ON r.kind = 'task' AND tk.id = r.task_id
+        LEFT JOIN members m ON m.id = COALESCE(r.member_id, tk.member_id)
+        WHERE ${whereSql}
+        GROUP BY COALESCE(m.id, 'unassigned'), COALESCE(m.name, 'Unassigned')
+        ORDER BY (cost_usd IS NULL) ASC, cost_usd DESC, runs DESC, label ASC`).all(...params);
+    } else if (groupBy === 'team') {
+      groups = this.db.prepare(`SELECT
+        COALESCE(tm.id, 'none') AS key,
+        COALESCE(tm.name, 'No team') AS label,
+        ${aggCols}
+        FROM runs r
+        LEFT JOIN tasks tk ON r.kind = 'task' AND tk.id = r.task_id
+        LEFT JOIN members m ON m.id = COALESCE(r.member_id, tk.member_id)
+        LEFT JOIN teams tm ON tm.id = COALESCE(
+          r.team_id,
+          m.team_id,
+          CASE WHEN r.notify LIKE 'team:%' THEN substr(r.notify, 6) ELSE NULL END
+        )
+        WHERE ${whereSql}
+        GROUP BY COALESCE(tm.id, 'none'), COALESCE(tm.name, 'No team')
+        ORDER BY (cost_usd IS NULL) ASC, cost_usd DESC, runs DESC, label ASC`).all(...params);
+    } else if (groupBy === 'persona') {
+      groups = this.db.prepare(`SELECT
+        COALESCE(
+          CASE
+            WHEN r.kind = 'agent' THEN COALESCE(m.role, r.name)
+            WHEN r.kind = 'task' THEN COALESCE(tk.persona, m.role, r.name)
+            WHEN r.kind = 'member' THEN COALESCE(m.role, r.name)
+            WHEN r.kind = 'team' THEN COALESCE(m.role, r.name)
+            ELSE r.name
+          END,
+          'unknown'
+        ) AS key,
+        COALESCE(
+          CASE
+            WHEN r.kind = 'agent' THEN COALESCE(m.role, r.name)
+            WHEN r.kind = 'task' THEN COALESCE(tk.persona, m.role, r.name)
+            WHEN r.kind = 'member' THEN COALESCE(m.role, r.name)
+            WHEN r.kind = 'team' THEN COALESCE(m.role, r.name)
+            ELSE r.name
+          END,
+          'unknown'
+        ) AS label,
+        ${aggCols}
+        FROM runs r
+        LEFT JOIN tasks tk ON r.kind = 'task' AND tk.id = r.task_id
+        LEFT JOIN members m ON m.id = COALESCE(r.member_id, tk.member_id)
+        WHERE ${whereSql}
+        GROUP BY key
+        ORDER BY (cost_usd IS NULL) ASC, cost_usd DESC, runs DESC, key ASC`).all(...params);
+    }
+
+    return {
+      since,
+      until,
+      group_by: groupBy,
+      totals,
+      groups: groups.map((g) => ({
+        key: g.key,
+        label: g.label,
+        ...this.#usageAggregate(g),
+      })),
+    };
+  }
+
+  /** Sum usage across all non-dry-run runs belonging to a team (no duplicated storage). */
+  teamUsage(teamId, { since = null, until = null } = {}) {
+    if (this.version < 35) {
+      return this.#usageAggregate(null);
+    }
+    const where = [
+      'r.dry_run = 0',
+      `(r.team_id = ? OR m.team_id = ? OR r.notify = ? OR (r.notify LIKE 'member:%' AND EXISTS (SELECT 1 FROM members nm WHERE nm.id = substr(r.notify, 8) AND nm.team_id = ?)) OR (r.notify LIKE 'task:%' AND EXISTS (SELECT 1 FROM tasks nt JOIN members ntm ON ntm.id = nt.member_id WHERE nt.id = substr(r.notify, 6) AND ntm.team_id = ?)))`,
+    ];
+    const params = [teamId, teamId, `team:${teamId}`, teamId, teamId];
+    if (since !== null) {
+      where.push('julianday(r.started_at) >= julianday(?)');
+      params.push(since);
+    }
+    if (until !== null) {
+      where.push('julianday(r.started_at) <= julianday(?)');
+      params.push(until);
+    }
+    const row = this.db.prepare(`SELECT
+      COUNT(*) AS runs,
+      COALESCE(SUM(r.input_tokens), 0) AS input_tokens,
+      COALESCE(SUM(r.output_tokens), 0) AS output_tokens,
+      COALESCE(SUM(r.cached_tokens), 0) AS cached_tokens,
+      SUM(r.cost_usd) AS cost_usd,
+      COALESCE(SUM(CASE WHEN r.cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0) AS known_cost_runs,
+      COALESCE(SUM(CASE WHEN r.cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS unknown_cost_runs
+      FROM runs r
+      LEFT JOIN tasks tk ON r.kind = 'task' AND tk.id = r.task_id
+      LEFT JOIN members m ON m.id = COALESCE(r.member_id, tk.member_id)
+      WHERE ${where.join(' AND ')}`).get(...params);
+    return this.#usageAggregate(row);
+  }
+
+  /**
+   * Accumulate usage for a single team round: its own usage plus any child runs
+   * it delegated (`notify = 'run:<id>'` or agent runs for that team started during the round).
+   * Computed on demand as a SQL sum (never duplicated in storage).
+   */
+  teamRoundUsage(teamRun) {
+    if (!teamRun || teamRun.kind !== 'team' || this.version < 35) return null;
+    const params = [teamRun.id, `run:${teamRun.id}`];
+    let teamWindowClause = '';
+    if (teamRun.team_id) {
+      if (teamRun.ended_at) {
+        teamWindowClause = ` OR (kind = 'agent' AND notify = ? AND julianday(started_at) >= julianday(?) AND julianday(started_at) <= julianday(?))`;
+        params.push(`team:${teamRun.team_id}`, teamRun.started_at, teamRun.ended_at);
+      } else {
+        teamWindowClause = ` OR (kind = 'agent' AND notify = ? AND julianday(started_at) >= julianday(?))`;
+        params.push(`team:${teamRun.team_id}`, teamRun.started_at);
+      }
+    }
+    const row = this.db.prepare(`SELECT
+      COUNT(*) AS runs,
+      COALESCE(SUM(input_tokens), 0) AS input_tokens,
+      COALESCE(SUM(output_tokens), 0) AS output_tokens,
+      COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+      SUM(cost_usd) AS cost_usd,
+      COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0) AS known_cost_runs,
+      COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS unknown_cost_runs
+      FROM runs
+      WHERE dry_run = 0 AND (id = ? OR notify = ?${teamWindowClause})`).get(...params);
+    return this.#usageAggregate(row);
   }
 
   listRuns({ kind = null, name = null, taskId = null, teamId = null, memberId = null, limit = 50 } = {}) {

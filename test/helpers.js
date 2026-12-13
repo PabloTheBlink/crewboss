@@ -196,12 +196,24 @@ export function fakeSpawn({ stdout = '', stderr = '', code = 0, hang = false } =
     calls.push({ cmd, args, opts });
     const child = new EventEmitter();
     child.pid = 4242;
+    const [, out, err] = opts.stdio ?? [];
+    if (out === 'pipe') child.stdout = new PassThrough();
+    if (err === 'pipe') child.stderr = new PassThrough();
     children.push(child);
     if (!hang) {
       setImmediate(() => {
-        const [, out, err] = opts.stdio;
-        if (stdout) fs.writeSync(out, stdout);
-        if (stderr) fs.writeSync(err, stderr);
+        if (out === 'pipe') {
+          if (stdout) child.stdout.write(stdout);
+          child.stdout.end();
+        } else if (stdout && typeof out === 'number') {
+          fs.writeSync(out, stdout);
+        }
+        if (err === 'pipe') {
+          if (stderr) child.stderr.write(stderr);
+          child.stderr.end();
+        } else if (stderr && typeof err === 'number') {
+          fs.writeSync(err, stderr);
+        }
         child.emit('close', code, null);
       });
     }
@@ -213,14 +225,18 @@ export function fakeSpawn({ stdout = '', stderr = '', code = 0, hang = false } =
 }
 
 /** Fake runners.launch for agent tests. */
-export function fakeLaunch({ returncode = 0, answer = 'Done.', error = null, duration = 1 } = {}) {
+export function fakeLaunch({
+  returncode = 0, answer = 'Done.', error = null, duration = 1,
+  sessionId = null, usage = null, costUsd = null, actualModel = null,
+} = {}) {
   const calls = [];
   const launch = async (candidate, prompt, runDir, workDir, opts) => {
     calls.push({ candidate, prompt, runDir, workDir, opts });
     if (error) throw error;
+    if (sessionId) opts?.onSessionId?.(sessionId);
     fs.writeFileSync(path.join(runDir, 'answer.md'), answer, 'utf8');
     fs.writeFileSync(path.join(runDir, 'agent.log'), answer, 'utf8');
-    return { returncode, duration };
+    return { returncode, duration, sessionId: sessionId ?? opts?.session?.id ?? null, usage, costUsd, actualModel };
   };
   launch.calls = calls;
   return launch;

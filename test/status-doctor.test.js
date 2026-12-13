@@ -280,7 +280,7 @@ test('doctor reports failures with fix hints and non-zero exit code for every ch
   });
   assert.equal(outdated.code, 1);
   assert.equal(find(outdated.report, 'schema_version').ok, false);
-  assert.match(find(outdated.report, 'schema_version').detail, /v31, expected v33/);
+  assert.match(find(outdated.report, 'schema_version').detail, new RegExp(`v31, expected v${MIGRATIONS.at(-1).version}`));
   // Verify doctor did NOT mutate/migrate the database.
   const stillOld = new Store(storePath(oldWs.root), { migrations: MIGRATIONS.slice(0, 31), reap: false });
   assert.equal(stillOld.version, 31);

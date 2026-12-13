@@ -27,6 +27,7 @@ function toolError(error) {
 export async function startMcpServer(config, {
   stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, env = process.env,
   spawn = nodeSpawn, store = undefined, syncExtensions = undefined, syncSpawn = undefined, syncKill = undefined,
+  kill = undefined, isAlive = undefined, stopGraceMs = undefined, sleep = undefined, getRunner = undefined,
   git = undefined, fetch = undefined, lock = undefined, which = undefined, platform = undefined,
   unitDir = undefined, agentsDir = undefined, binPath = undefined, checkWritable = undefined, clock = Date.now,
 } = {}) {
@@ -82,7 +83,7 @@ export async function startMcpServer(config, {
             result = toolResult(await operation.handler(
               {
                 config: current, cwd: current.root, store: db,
-                syncExtensions, syncSpawn, syncKill, spawn, git, fetch, lock,
+                syncExtensions, syncSpawn, syncKill, spawn, kill, isAlive, stopGraceMs, sleep, getRunner, git, fetch, lock,
                 which, platform, unitDir, agentsDir, binPath, checkWritable,
                 env, stderr, now, nowIso: now.toISOString(), clock: () => now,
               },

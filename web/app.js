@@ -14,6 +14,7 @@ import { renderModsView } from './views/mods.js';
 import { renderOverviewView } from './views/overview.js';
 import { renderRunDetailView } from './views/run-detail.js';
 import { renderTeamChatView } from './views/team-chat.js';
+import { renderUsageView } from './views/usage.js';
 
 export function parseHashRoute(rawHash) {
   const cleaned = String(rawHash ?? '').replace(/^#/, '');
@@ -287,6 +288,10 @@ function initWebPanel() {
       }
       if (group.id === 'mod') {
         mountView(renderModsView({ group, model, api }), 'group');
+        return;
+      }
+      if (group.id === 'usage') {
+        mountView(renderUsageView({ group, model, api }), 'group');
         return;
       }
       mountView(renderGroupView({ group, api, navigate, activeListMcp: route.opMcp }), 'group');

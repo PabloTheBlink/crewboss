@@ -33,6 +33,12 @@ function launchQueuedAgents(config, db, { spawn = nodeSpawn, env = process.env, 
     }
     if (queued.options.allowPaid) args.push('--allow-paid');
     if (queued.options.dryRun) args.push('--dry-run');
+    if (queued.options.resumeSession) {
+      const sid = typeof queued.options.resumeSession === 'string'
+        ? queued.options.resumeSession
+        : queued.options.resumeSession.id;
+      if (sid) args.push('--resume-session', sid);
+    }
     if (queued.notify) args.push('--notify', queued.notify);
     const childEnv = { ...env, CREWBOSS_CONFIG: config.path };
     delete childEnv.CREWBOSS_RUN_ID;

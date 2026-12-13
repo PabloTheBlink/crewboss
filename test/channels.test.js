@@ -318,7 +318,7 @@ test('channel message targets reach recurring tasks and running agents through t
   assert.equal(proc.out.find((v) => v.id === 4).result.message_id, f.store.listMessages('member', member.id).at(-1).id);
   assert.ok(f.store.listMemory({ scopes: ['persona:dev'] }).some((note) => note.text.includes('A: Yes')));
   assert.ok(f.store.listMemory({ scopes: [`member:${member.id}`] }).some((note) => note.text === 'RULE: always verify'));
-  assert.equal(f.triggers(), 2);
+  assert.equal(f.triggers(), 3);
   await f.close();
 });
 

@@ -94,8 +94,11 @@ test('GET /api/schema derives every operation, group, view, schema, annotations,
   assert.equal(res.json.operations.length, OPERATIONS.length);
   const expectedGroups = [...new Set(OPERATIONS.map((op) => op.group))];
   assert.deepEqual(res.json.groups, expectedGroups);
-  for (const group of ['team', 'member', 'task', 'watch', 'memory', 'proposal', 'run', 'mod', 'config', 'system']) {
+  for (const group of ['team', 'member', 'task', 'watch', 'memory', 'proposal', 'run', 'usage', 'mod', 'config', 'system']) {
     assert.ok(res.json.groups.includes(group), `group ${group}`);
+  }
+  for (const mcpName of ['run_stop', 'run_steer', 'usage_summary']) {
+    assert.ok(res.json.operations.some((op) => op.mcp === mcpName), `operation ${mcpName}`);
   }
   for (let i = 0; i < OPERATIONS.length; i += 1) {
     const op = OPERATIONS[i];

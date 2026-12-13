@@ -10,7 +10,8 @@ crewboss models **teams** (a department with a goal), **members** (persistent em
 
 - **Spend less:** a member's role picks a model tier. crewboss tries candidates cheapest first, skips paid models unless you pass `--allow-paid`, skips models your quota plugin marks exhausted, and tries the next candidate if one fails at startup.
 - **Proactive by design:** each team's lead reviews progress, checks its metric, and creates or reassigns tasks on its own — it manages the team toward its goal instead of doing all the work itself.
-- **Talk while it works:** members and leads send questions with `notify`/`say`; follow a run with `events --follow`.
+- **Talk while it works:** members and leads send questions with `notify`/`say`; follow live output in `run log` / the web panel, resume the same runner session across `claude`, `codex`, `opencode`, and `agy`, or stop and steer active runs (`run stop`, `run steer`).
+- **Track what it costs:** every run records token usage, actual model, and USD cost (from the CLI or your `prices` table); inspect totals with `usage summary`, `status`, and the panel's Usage page.
 - **Keep it local:** runs, tasks, reports, and memory live in one SQLite file.
 - **Plug in your tools:** different agent CLIs, sync extensions, quota checks, channels, offices (UIs), and mods.
 
@@ -101,9 +102,9 @@ Message the team directly at any time — `crewboss team say Platform "What ship
 crewboss install   # Linux (systemd) or macOS (launchd): installs one always-on `serve` service
 ```
 
-`serve` checks due work at startup and every 60 seconds, and immediately after API writes that create work. It also supervises activated mod services and channels, delivers outbound messages every 2 seconds, and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them. Use `crewboss status` and `crewboss doctor` to inspect serve health and workspace diagnostics; the HTTP API also exposes `/api/schema` (derived from the operations registry), `/api/stream` (live SSE for messages, runs, and deliveries), and `/api/config`, `/api/mods`, and `/api/runs/:id/log`.
+`serve` checks due work at startup and every 60 seconds, and immediately after API writes that create work. It also supervises activated mod services and channels, delivers outbound messages every 2 seconds, and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them. Use `crewboss status`, `crewboss usage summary`, and `crewboss doctor` to inspect serve health, today's usage/cost, and workspace diagnostics; the HTTP API also exposes `/api/schema` (derived from the operations registry), `/api/stream` (live SSE for messages, runs, deliveries, and throttled `run_output`), `/api/usage`, `/api/config`, `/api/mods`, and `/api/runs/:id/{log,stop,steer}`.
 
-Open `<url>/` in your browser to use the built-in web panel — including the mobile-friendly **Conversation** view (team and 24-hour interactive session threads, team overview header with metrics, daily member progress, inline role proposal approval, pause/resume, live SSE updates, and `@Member` / `@persona` / `@persona#id` composer syntax), Overview diagnostics, Run logs, Config editor, and Mods manager. Activate any mod's UI with `"mods": {"<mod>": {"ui": true}}` to mount it at `/mods/<mod>/` and open it right inside the panel navigation.
+Open `<url>/` in your browser to use the built-in web panel — including the mobile-friendly **Conversation** view (team and 24-hour interactive session threads, team overview header with metrics, daily member progress, inline role proposal approval, pause/resume, Stop buttons on active runs, live SSE updates, and `@Member` / `@persona` / `@persona#id` composer syntax), Overview diagnostics, live-tailed Run logs (with Stop, Steer, and cost details), Usage & Cost breakdown, Config editor, and Mods manager. Activate any mod's UI with `"mods": {"<mod>": {"ui": true}}` to mount it at `/mods/<mod>/` and open it right inside the panel navigation.
 
 ## Mods: a tiny channel
 

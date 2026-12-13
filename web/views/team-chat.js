@@ -98,6 +98,7 @@ export function renderTeamChatView({
   const runShowOp = model.operationsByMcp.get('run_show');
   const agentStartOp = model.operationsByMcp.get('agent_start');
   const runSayOp = model.operationsByMcp.get('say');
+  const runStopOp = model.operationsByMcp.get('run_stop');
   const statusOp = model.operationsByMcp.get('status');
   const proposalApproveOp = model.operationsByMcp.get('proposal_approve');
   const proposalRejectOp = model.operationsByMcp.get('proposal_reject');
@@ -233,6 +234,7 @@ export function renderTeamChatView({
   teamSummaryDetails.append(teamSummaryLabel, teamSummaryBody);
 
   const errorBox = el('div', { className: 'alert alert-error conv-alert', role: 'alert', hidden: true });
+  const workingBar = el('div', { className: 'conv-notice conv-notice-warn', role: 'status', hidden: true });
   const pausedBanner = el('div', {
     className: 'conv-notice conv-notice-warn',
     role: 'status',
@@ -296,6 +298,7 @@ export function renderTeamChatView({
   const threadPane = el('section', { className: 'conv-pane', 'aria-label': 'Selected conversation' },
     threadHeaderBar,
     teamSummaryDetails,
+    workingBar,
     errorBox,
     pausedBanner,
     sessionBanner,
@@ -667,7 +670,67 @@ export function renderTeamChatView({
     }
 
     renderTeamSummary();
+    renderWorkingBar();
     updateComposerState();
+  };
+
+  const isRunActive = (runId) => runningRuns.some((r) => Number(r.id) === Number(runId));
+
+  const stopActiveRun = async (runId, btn) => {
+    if (!runStopOp || disposed) return;
+    if (btn) btn.disabled = true;
+    showError('');
+    try {
+      await api.callOperation(runStopOp, { id: Number(runId) });
+      if (disposed) return;
+      runningRuns = runningRuns.filter((r) => Number(r.id) !== Number(runId));
+      activeItems = mergeThreadItems(activeItems, [
+        makeSystemNotice(++sysSeq, `Stopped run #${runId}`),
+      ]);
+      recomputeThreads();
+      renderMessages();
+      await refreshActiveOverview();
+    } catch (err) {
+      if (!disposed) showError(err.message ?? String(err));
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  const renderWorkingBar = () => {
+    clearEl(workingBar);
+    const active = getActiveThread();
+    if (!active || !runStopOp) {
+      workingBar.hidden = true;
+      return;
+    }
+    const threadActiveRuns = active.kind === 'team' && activeOverview
+      ? [...(activeOverview.working?.rounds ?? []), ...(activeOverview.working?.agents ?? [])]
+      : runningRuns.filter((r) => resolveRunThreadId(r) === active.id);
+    if (!threadActiveRuns.length) {
+      workingBar.hidden = true;
+      return;
+    }
+    workingBar.hidden = false;
+    const row = el('div', { className: 'inline-actions' });
+    for (const run of threadActiveRuns) {
+      const stopBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-danger btn-sm',
+        textContent: 'Stop',
+        'aria-label': `Stop run #${run.id}`,
+      });
+      stopBtn.addEventListener('click', () => stopActiveRun(run.id, stopBtn));
+      row.appendChild(el('span', { className: 'inline-actions' },
+        el('a', {
+          href: `#/run/${encodeURIComponent(String(run.id))}`,
+          className: 'conv-run-link mono',
+          textContent: `${run.kind} #${run.id} (${run.name})`,
+        }),
+        stopBtn,
+      ));
+    }
+    workingBar.appendChild(row);
   };
 
   const selectReply = (item) => {
@@ -722,6 +785,15 @@ export function renderTeamChatView({
             textContent: `#${item.runId}`,
           })
           : null;
+        const stopRunBtn = item.runId && runStopOp && isRunActive(item.runId)
+          ? el('button', {
+            type: 'button',
+            className: 'btn btn-danger btn-sm',
+            'aria-label': `Stop run #${item.runId}`,
+            textContent: 'Stop',
+            onClick: (ev) => stopActiveRun(item.runId, ev.currentTarget),
+          })
+          : null;
         messagesHost.appendChild(el('article', {
           className: `conv-activity conv-activity-${item.category}`,
           dataset: { key: item.key },
@@ -730,6 +802,7 @@ export function renderTeamChatView({
         runLink,
         el('span', { className: 'conv-activity-text', textContent: item.text }),
         item.at ? el('time', { className: 'conv-msg-time', dateTime: item.at, textContent: formatTime(item.at) }) : null,
+        stopRunBtn,
         replyBtn));
         continue;
       }
@@ -751,6 +824,15 @@ export function renderTeamChatView({
             onClick: () => submitMessage(word, item),
           }));
         }
+      }
+      if (item.runId && runStopOp && isRunActive(item.runId)) {
+        actionButtons.push(el('button', {
+          type: 'button',
+          className: 'btn btn-danger btn-sm',
+          'aria-label': `Stop run #${item.runId}`,
+          textContent: 'Stop',
+          onClick: (ev) => stopActiveRun(item.runId, ev.currentTarget),
+        }));
       }
       if (item.canReply && (active.kind === 'team' || item.category === 'agent')) {
         actionButtons.push(el('button', {

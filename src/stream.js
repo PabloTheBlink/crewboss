@@ -1,7 +1,9 @@
 /** Shared Server-Sent Events poller for `GET /api/stream`. */
+import { runFile, safeFileSize } from './rundir.js';
 
 export const STREAM_POLL_INTERVAL_MS = 1_000;
 export const STREAM_HEARTBEAT_MS = 25_000;
+export const STREAM_OUTPUT_THROTTLE_MS = 1_000;
 const BATCH_LIMIT = 200;
 const CURSOR_RE = /^(\d+):(\d+):(\d+):(\d+)$/;
 
@@ -67,21 +69,27 @@ function formatDeliveryEvent(row) {
 }
 
 function formatSseFrame(id, event, data) {
-  return `id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  return `${id !== null && id !== undefined ? `id: ${id}\n` : ''}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
 /**
  * Start one shared store poller and heartbeat loop for SSE clients.
  * Observes SQLite directly (messages, runs, message_deliveries) using indexed cursors
- * so work executed in detached child processes is visible without in-process hooks.
+ * so work executed in detached child processes is visible without in-process hooks,
+ * and watches active runs' agent.log sizes to emit throttled `run_output` notifications.
  */
 export function startEventStream(store, {
   timers = globalThis,
   pollIntervalMs = STREAM_POLL_INTERVAL_MS,
   heartbeatMs = STREAM_HEARTBEAT_MS,
+  outputThrottleMs = STREAM_OUTPUT_THROTTLE_MS,
+  clock = Date.now,
+  logsDir = null,
+  getLogsDir = null,
   stderr = process.stderr,
 } = {}) {
   const clients = new Set();
+  const outputState = new Map();
   let stopped = false;
 
   function removeClient(client) {
@@ -154,6 +162,41 @@ export function startEventStream(store, {
       || deliveries.length === BATCH_LIMIT;
   }
 
+  function checkRunOutputs(targetClients) {
+    if (!targetClients.length || stopped) return;
+    const resolvedLogsDir = typeof getLogsDir === 'function' ? getLogsDir() : logsDir;
+    if (!resolvedLogsDir) return;
+    const activeRuns = store.listRunningRounds();
+    const activeIds = new Set(activeRuns.map((r) => r.id));
+    for (const id of [...outputState.keys()]) {
+      if (!activeIds.has(id)) outputState.delete(id);
+    }
+    const nowMs = Number(clock());
+    for (const run of activeRuns) {
+      if (!run.log_dir) continue;
+      const file = runFile(run, resolvedLogsDir, 'agent.log');
+      if (!file) continue;
+      const size = safeFileSize(file);
+      if (size === null) continue;
+      const prev = outputState.get(run.id);
+      if (!prev) {
+        if (size > 0) {
+          outputState.set(run.id, { size, lastEmitMs: nowMs });
+          const frame = formatSseFrame(null, 'run_output', { run_id: run.id, size });
+          for (const client of targetClients) writeClient(client, frame);
+        } else {
+          outputState.set(run.id, { size: 0, lastEmitMs: -Infinity });
+        }
+        continue;
+      }
+      if (size !== prev.size && nowMs - prev.lastEmitMs >= outputThrottleMs) {
+        outputState.set(run.id, { size, lastEmitMs: nowMs });
+        const frame = formatSseFrame(null, 'run_output', { run_id: run.id, size });
+        for (const client of targetClients) writeClient(client, frame);
+      }
+    }
+  }
+
   function poll() {
     if (stopped || clients.size === 0) return;
     try {
@@ -164,6 +207,7 @@ export function startEventStream(store, {
         more = deliverBatch(active.filter((c) => !c.closed));
         rounds += 1;
       }
+      checkRunOutputs(active.filter((c) => !c.closed));
     } catch (err) {
       stderr.write(`crewboss serve: stream poll warning: ${err.message}\n`);
     }

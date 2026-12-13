@@ -14,12 +14,14 @@ import {
 } from './operations/schema.js';
 import { SYSTEM_OPERATIONS } from './operations/system.js';
 import { TASK_OPERATIONS } from './operations/tasks.js';
+import { USAGE_OPERATIONS } from './operations/usage.js';
 import { WATCH_OPERATIONS } from './operations/watches.js';
 
 export { OperationError, ParamsError, validateInput };
 
 export const OPERATIONS = [
   ...RUN_OPERATIONS,
+  ...USAGE_OPERATIONS,
   ...TASK_OPERATIONS,
   ...MEMORY_OPERATIONS,
   ...SYSTEM_OPERATIONS,
@@ -89,6 +91,8 @@ export function serveOperationContext(ctx) {
     syncExtensions: ctx.syncExtensions, syncSpawn: ctx.syncSpawn, syncKill: ctx.syncKill,
     taskCache: ctx.taskCache, spawn: ctx.spawn ?? nodeSpawn,
     spawnTask: ctx.spawnTask, spawnTeam: ctx.spawnTeam, spawnMember: ctx.spawnMember,
+    kill: ctx.kill, isAlive: ctx.isAlive, isParentAlive: ctx.isParentAlive, stopGraceMs: ctx.stopGraceMs, stopKillGraceMs: ctx.stopKillGraceMs, sleep: ctx.sleep,
+    getRunner: ctx.getRunner,
     git: ctx.git, fetch: ctx.fetch, lock: ctx.lock,
     which: ctx.which, platform: ctx.platform, unitDir: ctx.unitDir, agentsDir: ctx.agentsDir,
     binPath: ctx.binPath, checkWritable: ctx.checkWritable, serveStatus: ctx.serveStatus,

@@ -26,6 +26,7 @@ import { humanStamp, newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
 import { isRecurringTask, openStore, storePath } from './store.js';
 import { flushOutbox, syncExtensionNames } from './sync/index.js';
+import { computeCostUsd } from './usage.js';
 
 const MINUTES = 60_000;
 const ERROR_TAIL_CHARS = 4000;
@@ -82,8 +83,8 @@ export async function launchRound({ candidates, prompt, runDir, workDir, options
 }
 
 export function finishRound(store, id, fields, { answerPath = null, event = false } = {}) {
-  store.finishRun(id, fields);
-  if (event) recordFinished(store, id, { answerPath });
+  const updated = store.finishRun(id, fields);
+  if (event && updated !== false) recordFinished(store, id, { answerPath });
 }
 
 export function skippedReasons(skipped) {
@@ -106,11 +107,40 @@ function hasDirectUserMessage(db, unread) {
   return unread.some((message) => message.kind === 'message' && message.origin === 'user');
 }
 
+function extractRunMetrics(result, config) {
+  const chosen = result?.chosen ?? null;
+  const proc = result?.proc ?? null;
+  const usage = proc?.usage ?? null;
+  const actualModel = proc?.actualModel ?? null;
+  const costUsd = computeCostUsd({
+    tool: chosen?.tool ?? null,
+    model: chosen?.model ?? null,
+    actualModel,
+    usage,
+    cliCostUsd: proc?.costUsd ?? null,
+    prices: config?.prices ?? null,
+  });
+  return {
+    sessionId: result?.sessionId ?? proc?.sessionId ?? null,
+    inputTokens: usage?.inputTokens ?? null,
+    outputTokens: usage?.outputTokens ?? null,
+    cachedTokens: usage?.cachedTokens ?? null,
+    costUsd,
+    actualModel,
+  };
+}
+
 async function launchWithSession({
+  db = null, runId = null,
   usable, prompt, runDir, workDir, mode, attachment, allowedTools, disallowedTools, notify = null,
   config, env, timeoutSeconds, checkStartup, session, setSession, launch,
   stdout, stderr, runnerClock, nowMs, ownerLabel,
 }) {
+  const shouldStop = () => {
+    if (!db || runId == null) return false;
+    const row = db.getRun(runId);
+    return !row || row.status !== 'running' || row.summary === 'stopped by user' || row.pid !== db.pid;
+  };
   const attempt = (candidates, sess) => launchRound({
     candidates,
     prompt,
@@ -126,6 +156,22 @@ async function launchWithSession({
       env,
       timeoutSeconds,
       session: sess,
+      onCandidateStart: (candidate, candidateSession) => {
+        if (db && runId != null) {
+          db.setRunExecution(runId, {
+            tool: candidate.tool,
+            model: candidate.model,
+            ...(candidateSession?.id ? { sessionId: candidateSession.id } : {}),
+          });
+        }
+      },
+      onSessionId: (sid) => {
+        if (db && runId != null && sid) db.setRunSession(runId, sid);
+      },
+      onSpawn: (pgid) => {
+        if (db && runId != null && pgid) db.setRunPgid(runId, pgid);
+      },
+      shouldStop,
       checkStartup,
       launcher: launch,
       clock: runnerClock,
@@ -137,23 +183,34 @@ async function launchWithSession({
   let activeSession = session ?? null;
   let result;
   if (activeSession?.resume) {
-    // Resuming only makes sense on claude: no fallback to other tools on this attempt.
-    result = await attempt([usable[0]], activeSession);
-    if (failed(result)) {
+    // Resuming only makes sense on the candidate whose runner owns the session: no fallback on this attempt.
+    const resumeTarget = (activeSession.tool ? usable.find((c) => c.tool === activeSession.tool) : null) ?? usable[0];
+    result = await attempt([resumeTarget], activeSession);
+    if (failed(result) && !result.proc?.signal && !shouldStop()) {
       const note = `Resuming session ${activeSession.id} failed; retrying once with a new session`;
       fs.appendFileSync(path.join(runDir, 'agent.log'), `\n${note}\n`);
       stderr.write(`${ownerLabel}: ${note}\n`);
-      activeSession = { id: randomUUID(), resume: false, startedAt: new Date(nowMs()).toISOString() };
+      const firstCaps = usable[0] ? runners.runnerCapabilities(usable[0].tool) : null;
+      activeSession = firstCaps?.resume
+        ? { id: firstCaps.clientSessionId ? randomUUID() : null, resume: false, startedAt: new Date(nowMs()).toISOString(), tool: usable[0].tool }
+        : null;
       result = await attempt(usable, activeSession);
     }
   } else {
     result = await attempt(usable, activeSession);
   }
+  const chosenCaps = result.chosen ? runners.runnerCapabilities(result.chosen.tool) : null;
+  const capturedSessionId = chosenCaps?.resume
+    ? (result.proc?.sessionId ?? (chosenCaps.clientSessionId ? activeSession?.id ?? null : null))
+    : null;
   if (setSession && result.chosen) {
-    if (result.chosen.tool === 'claude' && activeSession) setSession(activeSession.id, activeSession.startedAt);
-    else setSession(null, null);
+    if (chosenCaps?.resume && capturedSessionId) {
+      setSession(capturedSessionId, activeSession?.startedAt ?? new Date(nowMs()).toISOString());
+    } else {
+      setSession(null, null);
+    }
   }
-  return result;
+  return { ...result, sessionId: capturedSessionId };
 }
 
 /**
@@ -351,6 +408,13 @@ export async function executeRound(config, spec, options = {}) {
   const nowMs = typeof clock === 'function' ? clock : Date.now;
   const db = store ?? openStore(config.root);
   const release = !dryRun && spec.lockPath ? acquireLock(spec.lockPath, lock) : null;
+  let terminatedSignal = null;
+  const onSigInt = () => { terminatedSignal = terminatedSignal ?? 'SIGINT'; };
+  const onSigTerm = () => { terminatedSignal = terminatedSignal ?? 'SIGTERM'; };
+  if (!dryRun) {
+    process.on('SIGINT', onSigInt);
+    process.on('SIGTERM', onSigTerm);
+  }
 
   try {
     if (!dryRun && spec.lockPath && !release) return 0;
@@ -384,44 +448,72 @@ export async function executeRound(config, spec, options = {}) {
         return 1;
       }
 
-      const { id, runDir } = beginRound(db, {
-        kind: 'agent', name: spec.name, memberId: spec.ownerIds?.memberId ?? null,
-        base: spec.logBase, runId: spec.runId ?? null, dryRun, workDir: spec.workDir,
-        notify: spec.notify ?? null, preflightRequired: spec.preflightRequired ?? false,
-      });
+      let id;
+      let runDir;
+      if (spec.steer && spec.runId != null) {
+        const existing = db.claimSteerRun(spec.runId);
+        id = existing.id;
+        runDir = existing.log_dir || newRunDir(spec.logBase);
+        if (!fs.existsSync(runDir)) fs.mkdirSync(runDir, { recursive: true });
+      } else {
+        ({ id, runDir } = beginRound(db, {
+          kind: 'agent', name: spec.name, memberId: spec.ownerIds?.memberId ?? null,
+          base: spec.logBase, runId: spec.runId ?? null, dryRun, workDir: spec.workDir,
+          notify: spec.notify ?? null, preflightRequired: spec.preflightRequired ?? false,
+        }));
+      }
       recordSkippedCandidates(runDir, skipped);
       const prepared = await spec.prepare({ db, runId: id, runDir, usable, skipped, now: new Date(nowMs()) });
-      const { prompt, attachment = null } = prepared;
+      const { prompt, attachment = null, session: preparedSession = undefined } = prepared;
       try {
         assertRoundCommunication(usable, spec.disallowedTools ?? [], spec.toolsWhere ?? '');
-        writeRoundPrompt(runDir, prompt);
+        if (!spec.steer) writeRoundPrompt(runDir, prompt);
       } catch (err) {
         finishRound(db, id, { status: 'error', exitCode: 1, summary: err.message });
         throw err;
       }
 
       if (dryRun) {
-        return spec.onDryRun({ db, runId: id, runDir, usable, skipped, prompt, attachment, stdout });
+        return spec.onDryRun({ db, runId: id, runDir, usable, skipped, prompt, attachment, session: preparedSession ?? null, stdout });
       }
 
-      if (spec.startedMessage !== undefined && spec.startedMessage !== null) {
+      if (!spec.steer && spec.startedMessage !== undefined && spec.startedMessage !== null) {
         recordStarted(db, id, spec.startedMessage);
       }
       spec.beforeLaunch?.({ skipped, stderr });
+      const firstCaps = usable[0] ? runners.runnerCapabilities(usable[0].tool) : null;
+      const agentSession = preparedSession !== undefined
+        ? preparedSession
+        : (firstCaps?.resume
+          ? { id: firstCaps.clientSessionId ? randomUUID() : null, resume: false, startedAt: new Date(nowMs()).toISOString(), tool: usable[0].tool }
+          : null);
+      const preRow = db.getRun(id);
+      if (terminatedSignal || preRow?.summary === 'stopped by user' || (preRow?.status === 'running' && preRow.pid !== db.pid)) {
+        if (preRow?.status === 'running' && preRow.pid !== db.pid) return 0;
+        const stopSummary = preRow?.summary === 'stopped by user' ? 'stopped by user' : `terminated by ${terminatedSignal}`;
+        finishRound(db, id, { status: 'error', exitCode: 1, summary: stopSummary }, { event: true });
+        return 1;
+      }
       let result;
       try {
         result = await launchWithSession({
+          db, runId: id,
           usable, prompt, runDir, workDir: spec.workDir, mode: spec.mode, attachment,
           allowedTools: spec.allowedTools ?? [], disallowedTools: spec.disallowedTools ?? [], notify: spec.notify ?? null,
           config, env: spec.env(id), timeoutSeconds: spec.timeoutSeconds,
-          checkStartup: spec.checkStartup ?? true, session: null, setSession: null,
+          checkStartup: spec.checkStartup ?? true, session: agentSession, setSession: null,
           launch, stdout, stderr, runnerClock, nowMs, ownerLabel: spec.ownerLabel,
         });
       } catch (err) {
         finishRound(db, id, { status: 'error', exitCode: 1, summary: err.message }, { event: true });
         throw err;
       }
-      return spec.afterAgentRun({ db, runId: id, runDir, result, skipped, stdout, stderr });
+      // If a steer preempted this process while it was running, exit quietly without finalizing the run.
+      const latestRun = db.getRun(id);
+      if (latestRun?.status === 'running' && latestRun.pid !== db.pid) {
+        return 0;
+      }
+      return spec.afterAgentRun({ db, runId: id, runDir, result, metrics: extractRunMetrics(result, config), skipped, stdout, stderr });
     }
 
     // 2. Structured round path (recurring task, member shift, team round).
@@ -432,6 +524,7 @@ export async function executeRound(config, spec, options = {}) {
       taskId: spec.ownerIds?.taskId ?? null,
       teamId: spec.ownerIds?.teamId ?? null,
       memberId: spec.ownerIds?.memberId ?? null,
+      pid: db.pid,
       base: spec.logBase,
       when: startedDate,
       startedAt: startedDate.toISOString(),
@@ -450,6 +543,7 @@ export async function executeRound(config, spec, options = {}) {
     let nextCheckAt = spec.defaultErrorNextCheckAt ? spec.defaultErrorNextCheckAt(nowMs()) : null;
     let chosen = null;
     let agentExit = null;
+    let runMetrics = {};
     let report = { findings: [], memory: [], messages: [] };
     let body = '';
     let warning = null;
@@ -546,7 +640,14 @@ export async function executeRound(config, spec, options = {}) {
         if (spec.startedMessage !== undefined && spec.startedMessage !== null) {
           recordStarted(db, runId, spec.startedMessage);
         }
+        const preRound = db.getRun(runId);
+        if (terminatedSignal || preRound?.summary === 'stopped by user' || (preRound?.status === 'running' && preRound.pid !== db.pid)) {
+          if (preRound?.status === 'running' && preRound.pid !== db.pid) return 0;
+          throw new Error(preRound?.summary === 'stopped by user' ? 'stopped by user' : `terminated by ${terminatedSignal}`);
+        }
         const result = await launchWithSession({
+          db,
+          runId,
           usable,
           prompt,
           runDir,
@@ -571,6 +672,12 @@ export async function executeRound(config, spec, options = {}) {
         });
         chosen = result.chosen;
         agentExit = result.proc?.returncode ?? null;
+        runMetrics = extractRunMetrics(result, config);
+        // If a steer took over this run while we were running, exit quietly without finalizing it.
+        const currentRoundRow = db.getRun(runId);
+        if (currentRoundRow?.status === 'running' && currentRoundRow.pid !== db.pid) {
+          return 0;
+        }
         if (result.chosen) recordPlan(result.chosen);
         if (!result.chosen) throw new Error(`all candidates failed at startup${result.skipped.length ? `: ${skippedReasons(result.skipped)}` : ''}`);
         if (result.error) throw result.error;
@@ -655,6 +762,7 @@ export async function executeRound(config, spec, options = {}) {
       tool: chosen?.tool ?? null,
       model: chosen ? formatCandidateLabel(chosen) : undefined,
       exitCode: agentExit,
+      ...runMetrics,
       readMessageIds: unreadIds,
       readUpdateIds,
       readLeadMessageIds,
@@ -690,6 +798,10 @@ export async function executeRound(config, spec, options = {}) {
 
     return status === 'error' ? 1 : 0;
   } finally {
+    if (!dryRun) {
+      process.off('SIGINT', onSigInt);
+      process.off('SIGTERM', onSigTerm);
+    }
     release?.();
     if (!store) db.close();
   }
@@ -817,7 +929,14 @@ export async function runRecurringTask(config, task, options = {}) {
           unread, wakeReasons, roundKind, collected, collectPath, now,
         });
         const lastRun = storeRef.listRuns({ kind: 'task', taskId: current.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
-        const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now, randomUUID, sessionWindows(config)) : null;
+        const firstTaskCaps = usable[0] ? runners.runnerCapabilities(usable[0].tool) : null;
+        const session = firstTaskCaps?.resume
+          ? planSession(current, lastRun, now, randomUUID, {
+            ...sessionWindows(config),
+            tool: usable[0].tool,
+            clientSessionId: firstTaskCaps.clientSessionId,
+          })
+          : null;
         return { prompt, attachment, session, unreadIds: allUnread.map((m) => m.id), collected, collectPath };
       },
       afterRun: ({ db: storeRef, runDir, status, runStatus, summary, actions, report, warning, endedIso }) => {
@@ -1073,7 +1192,14 @@ export async function runTeam(config, team, options = {}) {
           unread, updates, memberUpdates, wakeReasons: [...wakeReasons, ...memberWakeReasons], now,
         });
         const lastRun = storeRef.listRuns({ kind: 'team', teamId: current.id, limit: 3 }).find((r) => r.id !== runId && r.ended_at);
-        const session = usable[0]?.tool === 'claude' ? planSession(current, lastRun, now, randomUUID, sessionWindows(config)) : null;
+        const firstTeamCaps = usable[0] ? runners.runnerCapabilities(usable[0].tool) : null;
+        const session = firstTeamCaps?.resume
+          ? planSession(current, lastRun, now, randomUUID, {
+            ...sessionWindows(config),
+            tool: usable[0].tool,
+            clientSessionId: firstTeamCaps.clientSessionId,
+          })
+          : null;
         return {
           prompt,
           session,

@@ -175,22 +175,26 @@ export function syncConfigTasks(store, config, now = new Date()) {
 // ---- Session & deep planning ------------------------------------------------------------
 
 /**
- * Decide whether this round continues the previous Claude conversation.
- * Resume only when the owner has a session opened < 24 h ago and the last round ended healthy < 3 h ago.
+ * Decide whether this round continues the previous runner conversation.
+ * Resume only when the owner has a session opened < maxAgeMs ago, the last round ended healthy
+ * < resumeWindowMs ago, and (when `tool` is specified) the last round used the same runner tool.
  */
 export function planSession(owner, lastRun, now = new Date(), newId = randomUUID, {
   resumeWindowMs = SESSION_RESUME_WINDOW_MS, maxAgeMs = SESSION_MAX_AGE_MS,
+  tool = null, clientSessionId = true,
 } = {}) {
   const t = now.getTime();
   const opened = owner.session_started_at ? Date.parse(owner.session_started_at) : NaN;
   const finished = lastRun?.ended_at ? Date.parse(lastRun.ended_at) : NaN;
+  const sameTool = !tool || !lastRun?.tool || lastRun.tool === tool;
   const resume = Boolean(owner.session_id)
+    && sameTool
     && Number.isFinite(opened) && t - opened < maxAgeMs
     && SESSION_OK_STATUSES.includes(lastRun?.status)
     && Number.isFinite(finished) && t - finished < resumeWindowMs;
   return resume
-    ? { id: owner.session_id, resume: true, startedAt: owner.session_started_at }
-    : { id: newId(), resume: false, startedAt: now.toISOString() };
+    ? { id: owner.session_id, resume: true, startedAt: owner.session_started_at, ...(tool ? { tool } : {}) }
+    : { id: clientSessionId ? newId() : null, resume: false, startedAt: now.toISOString(), ...(tool ? { tool } : {}) };
 }
 
 /**
@@ -614,7 +618,7 @@ export function teamView(db, idOrName) {
     waiting_question: t.awaiting_reply ? (waitingQuestions.get(t.id) ?? null) : null,
   }));
   const messages = db.listMessages('team', team.id, { limit: 10, conversationOnly: true });
-  return { ...team, members, tasks, messages, watches: db.listWatches({ teamId: team.id }), proposals };
+  return { ...team, members, tasks, messages, watches: db.listWatches({ teamId: team.id }), proposals, usage: db.teamUsage(team.id) };
 }
 
 /**
@@ -761,6 +765,7 @@ export function teamOverview(db, config, idOrName, { now = new Date() } = {}) {
     },
     last_message: lastMessage,
     last_activity_at: activityDates[0] ?? null,
+    usage_today: db.teamUsage(team.id, { since: midnightIso }),
   };
 }
 

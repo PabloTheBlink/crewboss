@@ -13,13 +13,13 @@ const COMM = 'Bash(crewboss notify:*),Bash(crewboss inbox:*)';
 
 test('claude read mode uses plan permission mode', () => {
   assert.deepEqual(buildCommand(candidate, 'Audit', { mode: 'read' }), [
-    'claude', '-p', 'Audit', '--model', 'sonnet', '--output-format', 'text', '--permission-mode', 'plan', '--allowedTools', COMM,
+    'claude', '-p', 'Audit', '--model', 'sonnet', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--allowedTools', COMM,
   ]);
 });
 
 test('claude write mode accepts edits and adds allowedTools', () => {
   assert.deepEqual(buildCommand(candidate, 'Fix', { mode: 'write' }), [
-    'claude', '-p', 'Fix', '--model', 'sonnet', '--output-format', 'text', '--permission-mode', 'acceptEdits', '--allowedTools', COMM,
+    'claude', '-p', 'Fix', '--model', 'sonnet', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--allowedTools', COMM,
   ]);
   const cmd = buildCommand(candidate, 'Fix', { mode: 'write', allowedTools: ['Read', 'Bash(git log:*)'] });
   assert.deepEqual(cmd.slice(-2), ['--allowedTools', `Read,Bash(git log:*),${COMM}`]);
@@ -65,7 +65,7 @@ test('launch closes stdin, writes answer.md and copies it to agent.log', async (
   assert.deepEqual(call.args.slice(0, 2), ['-p', 'Prompt']);
   assert.equal(call.opts.cwd, workDir);
   assert.equal(call.opts.stdio[0], 'ignore');
-  assert.equal(call.opts.detached, false);
+  assert.equal(call.opts.detached, true);
   assert.equal(fs.readFileSync(path.join(runDir, 'answer.md'), 'utf8'), 'The answer');
   const log = fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8');
   assert.match(log, /warning: effort 'high' is not supported by claude and was ignored/);
