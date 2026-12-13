@@ -27,6 +27,8 @@ function toolError(error) {
 export async function startMcpServer(config, {
   stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, env = process.env,
   spawn = nodeSpawn, store = undefined, syncExtensions = undefined, syncSpawn = undefined, syncKill = undefined,
+  git = undefined, fetch = undefined, lock = undefined, which = undefined, platform = undefined,
+  unitDir = undefined, agentsDir = undefined, binPath = undefined, checkWritable = undefined, clock = Date.now,
 } = {}) {
   const db = store ?? openStore(config.root);
   let current = config;
@@ -76,8 +78,15 @@ export async function startMcpServer(config, {
           );
           refresh();
           try {
+            const now = new Date(clock());
             result = toolResult(await operation.handler(
-              { config: current, store: db, syncExtensions, syncSpawn, syncKill, spawn, env, stderr }, args,
+              {
+                config: current, cwd: current.root, store: db,
+                syncExtensions, syncSpawn, syncKill, spawn, git, fetch, lock,
+                which, platform, unitDir, agentsDir, binPath, checkWritable,
+                env, stderr, now, nowIso: now.toISOString(), clock: () => now,
+              },
+              args,
             ));
           } catch (err) { result = toolError(err); }
         } else { error(request.id, -32601, 'Method not found'); continue; }

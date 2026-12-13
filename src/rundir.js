@@ -45,6 +45,7 @@ export function newRunDir(base, date = new Date()) {
 /** Largest answer.md / prompt.txt returned over the API; longer files are cut and flagged. */
 export const MAX_ANSWER_BYTES = 200_000;
 export const MAX_LOG_TAIL_BYTES = 20_000;
+export const MAX_RUN_LOG_TAIL_BYTES = 65_536;
 export const TASK_SUMMARY_CHARS = 300;
 
 /** Read a UTF-8 file, at most `max` bytes (the first ones, or the last with `tail`); null if missing. */
@@ -89,6 +90,25 @@ export function runFile(run, logsDir, name) {
   }
   if (!dir.startsWith(`${logs}${path.sep}`)) return null;
   return path.join(dir, name);
+}
+
+/** Safely read prompt.txt, answer.md, and agent.log tail for a run inside logsDir. */
+export function readRunFiles(run, logsDir, {
+  maxPromptBytes = MAX_ANSWER_BYTES,
+  maxAnswerBytes = MAX_ANSWER_BYTES,
+  maxLogBytes = MAX_RUN_LOG_TAIL_BYTES,
+} = {}) {
+  const safeRead = (fileName, max, options) => {
+    const file = runFile(run, logsDir, fileName);
+    if (!file) return null;
+    const content = readCapped(file, max, options);
+    return content ? { path: file, ...content } : null;
+  };
+  return {
+    prompt: safeRead('prompt.txt', maxPromptBytes),
+    answer: safeRead('answer.md', maxAnswerBytes),
+    log: safeRead('agent.log', maxLogBytes, { tail: true }),
+  };
 }
 
 /** A run enriched with its repo basename and task preview (from prompt.txt inside logsDir). */

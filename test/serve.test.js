@@ -318,7 +318,16 @@ test('the API refuses a missing or wrong token and accepts it by cookie or Beare
   assert.deepEqual(missing.json, { error: 'missing or invalid token' });
   const byCookie = await request(srv, 'GET', '/api/status', { auth: 'cookie', headers: host });
   assert.equal(byCookie.status, 200);
-  assert.deepEqual(byCookie.json, { sync: [], tasks: 0, recurringTasks: 1, fullTextSearch: true });
+  assert.deepEqual(byCookie.json.sync, []);
+  assert.equal(byCookie.json.tasks, 0);
+  assert.equal(byCookie.json.recurringTasks, 1);
+  assert.equal(byCookie.json.fullTextSearch, true);
+  assert.equal(typeof byCookie.json.serve.uptime_ms, 'number');
+  assert.deepEqual(byCookie.json.services, []);
+  assert.deepEqual(byCookie.json.deliveries, []);
+  assert.deepEqual(byCookie.json.running_rounds, []);
+  assert.deepEqual(byCookie.json.error_backoff, []);
+  assert.deepEqual(byCookie.json.sync_outbox, { pending: 0, last_error: null, by_extension: [] });
   assert.equal((await request(srv, 'GET', '/api/status', { headers: host })).status, 200);
 });
 

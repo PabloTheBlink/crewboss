@@ -58,10 +58,23 @@ test('usage errors exit 2', async () => {
   }
 });
 
-test('--help prints usage', async () => {
+test('--help prints usage and separates cli-only commands from registry commands', async () => {
   const { code, out } = await run(['--help']);
   assert.equal(code, 0);
   assert.match(out, /usage: crewboss/);
+  const cliOnlyIdx = out.indexOf('cli-only commands');
+  const registryIdx = out.indexOf('registry commands');
+  assert.ok(cliOnlyIdx >= 0, 'help includes cli-only commands section');
+  assert.ok(registryIdx > cliOnlyIdx, 'registry commands section follows cli-only commands');
+  const cliOnlySection = out.slice(cliOnlyIdx, registryIdx);
+  const registrySection = out.slice(registryIdx);
+  for (const cmd of ['init', 'agent', 'notify', 'inbox', 'events', 'presence', 'install | uninstall', 'serve', 'mcp']) {
+    assert.ok(cliOnlySection.includes(cmd), `cli-only section lists ${cmd}`);
+  }
+  assert.ok(!cliOnlySection.includes('mod add'), 'mod add is no longer CLI-only');
+  for (const cmd of ['config get', 'config set', 'mod list', 'mod search', 'mod add', 'mod update', 'mod remove', 'mod install', 'run log', 'status', 'doctor']) {
+    assert.ok(registrySection.includes(cmd), `registry section lists ${cmd}`);
+  }
 });
 
 test('task list --recurring prints synced config tasks', async () => {

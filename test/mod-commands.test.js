@@ -6,7 +6,10 @@ import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
+import { loadConfig } from '../src/config.js';
 import { spawnGit } from '../src/mods.js';
+import { executeOperation } from '../src/operations.js';
+import { makeRoutes } from '../src/server.js';
 import { makeWorkspace, sink } from './helpers.js';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -76,7 +79,7 @@ function setup({ mods, ui, nextManifest = manifest(), initialManifest = manifest
     const code = await main(['--config', ws.configPath, 'mod', ...argv], { cwd, env: {}, stdin, stdout, stderr, git, lock });
     return { code, out: stdout.text(), err: stderr.text() };
   };
-  return { ...ws, modDir, calls, run, setDirty: (v) => { dirty = v; }, setFail: (v) => { fail = v; } };
+  return { ...ws, modDir, calls, git, run, setDirty: (v) => { dirty = v; }, setFail: (v) => { fail = v; } };
 }
 
 function config(f) { return JSON.parse(fs.readFileSync(f.configPath, 'utf8')); }
@@ -201,7 +204,7 @@ test('mod update review lists added and changed service commands', async () => {
   assert.equal(result.code, 0);
   assert.match(result.out, /Services: \+worker/);
   assert.match(result.out, /Changed service listen:.*old\.mjs.*new\.mjs.*runs commands/);
-  const review = JSON.parse((await setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, initialManifest: initial, nextManifest: next }).run(['update', 'alpha', '--yes', '--json'])).out.split('\n')[0]).review;
+  const review = JSON.parse((await setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, initialManifest: initial, nextManifest: next }).run(['update', 'alpha', '--yes', '--json'])).out).review;
   assert.equal(review.services[0].runsCommands, true);
 });
 
@@ -427,4 +430,63 @@ test('mod operations take the shared lock', async () => {
   const f = setup(); let taken = '';
   const result = await f.run(['list'], { lock: (file) => { taken = file; return () => {}; } });
   assert.equal(result.code, 0); assert.equal(taken, path.join(f.root, '.crewboss/mods/.lock'));
+});
+
+test('registry mod_add, mod_update, and mod_remove return plans without confirm and apply with confirm: true', async () => {
+  const next = manifest('alpha', {
+    tasks: [taskEntry('audit', 'echo updated command')],
+    services: [{ name: 'worker', command: ['node', 'worker.mjs'] }],
+  });
+  const f = setup({ nextManifest: next });
+  const cfg = () => loadConfig(f.configPath, { skipMods: true });
+  const ctx = () => ({ config: cfg(), cwd: f.root, git: f.git, env: {}, stderr: sink() });
+
+  // mod_add without confirm returns plan with commands and mutates nothing.
+  const addPlan = await executeOperation('mod_add', { source: 'github:owner/repo' }, ctx());
+  assert.equal(addPlan.status, 'plan');
+  assert.equal(addPlan.review.name, 'alpha');
+  assert.equal(addPlan.review.tasks[0].collect, 'echo exact command');
+  assert.equal(config(f).mods, undefined);
+  assert.equal(fs.existsSync(f.modDir), false);
+  assert.deepEqual(tempFolders(f), []);
+
+  // mod_add with confirm: true installs the mod.
+  const added = await executeOperation('mod_add', { source: 'github:owner/repo', confirm: true }, ctx());
+  assert.equal(added.status, 'installed');
+  assert.equal(config(f).mods.alpha.commit, OLD);
+  assert.equal(fs.existsSync(f.modDir), true);
+
+  // mod_list through HTTP route sees the installed mod.
+  const routes = makeRoutes({ config: cfg(), git: f.git, stderr: sink() });
+  const listRoute = routes.find(([method, pattern]) => method === 'GET' && pattern.test('/api/mods'));
+  const listed = await listRoute[2]([], new URLSearchParams(), {}, {});
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].name, 'alpha');
+  assert.equal(listed[0].installed, true);
+
+  // mod_update without confirm returns plan with changes/commands and leaves pinned commit untouched.
+  const updPlan = await executeOperation('mod_update', { name: 'alpha' }, ctx());
+  assert.equal(updPlan.status, 'plan');
+  assert.equal(updPlan.review.to, NEW);
+  assert.equal(updPlan.review.changes.changedCollect[0].to, 'echo updated command');
+  assert.equal(updPlan.review.services[0].name, 'worker');
+  assert.equal(config(f).mods.alpha.commit, OLD);
+
+  // mod_update with confirm: true updates to NEW.
+  const updated = await executeOperation('mod_update', { name: 'alpha', confirm: true }, ctx());
+  assert.equal(updated.status, 'updated');
+  assert.equal(config(f).mods.alpha.commit, NEW);
+
+  // mod_remove without confirm returns plan and keeps mod intact.
+  const rmPlan = await executeOperation('mod_remove', { name: 'alpha' }, ctx());
+  assert.equal(rmPlan.status, 'plan');
+  assert.equal(rmPlan.name, 'alpha');
+  assert.equal(fs.existsSync(f.modDir), true);
+  assert.ok(config(f).mods.alpha);
+
+  // mod_remove with confirm: true deletes folder and config entry.
+  const removed = await executeOperation('mod_remove', { name: 'alpha', confirm: true }, ctx());
+  assert.equal(removed.status, 'removed');
+  assert.equal(fs.existsSync(f.modDir), false);
+  assert.deepEqual(config(f).mods, {});
 });

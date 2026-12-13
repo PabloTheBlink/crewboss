@@ -45,7 +45,7 @@ export const notFound = (message) => new OperationError(404, message);
 export const conflict = (message) => new OperationError(409, message);
 export const unsupported = (message) => new OperationError(501, message);
 
-const NONEMPTY_KEYS = ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal', 'team', 'member', 'role', 'lead', 'lead_role', 'collect', 'prompt_file', 'schedule'];
+const NONEMPTY_KEYS = ['persona', 'task', 'message', 'project', 'title', 'id', 'text', 'query', 'name', 'dir', 'goal', 'team', 'member', 'role', 'lead', 'lead_role', 'collect', 'prompt_file', 'schedule', 'source', 'ref'];
 const UPDATE_TOOLS = new Set(['task_update', 'team_update', 'watch_update', 'member_update']);
 
 /** Validate an operation's input against its JSON-schema subset and optional extra validator. */
@@ -56,9 +56,17 @@ export function validateInput(input, inputSchema, toolName, extraValidate = null
     const rule = inputSchema.properties[key];
     const value = input[key];
     const types = Array.isArray(rule.type) ? rule.type : [rule.type];
-    const okType = types.some((t) => (t === 'null' ? value === null : t === 'integer' ? Number.isSafeInteger(value) : typeof value === t));
+    const okType = types.some((t) => (
+      t === 'null' ? value === null
+        : t === 'integer' ? Number.isSafeInteger(value)
+          : t === 'object' ? isObject(value)
+            : typeof value === t
+    ));
     if (!okType) throw new ParamsError(`${key} must be ${types.join(' or ')}`);
     if (value !== null && ((rule.minimum !== undefined && value < rule.minimum) || (rule.maximum !== undefined && value > rule.maximum))) {
+      if (rule.minimum !== undefined && rule.maximum !== undefined) {
+        throw new ParamsError(`${key} must be an integer from ${rule.minimum} to ${rule.maximum}`);
+      }
       throw new ParamsError(`${key} is out of range`);
     }
   }
@@ -108,9 +116,14 @@ export function typedOperationError(error) {
 }
 
 /** Parse a query/CLI string as an integer; throws ParamsError on non-integer input. */
-export function parseIntParam(raw, name) {
+export function parseIntParam(raw, name, rule = null) {
   if (typeof raw === 'number') return raw;
-  if (typeof raw !== 'string' || !/^-?[0-9]+$/.test(raw)) throw new ParamsError(`${name} must be an integer`);
+  if (typeof raw !== 'string' || !/^-?[0-9]+$/.test(raw)) {
+    if (rule?.minimum !== undefined && rule?.maximum !== undefined) {
+      throw new ParamsError(`${name} must be an integer from ${rule.minimum} to ${rule.maximum}`);
+    }
+    throw new ParamsError(`${name} must be an integer`);
+  }
   return Number(raw);
 }
 

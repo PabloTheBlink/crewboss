@@ -101,7 +101,7 @@ Message the team directly at any time — `crewboss team say Platform "What ship
 crewboss install   # Linux (systemd) or macOS (launchd): installs one always-on `serve` service
 ```
 
-`serve` checks due work at startup and every 60 seconds, and immediately after API writes that create work. It also supervises activated mod services and channels, delivers outbound messages every 2 seconds, and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them.
+`serve` checks due work at startup and every 60 seconds, and immediately after API writes that create work. It also supervises activated mod services and channels, delivers outbound messages every 2 seconds, and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them. Use `crewboss status` and `crewboss doctor` to inspect serve health and workspace diagnostics; the HTTP API also exposes `/api/schema` (derived from the operations registry), `/api/stream` (live SSE for messages, runs, and deliveries), and `/api/config`, `/api/mods`, and `/api/runs/:id/log`.
 
 ## Mods: a tiny channel
 

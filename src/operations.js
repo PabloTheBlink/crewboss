@@ -2,13 +2,15 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 
+import { CONFIG_OPERATIONS } from './operations/config.js';
 import { TEAM_OPERATIONS } from './operations/teams.js';
 import { MEMBER_OPERATIONS } from './operations/members.js';
 import { MEMORY_OPERATIONS } from './operations/memory.js';
+import { MOD_OPERATIONS } from './operations/mods.js';
 import { PROPOSAL_OPERATIONS } from './operations/proposals.js';
 import { RUN_OPERATIONS } from './operations/runs.js';
 import {
-  OperationError, ParamsError, parseIntParam, typedOperationError, validateInput,
+  isObject, OperationError, ParamsError, parseIntParam, typedOperationError, validateInput,
 } from './operations/schema.js';
 import { SYSTEM_OPERATIONS } from './operations/system.js';
 import { TASK_OPERATIONS } from './operations/tasks.js';
@@ -21,6 +23,8 @@ export const OPERATIONS = [
   ...TASK_OPERATIONS,
   ...MEMORY_OPERATIONS,
   ...SYSTEM_OPERATIONS,
+  ...CONFIG_OPERATIONS,
+  ...MOD_OPERATIONS,
   ...TEAM_OPERATIONS,
   ...MEMBER_OPERATIONS,
   ...WATCH_OPERATIONS,
@@ -31,6 +35,25 @@ export const TOOLS = OPERATIONS.map(({ mcp: name, description, inputSchema, anno
 export const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
 export const OPERATION_BY_MCP = new Map(OPERATIONS.map((operation) => [operation.mcp, operation]));
 export const OPERATION_BY_NAME = new Map(OPERATIONS.map((operation) => [operation.name, operation]));
+
+/** Derive the machine-readable registry schema directly from OPERATIONS for GET /api/schema. */
+export function buildRegistrySchema() {
+  return {
+    groups: [...new Set(OPERATIONS.map((op) => op.group))],
+    operations: OPERATIONS.map((op) => ({
+      name: op.name,
+      mcp: op.mcp,
+      cli: op.cli?.words ?? null,
+      group: op.group,
+      view: op.view ?? null,
+      description: op.description,
+      inputSchema: op.inputSchema,
+      annotations: op.annotations,
+      scheduleAfterWrite: op.scheduleAfterWrite === true,
+      http: op.http ? { method: op.http.method, path: op.http.path } : null,
+    })),
+  };
+}
 
 /** Validate input and run a registered operation, mapping domain errors once. */
 export function executeOperation(mcpName, input, ctx) {
@@ -62,9 +85,13 @@ export function serveOperationContext(ctx) {
   const now = new Date(ctx.clock?.() ?? Date.now());
   return {
     config: ctx.config, store: ctx.store,
+    cwd: ctx.cwd ?? ctx.config?.root,
     syncExtensions: ctx.syncExtensions, syncSpawn: ctx.syncSpawn, syncKill: ctx.syncKill,
     taskCache: ctx.taskCache, spawn: ctx.spawn ?? nodeSpawn,
     spawnTask: ctx.spawnTask, spawnTeam: ctx.spawnTeam, spawnMember: ctx.spawnMember,
+    git: ctx.git, fetch: ctx.fetch, lock: ctx.lock,
+    which: ctx.which, platform: ctx.platform, unitDir: ctx.unitDir, agentsDir: ctx.agentsDir,
+    binPath: ctx.binPath, checkWritable: ctx.checkWritable, serveStatus: ctx.serveStatus,
     env: ctx.env ?? process.env, stderr: ctx.stderr ?? process.stderr,
     triggerScheduler: ctx.triggerScheduler,
     now, nowIso: now.toISOString(), clock: () => now,
@@ -92,7 +119,7 @@ function queryToInput(operation, paramNames, params, query) {
     if (key in out) continue;
     const raw = query.get(key);
     if (raw === null) continue;
-    if (isIntegerRule(rule)) out[key] = parseIntParam(raw, key);
+    if (isIntegerRule(rule)) out[key] = parseIntParam(raw, key, rule);
     else if (rule.type === 'boolean') {
       if (raw === 'true' || raw === '1') out[key] = true;
       else if (raw === 'false' || raw === '0') out[key] = false;
@@ -180,7 +207,7 @@ function formatCliSignature(op) {
     }
     const flag = flagFor(cli, key);
     const clear = clearByField.get(key);
-    const val = rule.type === 'boolean' ? '' : ` ${rule.enum ? rule.enum.filter((v) => v !== null).join('|') : 'VAL'}`;
+    const val = rule.type === 'boolean' ? '' : ` ${rule.enum ? rule.enum.filter((v) => v !== null).join('|') : rule.type === 'object' ? 'JSON' : 'VAL'}`;
     parts.push(clear ? `[--${flag}${val}|--${clear}]` : `[--${flag}${val}]`);
   }
   if (!cli.surfaceOnly) parts.push('[--json]');
@@ -256,17 +283,30 @@ export function parseCliOperation(command, rest, { extraGroupActions = {} } = {}
     throw new ParamsError(`${cli.words} needs ${expectedRequired.map((k) => `<${k.replaceAll('_', '-')}>`).join(' ') || 'no arguments'}`);
   }
 
+  const parseCliValue = (rawValue, key, rule) => {
+    if (isIntegerRule(rule)) return parseIntParam(rawValue, key, rule);
+    if (rule?.type === 'object') {
+      try {
+        const obj = JSON.parse(rawValue);
+        if (!isObject(obj)) throw new Error('not an object');
+        return obj;
+      } catch {
+        throw new ParamsError(`${key} must be a JSON object`);
+      }
+    }
+    return rawValue;
+  };
   const input = {};
   positionals.forEach((rawValue, index) => {
     const key = expectedAll[index];
     const rule = inputSchema.properties[key];
-    input[key] = isIntegerRule(rule) ? parseIntParam(rawValue, key) : rawValue;
+    input[key] = parseCliValue(rawValue, key, rule);
   });
   for (const [key, rule] of Object.entries(inputSchema.properties)) {
     if (positionalSet.has(key) || pairFields.has(key) || negatedFields.has(key)) continue;
     const raw = values[flagFor(cli, key)];
     if (raw === undefined) continue;
-    input[key] = isIntegerRule(rule) ? parseIntParam(raw, key) : raw;
+    input[key] = parseCliValue(raw, key, rule);
   }
   for (const [clearFlag, field] of Object.entries(clearFlags)) {
     const valueFlag = flagFor(cli, field);

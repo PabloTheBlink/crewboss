@@ -6,10 +6,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `GET /api/schema` returns the machine-readable operations registry derived directly from `OPERATIONS` (including `group` and `view` hints).
+- `GET /api/stream` serves live Server-Sent Events (`message`, `run`, `delivery`) from a shared 1-second store poller with monotonic `Last-Event-ID` resume and 25-second heartbeats.
+- Registry operations (CLI, MCP, and HTTP): `config_get`/`config_set`, `run_log`, `doctor`, and `mod_list`/`mod_search`/`mod_add`/`mod_update`/`mod_remove`/`mod_install` (with explicit `confirm: true` for mutating mod operations).
+- `serve` persists a health snapshot in store `meta.serve_status` on startup, every scheduler pass, and supervisor state changes; `status` reports uptime, last pass duration, supervised services/channels, pending channel deliveries, running rounds, error backoff, and sync outbox backlog.
 - Mod manifests can declare `channels`, activated through `mods.<name>.channels`.
 
 ### Changed
 
+- CLI `--help` clearly separates CLI-only commands from shared registry commands, and `mod` commands now run through the registry with `--yes` mapped to `confirm`.
 - Activated mod channels now run as supervised, two-way newline-JSON processes under `serve`; delivery and run-event cursors are durable per channel, and channel operation calls use the shared registry.
 - `crewboss install|uninstall` capture unit-manager output and print only crewboss status lines on success.
 - `crewboss serve` is the single always-on process: it schedules due work every 60 seconds and after relevant API writes, performs daily tidy, and supervises activated mod services.
@@ -24,6 +29,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Migration notes
 
+- Store migration 33 adds `runs.ended_seq` and `message_deliveries.updated_seq` with indexes and triggers for cross-process indexed SSE polling.
 - Store migration 32 creates `message_deliveries` and drops `messages.ref` and `messages.delivered_at` while keeping all other data. Old external message refs are discarded, so replies to messages sent before this version cannot be routed.
 
 ## [0.5.0] — 2026-12-12

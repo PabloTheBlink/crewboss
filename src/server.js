@@ -16,12 +16,13 @@ import path from 'node:path';
 import { loadConfig, validateUi } from './config.js';
 import { startChannelDelivery } from './channels.js';
 import { SyncError, UnsupportedError } from './errors.js';
-import { buildHttpRoutes, OperationError, ParamsError, serveOperationContext } from './operations.js';
+import { buildHttpRoutes, buildRegistrySchema, OperationError, ParamsError, serveOperationContext } from './operations.js';
 import { spawnMemberRun, spawnTaskRun, spawnTeamRun, syncConfigTasks } from './recurring.js';
 import { MAX_ANSWER_BYTES, readCapped, taskFromPrompt } from './rundir.js';
 import { openStore } from './store.js';
 import { startScheduler } from './scheduler.js';
 import { superviseServices } from './services.js';
+import { startEventStream } from './stream.js';
 
 export { MAX_ANSWER_BYTES, readCapped, taskFromPrompt };
 
@@ -267,6 +268,18 @@ async function handle(req, res, ctx) {
   }
   ctx.refreshConfig();
 
+  if (url.pathname === '/api/schema') {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
+    return sendJson(res, 200, buildRegistrySchema());
+  }
+  if (url.pathname === '/api/stream') {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
+    if (!ctx.stream?.attach(req, res, SECURITY_HEADERS)) {
+      return sendJson(res, 400, { error: 'invalid Last-Event-ID' });
+    }
+    return undefined;
+  }
+
   const candidates = ctx.routes.filter(([, pattern]) => pattern.test(url.pathname));
   if (!candidates.length) return sendJson(res, 404, { error: 'not found' });
   const route = candidates.find(([method]) => method === req.method);
@@ -280,7 +293,8 @@ async function handle(req, res, ctx) {
 
 function configMtime(file) {
   try {
-    return fs.statSync(file).mtimeMs;
+    const stat = fs.statSync(file);
+    return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
   } catch {
     return null;
   }
@@ -332,12 +346,24 @@ export async function startServer(config, {
   spawnTeam = spawnTeamProcess,
   spawnMember = spawnMemberProcess,
   spawn = nodeSpawn,
+  git = undefined,
+  fetch = undefined,
+  lock = undefined,
+  which = undefined,
+  platform = undefined,
+  unitDir = undefined,
+  agentsDir = undefined,
+  binPath = undefined,
+  checkWritable = undefined,
   stderr = process.stderr,
   schedulerOptions = {},
   serviceOptions = {},
   channelOptions = {},
+  streamOptions = {},
+  clock = undefined,
   createServer = http.createServer,
 } = {}) {
+  const effectiveClock = clock ?? channelOptions.clock ?? schedulerOptions.clock ?? serviceOptions.clock ?? Date.now;
   const host = config.server?.host ?? DEFAULT_HOST;
   const port = config.server?.port ?? DEFAULT_PORT;
   const publicUrl = config.server?.public_url ?? null;
@@ -355,7 +381,24 @@ export async function startServer(config, {
   let scheduler;
   let services;
   let channels;
+  let stream;
   let configStamp = configMtime(config.path);
+  const startedAtIso = new Date(effectiveClock()).toISOString();
+  let lastPassAt = null;
+  let lastPassDurationMs = null;
+  const buildServeStatus = () => ({
+    pid: process.pid,
+    started_at: startedAtIso,
+    updated_at: new Date(effectiveClock()).toISOString(),
+    last_pass_at: lastPassAt,
+    last_pass_duration_ms: lastPassDurationMs,
+    services: services?.snapshot() ?? [],
+  });
+  const persistServeStatus = () => {
+    try {
+      if (!db.closed) db.setMeta('serve_status', JSON.stringify(buildServeStatus()));
+    } catch { /* Store may already be closed during shutdown. */ }
+  };
   const ctx = {
     config,
     uiPath,
@@ -371,9 +414,19 @@ export async function startServer(config, {
     spawnTeam,
     spawnMember,
     spawn,
+    git,
+    fetch,
+    lock,
+    which,
+    platform,
+    unitDir,
+    agentsDir,
+    binPath,
+    checkWritable,
+    serveStatus: buildServeStatus,
     taskCache: new Map(),
     stderr,
-    clock: channelOptions.clock ?? Date.now,
+    clock: effectiveClock,
     /**
      * Reload crewboss.json when it changed on disk, so new recurring tasks or sync config show up
      * without restarting. An invalid file keeps the last good config and is reported once.
@@ -417,10 +470,31 @@ export async function startServer(config, {
     if (!store) db.close();
     throw err;
   }
-  channels = startChannelDelivery(ctx, { stderr, ...channelOptions });
-  services = superviseServices(config, { env, stderr, ...serviceOptions,
-    onChannelStart: (channel, child) => channels.attach(channel, child) });
-  scheduler = startScheduler(config, { store: db, env, stderr, beforePass: ctx.refreshConfig, ...schedulerOptions });
+  stream = startEventStream(db, { stderr, ...streamOptions });
+  ctx.stream = stream;
+  channels = startChannelDelivery(ctx, { stderr, clock: effectiveClock, ...channelOptions });
+  services = superviseServices(config, {
+    env,
+    stderr,
+    clock: effectiveClock,
+    ...serviceOptions,
+    onChannelStart: (channel, child) => channels.attach(channel, child),
+    onStateChange: () => persistServeStatus(),
+  });
+  persistServeStatus();
+  scheduler = startScheduler(config, {
+    store: db,
+    env,
+    stderr,
+    clock: effectiveClock,
+    beforePass: ctx.refreshConfig,
+    onPassComplete: ({ endedAt, durationMs }) => {
+      lastPassAt = endedAt;
+      lastPassDurationMs = durationMs;
+      persistServeStatus();
+    },
+    ...schedulerOptions,
+  });
   const actualPort = server.address().port;
   const addresses = allowedAddresses({ host, port: actualPort, publicUrl: publicOrigin });
   ctx.allowedHosts = new Set(addresses.hosts);
@@ -428,12 +502,14 @@ export async function startServer(config, {
   ctx.origin = addresses.origin;
   return {
     server,
+    stream,
     port: actualPort,
     token: secret,
     origin: ctx.origin,
     uiPath: ctx.uiPath,
     url: secret && tokenRequired ? `${ctx.origin}/?token=${encodeURIComponent(secret)}` : ctx.origin,
     close: async () => {
+      stream.stop();
       await channels.stop();
       await scheduler.stop();
       await services.stop();

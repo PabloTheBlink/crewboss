@@ -1,4 +1,5 @@
-/** Personas, status, presence, and report operations. */
+/** Personas, status, doctor, presence, and report operations. */
+import { runDoctor } from '../doctor.js';
 import { eventView } from '../events.js';
 import { describeConfiguredPersonas } from '../personas.js';
 import { livePresence, presenceLabel } from '../presence.js';
@@ -52,10 +53,52 @@ function formatReport(report) {
   return `${lines.join('\n')}\n`;
 }
 
+function readPersistedServeStatus(store) {
+  const raw = store.getMeta('serve_status');
+  if (!raw) return null;
+  try { return JSON.parse(raw); }
+  catch { return null; }
+}
+
+function formatStatus(s) {
+  const lines = [
+    `sync: ${s.sync.length ? s.sync.map((e) => `${e.name} (${e.type})`).join(', ') : 'none'}`,
+    `tasks: ${s.tasks}`,
+    `recurring tasks: ${s.recurringTasks}`,
+    `full-text search: ${s.fullTextSearch ? 'yes' : 'no'}`,
+  ];
+  if (s.serve) {
+    const uptimeSec = Math.round((s.serve.uptime_ms ?? 0) / 1000);
+    const passInfo = s.serve.last_pass_at
+      ? `${s.serve.last_pass_at} (${s.serve.last_pass_duration_ms ?? 0}ms)`
+      : 'none';
+    lines.push(`serve: uptime ${uptimeSec}s, last pass ${passInfo}`);
+  } else {
+    lines.push('serve: no status snapshot');
+  }
+  lines.push(`services: ${s.services.length ? s.services.map((svc) => `${svc.name} [${svc.kind}/${svc.state}, restarts=${svc.restarts}]`).join(', ') : 'none'}`);
+  lines.push(`deliveries: ${s.deliveries.length ? s.deliveries.map((d) => `${d.channel} (pending=${d.pending}${d.last_error ? `, error=${d.last_error}` : ''})`).join(', ') : 'none'}`);
+  lines.push(`running rounds: ${s.running_rounds.length}`);
+  lines.push(`error backoff: ${s.error_backoff.length}`);
+  lines.push(`sync outbox backlog: ${s.sync_outbox.pending}`);
+  return `${lines.join('\n')}\n`;
+}
+
+function formatDoctor(report) {
+  const lines = report.checks.map((c) => {
+    const tag = c.ok ? '[ok]  ' : '[FAIL]';
+    const base = `${tag} ${c.check}: ${c.detail}`;
+    return c.fix ? `${base}\n       fix: ${c.fix}` : base;
+  });
+  return `${lines.join('\n')}\n`;
+}
+
 export const SYSTEM_OPERATIONS = [
   {
     name: 'personas.list',
     mcp: 'personas_list',
+    group: 'system',
+    view: 'list',
     description: 'List usable personas.',
     needsStore: false,
     inputSchema: schema({}),
@@ -71,26 +114,100 @@ export const SYSTEM_OPERATIONS = [
   {
     name: 'status.show',
     mcp: 'status',
-    description: 'Show store and sync status.',
+    group: 'system',
+    view: 'detail',
+    description: 'Show serve health, supervised services/channels, deliveries, rounds, backoff, and store/sync status.',
     inputSchema: schema({}),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/status' },
     cli: {
       words: 'status',
       positionals: [],
-      format: (s) => `sync: ${s.sync.length ? s.sync.map((e) => `${e.name} (${e.type})`).join(', ') : 'none'}\n`
-        + `tasks: ${s.tasks}\nrecurring tasks: ${s.recurringTasks}\nfull-text search: ${s.fullTextSearch ? 'yes' : 'no'}\n`,
+      format: formatStatus,
     },
-    handler: (ctx) => ({
-      sync: ctx.config.sync.map((ext) => ({ name: ext.name, type: ext.type })),
-      tasks: ctx.store.listTasks({ recurring: false, status: 'all', includeRetired: false }).length,
-      recurringTasks: ctx.store.listTasks({ recurring: true, status: 'all', includeRetired: false }).length,
-      fullTextSearch: ctx.store.fts,
-    }),
+    handler(ctx) {
+      const nowVal = ctx.clock ? ctx.clock() : Date.now();
+      const nowMs = nowVal instanceof Date ? nowVal.getTime() : Number(nowVal);
+      const nowIso = new Date(nowMs).toISOString();
+      const live = ctx.serveStatus?.() ?? null;
+      const snap = live ?? readPersistedServeStatus(ctx.store);
+      let serve = null;
+      if (snap) {
+        const startedMs = Date.parse(snap.started_at);
+        const updatedMs = Date.parse(snap.updated_at);
+        serve = {
+          pid: snap.pid ?? null,
+          started_at: snap.started_at ?? null,
+          updated_at: snap.updated_at ?? null,
+          uptime_ms: Number.isFinite(startedMs)
+            ? Math.max(0, (live ? nowMs : (Number.isFinite(updatedMs) ? updatedMs : nowMs)) - startedMs)
+            : null,
+          age_ms: Number.isFinite(updatedMs) ? Math.max(0, nowMs - updatedMs) : null,
+          last_pass_at: snap.last_pass_at ?? null,
+          last_pass_duration_ms: snap.last_pass_duration_ms ?? null,
+        };
+      }
+      const configuredChannels = (ctx.config.channels ?? []).map((c) => c.name);
+      return {
+        sync: ctx.config.sync.map((ext) => ({ name: ext.name, type: ext.type })),
+        tasks: ctx.store.listTasks({ recurring: false, status: 'all', includeRetired: false }).length,
+        recurringTasks: ctx.store.listTasks({ recurring: true, status: 'all', includeRetired: false }).length,
+        fullTextSearch: ctx.store.fts,
+        serve,
+        services: snap?.services ?? [],
+        deliveries: ctx.store.channelDeliverySummary(configuredChannels),
+        running_rounds: ctx.store.listRunningRounds(),
+        error_backoff: ctx.store.listErrorBackoff({
+          now: nowIso,
+          baseMinutes: ctx.config.policy?.errorBackoffMinutes ?? 30,
+        }),
+        sync_outbox: ctx.store.syncOutboxSummary(),
+      };
+    },
+  },
+  {
+    name: 'doctor.check',
+    mcp: 'doctor',
+    group: 'system',
+    view: 'detail',
+    description: 'Run read-only diagnostic checks on config, runners, mods, serve service, store, and logs.',
+    needsStore: false,
+    skipMods: true,
+    allowInvalidConfig: true,
+    inputSchema: schema({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    http: { method: 'GET', path: '/api/doctor' },
+    cli: {
+      words: 'doctor',
+      positionals: [],
+      exitCode: (report) => (report.ok ? 0 : 1),
+      format: formatDoctor,
+    },
+    handler(ctx) {
+      return runDoctor({
+        config: ctx.config,
+        configPath: ctx.configPath ?? ctx.config?.path,
+        configError: ctx.configError ?? null,
+        store: ctx.store ?? null,
+        serveStatus: ctx.serveStatus ?? null,
+        env: ctx.env,
+        spawn: ctx.spawn,
+        git: ctx.git,
+        which: ctx.which,
+        platform: ctx.platform,
+        unitDir: ctx.unitDir,
+        agentsDir: ctx.agentsDir,
+        binPath: ctx.binPath,
+        checkWritable: ctx.checkWritable,
+        clock: ctx.clock,
+      });
+    },
   },
   {
     name: 'presence.list',
     mcp: 'presence_list',
+    group: 'system',
+    view: 'list',
     description: 'List live sessions with their running agents.',
     inputSchema: schema({}),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -121,6 +238,8 @@ export const SYSTEM_OPERATIONS = [
   {
     name: 'reports.list',
     mcp: 'reports_list',
+    group: 'system',
+    view: 'list',
     description: 'List recent reports with current task totals.',
     inputSchema: schema({ source: str('Report source.'), limit }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -145,6 +264,8 @@ export const SYSTEM_OPERATIONS = [
   {
     name: 'report.show',
     mcp: 'report_show',
+    group: 'system',
+    view: 'detail',
     description: 'Show a report and its findings with current task status.',
     inputSchema: schema({ id }, ['id']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

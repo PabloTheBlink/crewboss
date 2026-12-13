@@ -1377,7 +1377,40 @@ export const MIGRATIONS = [
     CREATE INDEX messages_outbound ON messages (direction, owner_kind, kind, id);
     CREATE INDEX messages_run_events ON messages (owner_kind, direction, id);`,
   },
+  {
+    // Add monotonic change sequences on runs (finishes) and message_deliveries for indexed SSE polling.
+    version: 33,
+    sql: `ALTER TABLE runs ADD COLUMN ended_seq INTEGER NOT NULL DEFAULT 0;
+    UPDATE runs SET ended_seq = id WHERE ended_at IS NOT NULL;
+    CREATE INDEX runs_ended_seq ON runs (ended_seq);
+    CREATE TRIGGER runs_ended_seq_au AFTER UPDATE OF ended_at ON runs
+    WHEN NEW.ended_at IS NOT NULL AND (OLD.ended_at IS NULL OR NEW.ended_at != OLD.ended_at)
+    BEGIN
+      UPDATE runs SET ended_seq = (SELECT COALESCE(MAX(ended_seq), 0) + 1 FROM runs) WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER runs_ended_seq_ai AFTER INSERT ON runs
+    WHEN NEW.ended_at IS NOT NULL AND NEW.ended_seq = 0
+    BEGIN
+      UPDATE runs SET ended_seq = (SELECT COALESCE(MAX(ended_seq), 0) + 1 FROM runs) WHERE id = NEW.id;
+    END;
+    ALTER TABLE message_deliveries ADD COLUMN updated_seq INTEGER NOT NULL DEFAULT 0;
+    UPDATE message_deliveries SET updated_seq = rowid;
+    CREATE INDEX message_deliveries_seq ON message_deliveries (updated_seq);
+    CREATE TRIGGER message_deliveries_seq_ai AFTER INSERT ON message_deliveries
+    WHEN NEW.updated_seq = 0
+    BEGIN
+      UPDATE message_deliveries SET updated_seq = (SELECT COALESCE(MAX(updated_seq), 0) + 1 FROM message_deliveries)
+      WHERE message_id = NEW.message_id AND channel = NEW.channel;
+    END;
+    CREATE TRIGGER message_deliveries_seq_au AFTER UPDATE OF ref, delivered_at, attempts, last_error, last_attempt_at ON message_deliveries
+    BEGIN
+      UPDATE message_deliveries SET updated_seq = (SELECT COALESCE(MAX(updated_seq), 0) + 1 FROM message_deliveries)
+      WHERE message_id = NEW.message_id AND channel = NEW.channel;
+    END;`,
+  },
 ];
+
+export const LATEST_SCHEMA_VERSION = MIGRATIONS.at(-1).version;
 
 export const PRESENCE_STATES = ['busy', 'idle'];
 
@@ -1906,6 +1939,108 @@ export class Store {
     return Number(this.db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE owner_kind = 'run'").get().id);
   }
 
+  /** Current tail cursors for the SSE poller (all indexed MAX lookups). */
+  streamCursor() {
+    return {
+      message: this.lastMessageId(),
+      runStart: Number(this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM runs').get().id),
+      runEnd: this.version >= 33
+        ? Number(this.db.prepare('SELECT COALESCE(MAX(ended_seq), 0) AS seq FROM runs').get().seq)
+        : 0,
+      delivery: this.version >= 33
+        ? Number(this.db.prepare('SELECT COALESCE(MAX(updated_seq), 0) AS seq FROM message_deliveries').get().seq)
+        : 0,
+    };
+  }
+
+  listStreamMessages(sinceId, limit = 200) {
+    return this.db.prepare(`SELECT id, owner_kind, owner_id, direction, kind, origin, author, text, at
+      FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?`).all(sinceId, limit).map((row) => ({ ...row }));
+  }
+
+  listStreamRunStarts(sinceId, limit = 200) {
+    return this.db.prepare(`SELECT id, kind, name, status, task_id, team_id, member_id, tool, model,
+      started_at, ended_at, exit_code, duration_ms, summary, ended_seq
+      FROM runs WHERE id > ? ORDER BY id ASC LIMIT ?`).all(sinceId, limit).map((row) => ({ ...row }));
+  }
+
+  listStreamRunEnds(sinceSeq, limit = 200) {
+    if (this.version < 33) return [];
+    return this.db.prepare(`SELECT id, kind, name, status, task_id, team_id, member_id, tool, model,
+      started_at, ended_at, exit_code, duration_ms, summary, ended_seq
+      FROM runs WHERE ended_seq > ? ORDER BY ended_seq ASC LIMIT ?`).all(sinceSeq, limit).map((row) => ({ ...row }));
+  }
+
+  listStreamDeliveries(sinceSeq, limit = 200) {
+    if (this.version < 33) return [];
+    return this.db.prepare(`SELECT message_id, channel, ref, delivered_at, attempts, last_error, last_attempt_at, updated_seq
+      FROM message_deliveries WHERE updated_seq > ? ORDER BY updated_seq ASC LIMIT ?`).all(sinceSeq, limit).map((row) => ({ ...row }));
+  }
+
+  /** Pending outbound delivery counts and latest failure per channel. */
+  channelDeliverySummary(configuredChannels = []) {
+    if (this.version < 32) return [];
+    const names = new Set(configuredChannels);
+    for (const row of this.db.prepare("SELECT key FROM meta WHERE key LIKE 'channel_message_start:%'").all()) {
+      names.add(row.key.slice('channel_message_start:'.length));
+    }
+    for (const row of this.db.prepare('SELECT DISTINCT channel FROM message_deliveries').all()) {
+      names.add(row.channel);
+    }
+    return [...names].sort().map((channel) => {
+      const start = Number(this.getMeta(`channel_message_start:${channel}`) ?? 0);
+      const pending = Number(this.db.prepare(`SELECT COUNT(*) AS n
+        FROM messages m
+        LEFT JOIN message_deliveries d ON d.message_id = m.id AND d.channel = ?
+        LEFT JOIN teams t ON m.owner_kind = 'team' AND t.id = m.owner_id
+        LEFT JOIN tasks tk ON m.owner_kind = 'task' AND tk.id = m.owner_id
+        LEFT JOIN members dm ON dm.id = tk.member_id
+        WHERE m.owner_kind IN ('team', 'task')
+          AND m.direction = 'out'
+          AND m.id > ?
+          AND d.delivered_at IS NULL
+          AND m.kind IN ('message', 'question')
+          AND NOT (m.owner_kind = 'task' AND dm.team_id IS NOT NULL)
+          AND ((m.owner_kind = 'team' AND t.id IS NOT NULL) OR (m.owner_kind = 'task' AND tk.id IS NOT NULL))`)
+        .get(channel, start).n);
+      const errRow = this.db.prepare(`SELECT last_error, last_attempt_at FROM message_deliveries
+        WHERE channel = ? AND delivered_at IS NULL AND last_error IS NOT NULL
+        ORDER BY last_attempt_at DESC, message_id DESC LIMIT 1`).get(channel);
+      return {
+        channel,
+        pending,
+        last_error: errRow?.last_error ?? null,
+        last_attempt_at: errRow?.last_attempt_at ?? null,
+      };
+    });
+  }
+
+  /** Pending sync_outbox counts and latest error overall and per extension. */
+  syncOutboxSummary() {
+    if (this.version < 25) return { pending: 0, last_error: null, by_extension: [] };
+    const rows = this.db.prepare(`SELECT extension, COUNT(*) AS pending FROM sync_outbox
+      WHERE delivered_at IS NULL GROUP BY extension ORDER BY extension`).all();
+    const byExtension = rows.map((row) => {
+      const err = this.db.prepare(`SELECT last_error FROM sync_outbox
+        WHERE extension = ? AND delivered_at IS NULL AND last_error IS NOT NULL
+        ORDER BY id DESC LIMIT 1`).get(row.extension);
+      return { extension: row.extension, pending: Number(row.pending), last_error: err?.last_error ?? null };
+    });
+    const latestErr = this.db.prepare(`SELECT last_error FROM sync_outbox
+      WHERE delivered_at IS NULL AND last_error IS NOT NULL ORDER BY id DESC LIMIT 1`).get();
+    return {
+      pending: byExtension.reduce((sum, item) => sum + item.pending, 0),
+      last_error: latestErr?.last_error ?? null,
+      by_extension: byExtension,
+    };
+  }
+
+  /** Currently running (non-dry-run) rounds, oldest first. */
+  listRunningRounds() {
+    return this.db.prepare(`SELECT id, kind, name, task_id, team_id, member_id, pid, started_at
+      FROM runs WHERE status = 'running' AND dry_run = 0 ORDER BY id ASC`).all().map((row) => ({ ...row }));
+  }
+
   // Unified tasks (one-off and recurring; crewboss store is always the source of truth).
 
   /** Resolve a task by current ID, config/mod name, or pre-migration ID (task_id_map). */
@@ -2417,30 +2552,68 @@ export class Store {
   }
 
   /**
-   * True while an owner (kind 'team' | 'member' | 'task') is backing off after failed rounds:
-   * its latest finished round ended in error/skipped and fewer than base * 2^(n-1) minutes
-   * (capped at 240, n = consecutive failures) have passed, unless a user-origin message
-   * arrived after that failure (which wakes it once).
+   * Details when an owner (kind 'team' | 'member' | 'task') is backing off after failed rounds,
+   * or null if not currently backing off.
    */
-  isInErrorBackoff(kind, ownerId, { now = isoNow(), baseMinutes = 30 } = {}) {
-    if (this.version < 24) return false;
+  errorBackoffInfo(kind, ownerId, { now = isoNow(), baseMinutes = 30 } = {}) {
+    if (this.version < 24) return null;
     const col = { team: 'team_id', member: 'member_id', task: 'task_id' }[kind];
-    if (!col) return false;
+    if (!col) return null;
     const rows = this.db.prepare(`SELECT status, started_at, ended_at FROM runs
       WHERE kind = ? AND ${col} = ? AND dry_run = 0 AND status IN ('ok', 'issues', 'error', 'skipped')
       ORDER BY id DESC LIMIT 12`).all(kind, ownerId);
-    if (!rows.length || !['error', 'skipped'].includes(rows[0].status)) return false;
+    if (!rows.length || !['error', 'skipped'].includes(rows[0].status)) return null;
     let failures = 0;
     while (failures < rows.length && ['error', 'skipped'].includes(rows[failures].status)) failures += 1;
     const base = Number(baseMinutes);
     const minutes = Math.min(base * 2 ** (failures - 1), Math.max(240, base));
     const failedAt = rows[0].ended_at ?? rows[0].started_at;
     const nowIso = now instanceof Date ? now.toISOString() : now;
-    if (Date.parse(nowIso) - Date.parse(failedAt) >= minutes * 60_000) return false;
+    const failedMs = Date.parse(failedAt);
+    if (Date.parse(nowIso) - failedMs >= minutes * 60_000) return null;
     const woke = this.db.prepare(`SELECT 1 FROM messages WHERE owner_kind = ? AND owner_id = ?
       AND direction = 'in' AND origin = 'user' AND read_at IS NULL AND julianday(at) > julianday(?) LIMIT 1`)
       .get(kind, String(ownerId), failedAt);
-    return !woke;
+    if (woke) return null;
+    return {
+      kind,
+      id: ownerId,
+      failures,
+      status: rows[0].status,
+      failed_at: failedAt,
+      retry_at: new Date(failedMs + minutes * 60_000).toISOString(),
+    };
+  }
+
+  /**
+   * True while an owner (kind 'team' | 'member' | 'task') is backing off after failed rounds:
+   * its latest finished round ended in error/skipped and fewer than base * 2^(n-1) minutes
+   * (capped at 240, n = consecutive failures) have passed, unless a user-origin message
+   * arrived after that failure (which wakes it once).
+   */
+  isInErrorBackoff(kind, ownerId, options = {}) {
+    return Boolean(this.errorBackoffInfo(kind, ownerId, options));
+  }
+
+  /** List active teams, members, and recurring tasks currently in error backoff. */
+  listErrorBackoff({ now = isoNow(), baseMinutes = 30 } = {}) {
+    if (this.version < 24) return [];
+    const results = [];
+    for (const team of this.listTeams()) {
+      if (team.paused_at) continue;
+      const info = this.errorBackoffInfo('team', team.id, { now, baseMinutes });
+      if (info) results.push({ ...info, name: team.name });
+    }
+    for (const member of this.listMembers()) {
+      if (member.paused_at || member.lead) continue;
+      const info = this.errorBackoffInfo('member', member.id, { now, baseMinutes });
+      if (info) results.push({ ...info, name: member.name });
+    }
+    for (const task of this.listTasks({ recurring: true, status: 'open', includeRetired: false })) {
+      const info = this.errorBackoffInfo('task', task.id, { now, baseMinutes });
+      if (info) results.push({ ...info, name: task.name ?? task.title });
+    }
+    return results;
   }
 
   listDueTeams(due, { errorBackoffMinutes = 30, workIntervalMinutes = 60 } = {}) {
@@ -3094,7 +3267,7 @@ export class Store {
       : this.version >= 5 && Boolean(this.db.prepare(`SELECT EXISTS(
           SELECT 1 FROM run_events WHERE run_id = ? AND direction = 'out' AND kind = 'note' AND lower(message) LIKE 'plan:%'
         ) AS planned`).get(row.id).planned);
-    const { preflight_required: _stored, ...run } = row;
+    const { preflight_required: _stored, ended_seq: _endedSeq, ...run } = row;
     return { ...run, ...(('task_id' in row || 'duty_id' in row) && (row.kind === 'task' || row.kind === 'duty' || row.kind === 'team' || row.kind === 'member') ? {
       actions: JSON.parse(row.actions), deep: Boolean(row.deep),
     } : {}), preflight: { required, planned } };

@@ -79,6 +79,7 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.add',
     mcp: 'member_add',
+    group: 'member',
     description: 'Create a persistent member.',
     inputSchema: schema({
       name: text,
@@ -110,6 +111,8 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.list',
     mcp: 'member_list',
+    group: 'member',
+    view: 'list',
     description: 'List members.',
     inputSchema: schema({
       team: str('Filter by team ID or name.'),
@@ -129,6 +132,8 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.show',
     mcp: 'member_show',
+    group: 'member',
+    view: 'detail',
     description: 'Show a member with recurring tasks, recent runs, and recent messages.',
     inputSchema: schema({ id: memberId }, ['id']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -143,6 +148,7 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.update',
     mcp: 'member_update',
+    group: 'member',
     description: 'Update member fields; pass null to clear team, role, size, or mode.',
     inputSchema: schema({
       id: memberId,
@@ -193,6 +199,7 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.remove',
     mcp: 'member_remove',
+    group: 'member',
     description: 'Remove a member.',
     inputSchema: schema({ id: memberId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -207,6 +214,7 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.pause',
     mcp: 'member_pause',
+    group: 'member',
     description: 'Pause a member and its automatic shifts and recurring tasks.',
     inputSchema: schema({ id: memberId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -217,6 +225,7 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.resume',
     mcp: 'member_resume',
+    group: 'member',
     description: 'Resume a member.',
     inputSchema: schema({ id: memberId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -228,6 +237,7 @@ export const MEMBER_OPERATIONS = [
     name: 'member.say',
     scheduleAfterWrite: true,
     mcp: 'member_say',
+    group: 'member',
     description: 'Deliver a message to a member inbox, or to the team thread when addressing its lead.',
     inputSchema: schema({
       id: memberId,
@@ -261,6 +271,8 @@ export const MEMBER_OPERATIONS = [
   {
     name: 'member.messages',
     mcp: 'member_messages',
+    group: 'member',
+    view: 'list',
     description: 'List a member mailbox.',
     inputSchema: schema({
       id: memberId,
@@ -286,6 +298,7 @@ export const MEMBER_OPERATIONS = [
     name: 'member.run',
     scheduleAfterWrite: true,
     mcp: 'member_run',
+    group: 'member',
     description: 'Start a detached member shift.',
     inputSchema: schema({ id: memberId, dry_run: bool('Show candidate and prompt only.') }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },

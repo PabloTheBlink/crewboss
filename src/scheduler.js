@@ -166,7 +166,10 @@ export async function schedulerPass(config, options = {}) {
 }
 
 /** Run at startup, every minute, and after due-work API writes. */
-export function startScheduler(config, { pass = schedulerPass, beforePass = () => {}, timers = globalThis, stderr = process.stderr, clock = Date.now, ...options } = {}) {
+export function startScheduler(config, {
+  pass = schedulerPass, beforePass = () => {}, onPassComplete = () => {},
+  timers = globalThis, stderr = process.stderr, clock = Date.now, ...options
+} = {}) {
   let currentConfig = config;
   let running = false;
   let pending = false;
@@ -180,14 +183,26 @@ export function startScheduler(config, { pass = schedulerPass, beforePass = () =
     active = (async () => {
       do {
         pending = false;
+        const startedMs = clock();
+        let passError = null;
         try {
           beforePass();
-          const now = clock();
-          const pullSyncDue = lastPullAt === null || now - lastPullAt >= SYNC_PULL_INTERVAL;
-          if (pullSyncDue) lastPullAt = now;
+          const pullSyncDue = lastPullAt === null || startedMs - lastPullAt >= SYNC_PULL_INTERVAL;
+          if (pullSyncDue) lastPullAt = startedMs;
           await pass(currentConfig, { ...options, pullSyncDue, stderr });
+        } catch (err) {
+          passError = err;
+          stderr.write(`crewboss serve: scheduler warning: ${err.message}\n`);
         }
-        catch (err) { stderr.write(`crewboss serve: scheduler warning: ${err.message}\n`); }
+        const endedMs = clock();
+        try {
+          onPassComplete({
+            startedAt: new Date(startedMs).toISOString(),
+            endedAt: new Date(endedMs).toISOString(),
+            durationMs: Math.max(0, endedMs - startedMs),
+            error: passError ? passError.message : null,
+          });
+        } catch { /* Ignore snapshot callback errors during shutdown. */ }
       } while (pending && !stopped);
       running = false;
     })();

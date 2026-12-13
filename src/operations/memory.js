@@ -9,6 +9,7 @@ export const MEMORY_OPERATIONS = [
   {
     name: 'memory.add',
     mcp: 'memory_add',
+    group: 'memory',
     description: 'Add a scoped memory note.',
     inputSchema: schema({ text, scope, author: str('Note author.') }, ['text']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -34,6 +35,8 @@ export const MEMORY_OPERATIONS = [
   {
     name: 'memory.list',
     mcp: 'memory_list',
+    group: 'memory',
+    view: 'list',
     description: 'List memory notes.',
     inputSchema: schema({ scope, limit }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -62,6 +65,8 @@ export const MEMORY_OPERATIONS = [
   {
     name: 'memory.search',
     mcp: 'memory_search',
+    group: 'memory',
+    view: 'list',
     description: 'Search memory notes.',
     inputSchema: schema({ query: text, scope, limit }, ['query']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -87,6 +92,7 @@ export const MEMORY_OPERATIONS = [
   {
     name: 'memory.remove',
     mcp: 'memory_remove',
+    group: 'memory',
     description: 'Delete a memory note.',
     inputSchema: schema({ id }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },

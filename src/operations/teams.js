@@ -79,6 +79,7 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.add',
     mcp: 'team_add',
+    group: 'team',
     description: 'Create a team and its lead member.',
     inputSchema: schema({
       name: text,
@@ -102,6 +103,8 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.list',
     mcp: 'team_list',
+    group: 'team',
+    view: 'list',
     description: 'List teams.',
     inputSchema: schema({}),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -116,6 +119,8 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.show',
     mcp: 'team_show',
+    group: 'team',
+    view: 'detail',
     description: 'Show a team activity view with members, recurring tasks, and recent messages.',
     inputSchema: schema({ id: teamId }, ['id']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -130,6 +135,7 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.pause',
     mcp: 'team_pause',
+    group: 'team',
     description: 'Pause a team and its automatic work.',
     inputSchema: schema({ id: teamId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -140,6 +146,7 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.resume',
     mcp: 'team_resume',
+    group: 'team',
     description: 'Resume a team and its automatic work.',
     inputSchema: schema({ id: teamId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -150,6 +157,7 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.update',
     mcp: 'team_update',
+    group: 'team',
     description: 'Update team fields; pass null to clear goal, brief_at, or rules.',
     inputSchema: schema({
       id: teamId,
@@ -185,6 +193,7 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.remove',
     mcp: 'team_remove',
+    group: 'team',
     description: 'Remove a team (refuses while it owns active recurring tasks unless with_tasks is true).',
     inputSchema: schema({
       id: teamId,
@@ -216,6 +225,7 @@ export const TEAM_OPERATIONS = [
     name: 'team.say',
     scheduleAfterWrite: true,
     mcp: 'team_say',
+    group: 'team',
     description: 'Send a message to a team and trigger an immediate turn.',
     inputSchema: schema({
       id: teamId,
@@ -251,6 +261,8 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.messages',
     mcp: 'team_messages',
+    group: 'team',
+    view: 'list',
     description: 'List a team conversation.',
     inputSchema: schema({
       id: teamId,
@@ -284,6 +296,7 @@ export const TEAM_OPERATIONS = [
     name: 'team.run',
     scheduleAfterWrite: true,
     mcp: 'team_run',
+    group: 'team',
     description: 'Start a detached team round.',
     inputSchema: schema({ id: teamId, dry_run: bool('Show candidate and prompt only.') }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -308,6 +321,7 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.export',
     mcp: 'team_export',
+    group: 'team',
     description: 'Export a team (members, roles, recurring tasks, watches, optional memory) to a mod-format folder.',
     inputSchema: schema({
       id: teamId,
@@ -330,6 +344,7 @@ export const TEAM_OPERATIONS = [
   {
     name: 'team.import',
     mcp: 'team_import',
+    group: 'team',
     description: 'Import a team (members, roles, recurring tasks, watches, optional memory) from an exported folder.',
     inputSchema: schema({
       dir: text,

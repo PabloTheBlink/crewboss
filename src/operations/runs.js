@@ -5,7 +5,7 @@ import path from 'node:path';
 import { TIER_SIZES } from '../config.js';
 import { eventView, sayToRun } from '../events.js';
 import { loadConfiguredPersona, PERSONA_MODES } from '../personas.js';
-import { MAX_ANSWER_BYTES, MAX_LOG_TAIL_BYTES, readCapped, runFile, runView } from '../rundir.js';
+import { MAX_LOG_TAIL_BYTES, MAX_RUN_LOG_TAIL_BYTES, readRunFiles, runView } from '../rundir.js';
 import { MESSAGE_DIRECTIONS } from '../store.js';
 import {
   badRequest, bool, conflict, detached, id, limit, notFound, num, parseIntParam, schema, str, text,
@@ -39,11 +39,20 @@ function formatRunDetail(run) {
   return `${lines.join('\n')}\n`;
 }
 
+function formatRunLog(log) {
+  const lines = [`#${log.run_id} ${log.kind} ${log.name} [${log.status}]`];
+  if (log.prompt !== null) lines.push('', '--- prompt.txt ---', log.prompt.trimEnd());
+  if (log.answer !== null) lines.push('', '--- answer.md ---', log.answer.trimEnd());
+  if (log.log !== null) lines.push('', '--- agent.log ---', log.log.trimEnd());
+  return `${lines.join('\n')}\n`;
+}
+
 export const RUN_OPERATIONS = [
   {
     name: 'agent.start',
     scheduleAfterWrite: true,
     mcp: 'agent_start',
+    group: 'run',
     description: 'Start a detached persona run and return its reserved run ID.',
     inputSchema: schema({
       persona: str('Persona name.'),
@@ -132,6 +141,8 @@ export const RUN_OPERATIONS = [
   {
     name: 'run.show',
     mcp: 'run_show',
+    group: 'run',
+    view: 'detail',
     description: 'Show a run and its capped answer.',
     inputSchema: schema({ run_id: id }, ['run_id']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -150,27 +161,70 @@ export const RUN_OPERATIONS = [
       const { config, store } = ctx;
       const run = store.getRun(a.run_id);
       if (!run) throw notFound(`run not found: ${a.run_id}`);
-      const read = (fileName, max, options) => {
-        const file = runFile(run, config.logsDir, fileName);
-        return file ? readCapped(file, max, options) : null;
-      };
-      const answer = read('answer.md', MAX_ANSWER_BYTES);
-      const prompt = read('prompt.txt', MAX_ANSWER_BYTES);
-      const log = read('agent.log', MAX_LOG_TAIL_BYTES, { tail: true });
+      const files = readRunFiles(run, config.logsDir, { maxLogBytes: MAX_LOG_TAIL_BYTES });
       return {
         ...runView(run, config.logsDir, { fullTask: true, taskCache: ctx.taskCache }),
-        answer_path: answer ? runFile(run, config.logsDir, 'answer.md') : null,
-        answer: answer?.text ?? null,
-        answer_truncated: answer?.truncated ?? false,
-        prompt: prompt?.text ?? null,
-        log_tail: log?.text ?? null,
+        answer_path: files.answer?.path ?? null,
+        answer: files.answer?.text ?? null,
+        answer_truncated: files.answer?.truncated ?? false,
+        prompt: files.prompt?.text ?? null,
+        log_tail: files.log?.text ?? null,
         events: eventViews(store, store.listRunEvents({ runId: run.id, limit: RUN_EVENTS_SHOWN })),
+      };
+    },
+  },
+  {
+    name: 'run.log',
+    mcp: 'run_log',
+    group: 'run',
+    view: 'detail',
+    description: 'Read prompt.txt, answer.md, and bounded tail of agent.log for a run.',
+    inputSchema: schema({
+      run_id: id,
+      tail_bytes: num(`Maximum bytes from the end of agent.log, from 1 to ${MAX_RUN_LOG_TAIL_BYTES}.`, { minimum: 1, maximum: MAX_RUN_LOG_TAIL_BYTES }),
+    }, ['run_id']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    http: {
+      method: 'GET',
+      path: '/api/runs/:run_id/log',
+      paramPatterns: { run_id: '[0-9]+' },
+      input: ([runId], query) => {
+        const out = { run_id: parseIntParam(runId, 'run_id') };
+        if (query.get('tail_bytes') !== null) {
+          out.tail_bytes = parseIntParam(query.get('tail_bytes'), 'tail_bytes', { minimum: 1, maximum: MAX_RUN_LOG_TAIL_BYTES });
+        }
+        return out;
+      },
+    },
+    cli: {
+      words: 'run log',
+      positionals: ['run_id'],
+      format: formatRunLog,
+    },
+    handler(ctx, a) {
+      const { config, store } = ctx;
+      const run = store.getRun(a.run_id);
+      if (!run) throw notFound(`run not found: ${a.run_id}`);
+      const files = readRunFiles(run, config.logsDir, { maxLogBytes: a.tail_bytes ?? MAX_RUN_LOG_TAIL_BYTES });
+      return {
+        run_id: run.id,
+        kind: run.kind,
+        name: run.name,
+        status: run.status,
+        prompt: files.prompt?.text ?? null,
+        prompt_truncated: files.prompt?.truncated ?? false,
+        answer: files.answer?.text ?? null,
+        answer_truncated: files.answer?.truncated ?? false,
+        log: files.log?.text ?? null,
+        log_truncated: files.log?.truncated ?? false,
       };
     },
   },
   {
     name: 'runs.list',
     mcp: 'runs_list',
+    group: 'run',
+    view: 'list',
     description: 'List recent runs.',
     inputSchema: schema({
       kind: str('Run kind.', { enum: ['agent', 'task', 'team', 'member'] }),
@@ -196,6 +250,8 @@ export const RUN_OPERATIONS = [
   {
     name: 'events.list',
     mcp: 'events',
+    group: 'run',
+    view: 'list',
     description: 'List agent and launcher messages.',
     inputSchema: schema({
       run_id: id,
@@ -228,6 +284,7 @@ export const RUN_OPERATIONS = [
   {
     name: 'run.say',
     mcp: 'say',
+    group: 'run',
     description: 'Reply to a running agent or task; remember the answer by default.',
     inputSchema: schema({
       run_id: id,

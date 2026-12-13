@@ -238,6 +238,7 @@ test('MCP tools/list exposes four boolean annotations for every tool', async () 
   const LAUNCH = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
   const EXPECTED = [
     ['run.show', 'run_show', R],
+    ['run.log', 'run_log', R],
     ['runs.list', 'runs_list', R],
     ['events.list', 'events', R],
     ['task.list', 'task_list', R],
@@ -248,6 +249,9 @@ test('MCP tools/list exposes four boolean annotations for every tool', async () 
     ['memory.search', 'memory_search', R],
     ['personas.list', 'personas_list', R],
     ['status.show', 'status', R],
+    ['doctor.check', 'doctor', R],
+    ['config.get', 'config_get', R],
+    ['mod.list', 'mod_list', R],
     ['presence.list', 'presence_list', R],
     ['reports.list', 'reports_list', R],
     ['report.show', 'report_show', R],
@@ -261,6 +265,7 @@ test('MCP tools/list exposes four boolean annotations for every tool', async () 
     ['watch.show', 'watch_show', R],
     ['member.proposals', 'member_proposals', R],
     ['projects.list', 'projects_list', R_OPEN],
+    ['mod.search', 'mod_search', R_OPEN],
     ['memory.add', 'memory_add', ADD],
     ['watch.add', 'watch_add', ADD],
     ['team.add', 'team_add', ADD_UNIQUE],
@@ -272,6 +277,7 @@ test('MCP tools/list exposes four boolean annotations for every tool', async () 
     ['member.resume', 'member_resume', ADD_UNIQUE],
     ['watch.pause', 'watch_pause', ADD_UNIQUE],
     ['watch.resume', 'watch_resume', ADD_UNIQUE],
+    ['config.set', 'config_set', ADD_UNIQUE],
     ['task.pause', 'task_pause', TOGGLE_SYNC],
     ['task.resume', 'task_resume', TOGGLE_SYNC],
     ['team.update', 'team_update', OVERWRITE],
@@ -284,9 +290,11 @@ test('MCP tools/list exposes four boolean annotations for every tool', async () 
     ['watch.remove', 'watch_remove', OVERWRITE],
     ['proposal.approve', 'proposal_approve', OVERWRITE],
     ['proposal.reject', 'proposal_reject', OVERWRITE],
+    ['mod.remove', 'mod_remove', OVERWRITE],
     ['task.update', 'task_update', OVERWRITE_SYNC],
     ['task.done', 'task_done', OVERWRITE_SYNC],
     ['task.tidy', 'task_tidy', OVERWRITE_SYNC],
+    ['mod.install', 'mod_install', OVERWRITE_SYNC],
     ['run.say', 'say', SEND],
     ['task.say', 'task_say', SEND],
     ['member.say', 'member_say', SEND],
@@ -300,6 +308,8 @@ test('MCP tools/list exposes four boolean annotations for every tool', async () 
     ['member.run', 'member_run', LAUNCH],
     ['team.say', 'team_say', LAUNCH],
     ['watch.run', 'watch_run', LAUNCH],
+    ['mod.add', 'mod_add', LAUNCH],
+    ['mod.update', 'mod_update', LAUNCH],
   ];
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);

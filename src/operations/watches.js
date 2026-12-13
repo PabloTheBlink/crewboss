@@ -26,6 +26,7 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.add',
     mcp: 'watch_add',
+    group: 'watch',
     description: 'Add a read-only shell signal for a team.',
     inputSchema: schema({
       team: str('Team ID or name.'),
@@ -50,6 +51,8 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.list',
     mcp: 'watch_list',
+    group: 'watch',
+    view: 'list',
     description: 'List watches.',
     inputSchema: schema({ team: str('Team ID or name.') }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -64,6 +67,8 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.show',
     mcp: 'watch_show',
+    group: 'watch',
+    view: 'detail',
     description: 'Show a watch.',
     inputSchema: schema({ id: watchId }, ['id']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -74,6 +79,7 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.update',
     mcp: 'watch_update',
+    group: 'watch',
     description: 'Change a watch.',
     inputSchema: schema({
       id: watchId,
@@ -104,6 +110,7 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.pause',
     mcp: 'watch_pause',
+    group: 'watch',
     description: 'Pause a watch.',
     inputSchema: schema({ id: watchId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -117,6 +124,7 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.resume',
     mcp: 'watch_resume',
+    group: 'watch',
     description: 'Resume a watch.',
     inputSchema: schema({ id: watchId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -130,6 +138,7 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.remove',
     mcp: 'watch_remove',
+    group: 'watch',
     description: 'Remove a watch.',
     inputSchema: schema({ id: watchId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -143,6 +152,7 @@ export const WATCH_OPERATIONS = [
   {
     name: 'watch.run',
     mcp: 'watch_run',
+    group: 'watch',
     description: 'Run a watch now without waking its team.',
     inputSchema: schema({ id: watchId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },

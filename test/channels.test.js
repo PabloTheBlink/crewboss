@@ -436,7 +436,7 @@ test('a second channel added later does not replay history either', async () => 
 
 test('migration 32 creates message_deliveries and drops old columns without seeding deliveries or cursors', () => {
   const ws = makeWorkspace();
-  const old = new Store(storePath(ws.root), { migrations: MIGRATIONS.slice(0, -1) });
+  const old = new Store(storePath(ws.root), { migrations: MIGRATIONS.slice(0, 31) });
   const team = old.createTeam({ name: 'Ops' }, at);
   const delivered = old.deliver('team', team.id, { direction: 'out', text: 'Prior', at });
   const pending = old.deliver('team', team.id, { direction: 'out', text: 'Pending', at });

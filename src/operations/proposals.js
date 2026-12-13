@@ -48,6 +48,8 @@ export const PROPOSAL_OPERATIONS = [
   {
     name: 'member.proposals',
     mcp: 'member_proposals',
+    group: 'proposal',
+    view: 'list',
     description: "List a member's role improvement proposals.",
     inputSchema: schema({ id: str('Member ID or name.') }, ['id']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -62,6 +64,7 @@ export const PROPOSAL_OPERATIONS = [
   {
     name: 'proposal.approve',
     mcp: 'proposal_approve',
+    group: 'proposal',
     description: "Approve a pending role proposal: write its text to the member's role file (workspace personas only).",
     inputSchema: schema({ id: proposalId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -99,6 +102,7 @@ export const PROPOSAL_OPERATIONS = [
   {
     name: 'proposal.reject',
     mcp: 'proposal_reject',
+    group: 'proposal',
     description: 'Reject a pending role proposal.',
     inputSchema: schema({ id: proposalId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },

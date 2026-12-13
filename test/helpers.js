@@ -123,6 +123,59 @@ export function fakeHttpServer(handler) {
     };
     handler(req, res);
   });
+  server.openStream = (method, url, { headers = {} } = {}) => new Promise((resolve) => {
+    const literal = host.includes(':') ? `[${host}]` : host;
+    const normalized = Object.fromEntries(Object.entries({ Host: `${literal}:${port}`, ...headers })
+      .map(([key, value]) => [key.toLowerCase(), value]));
+    const req = new EventEmitter();
+    Object.assign(req, { method, url, headers: normalized });
+    const chunks = [];
+    const res = new EventEmitter();
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        chunks,
+        text: () => chunks.join(''),
+        close: () => {
+          req.emit('close');
+          res.emit('close');
+        },
+      });
+    };
+    Object.assign(res, {
+      headersSent: false,
+      ended: false,
+      writeHead(status, responseHeaders) {
+        this.statusCode = status;
+        this.headers = Object.fromEntries(Object.entries(responseHeaders).map(([key, value]) =>
+          [key.toLowerCase(), key.toLowerCase() === 'set-cookie' ? [value] : value]));
+        this.headersSent = true;
+        if (status === 200 && String(this.headers['content-type'] ?? '').includes('text/event-stream')) {
+          queueMicrotask(finish);
+        }
+      },
+      write(chunk) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
+        return true;
+      },
+      end(value = '') {
+        if (value) this.write(value);
+        this.ended = true;
+        this.emit('close');
+        finish();
+      },
+      destroy() {
+        this.ended = true;
+        this.emit('close');
+        finish();
+      },
+    });
+    handler(req, res);
+  });
   return server;
 }
 

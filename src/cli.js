@@ -6,11 +6,10 @@ import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
-import { UnsupportedError } from './errors.js';
+import { ConfigError, UnsupportedError } from './errors.js';
 import { resolveRunId, runEventsCommand } from './events.js';
 import { initWorkspace } from './init.js';
 import { startMcpServer } from './mcp.js';
-import { runModCommand } from './mods.js';
 import { executeOperation, operationUsage, ParamsError, parseCliOperation } from './operations.js';
 import { PERSONA_MODES } from './personas.js';
 import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from './presence.js';
@@ -25,7 +24,7 @@ import { isRecurringTask, NOTIFY_KINDS, openStore } from './store.js';
 
 export const USAGE = `usage: crewboss [--config PATH] <command> ...
 
-commands:
+cli-only commands (local process, hooks, or service lifecycle; not in MCP or HTTP):
   init [--dir DIR] [--force] [--json]
   agent <persona> "<task>" [--member NAME] [--size small|medium|large] [--mode read|write]
         [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
@@ -37,20 +36,14 @@ commands:
   events [--follow] [--since ID] [--run ID] [--session ADDR | --all-sessions] [--all] [--limit N] [--json]
                                                                               (for the launcher: watch the agents of this session)
   presence busy|idle|gone [--session NAME] [--label TEXT] [--cwd DIR]        (for main session hooks)
-  install | uninstall                                                         (one serve service)
+  install | uninstall                                                         (one serve service; restarts serve)
   task run <id> [--dry-run] [--json]
   team run <id> [--dry-run] [--json]
   member run <id> [--dry-run] [--json]
-  mod add <source> [--ref REF] [--yes] [--json]
-  mod search [query] [--json] [--limit N]
-  mod list [--json]
-  mod update <name> [--ref REF] [--yes] [--json]
-  mod remove <name> [--yes]
-  mod install [--json]
   serve [--no-token]
   mcp                                                                         (stdio MCP server)
 
-operations (shared with MCP and HTTP; generated from src/operations.js):
+registry commands (shared with MCP and HTTP; generated from src/operations.js):
 ${operationUsage()}
 
 All tasks (one-off and recurring) live in the store with 8-hex IDs (config/mod recurring tasks also match by name).
@@ -183,29 +176,21 @@ function parseMemberRun(rest) {
   return { memberId: positionals[0], dryRun: Boolean(values['dry-run']), json: Boolean(values.json) };
 }
 
-function parseMod(rest) {
-  const [action, ...remaining] = rest;
-  const positions = { add: ['source'], search: [], list: [], update: ['name'], remove: ['name'], install: [] };
-  if (!Object.hasOwn(positions, action)) throw new UsageError('mod needs one of: add, search, list, update, remove, install');
-  const options = { help: { type: 'boolean', short: 'h' } };
-  if (action === 'add' || action === 'update') options.ref = { type: 'string' };
-  if (action === 'search') options.limit = { type: 'string' };
-  if (['add', 'update', 'remove'].includes(action)) options.yes = { type: 'boolean' };
-  if (action !== 'remove') options.json = { type: 'boolean' };
-  const { values, positionals } = parseArgs({ args: remaining, options, allowPositionals: true, strict: true });
-  if (values.help) return { help: true };
-  if (action === 'search' ? positionals.length > 1 : positionals.length !== positions[action].length) {
-    throw new UsageError(action === 'search' ? 'mod search accepts at most one query' :
-      `mod ${action} needs ${positions[action].map((x) => `<${x}>`).join(' ') || 'no arguments'}`);
-  }
-  if (values.ref !== undefined && !values.ref.trim()) throw new UsageError('--ref must not be empty');
-  if (values.limit !== undefined && (!/^[1-9][0-9]*$/.test(values.limit) || Number(values.limit) > 50)) {
-    throw new UsageError('--limit must be an integer from 1 to 50');
-  }
-  const modArgs = { ...values };
-  if (action === 'search') { modArgs.query = positionals[0] ?? ''; modArgs.limit = values.limit === undefined ? 20 : Number(values.limit); }
-  positions[action].forEach((key, i) => { modArgs[key] = positionals[i]; });
-  return { modAction: action, modArgs };
+function promptConfirm({ stdin, stderr, action }) {
+  if (!stdin?.isTTY) throw new Error('confirmation requires a TTY; use --yes to proceed');
+  stderr.write(`${action}? [y/N] `);
+  return new Promise((resolve) => {
+    let answer = '';
+    const onData = (chunk) => {
+      answer += chunk;
+      if (!answer.includes('\n') && !answer.includes('\r')) return;
+      stdin.off('data', onData);
+      resolve(/^y(?:es)?$/i.test(answer.trim()));
+    };
+    stdin.on('data', onData);
+    stdin.once('end', () => resolve(false));
+    stdin.resume?.();
+  });
 }
 
 function parseEvents(action, rest) {
@@ -284,7 +269,6 @@ function parseCommand(argv) {
   if (global.command === 'task') return { ...global, ...parseTaskRun(global.rest) };
   if (global.command === 'team') return { ...global, ...parseTeamRun(global.rest) };
   if (global.command === 'member') return { ...global, ...parseMemberRun(global.rest) };
-  if (global.command === 'mod') return { ...global, ...parseMod(global.rest) };
   if (global.command === 'serve') return { ...global, ...parseServe(global.rest) };
   if (global.command === 'mcp') {
     if (global.rest.length) throw new UsageError('mcp takes no arguments');
@@ -295,10 +279,10 @@ function parseCommand(argv) {
   throw new UsageError(`unknown command '${global.command}'`);
 }
 
-async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
+async function runCliOperation(config, parsed, { cwd, env, stdin, stdout, stderr, deps, configPath, configError }) {
   const { operation, operationInput, operationJson } = parsed;
   const needMode = typeof operation.needsStore === 'function' ? operation.needsStore(operationInput) : operation.needsStore;
-  const openLocalStore = needMode === false ? false : deps.store === undefined;
+  const openLocalStore = needMode === false || !config ? false : deps.store === undefined;
   const db = openLocalStore ? openStore(config.root, { reap: !env.CREWBOSS_RUN_ID }) : deps.store;
   try {
     const currentDate = () => {
@@ -306,11 +290,14 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
       return value instanceof Date ? value : new Date(value);
     };
     const now = currentDate();
-    if (db) syncConfigTasks(db, config, now);
+    if (db && config) syncConfigTasks(db, config, now);
     const activeOperation = operation;
     const input = operationInput;
     const opCtx = {
       config,
+      configPath,
+      configError,
+      cwd,
       store: db,
       syncExtensions: deps.syncExtensions,
       syncSpawn: deps.syncSpawn,
@@ -319,7 +306,15 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
       spawnTeam: deps.spawnTeam,
       spawnTask: deps.spawnTask,
       spawnMember: deps.spawnMember,
+      git: deps.git,
+      fetch: deps.fetch,
       lock: deps.lock,
+      which: deps.which,
+      platform: deps.platform,
+      unitDir: deps.unitDir,
+      agentsDir: deps.agentsDir,
+      binPath: deps.binPath,
+      checkWritable: deps.checkWritable,
       env,
       stderr,
       now,
@@ -327,9 +322,20 @@ async function runCliOperation(config, parsed, { env, stdout, stderr, deps }) {
       clock: currentDate,
       trimTaskFields: false,
     };
-    const result = await executeOperation(activeOperation.mcp, input, opCtx);
+    let result = await executeOperation(activeOperation.mcp, input, opCtx);
+    if (activeOperation.cli.confirmPrompt && input.confirm !== true && result?.status === 'plan') {
+      if (!operationJson) stdout.write(activeOperation.cli.format(result, input, opCtx));
+      const confirmed = await promptConfirm({ stdin, stderr, action: activeOperation.cli.confirmPrompt });
+      if (!confirmed) {
+        const cancelled = { status: 'cancelled' };
+        stdout.write(operationJson ? `${JSON.stringify(cancelled, null, 2)}\n` : activeOperation.cli.format(cancelled, input, opCtx));
+        return 0;
+      }
+      opCtx.alreadyReviewed = true;
+      result = await executeOperation(activeOperation.mcp, { ...input, confirm: true }, opCtx);
+    }
     stdout.write(operationJson ? `${JSON.stringify(result, null, 2)}\n` : activeOperation.cli.format(result, input, opCtx));
-    return 0;
+    return activeOperation.cli.exitCode ? activeOperation.cli.exitCode(result, input) : 0;
   } finally {
     if (openLocalStore && db) db.close();
   }
@@ -392,13 +398,23 @@ export async function main(argv, {
     }
     // Before the config: an agent without a run should be told that, not about a missing config.
     if (parsed.command === 'notify' || parsed.command === 'inbox') resolveRunId(parsed.eventsArgs.run, env);
-    const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }), { skipMods: parsed.command === 'mod' });
-    if (parsed.command === 'operation') {
-      return await runCliOperation(config, parsed, { env, stdout, stderr, deps });
+    if (parsed.command === 'operation' && parsed.operation.allowInvalidConfig) {
+      let configPath = null;
+      let config = null;
+      let configError = null;
+      try {
+        configPath = findConfig({ cliPath: parsed.configPath, env, cwd });
+        config = loadConfig(configPath, { skipMods: true });
+      } catch (err) {
+        if (err instanceof ConfigError) configError = err.message;
+        else throw err;
+      }
+      return await runCliOperation(config, parsed, { cwd, env, stdin, stdout, stderr, deps, configPath, configError });
     }
-    if (parsed.command === 'mod') {
-      return await runModCommand(config, parsed.modAction, parsed.modArgs,
-        { cwd, stdin, stdout, stderr, spawn: deps.spawn, git: deps.git, lock: deps.lock, fetch: deps.fetch, env });
+    const skipMods = parsed.command === 'operation' && parsed.operation.skipMods === true;
+    const config = loadConfig(findConfig({ cliPath: parsed.configPath, env, cwd }), { skipMods });
+    if (parsed.command === 'operation') {
+      return await runCliOperation(config, parsed, { cwd, env, stdin, stdout, stderr, deps, configPath: config.path, configError: null });
     }
     if (parsed.command === 'mcp') {
       await startMcpServer(config, {

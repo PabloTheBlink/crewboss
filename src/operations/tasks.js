@@ -184,6 +184,8 @@ export const TASK_OPERATIONS = [
   {
     name: 'projects.list',
     mcp: 'projects_list',
+    group: 'task',
+    view: 'list',
     description: 'List projects from the store and any configured sync extensions.',
     inputSchema: schema({}),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -200,6 +202,8 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.list',
     mcp: 'task_list',
+    group: 'task',
+    view: 'list',
     description: 'List one-off tasks, or recurring tasks when recurring is true.',
     inputSchema: schema({
       recurring: bool('List recurring tasks instead of one-off tasks.'),
@@ -275,6 +279,8 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.runs',
     mcp: 'task_runs',
+    group: 'task',
+    view: 'list',
     description: 'List task, team, and member rounds, oldest first; optionally filter by task ID, team, or member.',
     inputSchema: schema({
       id: taskId,
@@ -310,6 +316,7 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.tidy',
     mcp: 'task_tidy',
+    group: 'task',
     description: 'Return stale in-progress one-off tasks to open.',
     inputSchema: schema({
       stale_days: num('Days without activity, from 1 to 365.', { minimum: 1, maximum: 365 }),
@@ -342,6 +349,8 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.show',
     mcp: 'task_show',
+    group: 'task',
+    view: 'detail',
     description: 'Show a task (with comments and refs for one-off tasks, or recent runs and messages for recurring tasks).',
     inputSchema: schema({ id: taskId }, ['id']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -365,6 +374,7 @@ export const TASK_OPERATIONS = [
     name: 'task.add',
     scheduleAfterWrite: true,
     mcp: 'task_add',
+    group: 'task',
     description: 'Create a one-off task, or a recurring task when --every, --schedule, or --adaptive is set.',
     inputSchema: schema({
       title: text,
@@ -453,6 +463,7 @@ export const TASK_OPERATIONS = [
     name: 'task.update',
     scheduleAfterWrite: true,
     mcp: 'task_update',
+    group: 'task',
     description: 'Update one-off or store-owned recurring task fields.',
     inputSchema: schema({
       id: taskId,
@@ -570,6 +581,7 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.done',
     mcp: 'task_done',
+    group: 'task',
     description: 'Mark a store-owned task done.',
     inputSchema: schema({ id: taskId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
@@ -596,6 +608,7 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.comment',
     mcp: 'task_comment',
+    group: 'task',
     description: 'Comment on a task.',
     inputSchema: schema({ id: taskId, text, author: str('Comment author.') }, ['id', 'text']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -632,6 +645,7 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.pause',
     mcp: 'task_pause',
+    group: 'task',
     description: 'Pause a task (works on store, config, and mod tasks).',
     inputSchema: schema({ id: taskId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -649,6 +663,7 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.resume',
     mcp: 'task_resume',
+    group: 'task',
     description: 'Resume a paused task (works on store, config, and mod tasks).',
     inputSchema: schema({ id: taskId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -667,6 +682,7 @@ export const TASK_OPERATIONS = [
     name: 'task.wake',
     scheduleAfterWrite: true,
     mcp: 'task_wake',
+    group: 'task',
     description: 'Wake an open recurring task now, optionally leaving a reason for its next round.',
     inputSchema: schema({ id: taskId, reason: str('Why it is being woken.') }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
@@ -684,6 +700,7 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.remove',
     mcp: 'task_remove',
+    group: 'task',
     description: 'Remove a store-owned task.',
     inputSchema: schema({ id: taskId }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -699,6 +716,8 @@ export const TASK_OPERATIONS = [
   {
     name: 'task.messages',
     mcp: 'task_messages',
+    group: 'task',
+    view: 'list',
     description: 'List a recurring task conversation.',
     inputSchema: schema({
       id: taskId,
@@ -728,6 +747,7 @@ export const TASK_OPERATIONS = [
     name: 'task.say',
     scheduleAfterWrite: true,
     mcp: 'task_say',
+    group: 'task',
     description: 'Send a message to a recurring task.',
     inputSchema: schema({
       id: taskId,
@@ -759,6 +779,7 @@ export const TASK_OPERATIONS = [
     name: 'task.run',
     scheduleAfterWrite: true,
     mcp: 'task_run',
+    group: 'task',
     description: 'Start a detached recurring task run.',
     inputSchema: schema({ id: taskId, dry_run: bool('Show candidate and prompt only.') }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
