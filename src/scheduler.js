@@ -57,14 +57,14 @@ function countActiveScheduledRuns(config, db, lockOptions = {}) {
   return active.size + db.countLaunchedQueuedAgents();
 }
 
-function launchQueuedAgents(config, db, { spawn = nodeSpawn, env = process.env, stderr, now, maxSlots = null }) {
-  const maxParallel = config.policy?.maxParallelAgents ?? 3;
-  let slots = maxSlots === null
-    ? Math.max(0, maxParallel - db.countLaunchedQueuedAgents())
-    : Math.max(0, maxSlots);
+function launchQueuedAgents(config, db, {
+  spawn = nodeSpawn, env = process.env, stderr, now, queuedAgents = null, maxSlots,
+}) {
+  const slots = Math.max(0, maxSlots);
   if (!slots) return 0;
+  const pending = queuedAgents ? queuedAgents.slice(0, slots) : db.listQueuedAgents({ limit: slots });
   let launched = 0;
-  for (const queued of db.listQueuedAgents({ limit: slots })) {
+  for (const queued of pending) {
     const args = ['--config', config.path, 'agent', queued.options.persona, queued.task, '--run-id', String(queued.run_id)];
     if (queued.options.member) args.push('--member', queued.options.member);
     for (const [key, flag] of [['size', '--size'], ['mode', '--mode'], ['model', '--model'], ['dir', '--dir'], ['attachment', '--attachment']]) {
@@ -98,7 +98,6 @@ function launchQueuedAgents(config, db, { spawn = nodeSpawn, env = process.env, 
       if (!Number.isSafeInteger(child.pid) || child.pid < 1) throw new Error('detached process has no PID');
       child.unref?.();
       db.markQueuedAgentLaunched(queued.run_id, child.pid, now.toISOString());
-      slots -= 1;
       launched += 1;
     } catch (err) {
       fail(err);
@@ -131,17 +130,6 @@ export async function schedulerPass(config, options = {}) {
         db.setMeta('last_tidy_at', nowIso);
       }
     }
-    const lockOptions = options.lock ?? {};
-    const maxParallel = config.policy?.maxParallelAgents ?? 3;
-    // Child agents queued from a sandboxed run are launched by the unsandboxed scheduler.
-    const initialSlots = Math.max(0, maxParallel - countActiveScheduledRuns(config, db, lockOptions));
-    launchQueuedAgents(config, db, {
-      spawn: options.agentSpawn ?? options.spawn,
-      env: options.env,
-      stderr,
-      now,
-      maxSlots: initialSlots,
-    });
 
     // Sync extensions: retry/deliver pending pushes and pull external changes (never blocks the scheduler).
     const syncOpts = {
@@ -166,11 +154,22 @@ export async function schedulerPass(config, options = {}) {
       });
     }
 
-    const availableSlots = Math.max(0, maxParallel - countActiveScheduledRuns(config, db, lockOptions));
-    if (availableSlots <= 0) return 0;
+    const lockOptions = options.lock ?? {};
+    const maxParallel = config.policy?.maxParallelAgents ?? 3;
+    let slots = Math.max(0, maxParallel - countActiveScheduledRuns(config, db, lockOptions));
+    if (slots <= 0) return 0;
 
     const errorBackoffMinutes = config.policy?.errorBackoffMinutes ?? 30;
     const workIntervalMinutes = config.policy?.memberWorkIntervalMinutes ?? 60;
+    const runSpawn = (label, fn) => () => {
+      try {
+        fn();
+        return true;
+      } catch (err) {
+        stderr.write(`${label}: spawn warning: ${err.message}\n`);
+        return false;
+      }
+    };
 
     // 2. Collect due recurring tasks, each guarded by its own lock.
     const dueTasks = [];
@@ -178,41 +177,15 @@ export async function schedulerPass(config, options = {}) {
       if (!isTaskDue(task, now)) continue;
       if (db.isInErrorBackoff('task', task.id, { now: nowIso, baseMinutes: errorBackoffMinutes })) continue;
       if (isLockHeld(path.join(config.logsDir, 'tasks', `${task.id}.lock`), lockOptions)) continue;
-      dueTasks.push({
-        kind: 'task',
-        run: () => {
-          try {
-            if (options.spawnTask) options.spawnTask(config, task.id, false);
-            else spawnTaskRun(config, task.id, { spawn: options.spawn, env: options.env });
-            return true;
-          } catch (err) {
-            stderr.write(`task ${task.id}: spawn warning: ${err.message}\n`);
-            return false;
-          }
-        },
-      });
+      dueTasks.push(runSpawn(`task ${task.id}`, () => (
+        options.spawnTask
+          ? options.spawnTask(config, task.id, false)
+          : spawnTaskRun(config, task.id, { spawn: options.spawn, env: options.env })
+      )));
     }
 
-    // 3. Collect due member shifts, each guarded by its own lock.
-    const dueMembers = [];
-    for (const member of db.listDueMembers({ now: nowIso, workIntervalMinutes, errorBackoffMinutes })) {
-      if (isLockHeld(path.join(config.logsDir, 'members', `${member.id}.lock`), lockOptions)) continue;
-      dueMembers.push({
-        kind: 'member',
-        run: () => {
-          try {
-            if (options.spawnMember) options.spawnMember(config, member.name, false);
-            else spawnMemberRun(config, member.name, { spawn: options.spawn, env: options.env });
-            return true;
-          } catch (err) {
-            stderr.write(`member ${member.name}: spawn warning: ${err.message}\n`);
-            return false;
-          }
-        },
-      });
-    }
-
-    // 4. Collect due team rounds (including daily briefs), each guarded by its own lock.
+    // 3. Collect due team rounds (including daily briefs) and member shifts, each guarded by its own lock.
+    // Owners with an unread incoming user message go into the first-priority bucket ahead of other work.
     const dueTeamsMap = new Map();
     for (const team of db.listDueTeams(nowIso, { errorBackoffMinutes, workIntervalMinutes })) {
       dueTeamsMap.set(team.id, team);
@@ -224,53 +197,97 @@ export async function schedulerPass(config, options = {}) {
         && now.getTime() - Date.parse(lastRun.started_at) < 60 * MINUTES) continue;
       dueTeamsMap.set(team.id, team);
     }
+    const userTeams = [];
     const dueTeams = [];
     for (const team of dueTeamsMap.values()) {
       if (isLockHeld(path.join(config.logsDir, 'teams', `${team.id}.lock`), lockOptions)) continue;
-      dueTeams.push({
-        kind: 'team',
-        run: () => {
-          try {
-            if (options.spawnTeam) options.spawnTeam(config, team.id, false);
-            else spawnTeamRun(config, team.id, { spawn: options.spawn, env: options.env });
-            return true;
-          } catch (err) {
-            stderr.write(`team ${team.id}: spawn warning: ${err.message}\n`);
-            return false;
-          }
-        },
-      });
+      const run = runSpawn(`team ${team.id}`, () => (
+        options.spawnTeam
+          ? options.spawnTeam(config, team.id, false)
+          : spawnTeamRun(config, team.id, { spawn: options.spawn, env: options.env })
+      ));
+      if (db.hasUnreadUserMessage('team', team.id)) userTeams.push(run);
+      else dueTeams.push(run);
     }
 
-    // Dispatch up to availableSlots; when contended, use priority round-robin (tasks -> teams -> members) to avoid starvation.
-    const contended = (dueTasks.length + dueTeams.length + dueMembers.length) > availableSlots;
-    const queues = contended ? [dueTasks, dueTeams, dueMembers] : [dueTasks, dueMembers, dueTeams];
+    const userMembers = [];
+    const dueMembers = [];
+    for (const member of db.listDueMembers({ now: nowIso, workIntervalMinutes, errorBackoffMinutes })) {
+      if (isLockHeld(path.join(config.logsDir, 'members', `${member.id}.lock`), lockOptions)) continue;
+      const run = runSpawn(`member ${member.name}`, () => (
+        options.spawnMember
+          ? options.spawnMember(config, member.name, false)
+          : spawnMemberRun(config, member.name, { spawn: options.spawn, env: options.env })
+      ));
+      if (db.hasUnreadUserMessage('member', member.id)) userMembers.push(run);
+      else dueMembers.push(run);
+    }
+
+    const queuedAgents = db.listQueuedAgents({ limit: slots + 1 });
+    const allDueMembers = [...userMembers, ...dueMembers];
+    const allDueTeams = [...userTeams, ...dueTeams];
+    const totalPending = queuedAgents.length + dueTasks.length + allDueMembers.length + allDueTeams.length;
+    if (totalPending === 0) return 0;
+
+    const rawCursor = Number(db.getMeta(RR_CURSOR_KEY));
+    const storedCursor = Number.isInteger(rawCursor) && rawCursor >= 0 && rawCursor < 3 ? rawCursor : 0;
+
+    if (totalPending <= slots) {
+      launchQueuedAgents(config, db, {
+        spawn: options.agentSpawn ?? options.spawn,
+        env: options.env,
+        stderr,
+        now,
+        queuedAgents,
+        maxSlots: slots,
+      });
+      for (const bucket of [dueTasks, allDueMembers, allDueTeams]) {
+        for (const run of bucket) run();
+      }
+      if (storedCursor !== 0) db.setMeta(RR_CURSOR_KEY, '0');
+      return 0;
+    }
+
+    // 4. Contended pass: user-answering work first (teams before members), never exceeding the global cap.
+    for (const run of [...userTeams, ...userMembers]) {
+      if (slots <= 0) break;
+      if (run()) slots -= 1;
+    }
+    if (slots <= 0) return 0;
+
+    // 5. Launch child agents queued from sandboxed runs with remaining slots.
+    slots -= launchQueuedAgents(config, db, {
+      spawn: options.agentSpawn ?? options.spawn,
+      env: options.env,
+      stderr,
+      now,
+      queuedAgents,
+      maxSlots: slots,
+    });
+    if (slots <= 0) return 0;
+
+    // 6. Dispatch remaining due work: all of it if it fits, or persisted round-robin (tasks -> teams -> members).
+    const queues = [dueTasks, dueTeams, dueMembers];
     let remaining = dueTasks.length + dueTeams.length + dueMembers.length;
     if (remaining === 0) return 0;
 
-    const rawCursor = Number(db.getMeta?.(RR_CURSOR_KEY));
-    const storedCursor = Number.isInteger(rawCursor) && rawCursor >= 0 && rawCursor < queues.length ? rawCursor : 0;
-    let slots = availableSlots;
-    let dispatched = 0;
-    let lastDispatchedIdx = storedCursor;
-
-    if (!contended) {
-      for (const bucket of queues) {
-        for (const item of bucket) {
-          if (item.run()) slots -= 1;
-        }
+    if (remaining <= slots) {
+      for (const bucket of [dueTasks, dueMembers, dueTeams]) {
+        for (const run of bucket) run();
       }
-      if (storedCursor !== 0) db.setMeta?.(RR_CURSOR_KEY, '0');
+      if (storedCursor !== 0) db.setMeta(RR_CURSOR_KEY, '0');
       return 0;
     }
 
     let idx = storedCursor;
+    let dispatched = 0;
+    let lastDispatchedIdx = storedCursor;
     while (slots > 0 && remaining > 0) {
       const bucket = queues[idx];
       if (bucket.length > 0) {
-        const item = bucket.shift();
+        const run = bucket.shift();
         remaining -= 1;
-        if (item.run()) {
+        if (run()) {
           slots -= 1;
           dispatched += 1;
           lastDispatchedIdx = idx;
@@ -280,7 +297,7 @@ export async function schedulerPass(config, options = {}) {
     }
 
     if (dispatched > 0) {
-      db.setMeta?.(RR_CURSOR_KEY, String((lastDispatchedIdx + 1) % queues.length));
+      db.setMeta(RR_CURSOR_KEY, String((lastDispatchedIdx + 1) % queues.length));
     }
 
     return 0;

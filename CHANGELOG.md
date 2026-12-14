@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-14
+
+### Changed
+
+- **`policy.max_parallel_agents` is now a global cap across all runs launched by `serve`.** Queued delegated agents, recurring tasks, member shifts, and team rounds together never exceed `policy.max_parallel_agents` (default `3`, range `1..100`), counting both running rounds and held lock files without double-counting. Agents started directly by a user (`crewboss agent` outside a run or `agent_start` without queueing) are not counted.
+- **User-answering priority and fair scheduling under contention.** When due work exceeds available slots, `serve` dispatches teams (including unread messages in their lead's inbox) and members with unread incoming user messages (`origin = 'user'`) first, then queued delegated agents, and shares any remaining slots via a persisted round-robin (`tasks` → `teams` → `members`) so no work class is starved.
+- **Choosing a value:** because `policy.max_parallel_agents` now covers recurring tasks, member shifts, and team rounds in addition to delegated child agents, set it to the total number of concurrent CLI runners your machine and model quotas can comfortably handle (for example `3`–`5` on a personal machine, or higher on a busy workspace with multiple active teams; raise it if you previously tuned it for delegated agents only).
+
 ## [1.0.1] - 2026-12-14
 
 ### Fixed

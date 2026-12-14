@@ -2648,6 +2648,27 @@ export class Store {
   }
 
   /**
+   * True when an owner has an unread incoming user message (optionally strictly after a timestamp).
+   * For a team, also checks its lead member's inbox because team rounds consume both.
+   */
+  hasUnreadUserMessage(kind, ownerId, { after = null } = {}) {
+    const id = String(ownerId);
+    const afterIso = after instanceof Date ? after.toISOString() : after;
+    const afterClause = afterIso !== null ? ' AND julianday(at) > julianday(?)' : '';
+    const params = afterIso !== null ? [kind, id, afterIso] : [kind, id];
+    const direct = this.db.prepare(`SELECT 1 FROM messages WHERE owner_kind = ? AND owner_id = ?
+      AND direction = 'in' AND origin = 'user' AND read_at IS NULL${afterClause} LIMIT 1`).get(...params);
+    if (direct) return true;
+    if (kind !== 'team') return false;
+    const leadAfterClause = afterIso !== null ? ' AND julianday(msg.at) > julianday(?)' : '';
+    const leadParams = afterIso !== null ? [id, afterIso] : [id];
+    return Boolean(this.db.prepare(`SELECT 1 FROM messages msg
+      JOIN members lead ON lead.id = msg.owner_id AND lead.team_id = ? AND lead.lead = 1
+      WHERE msg.owner_kind = 'member' AND msg.direction = 'in' AND msg.origin = 'user' AND msg.read_at IS NULL${leadAfterClause}
+      LIMIT 1`).get(...leadParams));
+  }
+
+  /**
    * Details when an owner (kind 'team' | 'member' | 'task') is backing off after failed rounds,
    * or null if not currently backing off.
    */
@@ -2667,10 +2688,7 @@ export class Store {
     const nowIso = now instanceof Date ? now.toISOString() : now;
     const failedMs = Date.parse(failedAt);
     if (Date.parse(nowIso) - failedMs >= minutes * 60_000) return null;
-    const woke = this.db.prepare(`SELECT 1 FROM messages WHERE owner_kind = ? AND owner_id = ?
-      AND direction = 'in' AND origin = 'user' AND read_at IS NULL AND julianday(at) > julianday(?) LIMIT 1`)
-      .get(kind, String(ownerId), failedAt);
-    if (woke) return null;
+    if (this.hasUnreadUserMessage(kind, ownerId, { after: failedAt })) return null;
     return {
       kind,
       id: ownerId,

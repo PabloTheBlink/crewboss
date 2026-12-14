@@ -273,3 +273,126 @@ test('a failed spawn does not consume a concurrency slot', async () => {
     db.close();
   }
 });
+
+test('contended pass dispatches user-answering team and member first without exceeding cap or breaking round-robin', async () => {
+  const ws = makeWorkspace({ policy: { max_parallel_agents: 2 } });
+  const config = loadConfig(ws.configPath);
+  const db = openStore(ws.root);
+  const now = '2026-12-14T10:00:00.000Z';
+  const earlier = '2026-12-14T09:59:00.000Z';
+  const clock = () => Date.parse(now);
+  try {
+    const teamOther = db.createTeam({ name: 'Alpha' }, earlier);
+    const teamUser = db.createTeam({ name: 'Support' }, now);
+    const taskOwner = db.createMember({ name: 'TaskOwner' }, earlier);
+    const memberA = db.createMember({ name: 'WorkerA', team_id: teamOther.id }, earlier);
+    const memberB = db.createMember({ name: 'WorkerB', team_id: teamUser.id }, now);
+
+    const t1 = db.createTask({ title: 'Task 1', member_id: taskOwner.id, recurrence: 'every_minutes', every_minutes: 10, next_check_at: earlier }, { now: earlier });
+    db.deliver('team', teamOther.id, { direction: 'in', kind: 'message', origin: 'system', text: 'wake alpha', at: earlier });
+    const userMsg = db.deliver('team', teamUser.id, { direction: 'in', kind: 'message', origin: 'user', text: 'hello support', at: now });
+    db.createTask({ title: 'Work A', member_id: memberA.id }, { now: earlier });
+    db.createTask({ title: 'Work B', member_id: memberB.id }, { now });
+
+    const launched = [];
+    const passOpts = {
+      store: db,
+      clock,
+      stderr: sink(),
+      syncExtensions: {},
+      spawnTask: (_cfg, id) => launched.push(`task:${id}`),
+      spawnTeam: (_cfg, id) => launched.push(`team:${id}`),
+      spawnMember: (_cfg, name) => launched.push(`member:${name}`),
+    };
+
+    // Pass 1: contended (5 due items, cap 2) -> user-answering team goes first; round-robin gives remaining slot to task.
+    await schedulerPass(config, passOpts);
+    assert.deepEqual(launched, [`team:${teamUser.id}`, `task:${t1.id}`]);
+
+    // Mark the user message read so Support is no longer due -> round-robin continues at teams -> members.
+    db.markMessagesRead([userMsg.id], now);
+    launched.length = 0;
+    await schedulerPass(config, passOpts);
+    assert.deepEqual(launched, [`team:${teamOther.id}`, 'member:WorkerA']);
+
+    // Pass 3: user sends a direct message to WorkerB -> WorkerB jumps ahead of round-robin (which is back at tasks).
+    const memberUserMsg = db.deliver('member', memberB.id, { direction: 'in', kind: 'message', origin: 'user', text: 'quick question', at: now });
+    launched.length = 0;
+    await schedulerPass(config, passOpts);
+    assert.deepEqual(launched, ['member:WorkerB', `task:${t1.id}`]);
+    db.markMessagesRead([memberUserMsg.id], now);
+  } finally {
+    db.close();
+  }
+});
+
+test('team whose lead received a user message waits when all slots are busy and is first in line on the next pass', async () => {
+  const ws = makeWorkspace({ policy: { max_parallel_agents: 2 } });
+  const config = loadConfig(ws.configPath);
+  const db = openStore(ws.root);
+  const now = '2026-12-14T10:00:00.000Z';
+  const earlier = '2026-12-14T09:59:00.000Z';
+  const clock = () => Date.parse(now);
+  try {
+    const team = db.createTeam({ name: 'Support', lead: 'LeadAlice' }, earlier);
+    const lead = db.getTeamLead(team.id);
+    const m1 = db.createMember({ name: 'Worker1', team_id: team.id }, earlier);
+    const m2 = db.createMember({ name: 'Worker2', team_id: team.id }, earlier);
+    const m3 = db.createMember({ name: 'Worker3', team_id: team.id }, now);
+
+    db.createTask({ title: 'Shift 1', member_id: m1.id }, { now: earlier });
+    db.createTask({ title: 'Shift 2', member_id: m2.id }, { now: earlier });
+    db.createTask({ title: 'Shift 3', member_id: m3.id }, { now });
+
+    // Simulate 2 active non-user member shifts filling all slots, plus round-robin pointing at members (index 2).
+    const releaseM1 = acquireLock(path.join(config.logsDir, 'members', `${m1.id}.lock`), { pid: process.pid });
+    const releaseM2 = acquireLock(path.join(config.logsDir, 'members', `${m2.id}.lock`), { pid: process.pid });
+    db.setMeta('scheduler_rr_cursor', '2');
+
+    // Deliver a user message directly to the team lead's inbox, and also queue a delegated child agent.
+    db.deliver('member', lead.id, { direction: 'in', kind: 'message', origin: 'user', text: 'urgent user question', at: now });
+    const parent = db.startRun({ kind: 'agent', name: 'caller' });
+    db.reserveQueuedAgent({ name: 'dev', task: 'background child', options: { persona: 'dev' }, notify: `run:${parent}` });
+
+    const launched = [];
+    const agentCalls = [];
+    const agentSpawn = (...args) => {
+      agentCalls.push(args);
+      const child = new EventEmitter();
+      child.pid = 6000 + agentCalls.length;
+      child.unref = () => {};
+      return child;
+    };
+    const passOpts = {
+      store: db,
+      clock,
+      stderr: sink(),
+      syncExtensions: {},
+      lock: { isAlive: (pid) => pid === process.pid },
+      agentSpawn,
+      spawnTask: (_cfg, id) => launched.push(`task:${id}`),
+      spawnTeam: (_cfg, id) => launched.push(`team:${id}`),
+      spawnMember: (_cfg, name) => launched.push(`member:${name}`),
+    };
+
+    try {
+      // Pass 1: all 2 slots are occupied by non-user member shifts -> cap is never exceeded, team waits.
+      await schedulerPass(config, passOpts);
+      assert.deepEqual(launched, []);
+      assert.equal(agentCalls.length, 0);
+
+      // Pass 2: one member shift finishes -> 1 slot opens -> user-answering team goes first (ahead of member shifts & queued agents).
+      releaseM1?.();
+      await schedulerPass(config, passOpts);
+      assert.deepEqual(launched, [`team:${team.id}`]);
+      assert.equal(agentCalls.length, 0);
+      // Round-robin cursor was preserved because the single slot went to user-priority work.
+      assert.equal(db.getMeta('scheduler_rr_cursor'), '2');
+    } finally {
+      releaseM1?.();
+      releaseM2?.();
+    }
+  } finally {
+    db.close();
+  }
+});
