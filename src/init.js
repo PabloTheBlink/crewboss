@@ -137,8 +137,8 @@ function listedModel(binary, { spawn, clock, cwd, env, preferFree = false }) {
   });
 }
 
-function appendIgnores(file, io) {
-  const wanted = ['.crewboss/', 'logs/crewboss/'];
+function appendIgnores(file, io, logsIgnore = 'logs/crewboss/') {
+  const wanted = ['.crewboss/', ...(logsIgnore ? [logsIgnore] : [])];
   const old = io.existsSync(file) ? io.readFileSync(file, 'utf8') : '';
   const existing = new Set(old.split(/\r?\n/).map((line) => line.trim()));
   const missing = wanted.filter((line) => !existing.has(line));
@@ -423,10 +423,16 @@ export async function initWorkspace({
   writeStarter('agents/dev.md', DEV_PERSONA);
   writeStarter('skills/remember/SKILL.md', REMEMBER_SKILL);
 
-  if (appendIgnores(path.join(root, '.gitignore'), io)) written.push('.gitignore');
+  let config = loadConfig(configPath);
+  io.mkdirSync(config.logsDir, { recursive: true });
+
+  const relLogs = path.relative(root, config.logsDir);
+  const logsIgnore = relLogs && !relLogs.startsWith('..') && !path.isAbsolute(relLogs)
+    ? `${relLogs.split(path.sep).join('/')}/`
+    : null;
+  if (appendIgnores(path.join(root, '.gitignore'), io, logsIgnore)) written.push('.gitignore');
   else skipped.push('.gitignore');
 
-  let config = loadConfig(configPath);
   const panelUrl = panelBaseUrl(config.server);
 
   // Create the default team (with assistant lead) and initial owner user without touching existing data.

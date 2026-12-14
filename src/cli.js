@@ -1,5 +1,6 @@
 /** Command-line entry point for the `crewboss` binary. */
 import { spawn as nodeSpawn } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -21,7 +22,9 @@ import { exposureWarning, startServer } from './server.js';
 import { resolveNotify } from './session.js';
 import { isRecurringTask, NOTIFY_KINDS, openStore } from './store.js';
 
-export const USAGE = `usage: crewboss [--config PATH] <command> ...
+const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
+export const USAGE = `usage: crewboss [--config PATH] [--version|-v] <command> ...
 
 cli-only commands (local process, hooks, or service lifecycle; not in MCP or HTTP):
   init [--dir DIR] [--team NAME] [--goal TEXT] [--user NAME] [--channel SOURCE] [--install] [--interactive|-i] [--force] [--json]
@@ -91,6 +94,7 @@ function parseGlobal(argv) {
   while (args.length && args[0].startsWith('-')) {
     const arg = args.shift();
     if (arg === '-h' || arg === '--help') return { help: true };
+    if (arg === '-v' || arg === '--version') return { version: true };
     if (arg === '--config') {
       configPath = args.shift();
       if (!configPath) throw new UsageError('--config needs a path');
@@ -307,7 +311,7 @@ function untilStopped() {
 
 function parseCommand(argv) {
   const global = parseGlobal(argv);
-  if (global.help) return global;
+  if (global.help || global.version) return global;
   if (!global.command) throw new UsageError('missing command');
   const op = parseCliOperation(global.command, global.rest, { extraGroupActions: EXTRA_GROUP_ACTIONS });
   if (op) return { ...global, ...op };
@@ -439,6 +443,10 @@ export async function main(argv, {
   }
   if (parsed.help) {
     stdout.write(USAGE);
+    return 0;
+  }
+  if (parsed.version) {
+    stdout.write(`${VERSION}\n`);
     return 0;
   }
   if (parsed.command === 'presence') {

@@ -58,6 +58,16 @@ test('usage errors exit 2', async () => {
   }
 });
 
+test('--version and -v print package.json version and exit 0', async () => {
+  const expected = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  for (const flag of ['--version', '-v']) {
+    const { code, out, err } = await run([flag]);
+    assert.equal(code, 0);
+    assert.equal(out, `${expected}\n`);
+    assert.equal(err, '');
+  }
+});
+
 test('--help prints usage and separates cli-only commands from registry commands', async () => {
   const { code, out } = await run(['--help']);
   assert.equal(code, 0);

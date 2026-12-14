@@ -415,3 +415,32 @@ test('init creates .gitignore, appends only missing lines, and supports --dir', 
   assert.equal((await run(['--dir', 'new/workspace', '--force'], { cwd, found: ['claude'] })).code, 0);
   assert.equal(fs.readFileSync(path.join(ws, '.gitignore'), 'utf8'), 'node_modules/\n.crewboss/\nlogs/crewboss/\n');
 });
+
+test('init creates logs_dir so every non-service doctor check passes immediately', async () => {
+  const cwd = tmpDir();
+  const unitDir = tmpDir();
+  const result = await run([], { cwd, found: ['claude'] });
+  assert.equal(result.code, 0, result.err);
+  assert.ok(fs.statSync(path.join(cwd, 'logs/crewboss')).isDirectory());
+  assert.match(result.out, /1\. Run `crewboss serve` \(or `crewboss install`\)/);
+
+  const stdout = sink();
+  const stderr = sink();
+  const doctorCode = await main(['doctor', '--json'], {
+    cwd,
+    env: { PATH: '', USER: 'tester' },
+    stdout,
+    stderr,
+    which: async (tool) => (tool === 'claude' ? '/fake/claude' : null),
+    platform: 'linux',
+    unitDir,
+  });
+  assert.equal(doctorCode, 1, 'service and serve checks fail until install/serve runs');
+  const report = JSON.parse(stdout.text());
+  const byName = Object.fromEntries(report.checks.map((c) => [c.check, c]));
+  for (const name of ['config', 'runners', 'mods', 'skills', 'store_integrity', 'schema_version', 'logs_dir']) {
+    assert.equal(byName[name]?.ok, true, `expected ${name} ok: ${JSON.stringify(byName[name])}`);
+  }
+  assert.equal(byName.service.ok, false);
+  assert.equal(byName.serve.ok, false);
+});

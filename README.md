@@ -1,170 +1,212 @@
 # crewboss
 
-Run a crew of AI agents as a real work team, on the cheapest model that still has quota.
-
-![crewboss: orchestrate several AI coding agents, route each task to the cheapest available model, extend it with mods such as the 3D office](docs/banner.webp)
+![crewboss: orchestrate several AI coding agents, route each task to the cheapest available model, extend it with mods](docs/banner.webp)
 
 [![CI](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/crewboss)](https://www.npmjs.com/package/crewboss) [![License: MIT](https://img.shields.io/github/license/PabloTheBlink/crewboss)](#license)
 
-crewboss models **teams** (a department with a goal), **members** (persistent employees with a role, memory, and inbox), **tasks** (one-off or recurring work), and **shifts** (the work session that handles a member’s due task). Watches are cheap shell sensors that can supply a team metric. Everything lives in one local SQLite file — no account or remote server required — with optional **sync extensions** to mirror or import tasks and reports in an external tracker, a JSON API (`serve`), and an MCP server (`mcp`).
-
-- **Spend less:** a member's role picks a model tier. crewboss tries candidates cheapest first, skips paid models unless you pass `--allow-paid`, skips models your quota plugin marks exhausted, and tries the next candidate if one fails at startup.
-- **Proactive by design:** each team's lead reviews progress, checks its metric, and creates or reassigns tasks on its own — it manages the team toward its goal instead of doing all the work itself.
-- **Talk while it works:** members and leads send questions with `notify`/`say`; follow live output in `run log` / the web panel, resume the same runner session across `claude`, `codex`, `opencode`, and `agy`, or stop and steer active runs (`run stop`, `run steer`).
-- **Track what it costs:** every run records token usage, actual model, and USD cost (from the CLI or your `prices` table); inspect totals with `usage summary`, `status`, and the panel's Usage page.
-- **Keep it local:** runs, tasks, reports, and memory live in one SQLite file.
-- **Plug in your tools:** different agent CLIs, sync extensions, quota checks, channels, offices (UIs), and mods.
+crewboss is a self-hosted, zero-dependency orchestrator that turns the AI coding CLIs you already have (`claude`, `codex`, `opencode`, `agy`) into a personal assistant and a team of agents you can talk to from a built-in web panel or a chat channel, with persistent memory, recurring schedules, human approvals, and token/cost tracking in a single local SQLite store.
 
 ## Requirements
 
-- **Node.js 22.13 or later.**
-- **At least one agent CLI**, installed and signed in: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`), [agy](https://www.npmjs.com/package/agy) (`agy`), or [opencode](https://opencode.ai/docs/) (`opencode`). crewboss runs them for you; it does not replace them.
-- **Linux (systemd) or macOS (launchd)**, only if you want crewboss's background scheduler (`crewboss install`). Anywhere else, run `crewboss serve` under your own process supervisor.
+- **Node.js >= 22.13** (uses built-in `node:sqlite`; zero runtime or dev dependencies).
+- **At least one supported AI coding CLI**, installed and signed in on your machine:
+  [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`),
+  [Codex](https://github.com/openai/codex) (`codex`),
+  [opencode](https://opencode.ai/docs/) (`opencode`), or
+  [agy](https://www.npmjs.com/package/agy) (`agy`).
+- **Linux (`systemd`) or macOS (`launchd`)** if you want `crewboss install` to manage the background service. On other platforms, run `crewboss serve` under your own process supervisor.
 
 ## Quick start
 
 ```bash
-npx crewboss init
-crewboss serve
+npm install -g crewboss
+mkdir my-assistant && cd my-assistant
+crewboss init
+crewboss install    # or run `crewboss serve` in the foreground
 ```
 
-`crewboss init` sets up a working personal assistant in one command:
+`crewboss init` bootstraps a working workspace in one command:
 
-- detects your installed agent CLIs and writes `crewboss.json` (with `tiers`, `server` defaults, and `skills_dir: "skills"`);
-- creates starter roles `agents/assistant.md` (with the `remember` skill) and `agents/dev.md`, plus `skills/remember/SKILL.md`;
-- creates the `Assistant` team (`--team`, `--goal`) with a single lead member using the `assistant` role;
-- creates your first `owner` user (`--user`, defaulting to your OS username) and prints its one-time API token plus a first-login panel URL (`http://127.0.0.1:4317/?token=...`).
+- detects installed CLIs and builds model `tiers` in `crewboss.json` (plus `server` defaults and `skills_dir: "skills"`);
+- creates starter roles (`agents/assistant.md`, `agents/dev.md`), the starter skill (`skills/remember/SKILL.md`), `logs/crewboss/`, and `.gitignore` entries;
+- creates the default `Assistant` team and lead member;
+- creates your first `owner` user and prints its one-time API token and first-login URL (`http://127.0.0.1:4317/?token=...`).
 
-Open the printed panel URL in your browser and start talking to **Assistant** in **Conversation** right away. Useful flags: `--interactive` (`-i`) for guided prompts, `--channel <git-url>` to install and activate a channel mod in the same step, `--install` to install the background service, `--json` for a machine-readable summary, and `--force` to overwrite an existing `crewboss.json` without touching stored data.
-
-To install globally:
+Real flags for `crewboss init`:
 
 ```bash
-npm install -g crewboss
-crewboss --help
+crewboss init [--dir DIR] [--team NAME] [--goal TEXT] [--user NAME] \
+              [--channel SOURCE] [--install] [--interactive|-i] [--force] [--json]
 ```
 
-## End-to-end example: a team with a recurring task, synced to a local tracker
+Open the printed URL in your browser and start talking to **Assistant** in **Conversation**. Check workspace health any time with `crewboss doctor` and `crewboss status`.
 
-This walks through everything in one go: a team with two members, a recurring task, and a `sync` extension that mirrors tasks and reports to plain files. Run it from an empty folder.
+### Remote access behind an authenticating reverse proxy
 
-### 1. Configure
+`serve` binds to `127.0.0.1:4317` by default and validates `Host` and `Origin` headers. To expose the panel remotely through a reverse proxy on the same machine (for example Tailscale Serve, Caddy, or nginx with SSO):
+
+1. Set `server.public_url` (and optionally `server.trusted_identity_header`) in `crewboss.json`:
+
+   ```json
+   {
+     "server": {
+       "host": "127.0.0.1",
+       "port": 4317,
+       "public_url": "https://crewboss.example.net",
+       "trusted_identity_header": "X-Auth-User"
+     }
+   }
+   ```
+
+   `trusted_identity_header` is **only** honoured when the TCP peer is loopback (`127.0.0.0/8`, `::1`, or IPv4-mapped loopback). For Tailscale Serve, use `"Tailscale-User-Login"`.
+
+2. Map the proxy header value to a crewboss user:
+
+   ```bash
+   crewboss user identity-add alice proxy:alice@example.net
+   ```
+
+3. Restart the service (`crewboss install` or restart `crewboss serve`). Requests from the loopback proxy with `X-Auth-User: alice@example.net` authenticate automatically as `alice`. Without a trusted header, users sign in with their per-user token (`/?token=...` or the login screen).
+
+## Concepts
+
+- **Teams** — departments with a `goal`, an optional headline metric, one lead member, teammates, and one conversation thread with you (`crewboss team add`).
+- **Members** — persistent agents with a persona role, their own memory, inbox, and task queue (`crewboss member add`). Leads review progress daily (`brief_at`) and plan or reassign work; non-lead members escalate to their lead.
+- **Tasks** — one-off tasks (`--project`, `--member`) and recurring tasks (`--schedule "<OnCalendar>"`, `--every N`, or `--adaptive`) stored in one SQLite table (`crewboss task add`).
+- **Shifts** — a work round where a member reads its inbox, picks the highest-priority open or due task, runs the cheapest available model in its tier (with startup fallback), logs output, updates memory, and posts results.
+- **Watches** — cheap read-only shell commands run on an interval (`crewboss watch add`); when output changes they wake the team lead with the diff. One watch per team can be marked `--metric` as the team's headline KPI.
+- **Memory and durable rules** — scoped notes (`global`, `team:<id>`, `member:<id>`, `persona:<name>`, `project:<id>`, `task:<id>`) injected into prompts up to `memory_max_bytes`. Notes or user messages starting with `RULE:`, `PREFERENCE:`, `APPROVED:`, or `DENIED:` are durable rules and are always injected ahead of ordinary notes.
+- **Personas** — Markdown files in `agents/` (or mods) with YAML front matter (`name`, `size`, `mode`, `dir`, `skills`, `allowed_tools`, `disallowed_tools`, `approval`) and an instruction body.
+- **Skills** — folders `<skills_dir>/<name>/SKILL.md` (with front matter `name` matching the folder and a `description`) plus optional supporting files. Prompts inject a progressive-disclosure `# Skills` index (name, description, absolute path) without inlining bodies. Inspect them with `crewboss skill list` and `crewboss skill show <name>`.
+
+For the complete specification (store schema, routing, policy knobs, sync/quota plugins, team export/import), see [CLAUDE.md](CLAUDE.md).
+
+## Talking to crewboss
+
+- **Web panel (`/`)**: served directly by `crewboss serve`, generated from `GET /api/schema` and updated live over `GET /api/stream` (SSE). Purpose-built views:
+  - **Conversation**: team threads and 24-hour interactive session threads, team header (goal, metric, today's completed member work, inline role proposal Approve/Reject, pause/resume), question Yes/No buttons, live approval banners, Stop buttons, Activity toggle, and composer syntax (`plain text`, `@Member`, `@Team`, `@persona`, `@persona#id`).
+  - **Approvals**: pending and historical approval requests with Approve/Deny and optional note.
+  - **Runs**: live-tailed `agent.log`, `prompt.txt`, `answer.md`, token usage and USD cost, **Stop** (`run stop`), **Steer** (`run steer`), and reply/resume (`say`).
+  - **Usage**: token and USD cost totals grouped by `tool`, `model`, `member`, `team`, or `persona` (using CLI-reported cost or your `prices` table).
+  - **Users** (owner): create users, rotate tokens, change roles, and manage external identities.
+  - **Config** (owner) and **Mods** (owner): validated JSON editor and two-step plan/apply mod management, plus embedded mod UIs at `/mods/<mod>/`.
+- **Chat channel mods**: any chat platform (Telegram, Discord, Slack, Matrix, etc.) plugs in as a mod — a git repository with a `crewboss-mod.json` declaring `channels`. `serve` spawns and supervises activated channels over newline-delimited JSON on stdin/stdout, delivering team messages, run events, and approval requests and routing replies back with sender identity verification.
+- **CLI**: every registry operation is available from the terminal (`crewboss --help`, `crewboss team say`, `crewboss run stop`, `crewboss run steer`, `crewboss usage summary`, `crewboss approval answer`, `crewboss doctor`, `crewboss --version`). Local CLI always runs as `owner`.
+- **MCP**: `crewboss mcp [--user NAME | --token TOKEN]` exposes the same operations over stdio JSON-RPC 2.0, filtered to the chosen user's role (`owner` by default; also supports `CREWBOSS_MCP_USER` / `CREWBOSS_MCP_TOKEN`).
+
+## Safety
+
+### Users and roles
+
+There is no anonymous HTTP access anywhere (even on loopback), except `GET /health` and the login page assets. Every user has one of three roles (`read` < `operator` < `owner`):
+
+- `read` — read-only queries (`status`, `doctor`, `team list|show|overview`, `runs list`, `run show|log`, `usage summary`, `whoami`, etc.).
+- `operator` — everyday operations (`team say`, `task add|done`, `run start|stop|steer`, `approval answer`, `proposal approve|reject`, etc.).
+- `owner` — administrative operations (`config set`, all `mod *` commands, all `user *` commands).
+
+API tokens are 32-byte random secrets stored only as SHA-256 hashes and verified in constant time. Every authenticated write records the user's name as author or decider.
+
+### Approvals
+
+Configure tool/command patterns requiring human sign-off in `policy.approval` (global), persona front matter (`approval:`), `member add/update --approval`, or recurring tasks (`approval:`):
 
 ```json
 {
-  "tiers": {
-    "small":  [{"tool": "claude", "model": "haiku"}],
-    "medium": [{"tool": "claude", "model": "sonnet"}],
-    "large":  [{"tool": "claude", "model": "opus", "paid": true}]
-  },
-  "server": {"host": "127.0.0.1", "port": 4317, "public_url": null},
-  "sync": [{"type": "file", "dir": "reports"}]
-}
-```
-
-Candidates marked `"paid": true` are only used with `--allow-paid`. The `file` sync extension mirrors every task to `reports/tasks.json` and writes each report under `reports/<source>/`; swap it for `{"type": "command", "command": [...]}` to talk to a real tracker (Jira, Linear, your own API) without changing anything else.
-
-### 2. Create a role and skills
-
-A role is who a member is and how it works. Create `agents/dev.md`:
-
-```markdown
----
-name: dev
-size: medium
-skills:
-  - remember
-dir: .
----
-You are a careful developer. Make small, focused changes, run the existing tests,
-and list the tests you ran in your final answer. Do not commit.
-```
-
-`size` picks the model tier, `dir` is the folder the member works in, and `skills` lists skill names resolved from `skills_dir` (default `skills/`) or installed mods (`<mod>/<skill>`). Each skill is a folder containing `SKILL.md` (with `name` matching the folder and a short `description`) plus any supporting files; prompts list each skill's name, description, and `SKILL.md` path for progressive disclosure without inlining its body. Inspect available skills with `crewboss skill list` and `crewboss skill show <name>`.
-
-### 3. Create the team and its members
-
-```bash
-crewboss team add Platform --goal "Keep the app healthy and shipping" --lead Alice --lead-role dev
-crewboss member add Bob --team Platform --role dev
-```
-
-`Platform` now has a lead, Alice, who talks to you in the team's own conversation thread, and a teammate, Bob.
-
-### 4. Give the team a recurring task
-
-```bash
-crewboss task add "Dependency audit" --member Alice --schedule "Mon *-*-* 09:00:00" \
-  --goal "Check for outdated or vulnerable dependencies and open a task for anything that needs action" \
-  --project PROJ
-```
-
-This runs every Monday at 09:00; findings become tasks in `PROJ` (mirrored by the `file` sync extension) and a report under `reports/`. Add `--adaptive` instead of `--schedule` to let the task choose its own cadence, or `--every 30` for a fixed interval in minutes.
-
-### 5. Run it
-
-```bash
-crewboss team run Platform --dry-run   # see the prompt and chosen model without launching anything
-crewboss team run Platform             # Alice's round: reviews the team, checks in on Bob, reports back
-crewboss task run <id>                 # run the dependency audit now instead of waiting for Monday
-crewboss events --follow               # watch for questions while agents work
-```
-
-Message the team directly at any time — `crewboss team say Platform "What shipped this week?"` wakes Alice's team round immediately — and hand Bob a task with `crewboss task add "<title>" --project PROJ --member Bob`.
-
-### 6. Create your owner user and run it continuously
-
-```bash
-crewboss user add alice --role owner   # save the printed one-time API token
-crewboss install                       # Linux (systemd) or macOS (launchd): installs one always-on `serve` service
-```
-
-Every HTTP/API request requires authentication (even on loopback, except `/health` and static login assets) — either a per-user `Authorization: Bearer <token>` / session cookie (paste your token on the login screen or open `/?token=<token>` once) or a loopback reverse proxy header (`server.trusted_identity_header`) mapped to `proxy:<value>` via `crewboss user identity-add`. The local CLI always acts as `owner`.
-
-`serve` checks due work at startup and every 60 seconds, expires timed-out approvals, and wakes immediately after API writes that create work. It also supervises activated mod services and channels, delivers outbound messages and approval requests every 2 seconds, and runs configured task tidy daily at 07:00 local. Task, member, team, and queued-agent rounds stay detached so a serve restart does not interrupt them. Use `crewboss status`, `crewboss usage summary`, and `crewboss doctor` to inspect serve health, today's usage/cost, and workspace diagnostics; the HTTP API also exposes `/api/schema` (derived from the operations registry, including per-operation roles), `/api/stream` (live SSE for messages, runs, deliveries, approvals, and throttled `run_output`), `/api/approvals`, `/api/users`, `/api/usage`, `/api/config`, `/api/mods`, and `/api/runs/:id/{log,stop,steer}`.
-
-Open `<url>/` in your browser and sign in with your user token to use the built-in web panel — including role-aware navigation, the mobile-friendly **Conversation** view (team and 24-hour interactive session threads, team overview header with metrics, daily member progress, inline role proposal approval, live approval banners, pause/resume, Stop buttons on active runs, live SSE updates, and `@Member` / `@persona` / `@persona#id` composer syntax), **Approvals** queue, **Users** management (owner only), Overview diagnostics, live-tailed Run logs (with Stop, Steer, and cost details), Usage & Cost breakdown, Config editor, and Mods manager. Activate any mod's UI with `"mods": {"<mod>": {"ui": true}}` to mount it at `/mods/<mod>/` and open it right inside the panel navigation.
-
-## Mods: a tiny channel
-
-Put this manifest in `.crewboss/mods/echo/crewboss-mod.json` and the script beside it:
-
-```json
-{"name":"echo","channels":[{"name":"stdout","command":["node","./channel.mjs"]}]}
-```
-
-```js
-// channel.mjs: log outbound messages & approval requests to stderr.
-// Inbound `message` and `call` frames MUST include `from: { id, name }`,
-// mapped to a crewboss user via `crewboss user identity-add <user> echo-stdout:<id>`.
-import readline from 'node:readline';
-for await (const line of readline.createInterface({ input: process.stdin })) {
-  const request = JSON.parse(line);
-  if (request.type === 'send') {
-    process.stderr.write(`${request.message.text}\n`);
-    process.stdout.write(`${JSON.stringify({ type: 'sent', id: request.id, ref: null })}\n`);
-  } else if (request.type === 'event' && request.event?.kind === 'approval_requested') {
-    process.stderr.write(`APPROVAL ${request.event.ref}: ${request.event.action} [${request.event.choices.join('/')}]\n`);
+  "policy": {
+    "approval": ["Bash(git push:*)", "Bash(rm:*)"],
+    "approval_timeout_minutes": 30
   }
 }
 ```
 
-Activate it with `"mods": {"echo": {"channels": ["stdout"]}}` in `crewboss.json`, and map each channel sender with `crewboss user identity-add <user> echo-stdout:<sender-id>`. Replies to approval events can be sent either as `{"type":"message","id":1,"from":{"id":"<sender-id>","name":"Alice"},"reply_to":"approval:<id>","text":"Yes"}` or as a `call` to `approval_answer`. Channel stdout carries protocol JSON only; stderr goes to the channel log.
+When an action matches, crewboss creates a pending approval request, notifies the web panel and active channels with **Yes/No** actions, and blocks until an `operator`/`owner` answers (or denies automatically on timeout).
 
-## Everything else
+### Tool restrictions and sandbox modes per runner
 
-The full contract — every command, the configuration reference, the mod and plugin formats, the store schema, policy knobs, exporting and importing a team, and the proactive-lead and memory/role-proposal behaviors — is documented in [CLAUDE.md](CLAUDE.md), which this README does not duplicate.
+Personas and recurring tasks can set `mode: read | write`, `allowed_tools`, `disallowed_tools`, and `approval`. Each runner enforces them as natively as its CLI allows, emitting per-pattern warnings in `agent.log` only for patterns it cannot express:
 
-## Development
+| Runner | `mode: read` vs `write` sandbox | Tool lists (`allowed_tools` / `disallowed_tools`) | Approvals (`approval`) |
+|---|---|---|---|
+| `claude` | `--permission-mode plan` vs `acceptEdits` | **Native** (`tool`, `bash_prefix`, `mcp_tool`) via `--allowedTools` / `--disallowedTools` | **Native** via `--mcp-config` (`crewboss mcp --permission-prompt`), `--permission-prompt-tool`, and `--settings` `permissions.ask` |
+| `opencode` | `--agent plan` vs `--auto` | **Native** (`tool`, `bash_prefix`) via `OPENCODE_CONFIG_CONTENT` `permission` rules | **Instruction** (`crewboss approval request` in prompt) |
+| `agy` | `--sandbox` (+ `--mode plan`) vs `--mode accept-edits` / `--dangerously-skip-permissions` | **Native** (`bash_prefix`, `write_sandbox`) via `--settings` `command(...)` rules and read-only sandbox when `Edit`+`Write` are disallowed | **Instruction** (`crewboss approval request` in prompt) |
+| `codex` | `-s read-only` vs `-s workspace-write` | **Native partial** (`write_sandbox`, `shell_toggle`, `bash_prefix_deny`) via `-s read-only`, `-c features.shell_tool=false`, and per-run `$CODEX_HOME/rules/crewboss.rules` Starlark `prefix_rule` | **Instruction** (`crewboss approval request` in prompt) |
+
+All four runners support session resume, live output streaming, `run stop`, `run steer`, and token usage tracking (`claude` and `opencode` report USD cost directly; `codex` and `agy` compute cost from your `prices` table).
+
+## Mods
+
+A mod is a Git repository installed under `.crewboss/mods/<name>/` with a `crewboss-mod.json` manifest. A mod can declare any combination of:
+
+- `personas` — directory of `.md` role files (referenced as `<name>` or `<mod>/<name>`).
+- `skills` — directory of `<skill>/SKILL.md` folders (referenced as `<skill>` or `<mod>/<skill>`).
+- `tasks` — recurring task definitions (activated via `mods.<mod>.tasks`).
+- `services` — long-running background commands supervised by `serve` (`mods.<mod>.services`).
+- `channels` — two-way chat bridges supervised by `serve` (`mods.<mod>.channels`).
+- `ui` — static web folder with `index.html`, mounted at `/mods/<mod>/` inside the panel (`mods.<mod>.ui: true`).
+
+Manage mods from CLI (or the panel's **Mods** page):
+
+```bash
+crewboss mod search [query]
+crewboss mod add <git-url> [--ref REF] [--yes]
+crewboss mod update <name> [--ref REF] [--yes]
+crewboss mod remove <name> [--yes]
+crewboss mod install
+```
+
+### Example mod manifest
+
+```json
+{
+  "name": "my-chat",
+  "description": "Bridge a chat platform to crewboss",
+  "personas": "personas",
+  "skills": "skills",
+  "channels": [
+    { "name": "bot", "description": "Chat bot bridge", "command": ["node", "./bot.js"] }
+  ],
+  "ui": "web"
+}
+```
+
+Activate only what you want in `crewboss.json`:
+
+```json
+{
+  "mods": {
+    "my-chat": {
+      "source": "https://github.com/example/crewboss-my-chat",
+      "commit": "<40-char-sha>",
+      "channels": ["bot"],
+      "ui": true
+    }
+  }
+}
+```
+
+### Channel protocol in brief
+
+`serve` spawns each active channel with `cwd` = workspace root, `CREWBOSS_CONFIG`, `CREWBOSS_MOD_DIR`, and `CREWBOSS_CHANNEL=<mod>-<channel>`, sending stderr to `<logs_dir>/channels/<mod>-<channel>.log`. Stdin and stdout carry one JSON object per line:
+
+- **core → channel**: `{"type":"send","id":1,"message":{...}}` (reply with `{"type":"sent","id":1,"ref":"<remote-id>"}` or `{"type":"error","id":1,"error":"..."}`), and `{"type":"event","event":{...}}` (run events and `approval_requested`).
+- **channel → core**: `{"type":"message","id":1,"from":{"id":"<sender-id>","name":"<display>"},"text":"...","reply_to":null,"target":{"team":"Assistant"}}` or `{"type":"call","id":2,"from":{...},"operation":"<mcp_name>","input":{...}}` (reply `{"type":"result","id":...,"result":...}` or `"error"`).
+
+Every inbound `message` and `call` must include `from: {id, name}`; map senders with `crewboss user identity-add <user> <mod>-<channel>:<sender-id>`. See [Canales de mods in CLAUDE.md](CLAUDE.md#canales-de-mods) for the full protocol.
+
+## Configuration, upgrading, and development
+
+- **Full specification and configuration reference**: [CLAUDE.md](CLAUDE.md).
+- **Upgrading from 0.5.0 to 1.0.0**: [docs/migrating-to-1.0.md](docs/migrating-to-1.0.md) (step-by-step guide covering database backups, config changes, auth, skills, panel, and channel mod migration).
+- **Release notes**: [CHANGELOG.md](CHANGELOG.md).
+
+Run the test suite locally:
 
 ```bash
 git clone https://github.com/PabloTheBlink/crewboss.git
 cd crewboss
-npm link
-env -u CREWBOSS_CONFIG -u CREWBOSS_RUN_ID bash -c 'ulimit -v 2000000; timeout 120 node --test'
+env -u CREWBOSS_CONFIG -u CREWBOSS_RUN_ID bash -c 'ulimit -v 2000000; timeout 200 node --test'
 ```
-
-No dependencies, ever: `src/` only uses Node's standard library. See `CHANGELOG.md` for release notes.
 
 ## License
 
