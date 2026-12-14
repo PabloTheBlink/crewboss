@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-14
+
+### Fixed
+
+- Web panel Conversation view no longer throws `ReferenceError: DEFAULT_VIEWER_NAME is not defined` when rendering incoming team, member, or run messages without an author; missing authors fall back to `User`.
+
 ## [1.0.0] - 2026-12-14
 
 crewboss 1.0.0 consolidates runtime orchestration into one always-on `serve` process, moves chat channels into supervised mods, ships an integrated web panel generated from the operations registry at `/`, standardizes runner sessions (`resume`, `stop`, `steer`, live streaming, usage/cost), adds store-backed users/roles/identities and human approvals, enforces tool restrictions natively per runner, adopts folder-based `SKILL.md` skills with progressive disclosure, and provides one-step personal assistant setup via `crewboss init`.

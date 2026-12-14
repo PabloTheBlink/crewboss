@@ -455,6 +455,47 @@ test('activity filter hides round/agent/system entries by default in team thread
   assert.equal(updated.find((i) => i.key === 'round:4').text, 'issues · Updated');
 });
 
+test('incoming message normalizers fall back to User when author is null or undefined and keep explicit authors', () => {
+  assert.equal(
+    normalizeTeamMessage({ id: 1, direction: 'in', kind: 'message', origin: 'user', author: null, text: 'Legacy', at: '2026-12-13T10:00:00Z' }, { teamName: 'Platform' }).author,
+    'User',
+  );
+  assert.equal(
+    normalizeTeamMessage({ id: 2, direction: 'in', kind: 'message', origin: 'system', text: 'System notice', at: '2026-12-13T10:01:00Z' }, { teamName: 'Platform' }).author,
+    'User',
+  );
+  assert.equal(
+    normalizeTeamMessage({ id: 3, direction: 'in', kind: 'message', origin: 'user', author: 'Alice', text: 'Hi', at: '2026-12-13T10:02:00Z' }, { teamName: 'Platform' }).author,
+    'Alice',
+  );
+
+  assert.equal(
+    normalizeMemberMessage({ id: 4, direction: 'in', kind: 'message', author: null, text: 'Ping', at: '2026-12-13T10:03:00Z' }, { memberName: 'Bob' }).author,
+    'User → @Bob',
+  );
+  assert.equal(
+    normalizeMemberMessage({ id: 5, direction: 'in', kind: 'message', text: 'Ping 2', at: '2026-12-13T10:04:00Z' }, { memberName: 'Bob' }).author,
+    'User → @Bob',
+  );
+  assert.equal(
+    normalizeMemberMessage({ id: 6, direction: 'in', kind: 'message', author: 'Alice', text: 'Ping 3', at: '2026-12-13T10:05:00Z' }, { memberName: 'Bob' }).author,
+    'Alice → @Bob',
+  );
+
+  assert.equal(
+    normalizeRunEvent({ id: 7, run_id: 9, run_name: 'dev', direction: 'in', kind: 'reply', author: null, message: 'Continue', at: '2026-12-13T10:06:00Z' }).author,
+    'User',
+  );
+  assert.equal(
+    normalizeRunEvent({ id: 8, run_id: 9, run_name: 'dev', direction: 'in', kind: 'reply', message: 'Continue 2', at: '2026-12-13T10:07:00Z' }).author,
+    'User',
+  );
+  assert.equal(
+    normalizeRunEvent({ id: 9, run_id: 9, run_name: 'dev', direction: 'in', kind: 'reply', author: 'Alice', message: 'Continue 3', at: '2026-12-13T10:08:00Z' }).author,
+    'Alice',
+  );
+});
+
 // ---- Header model -----------------------------------------------------------------------
 
 test('buildTeamHeaderModel shapes goal, metric, members today, questions, proposals, and working count', () => {

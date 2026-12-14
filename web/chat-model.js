@@ -8,6 +8,7 @@ export const SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
 const READ_PREFIX = 'crewboss:chat:read:';
 const ACTIVITY_PREFIX = 'crewboss:chat:activity:';
 const INTERNAL_NOTIFY_RE = /^(run|task|team|member):/;
+const DEFAULT_INCOMING_AUTHOR = 'User';
 
 export function teamThreadId(teamId) {
   return `team:${teamId}`;
@@ -293,7 +294,7 @@ export function normalizeTeamMessage(msg, { teamName = 'Team', teamId = null } =
   const isUser = isIncoming && msg.origin !== 'system';
   const category = isIncoming ? (isUser ? 'human' : 'system') : 'team';
   const author = isIncoming
-    ? (msg.author || DEFAULT_VIEWER_NAME)
+    ? (msg.author || DEFAULT_INCOMING_AUTHOR)
     : (msg.author || teamName);
   return {
     key: `msg:${msg.id}`,
@@ -319,7 +320,7 @@ export function normalizeMemberMessage(msg, { memberName = 'Member', memberId = 
   const isIncoming = msg.direction === 'in';
   const category = isIncoming ? 'human' : 'member';
   const author = isIncoming
-    ? (msg.author || DEFAULT_VIEWER_NAME)
+    ? (msg.author || DEFAULT_INCOMING_AUTHOR)
     : (msg.author || memberName);
   return {
     key: `msg:${msg.id}`,
@@ -351,7 +352,7 @@ export function normalizeRunEvent(ev) {
     category: isReply ? 'human' : 'agent',
     direction: ev.direction ?? 'out',
     kind: ev.kind ?? 'note',
-    author: isReply ? (ev.author || DEFAULT_VIEWER_NAME) : `${persona} #${runId}`,
+    author: isReply ? (ev.author || DEFAULT_INCOMING_AUTHOR) : `${persona} #${runId}`,
     text: String(ev.message ?? ev.text ?? ''),
     at: ev.at ?? '',
     runId: Number.isSafeInteger(runId) ? runId : null,
