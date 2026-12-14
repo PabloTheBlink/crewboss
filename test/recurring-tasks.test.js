@@ -215,7 +215,7 @@ test('config tasks sync creates, auto-creates member with role and team, updates
 // ---- Scheduler pass due rules & detached spawning --------------------------------------
 
 test('scheduler pass enforces OnCalendar schedule, every_minutes, adaptive next_check_at, unread wake, pause, and lock rules', async () => {
-  const ws = makeWorkspace();
+  const ws = makeWorkspace({ policy: { max_parallel_agents: 5 } });
   const config = loadConfig(ws.configPath);
   const db = openStore(ws.root);
   const team = db.createTeam({ name: 'Ops', lead: 'Alice' }, at);

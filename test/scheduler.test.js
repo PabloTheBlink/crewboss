@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
+import { acquireLock } from '../src/lock.js';
 import { schedulerPass, startScheduler } from '../src/scheduler.js';
 import { loadConfig } from '../src/config.js';
 import { openStore } from '../src/store.js';
-import { makeTaskWorkspace, sink } from './helpers.js';
+import { makeTaskWorkspace, makeWorkspace, sink } from './helpers.js';
 
 function fakeTimers() {
   const intervals = [];
@@ -74,4 +78,198 @@ test('daily tidy persists its local day across scheduler restarts', async () => 
   assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE owner_kind = 'task' AND owner_id = ?").get(task.id).n, commentsBefore);
   assert.equal(db.db.prepare("SELECT value FROM meta WHERE key = 'last_tidy_at'").get().value, stamp);
   db.close();
+});
+
+test('scheduler enforces global max_parallel_agents across recurring tasks, teams, and members without starvation', async () => {
+  const ws = makeWorkspace({ policy: { max_parallel_agents: 2 } });
+  const config = loadConfig(ws.configPath);
+  const db = openStore(ws.root);
+  const now = '2026-12-14T10:00:00.000Z';
+  const earlier = '2026-12-14T09:59:00.000Z';
+  const clock = () => Date.parse(now);
+  try {
+    const teamA = db.createTeam({ name: 'Alpha' }, earlier);
+    const teamB = db.createTeam({ name: 'Beta' }, now);
+    const memberA = db.createMember({ name: 'WorkerA', team_id: teamA.id }, earlier);
+    const memberB = db.createMember({ name: 'WorkerB', team_id: teamB.id }, now);
+
+    // 2 due recurring tasks (assigned to non-lead members; use paused/no one-off tasks for their own shift)
+    const taskOwner = db.createMember({ name: 'TaskOwner' }, earlier);
+    const t1 = db.createTask({ title: 'Task 1', member_id: taskOwner.id, recurrence: 'every_minutes', every_minutes: 10, next_check_at: earlier }, { now: earlier });
+    const t2 = db.createTask({ title: 'Task 2', member_id: taskOwner.id, recurrence: 'every_minutes', every_minutes: 10, next_check_at: now }, { now });
+    // 2 due teams (via unread incoming message)
+    db.deliver('team', teamA.id, { direction: 'in', kind: 'message', text: 'wake alpha', at: now });
+    db.deliver('team', teamB.id, { direction: 'in', kind: 'message', text: 'wake beta', at: now });
+    // 2 due members (via open one-off task)
+    db.createTask({ title: 'Work A', member_id: memberA.id }, { now });
+    db.createTask({ title: 'Work B', member_id: memberB.id }, { now });
+
+    const launched = [];
+    const passOpts = {
+      store: db,
+      clock,
+      stderr: sink(),
+      syncExtensions: {},
+      spawnTask: (_cfg, id) => launched.push(`task:${id}`),
+      spawnTeam: (_cfg, id) => launched.push(`team:${id}`),
+      spawnMember: (_cfg, name) => launched.push(`member:${name}`),
+    };
+
+    // Pass 1: capped at 2 total; prioritizes recurring task and team first.
+    await schedulerPass(config, passOpts);
+    assert.equal(launched.length, 2);
+    assert.deepEqual(launched, [`task:${t1.id}`, `team:${teamA.id}`]);
+
+    // Pass 2: cursor rotated to member so member shifts are not starved under continuous contention.
+    launched.length = 0;
+    await schedulerPass(config, passOpts);
+    assert.equal(launched.length, 2);
+    assert.deepEqual(launched, ['member:WorkerA', `task:${t1.id}`]);
+
+    // Pass 3: continues rotating so teams and members keep getting turns.
+    launched.length = 0;
+    await schedulerPass(config, passOpts);
+    assert.equal(launched.length, 2);
+    assert.deepEqual(launched, [`team:${teamA.id}`, 'member:WorkerA']);
+
+    // Verify task 2 is also reachable when task 1 is locked.
+    const releaseT1 = acquireLock(path.join(config.logsDir, 'tasks', `${t1.id}.lock`), { pid: process.pid });
+    try {
+      launched.length = 0;
+      await schedulerPass(config, passOpts);
+      assert.equal(launched.length, 1); // 1 active lock + 1 new launch = max_parallel_agents (2)
+      assert.deepEqual(launched, [`task:${t2.id}`]);
+    } finally {
+      releaseT1?.();
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test('scheduler counts active locks, running rounds (without double-counting), and launched queued agents against max_parallel_agents', async () => {
+  const ws = makeWorkspace({ policy: { max_parallel_agents: 2 } });
+  const config = loadConfig(ws.configPath);
+  const db = openStore(ws.root);
+  const now = '2026-12-14T10:00:00.000Z';
+  const earlier = '2026-12-14T09:59:00.000Z';
+  const clock = () => Date.parse(now);
+  try {
+    const team = db.createTeam({ name: 'Ops' }, earlier);
+    const member = db.createMember({ name: 'Worker', team_id: team.id }, earlier);
+    const task1 = db.createTask({ title: 'Recurring 1', member_id: member.id, recurrence: 'every_minutes', every_minutes: 10, next_check_at: earlier }, { now: earlier });
+    const task2 = db.createTask({ title: 'Recurring 2', member_id: member.id, recurrence: 'every_minutes', every_minutes: 10, next_check_at: now }, { now });
+    db.deliver('team', team.id, { direction: 'in', kind: 'message', text: 'wake ops', at: now });
+
+    // Simulate 1 active task that has BOTH a held lock AND a running row in runs (must count as 1, not 2).
+    const releaseTask1 = acquireLock(path.join(config.logsDir, 'tasks', `${task1.id}.lock`), { pid: process.pid });
+    const task1RunId = db.startRun({ kind: 'task', name: task1.title, taskId: task1.id, memberId: member.id });
+
+    // Also leave a stale lock with a dead PID; it must NOT consume a slot.
+    const staleLockDir = path.join(config.logsDir, 'teams');
+    fs.mkdirSync(staleLockDir, { recursive: true });
+    fs.writeFileSync(path.join(staleLockDir, 'stale-team.lock'), '999999\n', 'utf8');
+
+    // Reserve 2 queued child agents; with 1 active task and max_parallel_agents=2, only 1 queued agent can launch,
+    // leaving 0 slots for task2/team/member.
+    const parent = db.startRun({ kind: 'agent', name: 'lead' });
+    db.reserveQueuedAgent({ name: 'dev', task: 'child 1', options: { persona: 'dev' }, notify: `run:${parent}` });
+    db.reserveQueuedAgent({ name: 'dev', task: 'child 2', options: { persona: 'dev' }, notify: `run:${parent}` });
+
+    const agentCalls = [];
+    const agentSpawn = (...args) => {
+      agentCalls.push(args);
+      const child = new EventEmitter();
+      child.pid = 5000 + agentCalls.length;
+      child.unref = () => {};
+      return child;
+    };
+    const spawnedRounds = [];
+    try {
+      await schedulerPass(config, {
+        store: db,
+        clock,
+        stderr: sink(),
+        syncExtensions: {},
+        lock: { isAlive: (pid) => pid === process.pid },
+        agentSpawn,
+        spawnTask: (_cfg, id) => spawnedRounds.push(`task:${id}`),
+        spawnTeam: (_cfg, id) => spawnedRounds.push(`team:${id}`),
+        spawnMember: (_cfg, name) => spawnedRounds.push(`member:${name}`),
+      });
+      assert.equal(agentCalls.length, 1);
+      assert.equal(db.countLaunchedQueuedAgents(), 1);
+      assert.deepEqual(spawnedRounds, []);
+
+      // Finish task1 and release its lock -> 1 active queued agent remains -> 1 slot opens.
+      db.finishRun(task1RunId, { status: 'ok', exitCode: 0, endedAt: now });
+      db.updateTask(task1.id, { last_run_at: now, next_check_at: '2026-12-14T10:10:00.000Z' }, { now });
+      releaseTask1?.();
+      await schedulerPass(config, {
+        store: db,
+        clock,
+        stderr: sink(),
+        syncExtensions: {},
+        lock: { isAlive: (pid) => pid === process.pid },
+        agentSpawn,
+        spawnTask: (_cfg, id) => spawnedRounds.push(`task:${id}`),
+        spawnTeam: (_cfg, id) => spawnedRounds.push(`team:${id}`),
+        spawnMember: (_cfg, name) => spawnedRounds.push(`member:${name}`),
+      });
+      // Queued agent #2 takes the newly freed slot (2 total launched queued agents), so rounds still wait.
+      assert.equal(agentCalls.length, 2);
+      assert.deepEqual(spawnedRounds, []);
+
+      // Finish both queued agents -> 2 slots open -> task2 (task1 is in error backoff after orphan reap) and team launch.
+      for (const run of db.listRunningRounds().filter((r) => r.kind === 'agent' && r.id !== parent)) {
+        db.finishRun(run.id, { status: 'ok', exitCode: 0 });
+      }
+      await schedulerPass(config, {
+        store: db,
+        clock,
+        stderr: sink(),
+        syncExtensions: {},
+        lock: { isAlive: (pid) => pid === process.pid },
+        agentSpawn,
+        spawnTask: (_cfg, id) => spawnedRounds.push(`task:${id}`),
+        spawnTeam: (_cfg, id) => spawnedRounds.push(`team:${id}`),
+        spawnMember: (_cfg, name) => spawnedRounds.push(`member:${name}`),
+      });
+      assert.deepEqual(spawnedRounds, [`task:${task2.id}`, `team:${team.id}`]);
+    } finally {
+      releaseTask1?.();
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test('a failed spawn does not consume a concurrency slot', async () => {
+  const ws = makeWorkspace({ policy: { max_parallel_agents: 1 } });
+  const config = loadConfig(ws.configPath);
+  const db = openStore(ws.root);
+  const now = '2026-12-14T10:00:00.000Z';
+  const clock = () => Date.parse(now);
+  try {
+    const team = db.createTeam({ name: 'Ops' }, now);
+    const owner = db.createMember({ name: 'Owner' }, now);
+    db.createTask({ title: 'Broken task', member_id: owner.id, recurrence: 'every_minutes', every_minutes: 10, next_check_at: now }, { now });
+    db.deliver('team', team.id, { direction: 'in', kind: 'message', text: 'wake ops', at: now });
+
+    const launched = [];
+    const stderr = sink();
+    await schedulerPass(config, {
+      store: db,
+      clock,
+      stderr,
+      syncExtensions: {},
+      spawnTask: () => { throw new Error('spawn failed'); },
+      spawnTeam: (_cfg, id) => launched.push(`team:${id}`),
+      spawnMember: (_cfg, name) => launched.push(`member:${name}`),
+    });
+    assert.deepEqual(launched, [`team:${team.id}`]);
+    assert.match(stderr.text(), /spawn warning: spawn failed/);
+  } finally {
+    db.close();
+  }
 });
