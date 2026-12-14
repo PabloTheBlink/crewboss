@@ -56,10 +56,20 @@ export const DEV_PERSONA = [
   'name: dev',
   'size: medium',
   'skills:',
-  '  - agents/skills/dummy.md',
+  '  - dummy',
   'dir: .',
   '---',
   'Executing dev soul.',
+  '',
+].join('\n');
+
+export const DUMMY_SKILL = [
+  '---',
+  'name: dummy',
+  'description: Use for sample verification tasks in test fixtures.',
+  '---',
+  '# Dummy Skill',
+  'Instructions here.',
   '',
 ].join('\n');
 
@@ -69,11 +79,12 @@ export function tmpDir() {
   return dir;
 }
 
-/** A workspace root with crewboss.json, a persona "dev" and its skill. */
+/** A workspace root with crewboss.json, a persona "dev" and its skill folder "dummy". */
 export function makeWorkspace(config = {}) {
   const root = tmpDir();
-  fs.mkdirSync(path.join(root, 'agents/skills'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'agents/skills/dummy.md'), '# Dummy Skill\nInstructions here.', 'utf8');
+  fs.mkdirSync(path.join(root, 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'skills/dummy'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'skills/dummy/SKILL.md'), DUMMY_SKILL, 'utf8');
   fs.writeFileSync(path.join(root, 'agents/dev.md'), DEV_PERSONA, 'utf8');
   const configPath = path.join(root, 'crewboss.json');
   fs.writeFileSync(configPath, JSON.stringify({ tiers: TIERS, ...config }), 'utf8');

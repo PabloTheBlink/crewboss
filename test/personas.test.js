@@ -14,7 +14,8 @@ test('loadPersona parses a valid persona', () => {
   const persona = load(root, 'dev');
   assert.equal(persona.name, 'dev');
   assert.equal(persona.size, 'medium');
-  assert.deepEqual(persona.skills, ['agents/skills/dummy.md']);
+  assert.deepEqual(persona.skills.map((s) => s.name), ['dummy']);
+  assert.equal(persona.skills[0].path, path.join(root, 'skills/dummy/SKILL.md'));
   assert.equal(persona.dir, '.');
   assert.deepEqual(persona.allowedTools, []);
   assert.deepEqual(persona.disallowedTools, []);
@@ -38,8 +39,8 @@ test('loadPersona rejects invalid size, missing skills and an empty body', () =>
   const { root } = makeWorkspace();
   writePersona(root, 'huge', DEV_PERSONA.replace('size: medium', 'size: huge'));
   assert.throws(() => load(root, 'huge'), /invalid size/);
-  writePersona(root, 'noskill', DEV_PERSONA.replace('dummy.md', 'missing.md'));
-  assert.throws(() => load(root, 'noskill'), /skill file not found/);
+  writePersona(root, 'noskill', DEV_PERSONA.replace('dummy', 'missing'));
+  assert.throws(() => load(root, 'noskill'), /unknown skill/);
   writePersona(root, 'empty', '---\nname: empty\nsize: small\n---\n');
   assert.throws(() => load(root, 'empty'), /body is empty/);
 });
@@ -69,12 +70,15 @@ test('loadPersona reads allowed_tools as a list', () => {
   assert.deepEqual(load(root, 'tooled').allowedTools, ['Read', 'Edit']);
 });
 
-test('buildPrompt puts preamble, body, skills and task in order', () => {
+test('buildPrompt puts preamble, body, progressive # Skills section and task in order without inlining skill body', () => {
   const { root } = makeWorkspace();
   const prompt = buildPrompt(load(root, 'dev'), 'Do something', root, 'Workspace rules.');
-  const order = ['Workspace rules.', 'Executing dev soul.', '# Dummy Skill', '# Task\n\nDo something'].map((s) => prompt.indexOf(s));
+  const skillPath = path.join(root, 'skills/dummy/SKILL.md');
+  const order = ['Workspace rules.', 'Executing dev soul.', '# Skills', skillPath, '# Task\n\nDo something'].map((s) => prompt.indexOf(s));
   assert.ok(order.every((i) => i >= 0), prompt);
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  assert.ok(!prompt.includes('# Dummy Skill'));
+  assert.ok(!prompt.includes('Instructions here.'));
   assert.ok(!prompt.includes('ROLE:'));
 });
 
@@ -113,11 +117,11 @@ test('preflight rules resolve inside the mod for mod personas', () => {
   fs.mkdirSync(path.join(modDir, 'agents'), { recursive: true });
   fs.writeFileSync(path.join(modDir, 'rules.md'), 'Mod rules');
   fs.writeFileSync(path.join(modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\npreflight: [rules.md]\n---\nMod dev');
-  const persona = loadPersona('dev', path.join(modDir, 'agents'), root, { mod: 'alpha', skillsRoot: modDir });
+  const persona = loadPersona('dev', path.join(modDir, 'agents'), root, { mod: 'alpha', preflightRoot: modDir });
   assert.deepEqual(persona.preflight, ['rules.md']);
   fs.writeFileSync(path.join(modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\npreflight: [../outside.md]\n---\nMod dev');
   fs.writeFileSync(path.join(root, '.crewboss/mods/outside.md'), 'Outside');
-  assert.throws(() => loadPersona('dev', path.join(modDir, 'agents'), root, { mod: 'alpha', skillsRoot: modDir }), /preflight file must stay inside mod/);
+  assert.throws(() => loadPersona('dev', path.join(modDir, 'agents'), root, { mod: 'alpha', preflightRoot: modDir }), /preflight file must stay inside mod/);
 });
 
 test('buildPrompt includes preflight rules only in write mode before the task', () => {

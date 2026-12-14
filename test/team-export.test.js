@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { loadConfig, loadPolicy } from '../src/config.js';
 import { ConfigError } from '../src/errors.js';
 import { isDurableNote, memorySection } from '../src/memory.js';
+import { loadConfiguredPersona } from '../src/personas.js';
 import { buildTeamPrompt, messageStyle } from '../src/prompts.js';
 import { parseReport } from '../src/report-parser.js';
 import { planSession, sayToMember, sayToTeam } from '../src/recurring.js';
@@ -156,4 +157,62 @@ test('mod add refuses an exported team name clash before installing the mod', as
   assert.equal(fs.existsSync(path.join(target.root, '.crewboss/mods/ops')), false);
   assert.equal(JSON.parse(fs.readFileSync(target.configPath, 'utf8')).mods?.ops, undefined);
   source.db.close(); target.db.close();
+});
+
+test('team export bundles referenced skills into skills/<name> and declares skills in manifest; import copies them and handles conflicts with --rename', async () => {
+  const source = fixture();
+  fs.mkdirSync(path.join(source.root, 'skills/dummy/refs'), { recursive: true });
+  fs.writeFileSync(path.join(source.root, 'skills/dummy/refs/guide.txt'), 'reference guide\n', 'utf8');
+  exportOps(source);
+
+  const outDir = path.join(source.root, 'out-skills');
+  const exportOut = sink();
+  assert.equal(await runCli(['team', 'export', 'Ops', '--dir', 'out-skills'],
+    { cwd: source.root, store: source.db, stdout: exportOut, stderr: sink() }), 0);
+
+  // Verify exported skill tree and manifest declaration.
+  assert.ok(fs.existsSync(path.join(outDir, 'skills/dummy/SKILL.md')));
+  assert.equal(fs.readFileSync(path.join(outDir, 'skills/dummy/refs/guide.txt'), 'utf8'), 'reference guide\n');
+  const exportedManifest = JSON.parse(fs.readFileSync(path.join(outDir, 'crewboss-mod.json'), 'utf8'));
+  assert.equal(exportedManifest.skills, 'skills');
+
+  // Fresh workspace without `dummy` skill receives it cleanly on import.
+  const fresh = fixture();
+  fs.rmSync(path.join(fresh.root, 'skills/dummy'), { recursive: true, force: true });
+  const freshErr = sink();
+  assert.equal(await runCli(['team', 'import', outDir],
+    { cwd: fresh.root, store: fresh.db, stdout: sink(), stderr: freshErr }), 0, freshErr.text());
+  assert.equal(fs.readFileSync(path.join(fresh.root, 'skills/dummy/refs/guide.txt'), 'utf8'), 'reference guide\n');
+
+  // Workspace with a DIFFERENT `dummy` skill rejects import without --rename.
+  const conflictTarget = fixture();
+  fs.writeFileSync(
+    path.join(conflictTarget.root, 'skills/dummy/SKILL.md'),
+    '---\nname: dummy\ndescription: Local different skill.\n---\nLocal body.\n',
+    'utf8',
+  );
+  const originalLocalSkill = fs.readFileSync(path.join(conflictTarget.root, 'skills/dummy/SKILL.md'), 'utf8');
+  const conflictErr = sink();
+  assert.equal(await runCli(['team', 'import', outDir],
+    { cwd: conflictTarget.root, store: conflictTarget.db, stdout: sink(), stderr: conflictErr }), 1);
+  assert.match(conflictErr.text(), /skill already exists with different content: dummy/);
+  assert.equal(conflictTarget.db.getTeam('Ops'), null);
+
+  // With --rename, conflicting skill is renamed (updating SKILL.md front matter `name`) and persona references the renamed skill.
+  const renameErr = sink();
+  assert.equal(await runCli(['team', 'import', outDir, '--rename'],
+    { cwd: conflictTarget.root, store: conflictTarget.db, stdout: sink(), stderr: renameErr }), 0, renameErr.text());
+  assert.equal(fs.readFileSync(path.join(conflictTarget.root, 'skills/dummy/SKILL.md'), 'utf8'), originalLocalSkill);
+  assert.ok(fs.existsSync(path.join(conflictTarget.root, 'skills/ops-dummy/SKILL.md')));
+  assert.match(fs.readFileSync(path.join(conflictTarget.root, 'skills/ops-dummy/SKILL.md'), 'utf8'), /^name: ops-dummy$/m);
+  assert.equal(fs.readFileSync(path.join(conflictTarget.root, 'skills/ops-dummy/refs/guide.txt'), 'utf8'), 'reference guide\n');
+  const importedTeam = conflictTarget.db.getTeam('Ops');
+  assert.equal(importedTeam.lead.role, 'ops-dev');
+  assert.match(fs.readFileSync(path.join(conflictTarget.root, 'agents/ops-dev.md'), 'utf8'), /- ops-dummy/);
+  const reloadedRole = loadConfiguredPersona(loadConfig(conflictTarget.configPath), importedTeam.lead.role);
+  assert.deepEqual(reloadedRole.skills.map((s) => s.name), ['ops-dummy']);
+
+  source.db.close();
+  fresh.db.close();
+  conflictTarget.db.close();
 });

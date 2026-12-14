@@ -15,12 +15,12 @@ export const CONFIG_ENV = 'CREWBOSS_CONFIG';
 export const DEFAULT_CONFIG = 'crewboss.json';
 
 const TOP_LEVEL_KEYS = new Set([
-  'root', 'personas_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
+  'root', 'personas_dir', 'skills_dir', 'logs_dir', 'preamble', 'write_instructions', 'unit_prefix',
   'tiers', 'sync', 'quota', 'tasks', 'tidy', 'memory', 'memory_max_bytes', 'mods', 'policy', 'server', 'prices',
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
-const MOD_KEYS = new Set(['name', 'description', 'personas', 'tasks', 'services', 'channels', 'ui']);
+const MOD_KEYS = new Set(['name', 'description', 'personas', 'skills', 'tasks', 'services', 'channels', 'ui']);
 const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'tasks', 'services', 'channels', 'ui']);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -442,7 +442,7 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
     if (!isDir(dir) || !isFile(manifestPath)) {
       throw new ConfigError(`mod ${name} is not installed at ${dir}; run \`crewboss mod install\``);
     }
-    const { manifest, personasDir, uiDir, declared, declaredServices, declaredChannels } = validateModManifest(dir, name);
+    const { manifest, personasDir, skillsDir, uiDir, declared, declaredServices, declaredChannels } = validateModManifest(dir, name);
     for (const item of selected) {
       const task = declared.find((entry) => entry.name === item);
       if (!task) throw new ConfigError(`mod ${name}: unknown task ${show(item)}`);
@@ -483,7 +483,7 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
         path: `/mods/${name}/`,
       });
     }
-    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, uiDir, uiEnabled, tasks: declared,
+    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, skillsDir, uiDir, uiEnabled, tasks: declared,
       services: declaredServices, channels: declaredChannels, source: settings.source ?? null, commit: settings.commit ?? null };
   }
   return { mods, tasks, services, channels, uis };
@@ -502,6 +502,7 @@ export function validateModManifest(dir, name) {
   if (manifest.name !== name) throw new ConfigError(`mod ${name}: manifest name must match installed name`);
   if ('description' in manifest && typeof manifest.description !== 'string') throw new ConfigError(`mod ${name}: description must be a string`);
   const personasDir = 'personas' in manifest ? insideMod(dir, manifest.personas, `mod ${name}: personas`, { directory: true }) : null;
+  const skillsDir = 'skills' in manifest ? insideMod(dir, manifest.skills, `mod ${name}: skills`, { directory: true }) : null;
   const uiDir = 'ui' in manifest ? insideMod(dir, manifest.ui, `mod ${name}: ui`, { directory: true }) : null;
   if (uiDir) {
     const index = path.join(uiDir, 'index.html');
@@ -534,7 +535,7 @@ export function validateModManifest(dir, name) {
   };
   const declaredServices = declarations('services');
   const declaredChannels = declarations('channels');
-  return { manifest, personasDir, uiDir, declared, declaredServices, declaredChannels };
+  return { manifest, personasDir, skillsDir, uiDir, declared, declaredServices, declaredChannels };
 }
 
 /**
@@ -618,6 +619,7 @@ export function loadConfig(file, { skipMods = false } = {}) {
     root,
     server: loadServer(data.server),
     personasDir: relativeDir(data, 'personas_dir', 'agents', root),
+    skillsDir: relativeDir(data, 'skills_dir', 'skills', root),
     logsDir: relativeDir(data, 'logs_dir', 'logs/crewboss', root),
     preamble: optionalString(data, 'preamble', ''),
     writeInstructions: optionalString(data, 'write_instructions', ''),

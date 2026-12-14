@@ -5,6 +5,7 @@ import path from 'node:path';
 import { detectLanguage } from './events.js';
 import { describeConfiguredPersonas } from './personas.js';
 import { formatOpenTasks } from './reports.js';
+import { skillsSection } from './skills.js';
 
 export const RECENT_MESSAGE_LIMIT = 10;
 const CONVERSATION_BYTES = 4096;
@@ -461,6 +462,8 @@ export function buildTeamPrompt(config, team, { lead = null, persona = null, mod
   const unresolvedQuestions = pendingQuestions ?? unansweredUserQuestions(messages);
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
+  const skills = skillsSection(persona);
+  if (skills) parts.push(skills);
   parts.push(teamFrame(team, lead, config.policy, unresolvedQuestions));
   parts.push(formatTeamMembers(members, now));
   if (lead) parts.push(formatLeadOpenTasks(members));
@@ -502,6 +505,8 @@ export function buildMemberPrompt(config, member, { persona = null, team = null,
   const unresolvedQuestions = pendingQuestions ?? unansweredUserQuestions(messages);
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
+  const skills = skillsSection(persona);
+  if (skills) parts.push(skills);
   parts.push(memberFrame(member, team, lead, config.policy, teammates, unresolvedQuestions));
   if (memory.trim()) parts.push(memory.trim());
   if (runs.length) {
@@ -553,6 +558,8 @@ export function buildTaskPrompt(config, task, {
   const parts = [];
   if (config.preamble?.trim()) parts.push(config.preamble.trim());
   if (persona?.body) parts.push(persona.body);
+  const skills = skillsSection(persona);
+  if (skills) parts.push(skills);
 
   if (task.prompt_file) {
     parts.push(fs.readFileSync(resolveTaskPromptPath(config, task), 'utf8').trimEnd());

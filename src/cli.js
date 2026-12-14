@@ -24,7 +24,7 @@ import { isRecurringTask, NOTIFY_KINDS, openStore } from './store.js';
 export const USAGE = `usage: crewboss [--config PATH] <command> ...
 
 cli-only commands (local process, hooks, or service lifecycle; not in MCP or HTTP):
-  init [--dir DIR] [--force] [--json]
+  init [--dir DIR] [--team NAME] [--goal TEXT] [--user NAME] [--channel SOURCE] [--install] [--interactive|-i] [--force] [--json]
   agent <persona> "<task>" [--member NAME] [--size small|medium|large] [--mode read|write]
         [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
         [--notify SESSION] [--run-id ID] (reserved run)
@@ -122,13 +122,38 @@ function parseAgent(rest) {
 function parseInit(rest) {
   const { values, positionals } = parseArgs({
     args: rest,
-    options: { dir: { type: 'string' }, force: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+    options: {
+      dir: { type: 'string' },
+      team: { type: 'string' },
+      goal: { type: 'string' },
+      user: { type: 'string' },
+      channel: { type: 'string' },
+      install: { type: 'boolean' },
+      interactive: { type: 'boolean', short: 'i' },
+      force: { type: 'boolean' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
     allowPositionals: true, strict: true,
   });
   if (values.help) return { help: true };
   if (positionals.length) throw new UsageError('init takes no positional arguments');
-  if (values.dir !== undefined && !values.dir.trim()) throw new UsageError('--dir must not be empty');
-  return { initArgs: { dir: values.dir, force: values.force, json: values.json } };
+  for (const key of ['dir', 'team', 'goal', 'user', 'channel']) {
+    if (values[key] !== undefined && !values[key].trim()) throw new UsageError(`--${key} must not be empty`);
+  }
+  return {
+    initArgs: {
+      dir: values.dir,
+      team: values.team?.trim(),
+      goal: values.goal?.trim(),
+      user: values.user?.trim(),
+      channel: values.channel?.trim(),
+      install: Boolean(values.install),
+      interactive: Boolean(values.interactive),
+      force: Boolean(values.force),
+      json: Boolean(values.json),
+    },
+  };
 }
 
 function parseInstall(command, rest) {
@@ -422,7 +447,7 @@ export async function main(argv, {
 
   try {
     if (parsed.command === 'init') {
-      return await initWorkspace(parsed.initArgs, { cwd, env, stdout, stderr, ...deps });
+      return await initWorkspace(parsed.initArgs, { cwd, env, stdin, stdout, stderr, ...deps });
     }
     // Before the config: an agent without a run should be told that, not about a missing config.
     if (parsed.command === 'notify' || parsed.command === 'inbox') resolveRunId(parsed.eventsArgs.run, env);

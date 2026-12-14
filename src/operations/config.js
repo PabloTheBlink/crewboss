@@ -11,6 +11,7 @@ function resolvedSummary(config, configPath = config.path) {
   return {
     path: configPath,
     root: config.root,
+    skills_dir: config.skillsDir,
     server: config.server,
     coordinator_team: config.policy?.coordinatorTeam ?? null,
     mods: Object.keys(config.mods ?? {}),
@@ -41,6 +42,7 @@ function formatConfig(result) {
   const lines = [
     `Config: ${r.path}`,
     `Root: ${r.root}`,
+    `Skills: ${r.skills_dir}`,
     `Server: ${r.server.host}:${r.server.port}${r.server.public_url ? ` (${r.server.public_url})` : ''}`,
     `Mods: ${r.mods.length ? r.mods.join(', ') : 'none'}`,
     `Mod UIs: ${r.uis.length ? r.uis.map((u) => `${u.mod} (${u.path})`).join(', ') : 'none'}`,

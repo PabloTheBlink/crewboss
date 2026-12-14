@@ -366,7 +366,7 @@ export const TEAM_OPERATIONS = [
     name: 'team.export',
     mcp: 'team_export',
     group: 'team',
-    description: 'Export a team (members, roles, recurring tasks, watches, optional memory) to a mod-format folder.',
+    description: 'Export a team (members, roles, skills, recurring tasks, watches, optional memory) to a mod-format folder.',
     inputSchema: schema({
       id: teamId,
       dir: str('Target folder, relative to the workspace root (default exports/<team-slug>).'),
@@ -377,7 +377,7 @@ export const TEAM_OPERATIONS = [
     cli: {
       words: 'team export',
       positionals: ['id'],
-      format: (result) => `Exported team ${result.team} to ${result.dir} (${result.members} members, ${result.tasks} tasks, ${result.watches} watches${result.memoryNotes ? `, ${result.memoryNotes} memory notes` : ''}).\n`,
+      format: (result) => `Exported team ${result.team} to ${result.dir} (${result.members} members${result.skills ? `, ${result.skills} skills` : ''}, ${result.tasks} tasks, ${result.watches} watches${result.memoryNotes ? `, ${result.memoryNotes} memory notes` : ''}).\n`,
     },
     handler(ctx, a) {
       const team = needTeam(ctx.store, a.id);
@@ -389,7 +389,7 @@ export const TEAM_OPERATIONS = [
     name: 'team.import',
     mcp: 'team_import',
     group: 'team',
-    description: 'Import a team (members, roles, recurring tasks, watches, optional memory) from an exported folder.',
+    description: 'Import a team (members, roles, skills, recurring tasks, watches, optional memory) from an exported folder.',
     inputSchema: schema({
       dir: text,
       rename: bool('Import under a new name if a team with the same name already exists.'),
@@ -399,7 +399,7 @@ export const TEAM_OPERATIONS = [
     cli: {
       words: 'team import',
       positionals: ['dir'],
-      format: (result) => `Imported team ${result.team.name} (${result.members} members, ${result.tasks} tasks, ${result.watches} watches${result.memoryNotes ? `, ${result.memoryNotes} memory notes` : ''}).\n`,
+      format: (result) => `Imported team ${result.team.name} (${result.members} members${result.skills ? `, ${result.skills} skills` : ''}, ${result.tasks} tasks, ${result.watches} watches${result.memoryNotes ? `, ${result.memoryNotes} memory notes` : ''}).\n`,
     },
     handler(ctx, a) {
       try { return importTeam(ctx.config, ctx.store, a.dir, { rename: a.rename === true, now: ctx.nowIso }); }

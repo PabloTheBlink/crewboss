@@ -146,7 +146,7 @@ test('serve persists status snapshot on passes and supervisor changes, and CLI r
   assert.match(textOut.text(), /sync outbox backlog: 1/);
 });
 
-test('doctor passes all 8 checks when workspace is healthy (Linux systemd and macOS launchd)', async () => {
+test('doctor passes all 9 checks when workspace is healthy (Linux systemd and macOS launchd)', async () => {
   const pinned = 'a'.repeat(40);
   const ws = makeWorkspace({ mods: { alpha: { source: 'github:o/r', commit: pinned } } });
   createMod(ws.root, 'alpha', { name: 'alpha', description: 'Alpha mod' });
@@ -185,7 +185,7 @@ test('doctor passes all 8 checks when workspace is healthy (Linux systemd and ma
     assert.equal(report.ok, true);
     assert.deepEqual(
       report.checks.map((c) => c.check),
-      ['config', 'runners', 'mods', 'service', 'serve', 'store_integrity', 'schema_version', 'logs_dir'],
+      ['config', 'runners', 'mods', 'skills', 'service', 'serve', 'store_integrity', 'schema_version', 'logs_dir'],
     );
     for (const check of report.checks) {
       assert.equal(check.ok, true, `${platform} ${check.check}: ${check.detail}`);

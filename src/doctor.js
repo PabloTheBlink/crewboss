@@ -5,9 +5,12 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { loadConfig, TIER_SIZES, validateModManifest } from './config.js';
+import { parseFrontMatter } from './frontmatter.js';
 import { findBinaryAsync, isDir, isFile } from './fsutil.js';
 import { defaultLaunchAgentsDir } from './launchd.js';
 import { spawnGit } from './mods.js';
+import { personaSources } from './personas.js';
+import { loadConfiguredSkill } from './skills.js';
 import { LATEST_SCHEMA_VERSION, storePath } from './store.js';
 import { BIN_PATH, defaultUnitDir, unitName } from './units.js';
 
@@ -148,6 +151,67 @@ async function checkMods(config, { git }) {
     return result('mods', false, problems.join('; '), 'Run `crewboss mod install`.');
   }
   return result('mods', true, `${entries.length} mod(s) present at pinned commits`);
+}
+
+function loadBestEffortMods(config) {
+  try {
+    return loadConfig(config.path);
+  } catch {
+    let rawMods = {};
+    try { rawMods = JSON.parse(fs.readFileSync(config.path, 'utf8')).mods ?? {}; }
+    catch { return config; }
+    const mods = {};
+    const base = path.join(config.root, '.crewboss', 'mods');
+    for (const name of Object.keys(rawMods)) {
+      const dir = path.join(base, name);
+      if (!isDir(dir) || !isFile(path.join(dir, 'crewboss-mod.json'))) continue;
+      try {
+        const { manifest, personasDir, skillsDir, uiDir, declared, declaredServices, declaredChannels } = validateModManifest(dir, name);
+        mods[name] = {
+          name, dir, description: manifest.description ?? '', personasDir, skillsDir, uiDir,
+          tasks: declared, services: declaredServices, channels: declaredChannels,
+        };
+      } catch { /* reported by checkMods */ }
+    }
+    return { ...config, mods };
+  }
+}
+
+function checkSkills(config) {
+  const fullConfig = loadBestEffortMods(config);
+  const sources = personaSources(fullConfig);
+  const problems = [];
+  let referenced = 0;
+  let personasWithSkills = 0;
+  for (const s of sources) {
+    const label = s.mod ? `${s.mod}/${s.name}` : s.name;
+    let metadata;
+    try { ({ metadata } = parseFrontMatter(fs.readFileSync(path.join(s.dir, `${s.name}.md`), 'utf8'))); }
+    catch { continue; }
+    if (metadata.skills === undefined) continue;
+    if (!Array.isArray(metadata.skills)) {
+      problems.push(`${label}: front matter skills must be a list`);
+      continue;
+    }
+    if (metadata.skills.length) personasWithSkills += 1;
+    for (const rawSkill of metadata.skills) {
+      referenced += 1;
+      if (typeof rawSkill !== 'string' || !rawSkill.trim()) {
+        problems.push(`${label}: invalid skill name ${JSON.stringify(rawSkill)}`);
+        continue;
+      }
+      try { loadConfiguredSkill(fullConfig, rawSkill.trim()); }
+      catch (err) { problems.push(`${label} (${rawSkill}): ${err.message}`); }
+    }
+  }
+  if (problems.length) {
+    return result('skills', false, problems.join('; '), 'Fix the skill references or SKILL.md files in skills_dir or installed mods.');
+  }
+  return result(
+    'skills',
+    true,
+    referenced ? `${referenced} skill reference(s) valid across ${personasWithSkills} persona(s)` : 'no skills referenced by personas',
+  );
 }
 
 function inspectStoreReadOnly(config, store) {
@@ -310,6 +374,7 @@ export async function runDoctor({
       configCheck,
       skipped('runners'),
       skipped('mods'),
+      skipped('skills'),
       skipped('service'),
       skipped('serve'),
       skipped('store_integrity'),
@@ -327,6 +392,7 @@ export async function runDoctor({
     checkRunners(validConfig, { which, env }),
     checkMods(validConfig, { git }),
   ]);
+  const skillsCheck = checkSkills(validConfig);
   const serviceCheck = checkServiceUnit(validConfig, { platform, unitDir, agentsDir, binPath });
   const { serveCheck, integrityCheck, schemaCheck } = checkStoreAndServe(validConfig, { store, serveStatus, nowMs });
   const logsCheck = checkLogsDir(validConfig, { checkWritable });
@@ -335,6 +401,7 @@ export async function runDoctor({
     configCheck,
     runnersCheck,
     modsCheck,
+    skillsCheck,
     serviceCheck,
     serveCheck,
     integrityCheck,

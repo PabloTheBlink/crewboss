@@ -19,13 +19,14 @@ function fixture(configMods = { alpha: { tasks: ['audit'] } }) {
   const ws = makeWorkspace({ mods: configMods });
   const modDir = path.join(ws.root, '.crewboss/mods/alpha');
   fs.mkdirSync(path.join(modDir, 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(modDir, 'skills/guide'), { recursive: true });
   fs.mkdirSync(path.join(modDir, 'web'), { recursive: true });
   fs.writeFileSync(path.join(modDir, 'web/index.html'), '<h1>Mod office</h1>');
   fs.writeFileSync(path.join(modDir, 'prompt.md'), 'Mod prompt');
-  fs.writeFileSync(path.join(modDir, 'skill.md'), 'Mod skill');
-  fs.writeFileSync(path.join(modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\nskills: [skill.md]\ndir: work\n---\nMod dev');
+  fs.writeFileSync(path.join(modDir, 'skills/guide/SKILL.md'), '---\nname: guide\ndescription: Mod skill description.\n---\nMod skill body');
+  fs.writeFileSync(path.join(modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\nskills: [guide]\ndir: work\n---\nMod dev');
   fs.mkdirSync(path.join(ws.root, 'work'));
-  const manifest = { name: 'alpha', description: 'Example', personas: 'agents', tasks: [{ ...RECURRING_TASK, prompt: 'prompt.md' }], ui: 'web' };
+  const manifest = { name: 'alpha', description: 'Example', personas: 'agents', skills: 'skills', tasks: [{ ...RECURRING_TASK, prompt: 'prompt.md' }], ui: 'web' };
   const saveManifest = (value = manifest) => fs.writeFileSync(path.join(modDir, 'crewboss-mod.json'), JSON.stringify(value));
   const saveConfig = (changes) => {
     const data = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
@@ -128,7 +129,11 @@ test('workspace persona wins unqualified lookup and qualified mod persona stays 
   assert.equal(modPersona.name, 'alpha/dev');
   assert.equal(modPersona.mod, 'alpha');
   assert.equal(modPersona.dir, 'work');
-  assert.match(buildPrompt(modPersona, 'Task', config.root), /Mod skill/);
+  const prompt = buildPrompt(modPersona, 'Task', config.root);
+  assert.match(prompt, /# Skills/);
+  assert.match(prompt, /alpha\/guide: Mod skill description\./);
+  assert.ok(prompt.includes(path.join(f.modDir, 'skills/guide/SKILL.md')));
+  assert.ok(!prompt.includes('Mod skill body'));
   assert.ok(path.resolve(config.root, modPersona.dir).startsWith(config.root));
 });
 
@@ -152,19 +157,25 @@ test('mod persona skills stay inside the mod while its working dir uses workspac
   const config = loadConfig(f.configPath);
   const persona = loadConfiguredPersona(config, 'alpha/dev');
   assert.equal(path.resolve(config.root, persona.dir), path.join(f.root, 'work'));
-  fs.writeFileSync(path.join(f.modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\nskills: [../outside.md]\n---\nBad');
-  fs.writeFileSync(path.join(f.root, '.crewboss/mods/outside.md'), 'outside');
-  assert.throws(() => loadConfiguredPersona(config, 'alpha/dev'), /skill must stay inside mod/);
+  fs.writeFileSync(path.join(f.modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\nskills: [../outside]\n---\nBad');
+  assert.throws(() => loadConfiguredPersona(config, 'alpha/dev'), /invalid skill name/);
+  const outsideSkill = path.join(f.root, 'outside-skill');
+  fs.mkdirSync(outsideSkill, { recursive: true });
+  fs.writeFileSync(path.join(outsideSkill, 'SKILL.md'), '---\nname: escape\ndescription: Bad\n---\nBody');
+  fs.symlinkSync(outsideSkill, path.join(f.modDir, 'skills/escape'));
+  fs.writeFileSync(path.join(f.modDir, 'agents/dev.md'), '---\nname: dev\nsize: small\nskills: [alpha/escape]\n---\nBad');
+  assert.throws(() => loadConfiguredPersona(config, 'alpha/dev'), /escapes its root/);
 });
 
-test('qualified mod agent runs in workspace dir with mod skill in its prompt', async () => {
+test('qualified mod agent runs in workspace dir with mod skill listed in its prompt', async () => {
   const f = fixture();
   const config = loadConfig(f.configPath);
   const launch = fakeLaunch();
   const code = await runAgent(config, 'alpha/dev', 'Do work', { launch, dryRun: false, stdout: sink(), stderr: sink() });
   assert.equal(code, 0);
   assert.equal(launch.calls[0].workDir, path.join(f.root, 'work'));
-  assert.match(launch.calls[0].prompt, /Mod skill/);
+  assert.match(launch.calls[0].prompt, /alpha\/guide: Mod skill description\./);
+  assert.ok(!launch.calls[0].prompt.includes('Mod skill body'));
 });
 
 test('mod tasks activate by selection, use qualified names, sync with source mod:<name>, and read mod prompts', () => {

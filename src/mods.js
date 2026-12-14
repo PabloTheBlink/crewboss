@@ -119,6 +119,12 @@ function personas(dir, manifest) {
   return fs.readdirSync(path.join(dir, manifest.personas)).filter((name) => name.endsWith('.md')).map((name) => name.slice(0, -3)).sort();
 }
 
+function skills(dir, manifest) {
+  if (!manifest.skills) return [];
+  const base = path.join(dir, manifest.skills);
+  return fs.readdirSync(base).filter((name) => NAME_RE.test(name) && isDir(path.join(base, name))).sort();
+}
+
 function summary(dir, manifest, sha, source) {
   return {
     name: manifest.name,
@@ -126,6 +132,7 @@ function summary(dir, manifest, sha, source) {
     source,
     commit: sha,
     personas: personas(dir, manifest),
+    skills: skills(dir, manifest),
     tasks: (manifest.tasks ?? []).map((t) => ({
       name: t.name,
       member: t.member,

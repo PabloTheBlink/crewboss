@@ -248,6 +248,8 @@ test('MCP tools/list exposes four boolean annotations for every tool', async () 
     ['task.messages', 'task_messages', R],
     ['memory.list', 'memory_list', R],
     ['memory.search', 'memory_search', R],
+    ['skill.list', 'skill_list', R],
+    ['skill.show', 'skill_show', R],
     ['personas.list', 'personas_list', R],
     ['status.show', 'status', R],
     ['doctor.check', 'doctor', R],

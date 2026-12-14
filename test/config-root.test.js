@@ -11,15 +11,15 @@ import { loadPersona } from '../src/personas.js';
 import { storePath } from '../src/store.js';
 import { makeSyncExtension } from '../src/sync/index.js';
 import { renderUnits } from '../src/units.js';
-import { DEV_PERSONA, RECURRING_TASK, TIERS, sink, tmpDir } from './helpers.js';
+import { DEV_PERSONA, DUMMY_SKILL, RECURRING_TASK, TIERS, sink, tmpDir } from './helpers.js';
 
 /** A workspace in base/ws (persona, skill, task prompt) and crewboss.json in base/conf. */
 function split(config) {
   const base = tmpDir();
   const ws = path.join(base, 'ws');
-  fs.mkdirSync(path.join(ws, 'agents/skills'), { recursive: true });
   fs.mkdirSync(path.join(ws, 'agents/tasks'), { recursive: true });
-  fs.writeFileSync(path.join(ws, 'agents/skills/dummy.md'), '# Dummy Skill', 'utf8');
+  fs.mkdirSync(path.join(ws, 'skills/dummy'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'skills/dummy/SKILL.md'), DUMMY_SKILL, 'utf8');
   fs.writeFileSync(path.join(ws, 'agents/dev.md'), DEV_PERSONA, 'utf8');
   fs.writeFileSync(path.join(ws, 'agents/tasks/a.md'), 'Audit', 'utf8');
   const confDir = path.join(base, 'conf');
@@ -47,13 +47,15 @@ test('a relative root resolves against the config folder', () => {
   assert.equal(config.tasks[0].prompt, 'agents/tasks/a.md');
 });
 
-test('an absolute root is used as is, and persona skills resolve against it', () => {
+test('an absolute root is used as is, and persona skills resolve against skills_dir', () => {
   const { ws, configPath } = split((dir) => ({ root: dir }));
   const config = loadConfig(configPath);
   assert.equal(config.root, ws);
   assert.equal(config.personasDir, path.join(ws, 'agents'));
-  const persona = loadPersona('dev', config.personasDir, config.root);
-  assert.deepEqual(persona.skills, ['agents/skills/dummy.md']);
+  assert.equal(config.skillsDir, path.join(ws, 'skills'));
+  const persona = loadPersona('dev', config.personasDir, config.root, { skillsDir: config.skillsDir });
+  assert.deepEqual(persona.skills.map((s) => s.name), ['dummy']);
+  assert.equal(persona.skills[0].path, path.join(ws, 'skills/dummy/SKILL.md'));
 });
 
 test('a missing root is a ConfigError naming the value and the resolved path', () => {

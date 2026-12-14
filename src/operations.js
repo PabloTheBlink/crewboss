@@ -14,6 +14,7 @@ import { RUN_OPERATIONS } from './operations/runs.js';
 import {
   forbidden, isObject, OperationError, ParamsError, parseIntParam, typedOperationError, validateInput,
 } from './operations/schema.js';
+import { SKILL_OPERATIONS } from './operations/skills.js';
 import { SYSTEM_OPERATIONS } from './operations/system.js';
 import { TASK_OPERATIONS } from './operations/tasks.js';
 import { USAGE_OPERATIONS } from './operations/usage.js';
@@ -27,6 +28,7 @@ export const OPERATIONS = [
   ...USAGE_OPERATIONS,
   ...TASK_OPERATIONS,
   ...MEMORY_OPERATIONS,
+  ...SKILL_OPERATIONS,
   ...SYSTEM_OPERATIONS,
   ...CONFIG_OPERATIONS,
   ...MOD_OPERATIONS,

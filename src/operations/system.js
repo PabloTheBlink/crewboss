@@ -179,7 +179,7 @@ export const SYSTEM_OPERATIONS = [
     mcp: 'doctor',
     group: 'system',
     view: 'detail',
-    description: 'Run read-only diagnostic checks on config, runners, mods, serve service, store, and logs.',
+    description: 'Run read-only diagnostic checks on config, runners, mods, skills, serve service, store, and logs.',
     needsStore: false,
     skipMods: true,
     allowInvalidConfig: true,

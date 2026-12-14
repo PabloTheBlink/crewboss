@@ -21,14 +21,28 @@ crewboss models **teams** (a department with a goal), **members** (persistent em
 - **At least one agent CLI**, installed and signed in: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`), [agy](https://www.npmjs.com/package/agy) (`agy`), or [opencode](https://opencode.ai/docs/) (`opencode`). crewboss runs them for you; it does not replace them.
 - **Linux (systemd) or macOS (launchd)**, only if you want crewboss's background scheduler (`crewboss install`). Anywhere else, run `crewboss serve` under your own process supervisor.
 
-## Install
+## Quick start
+
+```bash
+npx crewboss init
+crewboss serve
+```
+
+`crewboss init` sets up a working personal assistant in one command:
+
+- detects your installed agent CLIs and writes `crewboss.json` (with `tiers`, `server` defaults, and `skills_dir: "skills"`);
+- creates starter roles `agents/assistant.md` (with the `remember` skill) and `agents/dev.md`, plus `skills/remember/SKILL.md`;
+- creates the `Assistant` team (`--team`, `--goal`) with a single lead member using the `assistant` role;
+- creates your first `owner` user (`--user`, defaulting to your OS username) and prints its one-time API token plus a first-login panel URL (`http://127.0.0.1:4317/?token=...`).
+
+Open the printed panel URL in your browser and start talking to **Assistant** in **Conversation** right away. Useful flags: `--interactive` (`-i`) for guided prompts, `--channel <git-url>` to install and activate a channel mod in the same step, `--install` to install the background service, `--json` for a machine-readable summary, and `--force` to overwrite an existing `crewboss.json` without touching stored data.
+
+To install globally:
 
 ```bash
 npm install -g crewboss
-npx crewboss --help
+crewboss --help
 ```
-
-`crewboss init` detects installed agent CLIs, creates `crewboss.json` and `agents/dev.md`, and adds `.crewboss/` and `logs/crewboss/` to `.gitignore`.
 
 ## End-to-end example: a team with a recurring task, synced to a local tracker
 
@@ -50,7 +64,7 @@ This walks through everything in one go: a team with two members, a recurring ta
 
 Candidates marked `"paid": true` are only used with `--allow-paid`. The `file` sync extension mirrors every task to `reports/tasks.json` and writes each report under `reports/<source>/`; swap it for `{"type": "command", "command": [...]}` to talk to a real tracker (Jira, Linear, your own API) without changing anything else.
 
-### 2. Create a role
+### 2. Create a role and skills
 
 A role is who a member is and how it works. Create `agents/dev.md`:
 
@@ -58,13 +72,15 @@ A role is who a member is and how it works. Create `agents/dev.md`:
 ---
 name: dev
 size: medium
+skills:
+  - remember
 dir: .
 ---
 You are a careful developer. Make small, focused changes, run the existing tests,
 and list the tests you ran in your final answer. Do not commit.
 ```
 
-`size` picks the model tier and `dir` is the folder the member works in.
+`size` picks the model tier, `dir` is the folder the member works in, and `skills` lists skill names resolved from `skills_dir` (default `skills/`) or installed mods (`<mod>/<skill>`). Each skill is a folder containing `SKILL.md` (with `name` matching the folder and a short `description`) plus any supporting files; prompts list each skill's name, description, and `SKILL.md` path for progressive disclosure without inlining its body. Inspect available skills with `crewboss skill list` and `crewboss skill show <name>`.
 
 ### 3. Create the team and its members
 

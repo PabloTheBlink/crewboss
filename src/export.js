@@ -1,19 +1,77 @@
 /**
- * Export a team (its members, their roles as persona files, recurring tasks, watches, and
- * optionally memory) to a mod-format folder, and import such a folder back into a workspace.
- * `team.json` inside the folder is the source of truth for `team import`; `crewboss-mod.json`
- * also lets the mod installer import the team after installing the folder.
+ * Export a team (its members, their roles as persona files, referenced skills, recurring tasks,
+ * watches, and optionally memory) to a mod-format folder, and import such a folder back into a
+ * workspace. `team.json` inside the folder is the source of truth for `team import`;
+ * `crewboss-mod.json` also lets the mod installer import the team after installing the folder.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { MEMBER_NAME_RE, NAME_RE } from './config.js';
 import { StoreError } from './errors.js';
+import { parseFrontMatter, rewriteFrontMatterList, rewriteFrontMatterScalar } from './frontmatter.js';
 import { isDir, isFile } from './fsutil.js';
+import { loadConfiguredSkill, loadSkill, SKILL_FILE } from './skills.js';
 
 function slugify(name) {
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   return slug && NAME_RE.test(slug) ? slug : `team-${Date.now()}`;
+}
+
+function walkTree(dir, realRoot = fs.realpathSync(dir), prefix = '') {
+  const entries = [];
+  for (const name of fs.readdirSync(dir).sort()) {
+    const full = path.join(dir, name);
+    const rel = prefix ? `${prefix}/${name}` : name;
+    let real;
+    try { real = fs.realpathSync(full); }
+    catch { throw new StoreError(`broken symlink in folder: ${rel}`); }
+    if (!real.startsWith(`${realRoot}${path.sep}`)) {
+      throw new StoreError(`path escapes folder: ${rel}`);
+    }
+    const stat = fs.statSync(real);
+    if (stat.isDirectory()) {
+      entries.push({ rel, type: 'dir', real });
+      entries.push(...walkTree(full, realRoot, rel));
+    } else if (stat.isFile()) {
+      entries.push({ rel, type: 'file', real });
+    }
+  }
+  return entries;
+}
+
+function copyDirSafe(srcDir, destDir) {
+  const entries = walkTree(srcDir);
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of entries) {
+    const target = path.join(destDir, entry.rel);
+    if (entry.type === 'dir') {
+      fs.mkdirSync(target, { recursive: true });
+    } else {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(entry.real, target);
+    }
+  }
+}
+
+function dirsEqual(dirA, dirB) {
+  if (!isDir(dirA) || !isDir(dirB)) return false;
+  let treeA;
+  let treeB;
+  try {
+    treeA = walkTree(dirA);
+    treeB = walkTree(dirB);
+  } catch {
+    return false;
+  }
+  if (treeA.length !== treeB.length) return false;
+  for (let i = 0; i < treeA.length; i += 1) {
+    if (treeA[i].rel !== treeB[i].rel || treeA[i].type !== treeB[i].type) return false;
+    if (treeA[i].type === 'file' && !fs.readFileSync(treeA[i].real).equals(fs.readFileSync(treeB[i].real))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const TASK_FIELDS = [
@@ -22,7 +80,7 @@ const TASK_FIELDS = [
   'allowed_tools', 'disallowed_tools', 'approval',
 ];
 
-/** Write `<dir>/team.json`, `<dir>/crewboss-mod.json`, role personas, prompt files, and optional memory.json. */
+/** Write `<dir>/team.json`, `<dir>/crewboss-mod.json`, role personas, skills, prompt files, and optional memory.json. */
 export function exportTeam(config, db, team, { dir = null, withMemory = false } = {}) {
   const slug = slugify(team.name);
   const targetDir = path.resolve(config.root, dir ?? path.join('exports', slug));
@@ -34,6 +92,9 @@ export function exportTeam(config, db, team, { dir = null, withMemory = false } 
   const members = db.listMembers({ teamId: team.id });
   const exportedRoles = new Set();
   const roleNames = new Map();
+  const exportedSkillsByDir = new Map();
+  const usedSkillNames = new Set();
+
   for (const member of members) {
     if (!member.role || exportedRoles.has(member.role)) continue;
     const [modName, roleName] = member.role.includes('/') ? member.role.split('/') : [null, member.role];
@@ -41,8 +102,53 @@ export function exportTeam(config, db, team, { dir = null, withMemory = false } 
     const source = sourceDir ? path.join(sourceDir, `${roleName}.md`) : null;
     if (!source || !isFile(source)) throw new StoreError(`role file not found for ${member.role}`);
     const exportedName = modName ? `${modName}-${roleName}` : roleName;
+    const rawPersona = fs.readFileSync(source, 'utf8');
+    let personaText = rawPersona;
+
+    let metadata = null;
+    try { ({ metadata } = parseFrontMatter(rawPersona)); }
+    catch { metadata = null; }
+    if (Array.isArray(metadata?.skills) && metadata.skills.length) {
+      const skillRenames = new Map();
+      for (const rawSkill of metadata.skills) {
+        if (typeof rawSkill !== 'string' || !rawSkill.trim()) continue;
+        let resolved;
+        try { resolved = loadConfiguredSkill(config, rawSkill.trim()); }
+        catch (err) { throw new StoreError(`role ${member.role} skill '${rawSkill}': ${err.message}`); }
+        const realSkillDir = fs.realpathSync(resolved.dir);
+        let exportedSkillName = exportedSkillsByDir.get(realSkillDir);
+        if (!exportedSkillName) {
+          exportedSkillName = resolved.shortName;
+          if (usedSkillNames.has(exportedSkillName)) {
+            const base = resolved.mod ? `${resolved.mod}-${resolved.shortName}` : resolved.shortName;
+            exportedSkillName = base;
+            let n = 2;
+            while (usedSkillNames.has(exportedSkillName)) exportedSkillName = `${base}-${n++}`;
+          }
+          const destSkillDir = path.join(targetDir, 'skills', exportedSkillName);
+          copyDirSafe(resolved.dir, destSkillDir);
+          if (exportedSkillName !== resolved.shortName) {
+            const skillMdPath = path.join(destSkillDir, SKILL_FILE);
+            fs.writeFileSync(
+              skillMdPath,
+              rewriteFrontMatterScalar(fs.readFileSync(skillMdPath, 'utf8'), 'name', exportedSkillName),
+              'utf8',
+            );
+          }
+          exportedSkillsByDir.set(realSkillDir, exportedSkillName);
+          usedSkillNames.add(exportedSkillName);
+        }
+        if (rawSkill.trim() !== exportedSkillName) {
+          skillRenames.set(rawSkill.trim(), exportedSkillName);
+        }
+      }
+      if (skillRenames.size) {
+        personaText = rewriteFrontMatterList(rawPersona, 'skills', skillRenames);
+      }
+    }
+
     fs.mkdirSync(path.join(targetDir, 'personas'), { recursive: true });
-    fs.copyFileSync(source, path.join(targetDir, 'personas', `${exportedName}.md`));
+    fs.writeFileSync(path.join(targetDir, 'personas', `${exportedName}.md`), personaText, 'utf8');
     exportedRoles.add(member.role);
     roleNames.set(member.role, exportedName);
   }
@@ -84,6 +190,7 @@ export function exportTeam(config, db, team, { dir = null, withMemory = false } 
     name: slug,
     description: `Exported team ${team.name}`,
     ...(exportedRoles.size ? { personas: 'personas' } : {}),
+    ...(usedSkillNames.size ? { skills: 'skills' } : {}),
   };
   fs.writeFileSync(path.join(targetDir, 'crewboss-mod.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
@@ -102,10 +209,18 @@ export function exportTeam(config, db, team, { dir = null, withMemory = false } 
     memoryNotes = notes.length;
   }
 
-  return { dir: targetDir, team: team.name, members: members.length, tasks: exportedTasks.length, watches: watches.length, memoryNotes };
+  return {
+    dir: targetDir,
+    team: team.name,
+    members: members.length,
+    skills: usedSkillNames.size,
+    tasks: exportedTasks.length,
+    watches: watches.length,
+    memoryNotes,
+  };
 }
 
-/** Create a team, its members, roles, recurring tasks, watches, and optional memory from an exported folder. */
+/** Create a team, its members, roles, skills, recurring tasks, watches, and optional memory from an exported folder. */
 export function importTeam(config, db, dir, { rename = false, dryRun = false, now = new Date().toISOString() } = {}) {
   const sourceDir = path.resolve(config.root, dir);
   const teamJsonPath = path.join(sourceDir, 'team.json');
@@ -151,6 +266,37 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
     memberNames.set(member.name, memberName);
   }
 
+  // Validate and plan skill imports first so renamed skills can be rewritten in imported personas.
+  const sourceSkillsDir = path.join(sourceDir, 'skills');
+  const skillNames = new Map();
+  const skillCopies = [];
+  if (isDir(sourceSkillsDir)) {
+    for (const entry of fs.readdirSync(sourceSkillsDir).sort()) {
+      if (!NAME_RE.test(entry)) continue;
+      const sourceSkill = path.join(sourceSkillsDir, entry);
+      if (!isDir(sourceSkill)) continue;
+      try { loadSkill(entry, sourceSkillsDir); }
+      catch (err) { throw new StoreError(`invalid exported skill '${entry}': ${err.message}`); }
+      let targetName = entry;
+      let targetSkill = path.join(config.skillsDir, targetName);
+      if (fs.existsSync(targetSkill) && !dirsEqual(targetSkill, sourceSkill)) {
+        if (!rename) throw new StoreError(`skill already exists with different content: ${entry}; pass --rename`);
+        const base = `${slugify(name)}-${entry}`;
+        targetName = base;
+        let n = 2;
+        while (fs.existsSync(path.join(config.skillsDir, targetName)) || [...skillNames.values()].includes(targetName)) {
+          targetName = `${base}-${n++}`;
+        }
+        targetSkill = path.join(config.skillsDir, targetName);
+      }
+      skillNames.set(entry, targetName);
+      if (!fs.existsSync(targetSkill)) {
+        skillCopies.push({ source: sourceSkill, target: targetSkill, exportedName: entry, targetName });
+      }
+    }
+  }
+  const skillRenameMap = new Map([...skillNames.entries()].filter(([from, to]) => from !== to));
+
   const personaDir = path.join(sourceDir, 'personas');
   const roleNames = new Map();
   const roleCopies = [];
@@ -158,9 +304,11 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
     for (const file of fs.readdirSync(personaDir)) {
       if (!file.endsWith('.md') || !NAME_RE.test(file.slice(0, -3))) continue;
       const source = path.join(personaDir, file);
+      const rawText = fs.readFileSync(source, 'utf8');
+      const effectiveText = skillRenameMap.size ? rewriteFrontMatterList(rawText, 'skills', skillRenameMap) : rawText;
       let role = file.slice(0, -3);
       let target = path.join(config.personasDir, file);
-      if (fs.existsSync(target) && !fs.readFileSync(target).equals(fs.readFileSync(source))) {
+      if (fs.existsSync(target) && !fs.readFileSync(target).equals(Buffer.from(effectiveText, 'utf8'))) {
         if (!rename) throw new StoreError(`role already exists with different content: ${role}; pass --rename`);
         const base = `${slugify(name)}-${role}`;
         role = base;
@@ -169,15 +317,27 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
         target = path.join(config.personasDir, `${role}.md`);
       }
       roleNames.set(file.slice(0, -3), role);
-      if (!fs.existsSync(target)) roleCopies.push({ source, target });
+      if (!fs.existsSync(target)) roleCopies.push({ content: effectiveText, target });
     }
   }
   for (const member of teamJson.members) {
     if (member.role && !roleNames.has(member.role)) throw new StoreError(`role file not found for ${member.role}`);
   }
   if (dryRun) return { team: { name } };
+  if (skillCopies.length) fs.mkdirSync(config.skillsDir, { recursive: true });
+  for (const { source, target, exportedName, targetName } of skillCopies) {
+    copyDirSafe(source, target);
+    if (targetName !== exportedName) {
+      const skillMdPath = path.join(target, SKILL_FILE);
+      fs.writeFileSync(
+        skillMdPath,
+        rewriteFrontMatterScalar(fs.readFileSync(skillMdPath, 'utf8'), 'name', targetName),
+        'utf8',
+      );
+    }
+  }
   if (roleCopies.length) fs.mkdirSync(config.personasDir, { recursive: true });
-  for (const { source, target } of roleCopies) fs.copyFileSync(source, target);
+  for (const { content, target } of roleCopies) fs.writeFileSync(target, content, 'utf8');
 
   const leadEntry = (teamJson.members ?? []).find((m) => m.lead) ?? null;
   const team = db.createTeam({
@@ -275,7 +435,11 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
   }
 
   return {
-    team: db.getTeam(team.id), members: memberByName.size, tasks: createdTasks.length,
-    watches: createdWatches.length, memoryNotes,
+    team: db.getTeam(team.id),
+    members: memberByName.size,
+    skills: skillNames.size,
+    tasks: createdTasks.length,
+    watches: createdWatches.length,
+    memoryNotes,
   };
 }

@@ -65,13 +65,13 @@ export async function runAgent(config, personaName, task, {
       } catch (err) {
         if (!steer && !resumeSession) throw err;
         persona = {
-          name: effectivePersonaName, mod: null, skillsRoot: config.root, size: 'medium', mode: 'write',
+          name: effectivePersonaName, mod: null, preflightRoot: config.root, size: 'medium', mode: 'write',
           skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], approval: [], body: '',
         };
       }
     } else {
       persona = {
-        name: memberRow.name, mod: null, skillsRoot: config.root, size: 'medium', mode: 'write',
+        name: memberRow.name, mod: null, preflightRoot: config.root, size: 'medium', mode: 'write',
         skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], approval: [], body: '',
       };
     }
