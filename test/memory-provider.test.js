@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { loadConfig } from '../src/config.js';
 import { memorySection } from '../src/memory.js';
@@ -83,6 +85,53 @@ test('provider failure omits memory from prompt and leaves writes as visible err
   assert.equal(await memorySection(store, ['global'], 8192, { onError: (error) => errors.push(error.message) }), '');
   assert.match(errors[0], /test provider failure/);
   await assert.rejects(store.addMemory({ scope: 'global', text: 'visible failure' }), /test provider failure/);
+});
+
+test('one-shot memory CLI commands exit promptly and close their provider child', async () => {
+  const ws = providerWorkspace();
+  const bin = fileURLToPath(new URL('../bin/crewboss.js', import.meta.url));
+  const modDir = path.join(ws.root, '.crewboss/mods/alpha');
+
+  for (const args of [['memory', 'list'], ['memory', 'add', 'test note']]) {
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawn(process.execPath, [bin, '--config', ws.configPath, ...args], {
+      cwd: ws.root,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`${args.join(' ')} did not exit within 10 seconds`));
+      }, 9_000);
+      child.once('error', (error) => { clearTimeout(timer); reject(error); });
+      child.once('close', (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal });
+      });
+    });
+
+    assert.equal(result.code, 0, `${args.join(' ')} failed: ${stderr}`);
+    assert.equal(result.signal, null);
+    assert.match(stdout, args[1] === 'list' ? /No notes\./ : /fake-1/);
+    const providerPid = Number(fs.readFileSync(path.join(modDir, 'provider.pid'), 'utf8'));
+    assert.ok(Number.isInteger(providerPid) && providerPid > 0);
+    let providerAlive = true;
+    const cleanupDeadline = Date.now() + 1_000;
+    while (providerAlive && Date.now() < cleanupDeadline) {
+      try { process.kill(providerPid, 0); } catch (error) {
+        if (error.code === 'ESRCH') providerAlive = false;
+        else throw error;
+      }
+      if (providerAlive) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(providerAlive, false, 'provider child is no longer alive');
+  }
 });
 
 test('manifest validates provider shape and permits only one activated memory provider', () => {

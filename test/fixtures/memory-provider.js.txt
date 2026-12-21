@@ -1,7 +1,11 @@
+const fs = require('node:fs');
+const path = require('node:path');
+
 const notes = [];
 let nextId = 1;
 const durable = (text) => /^(RULE:|PREFERENCE:|APPROVED:|DENIED:)/.test(text);
 const scopesMatch = (note, scopes) => scopes === null || scopes.includes(note.scope);
+fs.writeFileSync(path.join(process.env.CREWBOSS_MOD_DIR, 'provider.pid'), String(process.pid));
 setInterval(() => {}, 60_000);
 
 let buffer = '';

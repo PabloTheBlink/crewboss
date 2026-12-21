@@ -21,6 +21,13 @@ export function withMemoryStore(store, config, { env = process.env, spawn = node
   let lines = null;
   let serial = 0;
   let pending = new Map();
+  const setReferenced = (referenced) => {
+    const method = referenced ? 'ref' : 'unref';
+    child?.[method]?.();
+    child?.stdin?.[method]?.();
+    child?.stdout?.[method]?.();
+  };
+  const refreshReferences = () => setReferenced(pending.size > 0);
   const start = () => {
     if (child && child.exitCode === null && !child.killed) return;
     fs.mkdirSync(path.join(config.logsDir, 'mods'), { recursive: true });
@@ -39,17 +46,23 @@ export function withMemoryStore(store, config, { env = process.env, spawn = node
       if (!request) return;
       pending.delete(response.id);
       clearTimeout(request.timer);
+      refreshReferences();
       if (response.error !== undefined) request.reject(new Error(String(response.error)));
       else request.resolve(response.result);
     });
-    const died = (code, signal) => failAll(new Error(`memory provider ${active.name} exited${code === null ? ` (${signal})` : ` (${code})`}`));
+    const startedChild = child;
+    const died = (code, signal) => {
+      if (child === startedChild) child = null;
+      failAll(new Error(`memory provider ${active.name} exited${code === null ? ` (${signal})` : ` (${code})`}`));
+    };
     child.once('error', (err) => failAll(new Error(`memory provider ${active.name}: ${err.message}`)));
     child.once('close', died);
+    child.once('spawn', refreshReferences);
   };
   const failAll = (error) => {
     for (const request of pending.values()) { clearTimeout(request.timer); request.reject(error); }
     pending.clear();
-    child = null;
+    refreshReferences();
   };
   const request = (op, input = {}) => {
     start();
@@ -62,10 +75,24 @@ export function withMemoryStore(store, config, { env = process.env, spawn = node
         failAll(error);
       }, TIMEOUT_MS);
       pending.set(id, { resolve, reject, timer });
-      try { child.stdin.write(`${JSON.stringify({ id, op, input })}\n`); }
-      catch (err) { clearTimeout(timer); pending.delete(id); reject(err); }
-    });
+      refreshReferences();
+      const write = () => {
+        if (!pending.has(id) || !child) return;
+        try { child.stdin.write(`${JSON.stringify({ id, op, input })}\n`); }
+        catch (err) { clearTimeout(timer); pending.delete(id); refreshReferences(); reject(err); }
+      };
+      if (child.pid === undefined) write();
+      else child.once('spawn', write);
+      });
   };
+  const close = () => {
+    process.removeListener('exit', close);
+    lines?.close();
+    child?.kill?.('SIGTERM');
+    child = null;
+    failAll(new Error(`memory provider ${active.name} stopped`));
+  };
+  process.once('exit', close);
   const provider = {
     async addMemory(input) { return request('add', input); },
     async getMemory(id) { return request('get', { id: String(id) }); },
@@ -73,12 +100,7 @@ export function withMemoryStore(store, config, { env = process.env, spawn = node
     async listDurableMemory({ scopes = null } = {}) { return request('list_durable', { scopes }); },
     async searchMemory(query, { scopes = null, limit = 20 } = {}) { return request('search', { query, scopes, limit }); },
     async removeMemory(id) { return request('remove', { id: String(id) }); },
-    close() {
-      lines?.close();
-      child?.kill?.('SIGTERM');
-      child = null;
-      failAll(new Error(`memory provider ${active.name} stopped`));
-    },
+    close,
   };
   return new Proxy(store, {
     get(target, property, receiver) {
