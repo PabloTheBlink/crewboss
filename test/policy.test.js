@@ -61,13 +61,11 @@ test('loadPolicy defaults match today\'s hardcoded values and rejects bad input'
     memberWorkIntervalMinutes: 60,
     errorBackoffMinutes: 30,
     maxParallelAgents: 3,
-    approvalTimeoutMinutes: 30,
     briefText: null,
     deepRoundText: null,
     coordinatorTeam: null,
     opsTeam: null,
     maxProactiveUserMessagesPerDay: null,
-    approval: [],
   });
   assert.throws(() => loadPolicy({ surprise: 1 }), /policy: unknown keys: surprise/);
   assert.throws(() => loadPolicy({ message_max_chars: 'x' }), ConfigError);
@@ -78,6 +76,9 @@ test('loadPolicy defaults match today\'s hardcoded values and rejects bad input'
   assert.throws(() => loadPolicy({ coordinator_team: '' }), /coordinator_team/);
   assert.throws(() => loadPolicy({ ops_team: 42 }), /ops_team/);
   assert.throws(() => loadPolicy({ max_proactive_user_messages_per_day: -1 }), /max_proactive_user_messages_per_day/);
+  const legacy = loadPolicy({ approval: ['Bash(rm:*)'], approval_timeout_minutes: 30 });
+  assert.equal('approval' in legacy, false);
+  assert.equal('approvalTimeoutMinutes' in legacy, false);
   const custom = loadPolicy({ message_max_chars: 80, heartbeat_minutes: 60, member_work_interval_minutes: 0 });
   assert.equal(custom.messageMaxChars, 80);
   assert.equal(custom.heartbeatMinutes, 60);

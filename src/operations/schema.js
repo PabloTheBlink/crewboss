@@ -46,7 +46,6 @@ export class ParamsError extends OperationError {
 }
 
 export const badRequest = (message) => new OperationError(400, message);
-export const forbidden = (message) => new OperationError(403, message);
 export const notFound = (message) => new OperationError(404, message);
 export const conflict = (message) => new OperationError(409, message);
 export const unsupported = (message) => new OperationError(501, message);
@@ -115,7 +114,7 @@ export function validateInput(input, inputSchema, toolName, extraValidate = null
 export function typedOperationError(error) {
   if (error instanceof OperationError || error instanceof UnsupportedError || error instanceof SyncError) return error;
   const msg = error?.message ?? '';
-  if (/^(?:run|task|memory note|team|member|watch|report|message ref|user|identity|approval) not found/i.test(msg)) {
+  if (/^(?:run|task|memory note|team|member|watch|report|message ref|user|identity) not found/i.test(msg)) {
     return notFound(msg);
   }
   if (/(?:already |only open|owns |is managed by |cannot remove)/i.test(msg)) return conflict(msg);

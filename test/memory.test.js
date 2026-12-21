@@ -119,15 +119,15 @@ test('the memory section lists the newest notes of its scopes within the byte ca
 
 test('memory over-limit hint appears only when notes were dropped', () => {
   withStore(tmpDir(), {}, (s) => {
-    s.addMemory({ scope: 'global', text: 'APPROVED: keep the current plan' });
+    s.addMemory({ scope: 'global', text: 'RULE: keep the current plan' });
     const full = memorySection(s, ['global'], 1000);
     assert.doesNotMatch(full, /Memory is over its limit/);
     s.addMemory({ scope: 'global', text: 'PREFERENCE: send brief updates' });
     s.addMemory({ scope: 'global', text: 'ordinary note to drop' });
     const capped = memorySection(s, ['global'], Buffer.byteLength('- [global] PREFERENCE: send brief updates\n'));
     assert.match(capped, /Memory is over its limit: merge duplicate or outdated notes/);
-    assert.match(capped, /keep RULE\/PREFERENCE\/APPROVED\/DENIED notes/);
-    assert.match(capped, /APPROVED: keep the current plan/);
+    assert.match(capped, /keep RULE\/PREFERENCE notes/);
+    assert.match(capped, /RULE: keep the current plan/);
     assert.doesNotMatch(capped, /ordinary note to drop/);
   });
 });

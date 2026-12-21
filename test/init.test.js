@@ -57,7 +57,7 @@ async function run(args, { found = [], responses = {}, env = {}, ...opts } = {})
   return { code, out: stdout.text(), err: stderr.text(), spawn };
 }
 
-test('init default run creates config, assistant/dev personas, remember skill, team, lead, owner user, and prints token once', async () => {
+test('init default run creates config, assistant/dev personas, remember skill, team, lead, user, and prints token once', async () => {
   const cwd = tmpDir();
   const result = await run([], { cwd, found: ['claude'] });
   assert.equal(result.code, 0, result.err);
@@ -84,7 +84,7 @@ test('init default run creates config, assistant/dev personas, remember skill, t
   assert.match(remember.body, /RULE:/);
   assert.match(remember.body, /PREFERENCE:/);
 
-  // Team, lead member, and owner user are created in the store.
+  // Team, lead member, and user are created in the store.
   const db = openStore(cwd);
   try {
     const team = db.getTeam('Assistant');
@@ -97,7 +97,7 @@ test('init default run creates config, assistant/dev personas, remember skill, t
     const users = db.listUsers();
     assert.equal(users.length, 1);
     assert.equal(users[0].name, 'tester');
-    assert.equal(users[0].role, 'owner');
+    assert.equal('role' in users[0], false);
 
     // Token is printed once along with the panel login URL (?token=) and What now list.
     const tokenMatch = result.out.match(/Token \(shown once — save it now\): (\S+)/);
@@ -236,13 +236,13 @@ test('init refuses to overwrite an existing config without --force and --force p
   }
 });
 
-test('init skips creating an owner user when users already exist', async () => {
+test('init skips creating a user when users already exist', async () => {
   const cwd = tmpDir();
   const db = openStore(cwd);
-  db.createUser({ name: 'existing-owner', role: 'owner' });
+  db.createUser({ name: 'existing-user' });
   db.close();
 
-  const result = await run(['--user', 'new-owner'], { cwd, found: ['claude'] });
+  const result = await run(['--user', 'new-user'], { cwd, found: ['claude'] });
   assert.equal(result.code, 0, result.err);
   assert.match(result.out, /Users: skipped \(1 existing user\(s\) kept\)/);
   assert.doesNotMatch(result.out, /Token \(shown once/);
@@ -250,13 +250,13 @@ test('init skips creating an owner user when users already exist', async () => {
 
   const checkDb = openStore(cwd);
   try {
-    assert.deepEqual(checkDb.listUsers().map((u) => u.name), ['existing-owner']);
+    assert.deepEqual(checkDb.listUsers().map((u) => u.name), ['existing-user']);
   } finally {
     checkDb.close();
   }
 });
 
-test('init --channel runs mod_add confirmed, activates its channels, and prints identity-add plus README env vars', async () => {
+test('init --channel runs mod_add directly, activates its channels, and prints identity-add plus README env vars', async () => {
   const cwd = tmpDir();
   const sha = 'c'.repeat(40);
   const gitCalls = [];
@@ -324,7 +324,7 @@ test('init --channel also supports an injected addMod function', async () => {
   });
   assert.equal(result.code, 0, result.err);
   assert.equal(addModCalls.length, 1);
-  assert.deepEqual(addModCalls[0].input, { source: 'github:org/relay', confirm: true });
+  assert.deepEqual(addModCalls[0].input, { source: 'github:org/relay' });
   const data = JSON.parse(result.out);
   assert.deepEqual(data.channel.channels, ['relay-chat']);
   assert.deepEqual(data.channel.identity_commands, ['crewboss user identity-add bob relay-chat:<id>']);
@@ -364,7 +364,7 @@ test('init --json prints a machine-readable summary with team, user, panel_url, 
   assert.equal(data.team.goal, 'Stay organized');
   assert.equal(data.team.created, true);
   assert.equal(data.user.name, 'sam');
-  assert.equal(data.user.role, 'owner');
+  assert.equal('role' in data.user, false);
   assert.equal(data.user.created, true);
   assert.ok(typeof data.user.token === 'string' && data.user.token.length >= 32);
   assert.equal(data.panel_url, 'http://127.0.0.1:4317');

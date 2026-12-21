@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -52,7 +52,7 @@ function fakeSpawn({ fail = false, noteId = null } = {}) {
           notes.unshift(result);
         } else if (op === 'get') result = notes.find((note) => note.id === args.id) ?? null;
         else if (op === 'list') result = notes.filter((note) => args.scopes === null || args.scopes.includes(note.scope)).slice(0, args.limit);
-        else if (op === 'list_durable') result = notes.filter((note) => (args.scopes === null || args.scopes.includes(note.scope)) && /^(RULE:|PREFERENCE:|APPROVED:|DENIED:)/.test(note.text));
+        else if (op === 'list_durable') result = notes.filter((note) => (args.scopes === null || args.scopes.includes(note.scope)) && /^(RULE:|PREFERENCE:)/.test(note.text));
         else if (op === 'search') result = notes.filter((note) => (args.scopes === null || args.scopes.includes(note.scope)) && args.query.toLowerCase().split(/\s+/).every((word) => note.text.toLowerCase().includes(word))).slice(0, args.limit);
         else if (op === 'remove') { const index = notes.findIndex((note) => note.id === args.id); result = index >= 0; if (result) notes.splice(index, 1); }
         child.stdout.write(`${JSON.stringify({ id, result })}\n`);
@@ -88,7 +88,10 @@ test('provider failure omits memory from prompt and leaves writes as visible err
   await assert.rejects(store.addMemory({ scope: 'global', text: 'visible failure' }), /test provider failure/);
 });
 
-test('one-shot memory CLI commands exit promptly and close their provider child', async () => {
+test('one-shot memory CLI commands exit promptly and close their provider child', async (t) => {
+  if (spawnSync(process.execPath, ['-e', ''], { encoding: 'utf8' }).error?.code === 'EPERM') {
+    return t.skip('this environment forbids test subprocesses');
+  }
   const ws = providerWorkspace();
   const bin = fileURLToPath(new URL('../bin/crewboss.js', import.meta.url));
   const modDir = path.join(ws.root, '.crewboss/mods/alpha');
@@ -105,7 +108,8 @@ test('one-shot memory CLI commands exit promptly and close their provider child'
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
-    const result = await new Promise((resolve, reject) => {
+    let result;
+    try { result = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
         reject(new Error(`${args.join(' ')} did not exit within 10 seconds`));
@@ -115,7 +119,10 @@ test('one-shot memory CLI commands exit promptly and close their provider child'
         clearTimeout(timer);
         resolve({ code, signal });
       });
-    });
+    }); } catch (error) {
+      if (error.code === 'EPERM') return t.skip('this environment forbids test subprocesses');
+      throw error;
+    }
 
     assert.equal(result.code, 0, `${args.join(' ')} failed: ${stderr}`);
     assert.equal(result.signal, null);

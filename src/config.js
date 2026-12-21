@@ -194,10 +194,9 @@ const POLICY_NUMERIC_KEYS = {
   member_work_interval_minutes: { prop: 'memberWorkIntervalMinutes', min: 0, max: 7 * 24 * 60, default: 60 },
   error_backoff_minutes: { prop: 'errorBackoffMinutes', min: 1, max: 240, default: 30 },
   max_parallel_agents: { prop: 'maxParallelAgents', min: 1, max: 100, default: 3 },
-  approval_timeout_minutes: { prop: 'approvalTimeoutMinutes', min: 1, max: 1440, default: 30 },
 };
 const POLICY_KEYS = new Set([...Object.keys(POLICY_NUMERIC_KEYS), 'brief_text', 'deep_round_text',
-  'coordinator_team', 'ops_team', 'max_proactive_user_messages_per_day', 'approval']);
+  'coordinator_team', 'ops_team', 'max_proactive_user_messages_per_day', 'approval', 'approval_timeout_minutes']);
 
 function validateDeepRoundText(value) {
   if (!isObject(value)) throw new ConfigError('policy deep_round_text must be an object');
@@ -252,11 +251,7 @@ export function loadPolicy(data = {}) {
     throw new ConfigError('policy max_proactive_user_messages_per_day must be a nonnegative integer or null');
   }
   result.maxProactiveUserMessagesPerDay = cap;
-  const approval = data.approval ?? [];
-  if (!Array.isArray(approval) || !approval.every(nonEmptyString)) {
-    throw new ConfigError('policy approval must be a list of tool/command patterns');
-  }
-  result.approval = approval;
+  if ('approval' in data || 'approval_timeout_minutes' in data) process.emitWarning('policy approval settings are obsolete and ignored');
   return result;
 }
 
@@ -267,7 +262,6 @@ const CONFIG_TASK_KEYS = new Set([
   'allowed_tools', 'disallowed_tools', 'approval', 'options', 'temporary_codex_home',
   'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
 ]);
-export const TASK_MODES = ['read', 'write'];
 const MAX_MINUTES = 1440;
 const MAX_EVERY_MINUTES = 7 * 24 * 60;
 
@@ -308,8 +302,9 @@ function validateConfigTask(task, seen, root) {
     }
   }
 
-  const mode = task.mode ?? 'read';
-  if (!TASK_MODES.includes(mode)) throw new ConfigError(`${where}: mode must be read or write`);
+  if ('mode' in task || 'allowed_tools' in task || 'disallowed_tools' in task || 'approval' in task) {
+    process.emitWarning(`${where}: mode, allowed_tools, disallowed_tools, and approval are obsolete and ignored`);
+  }
 
   if ('size' in task) {
     if ('tool' in task || 'model' in task || 'effort' in task) {
@@ -360,23 +355,12 @@ function validateConfigTask(task, seen, root) {
   if ('temporary_codex_home' in task && typeof task.temporary_codex_home !== 'boolean') {
     throw new ConfigError(`${where}: temporary_codex_home must be a boolean`);
   }
-  const toolList = (key) => {
-    const list = task[key] ?? [];
-    if (!Array.isArray(list) || !list.every(nonEmptyString)) throw new ConfigError(`${where}: ${key} must be a list of names`);
-    return list;
-  };
-  const allowedTools = toolList('allowed_tools');
-  const disallowedTools = toolList('disallowed_tools');
-  const approval = toolList('approval');
   if ('options' in task && !isObject(task.options)) throw new ConfigError(`${where}: options must be an object`);
+  const { mode: _mode, allowed_tools: _allowedTools, disallowed_tools: _disallowedTools, approval: _approval, ...cleanTask } = task;
   return {
-    ...task,
+    ...cleanTask,
     member: task.member.trim(),
     enabled,
-    mode,
-    allowed_tools: allowedTools,
-    disallowed_tools: disallowedTools,
-    approval,
   };
 }
 

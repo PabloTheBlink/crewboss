@@ -7,10 +7,9 @@ import { TIER_SIZES } from './config.js';
 import { communicationSection, NOTIFY_ENV, runEnv } from './events.js';
 import { isDir, isFile, writeJson } from './fsutil.js';
 import { agentScopes, memorySection } from './memory.js';
-import { buildPrompt, loadConfiguredPersona, PERSONA_MODES } from './personas.js';
+import { buildPrompt, loadConfiguredPersona } from './personas.js';
 import { executeRound, finishRound, skippedReasons } from './round.js';
 import * as runners from './runners/index.js';
-import { mergeApprovalPatterns } from './runners/patterns.js';
 import { openStore, storePath } from './store.js';
 import { withMemoryStore } from './memory-store.js';
 
@@ -28,14 +27,12 @@ const skippedLine = (item) => {
 };
 
 /**
- * Load the persona (or member), choose candidates (paid filter, quota), launch in the persona's mode
- * (write by default; `mode` overrides it) with fallback within the tier through executeRound.
+ * Load the persona (or member), choose candidates (paid filter, quota), and launch with full access.
  * A forced --model is never retried. Every invocation is recorded in the local history.
  */
 export async function runAgent(config, personaName, task, {
   member = null,
   size = null,
-  mode = null,
   model = null,
   dir = null,
   allowPaid = false,
@@ -62,25 +59,23 @@ export async function runAgent(config, personaName, task, {
     let persona;
     if (effectivePersonaName) {
       try {
-        persona = loadConfiguredPersona(config, effectivePersonaName, { runMode: mode ?? memberRow?.mode ?? null });
+        persona = loadConfiguredPersona(config, effectivePersonaName);
       } catch (err) {
         if (!steer && !resumeSession) throw err;
         persona = {
-          name: effectivePersonaName, mod: null, preflightRoot: config.root, size: 'medium', mode: 'write',
-          skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], approval: [], body: '',
+          name: effectivePersonaName, mod: null, preflightRoot: config.root, size: 'medium',
+          skills: [], preflight: [], dir: '.', body: '',
         };
       }
     } else {
       persona = {
-        name: memberRow.name, mod: null, preflightRoot: config.root, size: 'medium', mode: 'write',
-        skills: [], preflight: [], dir: '.', allowedTools: [], disallowedTools: [], approval: [], body: '',
+        name: memberRow.name, mod: null, preflightRoot: config.root, size: 'medium',
+        skills: [], preflight: [], dir: '.', body: '',
       };
     }
     const workDir = path.resolve(config.root, dir || persona.dir);
     if (!isDir(workDir)) throw new Error(`working directory not found: ${workDir}`);
-    const runMode = mode || memberRow?.mode || persona.mode;
-    if (!PERSONA_MODES.includes(runMode)) throw new Error(`invalid mode: '${runMode}'`);
-    const preflightRequired = runMode === 'write' && persona.preflight.length > 0;
+    const preflightRequired = persona.preflight.length > 0;
     const tier = size || memberRow?.size || persona.size;
     if (!TIER_SIZES.includes(tier)) throw new Error(`invalid size: '${tier}'`);
     if (attachment && !isFile(attachment)) throw new Error(`attachment not found: ${attachment}`);
@@ -88,12 +83,8 @@ export async function runAgent(config, personaName, task, {
     const runName = memberRow ? memberRow.name : persona.name;
     const logSlug = effectivePersonaName ? persona.name : memberRow.id;
     const memberId = memberRow?.id ?? null;
-    const base = { tier, mode: runMode, forced: forced !== null };
-    const approval = mergeApprovalPatterns(config.policy?.approval, persona.approval, memberRow?.approval);
+    const base = { tier, forced: forced !== null };
     const toolLists = {
-      allowedTools: persona.allowedTools,
-      disallowedTools: persona.disallowedTools,
-      approval,
       notify,
       configPath: config.path,
     };
@@ -107,7 +98,6 @@ export async function runAgent(config, personaName, task, {
           persona: effectivePersonaName,
           ...(member ? { member } : {}),
           ...(size ? { size } : {}),
-          ...(mode ? { mode } : {}),
           ...(model ? { model } : {}),
           ...(dir ? { dir } : {}),
           ...(allowPaid ? { allowPaid: true } : {}),
@@ -134,12 +124,7 @@ export async function runAgent(config, personaName, task, {
       steer,
       ownerIds: { memberId },
       workDir,
-      mode: runMode,
       selection: { tier, forced, allowPaid },
-      allowedTools: persona.allowedTools,
-      disallowedTools: persona.disallowedTools,
-      approval,
-      toolsWhere: `persona '${persona.name}' disallowed_tools`,
       notify,
       preflightRequired,
       checkStartup: !forced && !resumeSession,
@@ -159,7 +144,7 @@ export async function runAgent(config, personaName, task, {
           : agentScopes(persona.name);
         const memory = await memorySection(db, scopes, config.memoryMaxBytes);
         const communication = communicationSection(config.preamble, { notify, claude: usable[0].tool === 'claude' });
-        let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication, runMode);
+        let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication);
         if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;
         return { prompt, attachment };
       },
@@ -168,11 +153,10 @@ export async function runAgent(config, personaName, task, {
         writeJson(path.join(runDir, 'choice.json'), { ...base, chosen: usable[0], skipped, dry_run: true });
         finishRound(db, id, { status: 'ok', tool: usable[0].tool, model: usable[0].model, exitCode: 0, summary: 'dry run' });
         const storeDir = path.dirname(storePath(config.root));
-        const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, storeDir, mode: runMode, attachment, session: drySession, ...toolLists });
+        const command = runners.buildCommand(usable[0], '<prompt>', { runDir, workDir, storeDir, attachment, session: drySession, ...toolLists });
         for (const item of skipped) out.write(skippedLine(item));
         if (memberRow) out.write(`Member: ${memberRow.name} (${memberRow.id})\n`);
         out.write(`Choice: ${formatCandidateLabel(usable[0])} (tier: ${tier})\n`);
-        out.write(`Mode: ${runMode}\n`);
         if (notify) out.write(`Notify: ${notify}${notifySource ? ` (from ${notifySource})` : ''}\n`);
         out.write(`Prompt: ${promptPath}\n`);
         out.write(`Command: ${command.map(shellQuote).join(' ')}\n`);

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 
 import { loadConfig } from '../src/config.js';
 import { startMcpServer } from '../src/mcp.js';
-import { OPERATION_BY_NAME, OPERATIONS } from '../src/operations.js';
+import { OPERATIONS } from '../src/operations.js';
 import { openStore } from '../src/store.js';
 import { fakeLaunch, makeTaskWorkspace, runCli, sink } from './helpers.js';
 
@@ -170,11 +170,11 @@ test('MCP task_update edits recurring task fields, clears with null, and validat
   const member = db.createMember({ name: 'Worker' });
   const task = db.createTask({
     goal: 'Watch queue', title: 'Queue', member_id: member.id, recurrence: 'adaptive',
-    persona: 'dev', size: 'small', mode: 'read', project: 'p1',
+    persona: 'dev', size: 'small', project: 'p1',
   });
   db.close();
   const results = await f.ask([
-    f.call('task_update', { id: task.id, title: 'New queue', goal: 'Clear queue', mode: 'write', size: 'large' }, 1),
+    f.call('task_update', { id: task.id, title: 'New queue', goal: 'Clear queue', size: 'large' }, 1),
     f.call('task_update', { id: task.id, persona: null, size: null, project: null }, 2),
     f.call('task_update', { id: task.id }, 3),
     f.call('task_update', { id: task.id, persona: 'nobody' }, 4),
@@ -184,7 +184,6 @@ test('MCP task_update edits recurring task fields, clears with null, and validat
   ]);
   assert.equal(results[0].result.structuredContent.title, 'New queue');
   assert.equal(results[0].result.structuredContent.goal, 'Clear queue');
-  assert.equal(results[0].result.structuredContent.mode, 'write');
   assert.equal(results[0].result.structuredContent.size, 'large');
   assert.equal(results[1].result.structuredContent.persona, null);
   assert.equal(results[1].result.structuredContent.size, null);
@@ -225,128 +224,17 @@ test('MCP tools/list exposes complete strict input schemas', async () => {
   }
 });
 
-test('MCP tools/list exposes four boolean annotations for every tool', async () => {
-  const R = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-  const R_OPEN = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
-  const ADD = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
-  const ADD_UNIQUE = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-  const TOGGLE_SYNC = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true };
-  const OVERWRITE = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
-  const OVERWRITE_SYNC = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true };
-  const SEND = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
-  const SEND_SYNC = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
-  const LAUNCH = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
-  const EXPECTED = [
-    ['run.show', 'run_show', R],
-    ['run.log', 'run_log', R],
-    ['runs.list', 'runs_list', R],
-    ['events.list', 'events', R],
-    ['usage.summary', 'usage_summary', R],
-    ['task.list', 'task_list', R],
-    ['task.runs', 'task_runs', R],
-    ['task.show', 'task_show', R],
-    ['task.messages', 'task_messages', R],
-    ['memory.list', 'memory_list', R],
-    ['memory.get', 'memory_get', R],
-    ['memory.search', 'memory_search', R],
-    ['skill.list', 'skill_list', R],
-    ['skill.show', 'skill_show', R],
-    ['personas.list', 'personas_list', R],
-    ['status.show', 'status', R],
-    ['doctor.check', 'doctor', R],
-    ['config.get', 'config_get', R],
-    ['mod.list', 'mod_list', R],
-    ['presence.list', 'presence_list', R],
-    ['reports.list', 'reports_list', R],
-    ['report.show', 'report_show', R],
-    ['team.list', 'team_list', R],
-    ['team.show', 'team_show', R],
-    ['team.overview', 'team_overview', R],
-    ['team.messages', 'team_messages', R],
-    ['member.list', 'member_list', R],
-    ['member.show', 'member_show', R],
-    ['member.messages', 'member_messages', R],
-    ['watch.list', 'watch_list', R],
-    ['watch.show', 'watch_show', R],
-    ['member.proposals', 'member_proposals', R],
-    ['user.list', 'user_list', R],
-    ['whoami', 'whoami', R],
-    ['approval.list', 'approval_list', R],
-    ['approval.show', 'approval_show', R],
-    ['projects.list', 'projects_list', R_OPEN],
-    ['mod.search', 'mod_search', R_OPEN],
-    ['memory.add', 'memory_add', ADD],
-    ['watch.add', 'watch_add', ADD],
-    ['user.add', 'user_add', ADD],
-    ['user.identity_add', 'user_identity_add', ADD],
-    ['approval.request', 'approval_request', ADD],
-    ['team.add', 'team_add', ADD_UNIQUE],
-    ['member.add', 'member_add', ADD_UNIQUE],
-    ['team.export', 'team_export', ADD_UNIQUE],
-    ['team.pause', 'team_pause', ADD_UNIQUE],
-    ['team.resume', 'team_resume', ADD_UNIQUE],
-    ['member.pause', 'member_pause', ADD_UNIQUE],
-    ['member.resume', 'member_resume', ADD_UNIQUE],
-    ['watch.pause', 'watch_pause', ADD_UNIQUE],
-    ['watch.resume', 'watch_resume', ADD_UNIQUE],
-    ['config.set', 'config_set', ADD_UNIQUE],
-    ['task.pause', 'task_pause', TOGGLE_SYNC],
-    ['task.resume', 'task_resume', TOGGLE_SYNC],
-    ['team.update', 'team_update', OVERWRITE],
-    ['member.update', 'member_update', OVERWRITE],
-    ['watch.update', 'watch_update', OVERWRITE],
-    ['memory.remove', 'memory_remove', OVERWRITE],
-    ['task.remove', 'task_remove', OVERWRITE],
-    ['team.remove', 'team_remove', OVERWRITE],
-    ['member.remove', 'member_remove', OVERWRITE],
-    ['watch.remove', 'watch_remove', OVERWRITE],
-    ['proposal.approve', 'proposal_approve', OVERWRITE],
-    ['proposal.reject', 'proposal_reject', OVERWRITE],
-    ['mod.remove', 'mod_remove', OVERWRITE],
-    ['user.update', 'user_update', OVERWRITE],
-    ['user.remove', 'user_remove', OVERWRITE],
-    ['user.identity_remove', 'user_identity_remove', OVERWRITE],
-    ['approval.answer', 'approval_answer', OVERWRITE],
-    ['task.update', 'task_update', OVERWRITE_SYNC],
-    ['task.done', 'task_done', OVERWRITE_SYNC],
-    ['task.tidy', 'task_tidy', OVERWRITE_SYNC],
-    ['mod.install', 'mod_install', OVERWRITE_SYNC],
-    ['run.say', 'say', SEND],
-    ['run.stop', 'run_stop', SEND],
-    ['task.say', 'task_say', SEND],
-    ['member.say', 'member_say', SEND],
-    ['task.wake', 'task_wake', SEND],
-    ['team.import', 'team_import', SEND],
-    ['user.token_reset', 'user_token_reset', SEND],
-    ['task.add', 'task_add', SEND_SYNC],
-    ['task.comment', 'task_comment', SEND_SYNC],
-    ['agent.start', 'agent_start', LAUNCH],
-    ['run.steer', 'run_steer', LAUNCH],
-    ['task.run', 'task_run', LAUNCH],
-    ['team.run', 'team_run', LAUNCH],
-    ['member.run', 'member_run', LAUNCH],
-    ['team.say', 'team_say', LAUNCH],
-    ['watch.run', 'watch_run', LAUNCH],
-    ['mod.add', 'mod_add', LAUNCH],
-    ['mod.update', 'mod_update', LAUNCH],
-  ];
+test('MCP tools/list exposes operation annotations without permission roles', async () => {
   const f = fixture();
   const [res] = await f.ask([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
-  const tools = res.result.tools;
-  assert.equal(tools.length, OPERATIONS.length);
-  assert.equal(EXPECTED.length, OPERATIONS.length);
-  assert.equal(new Set(EXPECTED.map(([name]) => name)).size, EXPECTED.length);
-  assert.deepEqual(new Set(EXPECTED.map(([name]) => name)), new Set(OPERATIONS.map(({ name }) => name)));
-  for (const [name, mcpName] of EXPECTED) assert.equal(OPERATION_BY_NAME.get(name)?.mcp, mcpName, name);
-  for (const tool of tools) {
+  assert.equal(res.result.tools.length, OPERATIONS.length);
+  for (const tool of res.result.tools) {
     assert.ok(tool.annotations, tool.name);
     assert.deepEqual(Object.keys(tool.annotations).sort(),
       ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'].sort(), tool.name);
+    assert.equal('role' in tool, false, tool.name);
     for (const value of Object.values(tool.annotations)) assert.equal(typeof value, 'boolean', tool.name);
-    if (tool.annotations.readOnlyHint) assert.equal(tool.annotations.destructiveHint, false, tool.name);
   }
-  const annotationsByName = new Map(tools.map((tool) => [tool.name, tool.annotations]));
-  for (const [, mcpName, annotations] of EXPECTED) assert.deepEqual(annotationsByName.get(mcpName), annotations, mcpName);
 });
 
 test('MCP watch_update changes the stored watch', async () => {
@@ -359,19 +247,6 @@ test('MCP watch_update changes the stored watch', async () => {
   assert.equal(res.result.structuredContent.name, 'Updated signal');
   const checked = openStore(f.root);
   assert.equal(checked.getWatch(watch.id).name, 'Updated signal');
-  checked.close();
-});
-
-test('MCP proposal_reject marks the stored proposal rejected', async () => {
-  const f = fixture();
-  const db = openStore(f.root);
-  const member = db.createMember({ name: 'Worker' });
-  const proposal = db.createRoleProposal({ member_id: member.id, text: 'Work in small steps.' });
-  db.close();
-  const [res] = await f.ask([f.call('proposal_reject', { id: proposal.id })]);
-  assert.equal(res.result.structuredContent.status, 'rejected');
-  const checked = openStore(f.root);
-  assert.equal(checked.getRoleProposal(proposal.id).status, 'rejected');
   checked.close();
 });
 

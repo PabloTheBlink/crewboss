@@ -31,9 +31,9 @@ function withReportTaskStatus(report, statuses) {
 function formatPersonas(personas) {
   if (!personas.length) return 'No personas.\n';
   const width = (key) => Math.max(...personas.map((p) => String(p[key] ?? '-').length));
-  const [nw, mw, sw, dw] = [width('name'), width('mode'), width('size'), width('dir')];
+  const [nw, sw, dw] = [width('name'), width('size'), width('dir')];
   return `${personas.map((p) => {
-    const line = `${p.name.padEnd(nw)}  ${String(p.mode ?? '-').padEnd(mw)}  ${String(p.size ?? '-').padEnd(sw)}  ${String(p.dir ?? '-').padEnd(dw)}`
+    const line = `${p.name.padEnd(nw)}  ${String(p.size ?? '-').padEnd(sw)}  ${String(p.dir ?? '-').padEnd(dw)}`
       + `${p.mod ? `  mod=${p.mod}` : ''}${p.error ? `  error: ${p.error}` : ''}`;
     return line.trimEnd();
   }).join('\n')}\n`;

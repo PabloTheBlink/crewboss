@@ -127,14 +127,10 @@ export function syncConfigTasks(store, config, now = new Date()) {
       collect_timeout_minutes: cfg.collect_timeout_minutes ?? null,
       prompt_file: cfg.prompt ?? null,
       project: cfg.project ?? null,
-      mode: cfg.mode ?? 'read',
       size: cfg.size ?? null,
       tool: cfg.tool ?? null,
       model: cfg.model ?? null,
       effort: cfg.effort ?? null,
-      allowed_tools: cfg.allowed_tools ?? [],
-      disallowed_tools: cfg.disallowed_tools ?? [],
-      approval: cfg.approval ?? [],
       timeout_minutes: cfg.timeout_minutes ?? null,
       deep_size: cfg.deep_size ?? null,
       deep_allow_paid: cfg.deep_allow_paid ?? false,
@@ -224,7 +220,7 @@ export function validateWakeReason(reason) {
 
 export const RECURRING_UPDATE_FIELDS = [
   'title', 'goal', 'member', 'schedule', 'every_minutes', 'adaptive',
-  'collect', 'collect_timeout_minutes', 'prompt_file', 'persona', 'size', 'mode',
+  'collect', 'collect_timeout_minutes', 'prompt_file', 'persona', 'size',
   'project', 'status', 'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
 ];
 const RECURRING_CLEARABLE_FIELDS = [
@@ -233,8 +229,8 @@ const RECURRING_CLEARABLE_FIELDS = [
 ];
 export const TEAM_UPDATE_FIELDS = ['name', 'goal', 'rules', 'brief_at'];
 const TEAM_CLEARABLE_FIELDS = ['goal', 'rules', 'brief_at'];
-export const MEMBER_UPDATE_FIELDS = ['name', 'team', 'role', 'lead', 'size', 'mode', 'approval'];
-const MEMBER_CLEARABLE_FIELDS = ['team', 'role', 'size', 'mode'];
+export const MEMBER_UPDATE_FIELDS = ['name', 'team', 'role', 'lead', 'size'];
+const MEMBER_CLEARABLE_FIELDS = ['team', 'role', 'size'];
 
 function validateRecurringField(key, value, { nullable = false } = {}) {
   if (nullable && value === null) return null;
@@ -256,10 +252,6 @@ function validateRecurringField(key, value, { nullable = false } = {}) {
       throw new Error(`task deep_max_per_hour must be an integer from 0 to ${MAX_DEEP_MAX_PER_HOUR}`);
     }
     return n;
-  }
-  if (key === 'mode') {
-    if (!['read', 'write'].includes(value)) throw new Error('task mode must be read or write');
-    return value;
   }
   if (key === 'status') {
     if (!['open', 'paused', 'done'].includes(value)) throw new Error('recurring task status must be open, paused or done');
@@ -320,7 +312,6 @@ export function validateRecurringTask(input) {
     throw new Error('task collect_timeout_minutes must be less than timeout_minutes');
   }
   const size = input.size !== undefined && input.size !== null ? validateRecurringField('size', input.size) : null;
-  const mode = input.mode !== undefined && input.mode !== null ? validateRecurringField('mode', input.mode) : 'read';
   const persona = input.persona !== undefined && input.persona !== null ? validateRecurringField('persona', input.persona) : null;
   const project = input.project !== undefined && input.project !== null ? validateRecurringField('project', input.project) : null;
   const deep_size = input.deep_size !== undefined && input.deep_size !== null ? validateRecurringField('deep_size', input.deep_size) : null;
@@ -341,7 +332,6 @@ export function validateRecurringTask(input) {
     prompt_file,
     persona,
     size,
-    mode,
     project,
     timeout_minutes,
     deep_size,
@@ -374,7 +364,7 @@ export function validateRecurringTaskUpdate(changes) {
 
 export function validateTaskPersona(config, task) {
   if (!task.persona) return;
-  try { loadConfiguredPersona(config, task.persona, { runMode: task.mode }); }
+  try { loadConfiguredPersona(config, task.persona); }
   catch (err) { throw new Error(`task persona '${task.persona}': ${err.message}`); }
 }
 
@@ -464,16 +454,6 @@ function validateMemberField(key, value, { nullable = false } = {}) {
     if (!['small', 'medium', 'large'].includes(value)) throw new Error('member size must be small, medium or large');
     return value;
   }
-  if (key === 'mode') {
-    if (!['read', 'write'].includes(value)) throw new Error('member mode must be read or write');
-    return value;
-  }
-  if (key === 'approval') {
-    if (!Array.isArray(value) || !value.every((p) => typeof p === 'string' && p.trim())) {
-      throw new Error('member approval must be a list of tool/command patterns');
-    }
-    return value.map((p) => p.trim());
-  }
   if (!validText(value)) throw new Error(`member ${key} must not be empty`);
   return value.trim();
 }
@@ -490,8 +470,6 @@ export function validateMember(input) {
     role: input.role !== undefined && input.role !== null ? validateMemberField('role', input.role) : null,
     lead: input.lead !== undefined && input.lead !== null ? validateMemberField('lead', input.lead) : false,
     size: input.size !== undefined && input.size !== null ? validateMemberField('size', input.size) : null,
-    mode: input.mode !== undefined && input.mode !== null ? validateMemberField('mode', input.mode) : null,
-    approval: input.approval !== undefined && input.approval !== null ? validateMemberField('approval', input.approval) : [],
   };
 }
 
@@ -507,9 +485,9 @@ export function validateMemberUpdate(changes) {
   return result;
 }
 
-export function validateMemberRole(config, { role, mode = null }) {
+export function validateMemberRole(config, { role }) {
   if (!role) return;
-  try { loadConfiguredPersona(config, role, { runMode: mode }); }
+  try { loadConfiguredPersona(config, role); }
   catch (err) { throw new Error(`member role '${role}': ${err.message}`); }
 }
 
@@ -586,8 +564,7 @@ export function memberView(db, idOrName) {
   const tasks = db.listTasks({ recurring: true, status: 'all', memberId: member.id, includeRetired: false });
   const runs = db.listRuns({ memberId: member.id, limit: 5 });
   const messages = db.listMessages('member', member.id, { limit: 10, conversationOnly: true });
-  const proposals = db.listRoleProposals({ memberId: member.id, status: 'pending' });
-  return { ...member, tasks, runs, messages, proposals };
+  return { ...member, tasks, runs, messages };
 }
 
 export function taskView(db, idOrName, { logsDir = null } = {}) {
@@ -614,7 +591,6 @@ export function teamView(db, idOrName) {
   if (!team) return null;
   const rawMembers = db.listMembers({ teamId: team.id });
   const latestMemberRuns = db.listLatestRunsByMember(rawMembers.map((m) => m.id));
-  const proposals = db.listRoleProposals({ teamId: team.id, status: 'pending' });
   const members = rawMembers.map((m) => ({ ...m, last_run: latestMemberRuns.get(m.id) ?? null }));
   const rawTasks = db.listTasks({ recurring: true, status: 'all', teamId: team.id, includeRetired: false });
   const ids = rawTasks.map((t) => t.id);
@@ -626,12 +602,12 @@ export function teamView(db, idOrName) {
     waiting_question: t.awaiting_reply ? (waitingQuestions.get(t.id) ?? null) : null,
   }));
   const messages = db.listMessages('team', team.id, { limit: 10, conversationOnly: true });
-  return { ...team, members, tasks, messages, watches: db.listWatches({ teamId: team.id }), proposals, usage: db.teamUsage(team.id) };
+  return { ...team, members, tasks, messages, watches: db.listWatches({ teamId: team.id }), usage: db.teamUsage(team.id) };
 }
 
 /**
  * Full team conversation header snapshot: goal, metric (latest vs previous),
- * members' completed work today, pending questions, pending role proposals,
+ * members' completed work today and pending questions,
  * pause state, and currently running rounds and agents for the team.
  */
 export function teamOverview(db, config, idOrName, { now = new Date() } = {}) {
@@ -723,7 +699,6 @@ export function teamOverview(db, config, idOrName, { now = new Date() } = {}) {
       }),
   ];
 
-  const proposals = db.listRoleProposals({ teamId: team.id, status: 'pending' });
 
   const belongsToTeam = (run) => {
     if (run.team_id === team.id) return true;
@@ -765,7 +740,6 @@ export function teamOverview(db, config, idOrName, { now = new Date() } = {}) {
     metric,
     members,
     questions,
-    proposals,
     working: {
       count: rounds.length + agents.length,
       rounds,

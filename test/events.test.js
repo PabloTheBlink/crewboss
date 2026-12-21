@@ -8,7 +8,7 @@ import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import { ConfigError } from '../src/errors.js';
 import {
-  claudeAllowedTools, communicationSection, detectLanguage, formatEventLine, runEventsCommand,
+  communicationSection, detectLanguage, formatEventLine, runEventsCommand,
 } from '../src/events.js';
 import { syncConfigTasks } from '../src/recurring.js';
 import { runRecurringTask } from '../src/round.js';
@@ -19,8 +19,6 @@ import { MIGRATIONS, Store, openStore, storePath } from '../src/store.js';
 import {
   RECURRING_TASK, answerWith, fakeLaunch, fakeSpawn, makeTaskWorkspace, makeWorkspace, fakeHttpServer, seedOwner, sink, tmpDir,
 } from './helpers.js';
-
-const COMM = ['Bash(crewboss notify:*)', 'Bash(crewboss inbox:*)'];
 
 /** A workspace with a running agent run in repos/shop; `cli(...)` runs crewboss with an agent's environment. */
 function setup(config = {}) {
@@ -480,7 +478,7 @@ test('a recurring task records started and finished and runs its agent with the 
   const [run] = store.listRuns({ kind: 'task', taskId: task.id });
   const list = events(store, { runId: run.id });
   assert.deepEqual(list.map((e) => e.kind), ['started', 'finished']);
-  assert.match(list[0].message, /^audit: read mode, project project-20$/);
+  assert.match(list[0].message, /^audit: project project-20$/);
   assert.match(list[1].message, /^ok, exit 0, .*answer\.md$/);
   assert.equal(launcher.calls[0].opts.env.CREWBOSS_RUN_ID, String(run.id));
   assert.match(launcher.calls[0].prompt, /# Communication/);
@@ -530,7 +528,7 @@ test('the section follows the language of the preamble', async () => {
   assert.equal(detectLanguage('Trabaja en la rama de cada repo'), 'es');
 });
 
-test('--notify (or CREWBOSS_NOTIFY) adds SendMessage to the prompt and allowed tools of claude only', async () => {
+test('--notify (or CREWBOSS_NOTIFY) adds the live session instruction to Claude prompts', async () => {
   const { config, configPath } = agentWorkspace();
 
   const withSession = fakeLaunch();
@@ -552,80 +550,6 @@ test('--notify (or CREWBOSS_NOTIFY) adds SendMessage to the prompt and allowed t
     assert.equal(launcher.calls[0].opts.notify, 'sess-a');
     assert.match(launcher.calls[0].prompt, /"sess-a"/);
   }
-});
-
-// ---- Permissions ------------------------------------------------------------------------
-
-test('claude always gets the two channel commands in --allowedTools, without duplicates', () => {
-  const claude = { tool: 'claude', model: 'sonnet' };
-  const allowed = (opts) => {
-    const cmd = buildCommand(claude, 'P', { mode: 'write', ...opts });
-    return cmd[cmd.indexOf('--allowedTools') + 1].split(',');
-  };
-  assert.deepEqual(allowed({}), COMM);
-  assert.deepEqual(allowed({ allowedTools: ['Read', COMM[0]] }), ['Read', ...COMM]);
-  assert.deepEqual(allowed({ notify: 'sess' }), [...COMM, 'SendMessage', 'ListAgents']);
-  assert.deepEqual(allowed({ allowedTools: ['SendMessage'], notify: 'sess' }), ['SendMessage', ...COMM, 'ListAgents']);
-  assert.ok(!allowed({}).includes('SendMessage'));
-  assert.deepEqual(claudeAllowedTools(['A'], {}), ['A', ...COMM]);
-  // The other runners take no tool lists at all.
-  for (const tool of ['codex', 'agy', 'opencode']) {
-    const cmd = buildCommand({ tool, model: 'm' }, 'P', { mode: 'write', runDir: '/r', workDir: '/w', notify: 'sess' });
-    assert.ok(!cmd.some((arg) => /allowedTools|crewboss notify/.test(arg)), tool);
-  }
-});
-
-test('a persona that forbids notify or inbox is a clear configuration error for claude', async () => {
-  for (const forbidden of COMM) {
-    const { config, root } = agentWorkspace();
-    fs.writeFileSync(path.join(root, 'agents/strict.md'), `---\nname: strict\nsize: medium\ndisallowed_tools: ["${forbidden}"]\n---\nBody\n`);
-    const launcher = fakeLaunch();
-    await assert.rejects(runAgent(config, 'strict', 'Task', { launch: launcher, stdout: sink(), stderr: sink() }),
-      (err) => err instanceof ConfigError && err.message.includes(forbidden) && /persona 'strict' disallowed_tools forbids/.test(err.message));
-    assert.equal(launcher.calls.length, 0);
-    await assert.rejects(runAgent(config, 'strict', 'Task', { dryRun: true, stdout: sink(), stderr: sink() }), /forbids/);
-    // A runner without tool lists is not affected.
-    assert.equal(await runAgent(config, 'strict', 'Task', { model: 'codex:gpt-sol', launch: fakeLaunch(), stdout: sink(), stderr: sink() }), 0);
-  }
-  assert.throws(() => buildCommand({ tool: 'claude', model: 'm' }, 'P', { mode: 'read', disallowedTools: [COMM[1]] }), /forbids Bash\(crewboss inbox:\*\)/);
-});
-
-test('a recurring task that forbids the commands reports an error instead of launching', async () => {
-  const taskCfg = { ...RECURRING_TASK, disallowed_tools: [COMM[0]] };
-  const ws = makeTaskWorkspace([taskCfg]);
-  const config = loadConfig(ws.configPath);
-  const store = openStore(ws.root);
-  syncConfigTasks(store, config);
-  const [task] = store.listTasks({ recurring: true, status: 'all' });
-  const launcher = fakeLaunch();
-  const code = await runRecurringTask(config, task, {
-    store, launch: launcher, which: () => '/bin/claude', collect: async () => '', stdout: sink(), stderr: sink(),
-  });
-  assert.equal(code, 1);
-  assert.equal(launcher.calls.length, 0);
-  assert.match(store.listReports()[0].summary, /forbids Bash\(crewboss notify:\*\)/);
-  store.close();
-});
-
-test('runners that cannot run the commands say so in agent.log', async () => {
-  const noteFor = async (tool, mode) => {
-    const runDir = tmpDir();
-    await launch({ tool, model: 'm' }, 'P', runDir, tmpDir(), { mode, spawn: fakeSpawn({ stdout: 'ok' }), which: () => `/bin/${tool}` });
-    return fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8');
-  };
-  assert.match(await noteFor('codex', 'read'), /codex read-only sandbox blocks `crewboss notify`/);
-  assert.doesNotMatch(await noteFor('codex', 'write'), /workspace-write sandbox may block/);
-  assert.match(await noteFor('agy', 'read'), /agy read-mode sandbox may block/);
-  assert.match(await noteFor('opencode', 'read'), /opencode plan agent may deny/);
-  assert.ok(!/crewboss notify/.test(await noteFor('agy', 'write')));
-  assert.ok(!/crewboss notify/.test(await noteFor('opencode', 'write')));
-  assert.ok(!/crewboss notify/.test(await noteFor('claude', 'read')));
-
-  const runDir = tmpDir();
-  await launch({ tool: 'claude', model: 'm' }, 'P', runDir, tmpDir(), {
-    mode: 'write', disallowedTools: ['Bash'], spawn: fakeSpawn({ stdout: 'ok' }), which: () => '/bin/claude',
-  });
-  assert.match(fs.readFileSync(path.join(runDir, 'agent.log'), 'utf8'), /forbids Bash, so this agent cannot run `crewboss notify`/);
 });
 
 test('communicationSection names the live session only for claude', () => {

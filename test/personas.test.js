@@ -17,9 +17,9 @@ test('loadPersona parses a valid persona', () => {
   assert.deepEqual(persona.skills.map((s) => s.name), ['dummy']);
   assert.equal(persona.skills[0].path, path.join(root, 'skills/dummy/SKILL.md'));
   assert.equal(persona.dir, '.');
-  assert.deepEqual(persona.allowedTools, []);
-  assert.deepEqual(persona.disallowedTools, []);
-  assert.equal(persona.mode, 'write');
+  assert.equal('allowedTools' in persona, false);
+  assert.equal('disallowedTools' in persona, false);
+  assert.equal('mode' in persona, false);
   assert.equal(persona.body, 'Executing dev soul.');
 });
 
@@ -64,10 +64,10 @@ test('parseFrontMatter handles inline lists, quotes, booleans and allowed_tools'
   assert.throws(() => parseFrontMatter('---\nname: x\n'), /unclosed/);
 });
 
-test('loadPersona reads allowed_tools as a list', () => {
+test('loadPersona ignores legacy allowed_tools', () => {
   const { root } = makeWorkspace();
   writePersona(root, 'tooled', DEV_PERSONA.replace('name: dev', 'name: tooled\nallowed_tools:\n  - Read\n  - Edit'));
-  assert.deepEqual(load(root, 'tooled').allowedTools, ['Read', 'Edit']);
+  assert.equal('allowedTools' in load(root, 'tooled'), false);
 });
 
 test('buildPrompt puts preamble, body, progressive # Skills section and task in order without inlining skill body', () => {
@@ -87,28 +87,27 @@ test('buildPrompt without preamble starts with the persona body', () => {
   assert.ok(buildPrompt(load(root, 'dev'), 'Task', root).startsWith('Executing dev soul.'));
 });
 
-test('loadPersona reads mode and disallowed_tools and rejects invalid values', () => {
+test('loadPersona ignores legacy mode and tool restrictions', () => {
   const { root } = makeWorkspace();
   writePersona(root, 'reader', DEV_PERSONA.replace('name: dev', 'name: reader\nmode: read\ndisallowed_tools: [Edit, Write]'));
   const persona = load(root, 'reader');
-  assert.equal(persona.mode, 'read');
-  assert.deepEqual(persona.disallowedTools, ['Edit', 'Write']);
+  assert.equal('mode' in persona, false);
+  assert.equal('disallowedTools' in persona, false);
   writePersona(root, 'badmode', DEV_PERSONA.replace('name: dev', 'name: badmode\nmode: plan'));
-  assert.throws(() => load(root, 'badmode'), /invalid mode/);
+  assert.equal('mode' in load(root, 'badmode'), false);
   writePersona(root, 'badlist', DEV_PERSONA.replace('name: dev', 'name: badlist\ndisallowed_tools: Edit'));
-  assert.throws(() => load(root, 'badlist'), /disallowed_tools must be a list/);
+  assert.equal('disallowedTools' in load(root, 'badlist'), false);
 });
 
-test('preflight front matter validates existing files and requires a list in write mode', () => {
+test('preflight front matter validates existing files and requires a list', () => {
   const { root } = makeWorkspace();
   writePersona(root, 'missingrule', '---\nname: missingrule\nsize: small\npreflight: [missing.md]\n---\nBody');
   assert.throws(() => load(root, 'missingrule'), /preflight file not found: missing.md/);
   writePersona(root, 'badpreflight', '---\nname: badpreflight\nsize: small\npreflight: rules.md\n---\nBody');
   assert.throws(() => load(root, 'badpreflight'), /preflight must be a list/);
   writePersona(root, 'readpreflight', '---\nname: readpreflight\nsize: small\nmode: read\npreflight: [rules.md]\n---\nBody');
-  assert.deepEqual(load(root, 'readpreflight').preflight, []);
   fs.writeFileSync(path.join(root, 'rules.md'), 'Rules');
-  assert.deepEqual(loadPersona('readpreflight', path.join(root, 'agents'), root, { runMode: 'write' }).preflight, ['rules.md']);
+  assert.deepEqual(load(root, 'readpreflight').preflight, ['rules.md']);
 });
 
 test('preflight rules resolve inside the mod for mod personas', () => {
@@ -124,7 +123,7 @@ test('preflight rules resolve inside the mod for mod personas', () => {
   assert.throws(() => loadPersona('dev', path.join(modDir, 'agents'), root, { mod: 'alpha', preflightRoot: modDir }), /preflight file must stay inside mod/);
 });
 
-test('buildPrompt includes preflight rules only in write mode before the task', () => {
+test('buildPrompt includes preflight rules before the task', () => {
   const { root } = makeWorkspace();
   fs.writeFileSync(path.join(root, 'agents/rules.md'), 'Extend existing handlers.');
   writePersona(root, 'planned', '---\nname: planned\nsize: small\npreflight: [agents/rules.md]\n---\nPersona body');
@@ -135,5 +134,5 @@ test('buildPrompt includes preflight rules only in write mode before the task', 
   assert.match(prompt, /Extend existing handlers\./);
   assert.match(prompt, /PLAN: \.\.\./);
   assert.match(prompt, /wait for the answer via `crewboss inbox`/);
-  assert.doesNotMatch(buildPrompt(persona, 'Inspect behavior', root, '', '', '', 'read'), /# Before you edit/);
+  assert.match(buildPrompt(persona, 'Inspect behavior', root), /# Before you edit/);
 });

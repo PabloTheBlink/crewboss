@@ -5,16 +5,14 @@
  * - Responsive: list first -> thread on phone (browser back returns to list via hash),
  *   side by side on desktop, no horizontal scroll at 360px.
  * - Team header from one registry read operation (`team_overview`): goal, metric latest
- *   vs previous, members' completed work today, pending questions, pending role proposals
+ *   vs previous, members' completed work today, and pending questions
  *   with inline Approve/Reject, Pause/Resume, and working indicator.
  * - Messages: human, team, and member messages by default; Activity toggle per thread
  *   (in localStorage) adds compact round, agent, and system activity; live SSE updates.
  * - Composer: pure parsed syntax for plain text, @Member, @Team, @persona, @persona#id,
  *   replies, team question Yes/No buttons, session read-only enforcement, and viewer name.
  */
-import { canUseOperation } from '../auth.js';
 import { clearEl, el } from '../forms.js';
-import { createApprovalBanner } from './approvals.js';
 import {
   buildTeamHeaderModel,
   buildThreadList,
@@ -81,7 +79,6 @@ export function renderTeamChatView({
   navigate,
 }) {
   const storage = getStorage();
-  const viewerRole = viewer?.role ?? 'owner';
   const viewerName = viewer?.name ?? 'user';
 
   const teamListOp = model.operationsByMcp.get('team_list');
@@ -103,8 +100,6 @@ export function renderTeamChatView({
   const runSayOp = model.operationsByMcp.get('say');
   const runStopOp = model.operationsByMcp.get('run_stop');
   const statusOp = model.operationsByMcp.get('status');
-  const proposalApproveOp = model.operationsByMcp.get('proposal_approve');
-  const proposalRejectOp = model.operationsByMcp.get('proposal_reject');
 
   // ---- State ----
   let disposed = false;
@@ -133,15 +128,12 @@ export function renderTeamChatView({
   const root = el('div', { className: 'conv-shell' });
 
   // Sidebar: threads list + "+" create team + Mark all read + Viewer name setting
-  const canAddTeam = canUseOperation(teamAddOp, viewerRole);
-  const canOperate = canUseOperation(teamSayOp, viewerRole);
   const addTeamBtn = el('button', {
     type: 'button',
     className: 'btn btn-sm btn-primary',
     'aria-label': 'Create team',
-    title: canAddTeam ? 'Create team' : 'Requires role: operator',
     textContent: '+',
-    disabled: !canAddTeam,
+    disabled: false,
   });
   const markAllReadBtn = el('button', {
     type: 'button',
@@ -154,7 +146,7 @@ export function renderTeamChatView({
   });
 
   const viewerSummaryRow = el('div', { className: 'conv-viewer-row' },
-    el('span', { className: 'muted small' }, 'Posting as ', el('strong', { textContent: viewerName }), ` (${viewerRole})`),
+    el('span', { className: 'muted small' }, 'Posting as ', el('strong', { textContent: viewerName }), ),
   );
   const sidebarFooter = el('div', { className: 'conv-sidebar-footer' }, viewerSummaryRow);
 
@@ -181,8 +173,7 @@ export function renderTeamChatView({
     type: 'button',
     className: 'btn btn-sm',
     hidden: true,
-    disabled: !canUseOperation(teamPauseOp, viewerRole),
-    title: canUseOperation(teamPauseOp, viewerRole) ? null : 'Requires role: operator',
+    disabled: false,
     textContent: 'Pause',
   });
   const activityBtn = el('button', {
@@ -258,9 +249,9 @@ export function renderTeamChatView({
     className: 'input conv-textarea',
     rows: 2,
     maxlength: '10000',
-    placeholder: canOperate ? 'Message team… Use @Member, @persona, or @persona#id' : 'Read-only access (operator role required to send messages)',
+    placeholder: 'Message team… Use @Member, @persona, or @persona#id',
     'aria-label': 'Message',
-    disabled: !canOperate,
+    disabled: false,
   });
   const sendBtn = el('button', {
     type: 'submit',
@@ -278,20 +269,8 @@ export function renderTeamChatView({
     ),
   );
 
-  const approvalBanner = createApprovalBanner({
-    model,
-    api,
-    stream,
-    viewer,
-    getTeamId: () => {
-      const parsed = parseThreadId(activeThreadId);
-      return parsed?.kind === 'team' ? parsed.teamId : null;
-    },
-  });
-
   const threadPane = el('section', { className: 'conv-pane', 'aria-label': 'Selected conversation' },
     threadHeaderBar,
-    approvalBanner.element,
     teamSummaryDetails,
     workingBar,
     errorBox,
@@ -498,8 +477,7 @@ export function renderTeamChatView({
       hdr.hasGoal ? hdr.goal : 'No goal set',
       hdr.metric ? `${hdr.metric.name}: ${hdr.metric.latest ?? '—'}` : null,
       hdr.questions.length ? `${hdr.questions.length} question${hdr.questions.length === 1 ? '' : 's'}` : null,
-      hdr.proposals.length ? `${hdr.proposals.length} proposal${hdr.proposals.length === 1 ? '' : 's'}` : null,
-    ].filter(Boolean);
+          ].filter(Boolean);
     teamSummaryLabel.textContent = `Team overview · ${summaryParts.join(' · ')}`;
 
     const line = (label, value) => el('div', { className: 'conv-summary-row' },
@@ -544,54 +522,7 @@ export function renderTeamChatView({
       teamSummaryBody.appendChild(qGroup);
     }
 
-    if (hdr.proposals.length) {
-      const pGroup = el('div', { className: 'conv-summary-group' });
-      for (const p of hdr.proposals) {
-        const approveBtn = el('button', {
-          type: 'button',
-          className: 'btn btn-sm btn-primary',
-          textContent: 'Approve',
-        });
-        const rejectBtn = el('button', {
-          type: 'button',
-          className: 'btn btn-sm btn-danger',
-          textContent: 'Reject',
-        });
-        const decide = async (action) => {
-          const op = action === 'approve' ? proposalApproveOp : proposalRejectOp;
-          if (!op) return;
-          approveBtn.disabled = true;
-          rejectBtn.disabled = true;
-          showError('');
-          try {
-            await api.callOperation(op, { id: p.id });
-            if (disposed) return;
-            activeItems = mergeThreadItems(activeItems, [
-              makeSystemNotice(++sysSeq, `Role proposal #${p.id} (${p.memberName}) ${action === 'approve' ? 'approved' : 'rejected'}`),
-            ]);
-            renderMessages();
-            await refreshActiveOverview();
-          } catch (err) {
-            if (!disposed) {
-              showError(err.message ?? String(err));
-              approveBtn.disabled = false;
-              rejectBtn.disabled = false;
-            }
-          }
-        };
-        approveBtn.addEventListener('click', () => decide('approve'));
-        rejectBtn.addEventListener('click', () => decide('reject'));
 
-        pGroup.appendChild(el('div', { className: 'conv-proposal-row' },
-          el('div', { className: 'conv-proposal-text' },
-            el('strong', { textContent: `Role proposal #${p.id} · ${p.memberName}: ` }),
-            el('span', { textContent: p.preview }),
-          ),
-          el('div', { className: 'inline-actions' }, approveBtn, rejectBtn),
-        ));
-      }
-      teamSummaryBody.appendChild(pGroup);
-    }
   };
 
   const updateComposerState = () => {
@@ -1496,7 +1427,6 @@ export function renderTeamChatView({
     },
     cleanup: () => {
       disposed = true;
-      approvalBanner.cleanup();
       unsubMessage();
       unsubRun();
     },

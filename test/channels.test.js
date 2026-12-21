@@ -283,7 +283,7 @@ test('run events relay in eventView shape and resume from a stored cursor', asyn
 
 test('channel messages route by reply ref or target, reject missing routing, and record mapped user as author', async () => {
   const f = fixture();
-  f.store.createUser({ name: 'alice', role: 'operator' }, at);
+  f.store.createUser({ name: 'alice' }, at);
   f.store.addUserIdentity('alice', 'alpha-one:u1', at);
   const from = { id: 'u1', name: 'Alice Chat' };
   const team = f.store.createTeam({ name: 'Ops' }, at);
@@ -304,7 +304,7 @@ test('channel messages route by reply ref or target, reject missing routing, and
 
 test('channel message targets reach recurring tasks and running agents through their normal handlers', async () => {
   const f = fixture();
-  f.store.createUser({ name: 'alice', role: 'operator' }, at);
+  f.store.createUser({ name: 'alice' }, at);
   f.store.addUserIdentity('alice', 'alpha-one:u1', at);
   const from = { id: 'u1', name: 'Alice Chat' };
   const member = f.store.createMember({ name: 'Worker' }, at);
@@ -330,7 +330,7 @@ test('channel message targets reach recurring tasks and running agents through t
 
 test('channel protocol preserves UTF-8 characters split across stdout chunks', async () => {
   const f = fixture();
-  f.store.createUser({ name: 'alice', role: 'operator' }, at);
+  f.store.createUser({ name: 'alice' }, at);
   f.store.addUserIdentity('alice', 'alpha-one:u1', at);
   const team = f.store.createTeam({ name: 'Ops' }, at);
   const proc = child();
@@ -347,7 +347,7 @@ test('channel protocol preserves UTF-8 characters split across stdout chunks', a
 
 test('channel calls use the registry for reads and flagged writes; malformed lines get errors', async () => {
   const f = fixture();
-  f.store.createUser({ name: 'alice', role: 'operator' }, at);
+  f.store.createUser({ name: 'alice' }, at);
   f.store.addUserIdentity('alice', 'alpha-one:u1', at);
   const from = { id: 'u1', name: 'Alice' };
   const proc = child();

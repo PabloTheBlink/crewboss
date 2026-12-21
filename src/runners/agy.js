@@ -6,24 +6,14 @@
  * - `--model <model>`, `--effort <effort>` (optional);
  * - `--output-format stream-json`: streams NDJSON events live in print mode (`-p` / `-p=<prompt>`);
  * - `--resume <id>` (alias for `--conversation`): resumes a previous conversation by ID;
- * - `--sandbox --settings <JSON>` (read mode) / `--dangerously-skip-permissions` (write mode without tool lists);
- * - When `allowed_tools` or `disallowed_tools` are present, write mode drops `--dangerously-skip-permissions`
- *   and passes `--mode accept-edits --settings '{"permissions":{"allow":[...],"deny":[...]}}'` (or
- *   `--sandbox --mode plan` when both `Edit` and `Write` are disallowed). Command rules use agy's `command(...)`
- *   syntax; non-command patterns that `--settings` cannot express emit per-pattern warnings.
- * - Approvals: `agy` `PreToolUse` hooks are loaded from `.agents/hooks.json` or `~/.gemini/config/hooks.json`
- *   (no per-invocation `--hooks` flag); to avoid mutating the workspace, `approval` patterns rely on prompt
- *   instructions (`crewboss approval request`) — declared honestly in `CAPABILITIES.approvals`.
+ * - `--dangerously-skip-permissions`: allows the agent to execute all requested actions directly.
  * - NDJSON events:
  *   - `{"event":"init","conversation_id":"...","init":{"model":"..."}}`
  *   - `{"event":"step_update","step_update":{"conversation_id","step_index","state","step_type","text_delta"?,"usage"?}}`
  *   - `{"event":"result","result":{"conversation_id","status":"SUCCESS"|...,"response":"...","usage":{input_tokens,output_tokens,thinking_tokens,cache_read_tokens,total_tokens}}}`
  */
-import { parseToolPattern } from './patterns.js';
-
 export const ANSWER_ON_STDOUT = true;
-/** Natively enforces Bash command allow/deny via --settings permissions and read-only sandbox for Edit+Write. */
-export const SUPPORTS_TOOL_LISTS = true;
+/** Runner access is unrestricted. */
 export const SUPPORTS_ATTACHMENT = false;
 
 export const CAPABILITIES = Object.freeze({
@@ -32,13 +22,7 @@ export const CAPABILITIES = Object.freeze({
   usage: true,
   cost: false,
   clientSessionId: false,
-  toolLists: Object.freeze(['bash_prefix', 'write_sandbox']),
-  approvals: 'instruction',
 });
-
-// The terminal sandbox enforces read-only access. The wildcard is needed for
-// real command forms such as options and pipelines.
-const READ_SETTINGS = JSON.stringify({ permissions: { allow: ['command(*)'] } });
 
 function nonNegNum(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
@@ -48,118 +32,19 @@ function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
-/**
- * Translate crewboss tool lists into agy `--settings` permissions (`command(...)`) and sandbox/mode flags.
- * Returns `{ hasLists, readOnly, settingsJson, unsupported }`.
- */
-export function buildAgyPolicy({ mode = 'write', allowedTools = [], disallowedTools = [], approval = [] } = {}) {
-  const hasLists = allowedTools.length > 0 || disallowedTools.length > 0;
-  if (!hasLists) {
-    return {
-      hasLists: false,
-      readOnly: mode === 'read',
-      settingsJson: mode === 'read' ? READ_SETTINGS : null,
-      unsupported: [],
-    };
-  }
-
-  const allow = [];
-  const deny = [];
-  const unsupported = [];
-  let bashAllDenied = false;
-
-  const disallowedParsed = disallowedTools.map((raw) => ({ raw, parsed: parseToolPattern(raw) }));
-  const disallowedToolsSet = new Set(
-    disallowedParsed.filter(({ parsed }) => parsed.kind === 'tool' && !parsed.arg).map(({ parsed }) => parsed.tool),
-  );
-  const editsBlocked = disallowedToolsSet.has('Edit') && disallowedToolsSet.has('Write');
-  const readOnly = mode === 'read' || editsBlocked;
-
-  if (allowedTools.length) {
-    allow.push('command(crewboss notify *)', 'command(crewboss inbox *)');
-    if (approval.length) allow.push('command(crewboss approval *)');
-    for (const raw of allowedTools) {
-      const parsed = parseToolPattern(raw);
-      if (parsed.kind === 'bash_all') {
-        allow.push('command(*)');
-      } else if (parsed.kind === 'bash_prefix') {
-        allow.push(`command(${parsed.glob})`);
-      } else {
-        unsupported.push(`allowed_tools entry '${raw}'`);
-      }
-    }
-  } else {
-    allow.push('command(*)');
-  }
-
-  for (const { raw, parsed } of disallowedParsed) {
-    if (parsed.kind === 'bash_all') {
-      bashAllDenied = true;
-    } else if (parsed.kind === 'bash_prefix') {
-      deny.push(`command(${parsed.glob})`);
-    } else if (editsBlocked && (parsed.tool === 'Edit' || parsed.tool === 'Write') && !parsed.arg) {
-      // Enforced via --sandbox --mode plan.
-    } else {
-      unsupported.push(`disallowed_tools entry '${raw}'`);
-    }
-  }
-
-  const finalAllow = bashAllDenied ? [] : [...new Set(allow)];
-  const finalDeny = bashAllDenied ? ['command(*)'] : [...new Set(deny)];
-  const permissions = {};
-  if (finalAllow.length) permissions.allow = finalAllow;
-  if (finalDeny.length) permissions.deny = finalDeny;
-
-  return {
-    hasLists: true,
-    readOnly,
-    settingsJson: JSON.stringify({ permissions }),
-    unsupported,
-  };
-}
-
 /** Build an `agy` command that starts a new conversation. */
-export function buildStartCommand(candidate, prompt, { mode, allowedTools = [], disallowedTools = [], approval = [] } = {}) {
+export function buildStartCommand(candidate, prompt, {} = {}) {
   const effort = candidate.effort ? ['--effort', candidate.effort] : [];
-  const policy = buildAgyPolicy({ mode, allowedTools, disallowedTools, approval });
-  if (!policy.hasLists) {
-    if (mode === 'write') {
-      return ['agy', '--model', candidate.model, '--output-format', 'stream-json', ...effort,
-        '--dangerously-skip-permissions', `-p=${prompt}`];
-    }
-    return ['agy', '-p', prompt, '--model', candidate.model, '--sandbox',
-      '--settings', READ_SETTINGS, '--output-format', 'stream-json', ...effort];
-  }
-  if (policy.readOnly) {
-    return ['agy', '-p', prompt, '--model', candidate.model, '--sandbox', '--mode', 'plan',
-      '--settings', policy.settingsJson, '--output-format', 'stream-json', ...effort];
-  }
-  return ['agy', '--model', candidate.model, '--mode', 'accept-edits',
-    '--settings', policy.settingsJson, '--output-format', 'stream-json', ...effort, `-p=${prompt}`];
+  return ['agy', '--model', candidate.model, '--output-format', 'stream-json', ...effort,
+    '--dangerously-skip-permissions', `-p=${prompt}`];
 }
 
 /** Build an `agy` command that resumes an existing conversation via `--resume <id>`. */
-export function buildResumeCommand(candidate, prompt, { mode, allowedTools = [], disallowedTools = [], approval = [], session = null } = {}) {
+export function buildResumeCommand(candidate, prompt, { session = null } = {}) {
   if (!session?.id) throw new Error('agy resume requires session.id');
   const effort = candidate.effort ? ['--effort', candidate.effort] : [];
-  const policy = buildAgyPolicy({ mode, allowedTools, disallowedTools, approval });
-  if (!policy.hasLists) {
-    if (mode === 'write') {
-      return ['agy', '--model', candidate.model, '--output-format', 'stream-json', ...effort,
-        '--resume', session.id, '--dangerously-skip-permissions', `-p=${prompt}`];
-    }
-    return ['agy', '-p', prompt, '--model', candidate.model, '--sandbox',
-      '--settings', READ_SETTINGS, '--output-format', 'stream-json', ...effort,
-      '--resume', session.id];
-  }
-  if (policy.readOnly) {
-    return ['agy', '-p', prompt, '--model', candidate.model, '--sandbox', '--mode', 'plan',
-      '--settings', policy.settingsJson, '--output-format', 'stream-json', ...effort,
-      '--resume', session.id];
-  }
-  return ['agy', '--model', candidate.model, '--mode', 'accept-edits',
-    '--settings', policy.settingsJson, '--output-format', 'stream-json', ...effort,
-    '--resume', session.id, `-p=${prompt}`];
+  return ['agy', '--model', candidate.model, '--output-format', 'stream-json', ...effort,
+    '--resume', session.id, '--dangerously-skip-permissions', `-p=${prompt}`];
 }
 
 export function buildCommand(candidate, prompt, opts = {}) {
@@ -171,16 +56,6 @@ export function buildEnv() {
   return {};
 }
 
-export function toolListWarnings({ mode = 'write', allowedTools = [], disallowedTools = [], approval = [] } = {}) {
-  const { unsupported } = buildAgyPolicy({ mode, allowedTools, disallowedTools, approval });
-  return unsupported.map((item) => `warning: agy cannot natively enforce ${item} and ignored it`);
-}
-
-export function approvalNote(approval = []) {
-  return approval.length
-    ? `note: agy relies on prompt instructions for approval patterns (${approval.join(', ')}); PreToolUse hooks require workspace/user hooks.json rather than a per-run flag`
-    : null;
-}
 
 /** Extract a conversation ID from a single streamed stdout JSON line, if present. */
 export function extractSessionIdFromLine(line) {
@@ -286,11 +161,4 @@ export function parseOutput(stdoutText = '') {
 
 export function warnings() {
   return [];
-}
-
-/** Write mode skips permissions; read-mode sandbox can block commands that write the store. */
-export function communicationNote(mode) {
-  return mode === 'write'
-    ? null
-    : 'note: the agy read-mode sandbox may block `crewboss notify` because it writes the store; if it fails, say so in the answer';
 }

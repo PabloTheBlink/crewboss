@@ -11,13 +11,13 @@ function persona(name, extra = '', body = 'Does things.') {
   return `---\nname: ${name}\nsize: small\n${extra}---\n${body}\n`;
 }
 
-/** Workspace with dev (from helpers), plus a read-only persona, a broken one and a mod persona. */
+/** Workspace with dev, a persona carrying legacy restrictions, a broken one and a mod persona. */
 function fixture({ broken = true, mod = true } = {}) {
   const ws = makeWorkspace(mod ? { mods: { alpha: {} } } : {});
   const agents = path.join(ws.root, 'agents');
   fs.writeFileSync(path.join(agents, 'auditor.md'),
     persona('auditor', 'mode: read\ndir: src\n', `\n\n${'Long description '.repeat(20)}\nsecond line`));
-  if (broken) fs.writeFileSync(path.join(agents, 'broken.md'), persona('broken', 'mode: sideways\n'));
+  if (broken) fs.writeFileSync(path.join(agents, 'broken.md'), persona('broken', 'size: huge\n'));
   if (mod) {
     const modDir = path.join(ws.root, '.crewboss/mods/alpha');
     fs.mkdirSync(path.join(modDir, 'agents'), { recursive: true });
@@ -39,19 +39,19 @@ test('personas list prints one aligned line per persona, sorted, mod ones qualif
   assert.equal(code, 0);
   const lines = out.trim().split('\n');
   assert.deepEqual(lines.map((l) => l.split(/\s+/)[0]), ['alpha/helper', 'auditor', 'broken', 'dev']);
-  assert.match(lines[0], /^alpha\/helper {2}write {2}small +work {2}mod=alpha$/);
-  assert.match(lines[1], /^auditor +read {3}small +src$/);
-  assert.match(lines[2], /^broken +- +- +- +error: persona 'broken' front matter invalid mode/);
+  assert.match(lines[0], /^alpha\/helper {2}small +work {2}mod=alpha$/);
+  assert.match(lines[1], /^auditor +small +src$/);
+  assert.match(lines[2], /^broken +\- +\- +error: persona 'broken' front matter invalid size/);
 });
 
-test('personas list --json gives name, mod, mode, size, dir and description', async () => {
+test('personas list --json gives name, mod, size, dir and description', async () => {
   const { code, out } = await run(['personas', 'list', '--json'], fixture({ broken: false }));
   assert.equal(code, 0);
   const list = JSON.parse(out);
   assert.deepEqual(list.map((p) => p.name), ['alpha/helper', 'auditor', 'dev']);
-  assert.deepEqual(list[0], { name: 'alpha/helper', mod: 'alpha', mode: 'write', size: 'small', dir: 'work', description: 'Mod helper.' });
+  assert.deepEqual(list[0], { name: 'alpha/helper', mod: 'alpha', size: 'small', dir: 'work', description: 'Mod helper.' });
   assert.equal(list[1].mod, null);
-  assert.equal(list[1].mode, 'read');
+  assert.equal('mode' in list[1], false);
   assert.ok(list[1].description.length <= 120 && list[1].description.startsWith('Long description'));
   assert.equal(list[2].description, 'Executing dev soul.');
   assert.ok(list.every((p) => !('error' in p)));
@@ -60,7 +60,7 @@ test('personas list --json gives name, mod, mode, size, dir and description', as
 test('a broken persona does not stop the listing and carries its error', async () => {
   const list = JSON.parse((await run(['personas', 'list', '--json'], fixture())).out);
   const broken = list.find((p) => p.name === 'broken');
-  assert.match(broken.error, /invalid mode/);
+  assert.match(broken.error, /invalid size/);
   assert.equal(broken.description, '');
   assert.equal(list.length, 4);
 });

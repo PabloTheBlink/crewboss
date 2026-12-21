@@ -2,18 +2,16 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 
-import { hasRole, localOwnerActor, operationRole } from './auth.js';
-import { APPROVAL_OPERATIONS } from './operations/approvals.js';
+import { localActor } from './auth.js';
 import { CONFIG_OPERATIONS } from './operations/config.js';
 import { TEAM_OPERATIONS } from './operations/teams.js';
 import { MEMBER_OPERATIONS } from './operations/members.js';
 import { MEMORY_OPERATIONS } from './operations/memory.js';
 import { withMemoryStore } from './memory-store.js';
 import { MOD_OPERATIONS } from './operations/mods.js';
-import { PROPOSAL_OPERATIONS } from './operations/proposals.js';
 import { RUN_OPERATIONS } from './operations/runs.js';
 import {
-  forbidden, isObject, OperationError, ParamsError, parseIntParam, typedOperationError, validateInput,
+  isObject, OperationError, ParamsError, parseIntParam, typedOperationError, validateInput,
 } from './operations/schema.js';
 import { SKILL_OPERATIONS } from './operations/skills.js';
 import { SYSTEM_OPERATIONS } from './operations/system.js';
@@ -36,9 +34,7 @@ export const OPERATIONS = [
   ...TEAM_OPERATIONS,
   ...MEMBER_OPERATIONS,
   ...WATCH_OPERATIONS,
-  ...PROPOSAL_OPERATIONS,
   ...USER_OPERATIONS,
-  ...APPROVAL_OPERATIONS,
 ];
 
 export const TOOLS = OPERATIONS.map(({ mcp: name, description, inputSchema, annotations }) => ({ name, description, inputSchema, annotations }));
@@ -56,7 +52,6 @@ export function buildRegistrySchema() {
       cli: op.cli?.words ?? null,
       group: op.group,
       view: op.view ?? null,
-      role: operationRole(op),
       description: op.description,
       inputSchema: op.inputSchema,
       annotations: op.annotations,
@@ -66,20 +61,10 @@ export function buildRegistrySchema() {
   };
 }
 
-/** Assert that `actor` has at least the minimum role required for `operation`. */
-export function assertAuthorized(operation, actor) {
-  const requiredRole = operationRole(operation);
-  const effectiveActor = actor ?? localOwnerActor();
-  if (!hasRole(effectiveActor.role, requiredRole)) {
-    throw forbidden(`forbidden: ${operation.mcp} requires role '${requiredRole}' (current role: '${effectiveActor.role}')`);
-  }
-}
-
-/** Validate input, enforce role authorization, and run a registered operation, mapping domain errors once. */
+/** Validate input and run a registered operation, mapping domain errors once. */
 export function executeOperation(mcpName, input, ctx) {
   const operation = OPERATION_BY_MCP.get(mcpName);
   if (!operation) throw new ParamsError(`unknown operation: ${mcpName}`);
-  assertAuthorized(operation, ctx?.actor);
   const valid = validateInput(input, operation.inputSchema, operation.mcp, operation.validate);
   try {
     const result = operation.handler(ctx, valid);
@@ -115,7 +100,6 @@ export function serveOperationContext(ctx, extra = {}) {
     git: ctx.git, fetch: ctx.fetch, lock: ctx.lock,
     which: ctx.which, platform: ctx.platform, unitDir: ctx.unitDir, agentsDir: ctx.agentsDir,
     binPath: ctx.binPath, checkWritable: ctx.checkWritable, serveStatus: ctx.serveStatus,
-    approvalPollTimeoutMs: ctx.approvalPollTimeoutMs, approvalPollIntervalMs: ctx.approvalPollIntervalMs,
     env: ctx.env ?? process.env, stderr: ctx.stderr ?? process.stderr,
     triggerScheduler: ctx.triggerScheduler,
     actor: extra.actor ?? ctx.actor,

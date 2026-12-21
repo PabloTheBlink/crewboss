@@ -2,10 +2,8 @@
  * Schema-driven group list, detail, and operation runner views.
  * Every group and operation in /api/schema works here with zero hand-written wiring.
  */
-import { canUseOperation } from '../auth.js';
 import {
   clearEl,
-  confirmDestructive,
   el,
   renderDataTable,
   renderDefinitionList,
@@ -36,16 +34,12 @@ function detailHrefFor(group, detailOp, itemId) {
   return base;
 }
 
-function buildQuickActionButton(op, itemId, { api, viewerRole = 'owner', onDone, onError }) {
-  const allowed = canUseOperation(op, viewerRole);
+function buildQuickActionButton(op, itemId, { api, onDone, onError }) {
   const btn = el('button', {
     type: 'button',
     className: op.destructive ? 'btn btn-sm btn-danger' : 'btn btn-sm',
     textContent: op.label,
-    disabled: !allowed,
-    title: allowed ? null : `Requires role: ${op.role ?? 'operator'}`,
     onClick: async () => {
-      if (!allowed) return;
       const idField = op.fields.find((f) => f.name === op.idParam);
       const coerced = idField ? coerceFieldValue(idField, itemId) : { include: true, value: itemId, error: null };
       if (coerced.error) {
@@ -53,15 +47,6 @@ function buildQuickActionButton(op, itemId, { api, viewerRole = 'owner', onDone,
         return;
       }
       const values = { [op.idParam]: coerced.value };
-      if (op.destructive) {
-        const ok = await confirmDestructive({
-          title: `Confirm ${op.name}`,
-          target: describeOperationTarget(op, values),
-          description: op.description,
-          confirmLabel: op.label,
-        });
-        if (!ok) return;
-      }
       btn.disabled = true;
       try {
         const res = await api.callOperation(op, values);
@@ -77,24 +62,22 @@ function buildQuickActionButton(op, itemId, { api, viewerRole = 'owner', onDone,
 }
 
 /** Render any registry operations not handled by a purpose-built view. */
-export function renderExtraOperationsSection({ operations, api, viewerRole = 'owner', title = 'Other operations', onDone = null }) {
+export function renderExtraOperationsSection({ operations, api, title = 'Other operations', onDone = null }) {
   if (!operations.length) return null;
   const section = el('section', { className: 'card' },
     el('h2', { className: 'section-title', textContent: title }),
   );
   for (const op of operations) {
-    const allowed = canUseOperation(op, viewerRole);
     const details = el('details', { className: 'op-card' },
       el('summary', { className: 'op-summary' },
         el('span', { className: 'op-name', textContent: op.label }),
         el('span', { className: 'op-meta mono', textContent: op.http ? `${op.http.method} ${op.http.path}` : op.mcp }),
         op.destructive ? el('span', { className: 'badge badge-danger', textContent: 'destructive' }) : null,
         op.readOnly ? el('span', { className: 'badge badge-neutral', textContent: 'read-only' }) : null,
-        !allowed ? el('span', { className: 'badge badge-neutral', textContent: `${op.role ?? 'operator'} required` }) : null,
       ),
       el('div', { className: 'op-body' },
         op.description ? el('p', { className: 'muted small', textContent: op.description }) : null,
-        renderOperationForm(op, { api, disabled: !allowed, onSuccess: onDone }),
+        renderOperationForm(op, { api, onSuccess: onDone }),
       ),
     );
     section.appendChild(details);
@@ -103,7 +86,6 @@ export function renderExtraOperationsSection({ operations, api, viewerRole = 'ow
 }
 
 export function renderGroupView({ group, api, viewer = null, navigate, activeListMcp = null }) {
-  const viewerRole = viewer?.role ?? 'owner';
   const root = el('div', { className: 'view-stack' });
   const header = el('div', { className: 'page-header' },
     el('div', {},
@@ -153,7 +135,6 @@ export function renderGroupView({ group, api, viewer = null, navigate, activeLis
             if (itemId === null) return null;
             return singleIdWrites.map((w) => buildQuickActionButton(w, itemId, {
               api,
-              viewerRole,
               onDone: async () => { await reloadList(); },
               onError: showError,
             }));
@@ -270,7 +251,6 @@ export function renderGroupView({ group, api, viewer = null, navigate, activeLis
     const readSection = renderExtraOperationsSection({
       operations: standaloneReads,
       api,
-      viewerRole,
       title: 'Read operations',
     });
     if (readSection) root.appendChild(readSection);
@@ -281,7 +261,6 @@ export function renderGroupView({ group, api, viewer = null, navigate, activeLis
     const writeSection = renderExtraOperationsSection({
       operations: group.writes,
       api,
-      viewerRole,
       title: 'Actions',
       onDone: async () => {
         if (currentListOp && currentListOp.requiredFields.length === 0) {
@@ -296,7 +275,6 @@ export function renderGroupView({ group, api, viewer = null, navigate, activeLis
 }
 
 export function renderDetailView({ group, detailOp, itemId, api, viewer = null, navigate }) {
-  const viewerRole = viewer?.role ?? 'owner';
   const root = el('div', { className: 'view-stack' });
   const backLink = el('a', {
     href: `#/group/${encodeURIComponent(group.id)}`,
@@ -370,32 +348,18 @@ export function renderDetailView({ group, detailOp, itemId, api, viewer = null, 
     const extraFields = writeOp.fields.filter((f) => f.name !== paramName);
     const isDirect = extraFields.length === 0;
 
-    const allowed = canUseOperation(writeOp, viewerRole);
     const btn = el('button', {
       type: 'button',
       className: writeOp.destructive ? 'btn btn-danger' : 'btn',
       textContent: writeOp.label,
-      disabled: !allowed,
-      title: allowed ? null : `Requires role: ${writeOp.role ?? 'operator'}`,
-      onClick: async () => {
-        if (!allowed) return;
-        showError('');
+        onClick: async () => {
+          showError('');
         showNotice('');
         if (isDirect) {
           const idField = writeOp.fields.find((f) => f.name === paramName);
           const coerced = idField ? coerceFieldValue(idField, itemId) : { include: true, value: itemId, error: null };
           if (coerced.error) { showError(coerced.error); return; }
           const values = { [paramName]: coerced.value };
-          if (writeOp.destructive) {
-            const target = currentItem?.name ?? currentItem?.title ?? describeOperationTarget(writeOp, values);
-            const ok = await confirmDestructive({
-              title: `Confirm ${writeOp.name}`,
-              target: `${target} (${itemId})`,
-              description: writeOp.description,
-              confirmLabel: writeOp.label,
-            });
-            if (!ok) return;
-          }
           btn.disabled = true;
           try {
             const res = await api.callOperation(writeOp, values);

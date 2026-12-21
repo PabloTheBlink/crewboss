@@ -155,10 +155,10 @@ test('member names validate display names and member memory scope validates 8-ch
   assert.equal(isValidScope('member:'), false);
 });
 
-test('team round is lead-driven, uses lead role/tier/mode and member memory, and lead frame lists members with tasks and last runs', async () => {
+test('team round is lead-driven, uses lead persona/tier and member memory, and lead frame lists members with tasks and last runs', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Ops', goal: 'Zero unplanned downtime', lead: 'Alice', lead_role: 'dev' }, at);
-  f.db.updateMember(team.lead.id, { size: 'small', mode: 'read' }, at);
+  f.db.updateMember(team.lead.id, { size: 'small' }, at);
   const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev' }, at);
   const carol = f.db.createMember({ name: 'Carol', team_id: team.id }, at);
   f.db.setMemberPaused(carol.id, true, at);
@@ -180,9 +180,8 @@ test('team round is lead-driven, uses lead role/tier/mode and member memory, and
   });
   assert.equal(await runTeam(f.config, f.db.getTeam(team.id), { store: f.db, clock, launch, stdout: sink() }), 0);
 
-  // Lead's tier (small -> haiku) and mode (read) drove the round.
+  // Lead's tier (small -> haiku) drove the round.
   assert.equal(launch.calls[0].candidate.model, 'haiku');
-  assert.equal(launch.calls[0].opts.mode, 'read');
 
   const prompt = launch.calls[0].prompt;
   for (const phrase of [
@@ -410,10 +409,10 @@ test('messages addressed to a lead enter the team thread and lead output queues 
   f.db.close();
 });
 
-test('agent --member uses member role, tier, mode, and memory, stores member_id, and saves say answers to member memory', async () => {
+test('agent --member uses member persona, tier, and memory, stores member_id, and saves say answers to member memory', async () => {
   const f = fixture();
   const team = f.db.createTeam({ name: 'Ops', lead: 'Alice' }, at);
-  const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev', size: 'small', mode: 'read' }, at);
+  const bob = f.db.createMember({ name: 'Bob', team_id: team.id, role: 'dev', size: 'small' }, at);
   const generic = f.db.createMember({ name: 'Helper', team_id: team.id, size: 'small', mode: 'read' }, at);
   f.db.addMemory({ scope: `member:${bob.id}`, text: 'Bob prefers concise diffs' });
 
@@ -425,7 +424,6 @@ test('agent --member uses member role, tier, mode, and memory, stores member_id,
   });
   assert.equal(code, 0, stderr.text());
   assert.equal(launch.calls[0].candidate.model, 'haiku');
-  assert.equal(launch.calls[0].opts.mode, 'read');
   assert.match(launch.calls[0].prompt, /Executing dev soul\./);
   assert.match(launch.calls[0].prompt, /Bob prefers concise diffs/);
   assert.match(launch.calls[0].prompt, /# Task\n\nAudit auth module/);
@@ -467,7 +465,7 @@ test('member CLI, MCP, and HTTP operations cover full lifecycle and team show in
   };
 
   // CLI: member add, list, show, update, pause, resume, say, messages, run, rm
-  const added = JSON.parse((await callCli(['member', 'add', 'Bob', '--team', 'Ops', '--role', 'dev', '--size', 'small', '--mode', 'read', '--json'])).out);
+  const added = JSON.parse((await callCli(['member', 'add', 'Bob', '--team', 'Ops', '--role', 'dev', '--size', 'small', '--json'])).out);
   assert.equal(added.name, 'Bob');
   assert.equal(added.team_id, team.id);
   assert.equal(added.role, 'dev');
@@ -494,10 +492,10 @@ test('member CLI, MCP, and HTTP operations cover full lifecycle and team show in
   assert.equal(runOut.runs.length, 1);
   assert.equal(runOut.runs[0].kind, 'member');
 
-  const updated = JSON.parse((await callCli(['member', 'update', 'Bob', '--name', 'Bobby', '--no-size', '--no-mode', '--json'])).out);
+  const updated = JSON.parse((await callCli(['member', 'update', 'Bob', '--name', 'Bobby', '--no-size', '--json'])).out);
   assert.equal(updated.name, 'Bobby');
   assert.equal(updated.size, null);
-  assert.equal(updated.mode, null);
+  assert.equal('mode' in updated, false);
 
   // team show includes both members.
   const teamJson = JSON.parse((await callCli(['team', 'show', 'Ops', '--json'])).out);

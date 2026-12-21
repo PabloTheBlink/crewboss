@@ -75,9 +75,8 @@ function dirsEqual(dirA, dirB) {
 }
 
 const TASK_FIELDS = [
-  'name', 'goal', 'status', 'recurrence', 'schedule', 'every_minutes', 'persona', 'mode', 'size', 'tool', 'model', 'effort',
+  'name', 'goal', 'status', 'recurrence', 'schedule', 'every_minutes', 'persona', 'size', 'tool', 'model', 'effort',
   'collect', 'collect_timeout_minutes', 'project', 'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
-  'allowed_tools', 'disallowed_tools', 'approval',
 ];
 
 /** Write `<dir>/team.json`, `<dir>/crewboss-mod.json`, role personas, skills, prompt files, and optional memory.json. */
@@ -180,7 +179,7 @@ export function exportTeam(config, db, team, { dir = null, withMemory = false } 
     goal: team.goal || '',
     rules: team.rules || '',
     brief_at: team.brief_at ?? null,
-    members: members.map((m) => ({ name: m.name, lead: m.lead, role: m.role ? roleNames.get(m.role) : null, size: m.size, mode: m.mode })),
+    members: members.map((m) => ({ name: m.name, lead: m.lead, role: m.role ? roleNames.get(m.role) : null, size: m.size })),
     tasks: exportedTasks,
     watches,
   };
@@ -351,7 +350,6 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
     lead: memberNames.get(leadEntry.name),
     lead_role: leadEntry.role ? roleNames.get(leadEntry.role) : null,
     lead_size: leadEntry?.size ?? null,
-    lead_mode: leadEntry?.mode ?? null,
   }, now);
 
   const memberByName = new Map([[leadEntry.name, team.lead]]);
@@ -359,7 +357,7 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
     if (m.lead) continue;
     const created = db.createMember({
       name: memberNames.get(m.name), team_id: team.id, role: m.role ? roleNames.get(m.role) : null,
-      size: m.size ?? null, mode: m.mode ?? null,
+      size: m.size ?? null ?? null,
     }, now);
     memberByName.set(m.name, created);
   }
@@ -389,15 +387,11 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
       recurrence: t.recurrence ?? 'adaptive',
       schedule: t.schedule ?? null,
       every_minutes: t.every_minutes ?? null,
-      mode: t.mode ?? 'read',
       size: t.size ?? null,
       tool: t.tool ?? null,
       model: t.model ?? null,
       effort: t.effort ?? null,
       persona: t.persona ? (roleNames.get(t.persona) ?? t.persona) : null,
-      allowed_tools: t.allowed_tools ?? [],
-      disallowed_tools: t.disallowed_tools ?? [],
-      approval: t.approval ?? [],
       collect: t.collect ?? null,
       collect_timeout_minutes: t.collect_timeout_minutes ?? null,
       prompt_file: promptFile,

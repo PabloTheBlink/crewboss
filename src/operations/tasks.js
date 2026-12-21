@@ -5,7 +5,6 @@ import { TIER_SIZES } from '../config.js';
 import { isDue } from '../due.js';
 import { nextRunAt } from '../launchd.js';
 import { isLockHeld } from '../lock.js';
-import { PERSONA_MODES } from '../personas.js';
 import {
   computeNextCheckAt, DEFAULT_ROUND_TIMEOUT_MINUTES, MAX_EVERY_MINUTES, MAX_ROUND_TIMEOUT_MINUTES,
   resolveMember, resolveTask, resolveTeam, sayToTask, taskView, validateMessage, validateMessageAfter,
@@ -24,12 +23,12 @@ import {
 const ALL_STATUSES = [...TASK_STATUSES, 'all'];
 const EDITABLE_STATUSES = ['open', 'in_progress', 'paused', 'done'];
 const RECURRING_ONLY_ADD_FIELDS = [
-  'goal', 'collect', 'collect_timeout_minutes', 'prompt_file', 'persona', 'size', 'mode',
+  'goal', 'collect', 'collect_timeout_minutes', 'prompt_file', 'persona', 'size',
   'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour',
 ];
 const RECURRING_ONLY_UPDATE_FIELDS = [
   'goal', 'schedule', 'every_minutes', 'adaptive', 'collect', 'collect_timeout_minutes',
-  'prompt_file', 'persona', 'size', 'mode', 'timeout_minutes', 'deep_size', 'deep_allow_paid',
+  'prompt_file', 'persona', 'size', 'timeout_minutes', 'deep_size', 'deep_allow_paid',
   'deep_max_per_hour',
 ];
 const ONE_OFF_ONLY_FIELDS = ['notes', 'priority', 'due'];
@@ -138,7 +137,6 @@ function formatRecurringDetails(task) {
     `Member: ${task.member_name ?? task.member_id ?? 'none'}`,
     ...(task.team_name || task.team_id ? [`Team: ${task.team_name ?? task.team_id}`] : []),
     `Cadence: ${cadenceLabel(task)}`,
-    `Mode: ${task.mode}`,
     `Size: ${task.tool && task.model ? `${task.tool}:${task.model}` : (task.size ?? 'automatic')}`,
     `Persona: ${task.persona ?? 'none'}`,
     `Project: ${task.project ?? 'none'}`,
@@ -393,7 +391,6 @@ export const TASK_OPERATIONS = [
       prompt_file: str('Path to prompt Markdown file relative to workspace root.'),
       persona: text,
       size: str('Model tier override.', { enum: TIER_SIZES }),
-      mode: str('Mode (read or write).', { enum: PERSONA_MODES }),
       timeout_minutes: prop(['integer', 'null'], 'Round time limit in minutes.', { minimum: 1, maximum: MAX_ROUND_TIMEOUT_MINUTES }),
       deep_size: str('Tier for deep rounds.', { enum: TIER_SIZES }),
       deep_allow_paid: bool('Let deep rounds use paid candidates (default false).'),
@@ -482,7 +479,6 @@ export const TASK_OPERATIONS = [
       prompt_file: nullableStr('Prompt file path, or null to clear.'),
       persona: nullableStr('Persona name, or null to clear.'),
       size: nullableStr('Tier, or null to inherit.', { enum: [...TIER_SIZES, null] }),
-      mode: str('Mode.', { enum: PERSONA_MODES }),
       project: nullableStr('Project ID, or null to clear on recurring tasks.'),
       timeout_minutes: prop(['integer', 'null'], 'Round time limit in minutes, or null to clear.', { minimum: 1, maximum: MAX_ROUND_TIMEOUT_MINUTES }),
       deep_size: nullableStr('Tier for deep rounds, or null to never escalate.', { enum: [...TIER_SIZES, null] }),
@@ -546,7 +542,7 @@ export const TASK_OPERATIONS = [
           changes.member_id = needMember(ctx.store, changes.member).id;
           delete changes.member;
         }
-        if (changes.persona !== undefined || changes.mode !== undefined) {
+        if (changes.persona !== undefined) {
           checkTaskPersona(ctx.config, { ...existing, ...changes });
         }
         if (changes.prompt_file !== undefined) {

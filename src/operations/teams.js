@@ -45,10 +45,6 @@ function formatTeam(view) {
     lines.push(`  ${w.id} [${w.status}]${w.metric ? ' [metric]' : ''} ${w.name} (every ${w.every_minutes} min, last change: ${local(w.last_change_at)}, last error: ${w.last_error ?? 'none'})`);
     if (w.metric) lines.push(`    latest: ${w.last_output ?? 'none yet'}; previous: ${w.previous_output ?? 'none'}`);
   }
-  if (view.proposals?.length) {
-    lines.push('Pending role proposals:');
-    for (const p of view.proposals) lines.push(`  #${p.id} ${p.member_name ?? p.member_id}: ${p.text.slice(0, 100)}`);
-  }
   lines.push('Recent messages:');
   if (!view.messages.length) lines.push('  none');
   for (const m of view.messages) {
@@ -79,10 +75,6 @@ function formatTeamOverview(ov) {
   if (ov.questions.length) {
     lines.push('Pending questions:');
     for (const q of ov.questions) lines.push(`  ${q.task ? `${q.task}: ` : ''}${q.text}`);
-  }
-  if (ov.proposals.length) {
-    lines.push('Pending role proposals:');
-    for (const p of ov.proposals) lines.push(`  #${p.id} ${p.member_name ?? p.member_id}: ${p.text.slice(0, 100)}`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -163,7 +155,7 @@ export const TEAM_OPERATIONS = [
     mcp: 'team_overview',
     group: 'team',
     view: 'detail',
-    description: 'Show a team conversation header: goal, metric, members completed work today, pending questions, pending role proposals, and running rounds/agents.',
+    description: 'Show a team conversation header: goal, metric, completed work, pending questions, and running rounds/agents.',
     inputSchema: schema({ id: teamId }, ['id']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: { method: 'GET', path: '/api/teams/:id/overview', input: ([id]) => ({ id }) },

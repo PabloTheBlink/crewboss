@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { StoreError } from './errors.js';
 import {
-  generateApiToken, hashToken, validateIdentity, validateRole, validateUserName, verifyTokenHash,
+  generateApiToken, hashToken, validateIdentity, validateUserName, verifyTokenHash,
 } from './auth.js';
 import { isDue } from './due.js';
 import { isLockHeld, processAlive } from './lock.js';
@@ -1306,7 +1306,7 @@ export const MIGRATIONS = [
   },
   {
     // One optional team metric watch (its value before the latest change kept alongside the latest),
-    // and pending role-improvement proposals a member may return for the lead or the user to decide on.
+    // and pending role-improvement proposals from older schema versions.
     version: 26,
     sql: `
       ALTER TABLE watches ADD COLUMN metric INTEGER NOT NULL DEFAULT 0;
@@ -1480,6 +1480,35 @@ export const MIGRATIONS = [
     ALTER TABLE members ADD COLUMN approval TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE tasks ADD COLUMN approval TEXT NOT NULL DEFAULT '[]';`,
   },
+  {
+    // Drop user roles and the retired approval queue and policy columns.
+    version: 39,
+    sql: `ALTER TABLE users RENAME TO users_v38;
+    CREATE TABLE users (
+      name TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO users (name, token_hash, created_at) SELECT name, token_hash, created_at FROM users_v38;
+    CREATE TABLE user_identities_v39 (
+      identity TEXT PRIMARY KEY,
+      user_name TEXT NOT NULL REFERENCES users (name) ON DELETE CASCADE,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO user_identities_v39 (identity, user_name, created_at)
+      SELECT identity, user_name, created_at FROM user_identities;
+    DROP TABLE user_identities;
+    DROP TABLE users_v38;
+    ALTER TABLE user_identities_v39 RENAME TO user_identities;
+    DROP TABLE approvals;
+    DROP TABLE role_proposals;
+    ALTER TABLE members DROP COLUMN approval;
+    ALTER TABLE members DROP COLUMN mode;
+    ALTER TABLE tasks DROP COLUMN approval;
+    ALTER TABLE tasks DROP COLUMN allowed_tools;
+    ALTER TABLE tasks DROP COLUMN disallowed_tools;
+    ALTER TABLE tasks DROP COLUMN mode;`,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.at(-1).version;
@@ -1540,13 +1569,12 @@ const NOTE_COLUMNS = 'memory.id, memory.scope, memory.text, memory.author, memor
 export const TASK_STATUSES = ['open', 'in_progress', 'paused', 'done', 'retired'];
 export const TASK_PRIORITIES = ['high', 'medium', 'low'];
 export const TASK_RECURRENCES = ['schedule', 'every_minutes', 'adaptive'];
-export const APPROVAL_STATUSES = ['pending', 'approved', 'denied'];
 export const isRecurringTask = (task) => Boolean(task?.recurrence);
 
 const TASK_UPDATE_COLUMNS = [
   'name', 'project', 'title', 'notes', 'goal', 'status', 'priority', 'member_id', 'due',
   'recurrence', 'schedule', 'every_minutes', 'persona', 'collect', 'collect_timeout_minutes',
-  'prompt_file', 'mode', 'size', 'tool', 'model', 'effort', 'allowed_tools', 'disallowed_tools', 'approval',
+  'prompt_file', 'size', 'tool', 'model', 'effort',
   'timeout_minutes', 'deep_size', 'deep_allow_paid', 'deep_max_per_hour', 'next_check_at', 'source',
 ];
 
@@ -1566,9 +1594,6 @@ function taskRow(row, wakeReasons = []) {
     wake_reasons: wakeReasons,
     has_unread: Boolean(has_unread),
     ...(member_lead !== undefined ? { member_lead: Boolean(member_lead) } : {}),
-    allowed_tools: typeof row.allowed_tools === 'string' ? JSON.parse(row.allowed_tools) : (row.allowed_tools ?? []),
-    disallowed_tools: typeof row.disallowed_tools === 'string' ? JSON.parse(row.disallowed_tools) : (row.disallowed_tools ?? []),
-    approval: typeof row.approval === 'string' ? JSON.parse(row.approval) : (row.approval ?? []),
     ...('deep_allow_paid' in row ? { deep_allow_paid: Boolean(row.deep_allow_paid) } : {}),
   };
 }
@@ -1581,18 +1606,18 @@ function roundRow(row) {
 const TEAM_SELECT = `SELECT t.*, latest.summary AS status, latest.ended_at AS status_at,
   (SELECT MAX(id) FROM messages WHERE owner_kind = 'team' AND owner_id = t.id AND kind <> 'wake') AS last_message_id,
   (SELECT at FROM messages WHERE owner_kind = 'team' AND owner_id = t.id AND kind <> 'wake' ORDER BY id DESC LIMIT 1) AS last_message_at,
-  l.id AS lead_id, l.name AS lead_name, l.role AS lead_role, l.size AS lead_size, l.mode AS lead_mode, l.paused_at AS lead_paused_at
+  l.id AS lead_id, l.name AS lead_name, l.role AS lead_role, l.size AS lead_size, l.paused_at AS lead_paused_at
   FROM teams t
   LEFT JOIN members l ON l.team_id = t.id AND l.lead = 1
   LEFT JOIN runs latest ON latest.id = (
     SELECT id FROM runs WHERE kind = 'team' AND team_id = t.id AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1)`;
 function teamRow(row) {
   if (!row) return null;
-  const { lead_id, lead_name, lead_role, lead_size, lead_mode, lead_paused_at, ...team } = row;
+  const { lead_id, lead_name, lead_role, lead_size, lead_paused_at, ...team } = row;
   return {
     ...team,
     status: team.status === null ? null : team.status.replace(/\s+/g, ' ').trim().slice(0, 200),
-    lead: lead_id ? { id: lead_id, name: lead_name, role: lead_role, size: lead_size, mode: lead_mode, paused_at: lead_paused_at } : null,
+    lead: lead_id ? { id: lead_id, name: lead_name, role: lead_role, size: lead_size, paused_at: lead_paused_at } : null,
   };
 }
 const TEAM_FIELDS = ['name', 'goal', 'rules', 'brief_at', 'timeout_minutes'];
@@ -1602,10 +1627,9 @@ function memberRow(row) {
   return {
     ...row,
     lead: Boolean(row.lead),
-    approval: typeof row.approval === 'string' ? JSON.parse(row.approval) : (row.approval ?? []),
   };
 }
-const MEMBER_FIELDS = ['name', 'team_id', 'role', 'lead', 'size', 'mode', 'approval'];
+const MEMBER_FIELDS = ['name', 'team_id', 'role', 'lead', 'size'];
 export const ORPHAN_SUMMARY = 'process gone';
 
 function runEventRow(row) {
@@ -1940,12 +1964,11 @@ export class Store {
     return row ? { owner_kind: row.owner_kind, owner_id: row.owner_id } : null;
   }
 
-  /** Initialize per-channel cursors on first attach so historical messages, events, and approvals are not replayed. */
+  /** Initialize per-channel cursors on first attach so historical messages and events are not replayed. */
   initChannel(channel) {
     return inTransaction(this.db, () => {
       const startKey = `channel_message_start:${channel}`;
       const eventKey = `channel_event_cursor:${channel}`;
-      const approvalKey = `channel_approval_cursor:${channel}`;
       let messageStart = this.getMeta(startKey);
       if (messageStart === undefined) {
         messageStart = String(this.lastMessageId());
@@ -1956,15 +1979,9 @@ export class Store {
         eventCursor = String(this.lastRunEventId());
         this.setMeta(eventKey, eventCursor);
       }
-      let approvalCursor = this.getMeta(approvalKey);
-      if (approvalCursor === undefined) {
-        approvalCursor = String(this.lastApprovalId());
-        this.setMeta(approvalKey, approvalCursor);
-      }
       return {
         messageStart: Number(messageStart),
         eventCursor: Number(eventCursor),
-        approvalCursor: Number(approvalCursor),
       };
     });
   }
@@ -2039,9 +2056,6 @@ export class Store {
         : 0,
       delivery: this.version >= 33
         ? Number(this.db.prepare('SELECT COALESCE(MAX(updated_seq), 0) AS seq FROM message_deliveries').get().seq)
-        : 0,
-      approval: this.version >= 38
-        ? Number(this.db.prepare('SELECT COALESCE(MAX(updated_seq), 0) AS seq FROM approvals').get().seq)
         : 0,
     };
   }
@@ -2187,8 +2201,8 @@ export class Store {
     title, project = null, notes = '', goal = '', status = 'open', priority = 'medium',
     member_id = null, due = null, recurrence = undefined, schedule = null, every_minutes = null,
     name = null, persona = null, collect = null, collect_timeout_minutes = null, prompt_file = null,
-    mode = 'read', size = null, tool = null, model = null, effort = null,
-    allowed_tools = [], disallowed_tools = [], approval = [], timeout_minutes = null,
+    size = null, tool = null, model = null, effort = null,
+    timeout_minutes = null,
     deep_size = null, deep_allow_paid = false, deep_max_per_hour = 4,
     next_check_at = undefined, source = 'store', created_at = undefined, updated_at = undefined,
     done_at = undefined,
@@ -2223,13 +2237,12 @@ export class Store {
     const nextCheck = resolvedRecurrence ? (next_check_at === undefined ? now : next_check_at) : null;
     return inTransaction(this.db, () => {
       this.#assertMemberExists(member_id);
-      const withApproval = this.version >= 38;
       const insert = this.db.prepare(`INSERT INTO tasks
         (id, name, project, title, notes, goal, status, priority, member_id, due, done_at,
          recurrence, schedule, every_minutes, persona, collect, collect_timeout_minutes, prompt_file,
-         mode, size, tool, model, effort, allowed_tools, disallowed_tools${withApproval ? ', approval' : ''}, timeout_minutes,
+         size, tool, model, effort, timeout_minutes,
          deep_size, deep_allow_paid, deep_max_per_hour, next_check_at, source, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${withApproval ? ', ?' : ''}, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       let id;
       for (;;) {
         id = randomUUID().replaceAll('-', '').slice(0, 8);
@@ -2237,8 +2250,7 @@ export class Store {
           insert.run(
             id, name, project, title, notes, goal, status, priority, member_id, due, doneAt,
             resolvedRecurrence, schedule, every_minutes, persona, collect, collect_timeout_minutes, prompt_file,
-            mode, size, tool, model, effort, JSON.stringify(allowed_tools ?? []), JSON.stringify(disallowed_tools ?? []),
-            ...(withApproval ? [JSON.stringify(approval ?? [])] : []),
+            size, tool, model, effort,
             timeout_minutes, deep_size, deep_allow_paid ? 1 : 0, deep_max_per_hour,
             nextCheck, source, createdAt, updatedAt,
           );
@@ -2338,9 +2350,6 @@ export class Store {
     if (!fields.length) return existing;
     const encode = (f) => {
       if (f === 'deep_allow_paid') return changes[f] ? 1 : 0;
-      if (f === 'allowed_tools' || f === 'disallowed_tools' || f === 'approval') {
-        return typeof changes[f] === 'string' ? changes[f] : JSON.stringify(changes[f] ?? []);
-      }
       return changes[f];
     };
     const doneAt = changes.status === 'done' && existing.status !== 'done' ? now
@@ -2603,13 +2612,13 @@ export class Store {
   // Teams (departments owning a conversation thread, a lead member, members, responsibilities, and watches).
 
   createTeam({ name, goal = '', rules = '', brief_at = '09:00', timeout_minutes = null,
-    lead = undefined, lead_role = null, lead_size = null, lead_mode = null }, now = new Date().toISOString()) {
+    lead = undefined, lead_role = null, lead_size = null }, now = new Date().toISOString()) {
     const insertTeam = this.db.prepare(`INSERT INTO teams
       (id, name, goal, rules, brief_at, timeout_minutes, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     const insertLead = this.db.prepare(`INSERT INTO members
-      (id, name, team_id, role, lead, size, mode, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`);
+      (id, name, team_id, role, lead, size, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 1, ?, ?, ?)`);
     return inTransaction(this.db, () => {
       let teamId;
       for (;;) {
@@ -2626,7 +2635,7 @@ export class Store {
       for (;;) {
         const memberId = randomUUID().replaceAll('-', '').slice(0, 8);
         try {
-          insertLead.run(memberId, leadName, teamId, lead_role, lead_size, lead_mode, now, now);
+          insertLead.run(memberId, leadName, teamId, lead_role, lead_size, now, now);
           break;
         } catch (err) {
           if (/UNIQUE constraint failed: members\.name/.test(err.message)) throw new StoreError(`member already exists: ${leadName}`);
@@ -2820,16 +2829,15 @@ export class Store {
 
   // Members (persistent employees belonging to a team; at most one lead per team).
 
-  createMember({ name, team_id = null, role = null, lead = false, size = null, mode = null, approval = [] }, now = new Date().toISOString()) {
+  createMember({ name, team_id = null, role = null, lead = false, size = null }, now = new Date().toISOString()) {
     if (lead && !team_id) throw new StoreError('a lead member must belong to a team');
-    const withApproval = this.version >= 38;
     const insert = this.db.prepare(`INSERT INTO members
-      (id, name, team_id, role, lead, size, mode${withApproval ? ', approval' : ''}, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?${withApproval ? ', ?' : ''}, ?, ?)`);
+      (id, name, team_id, role, lead, size, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     for (;;) {
       const id = randomUUID().replaceAll('-', '').slice(0, 8);
       try {
-        insert.run(id, name, team_id, role, lead ? 1 : 0, size, mode, ...(withApproval ? [JSON.stringify(approval ?? [])] : []), now, now);
+        insert.run(id, name, team_id, role, lead ? 1 : 0, size, now, now);
         return this.getMember(id);
       } catch (err) {
         if (/UNIQUE constraint failed: members\.name/.test(err.message)) throw new StoreError(`member already exists: ${name}`);
@@ -2923,13 +2931,12 @@ export class Store {
     if (effectiveLead && !effectiveTeamId) {
       throw new StoreError('a lead member must belong to a team');
     }
-    const fields = MEMBER_FIELDS.filter((field) => next[field] !== undefined && (field !== 'approval' || this.version >= 38));
+    const fields = MEMBER_FIELDS.filter((field) => next[field] !== undefined);
     if (!fields.length) return existing;
     try {
       this.db.prepare(`UPDATE members SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
         .run(...fields.map((f) => {
           if (f === 'lead') return next[f] ? 1 : 0;
-          if (f === 'approval') return typeof next[f] === 'string' ? next[f] : JSON.stringify(next[f] ?? []);
           return next[f];
         }), now, existing.id);
     } catch (err) {
@@ -3032,34 +3039,6 @@ export class Store {
   }
 
   removeWatch(id) { return this.db.prepare('DELETE FROM watches WHERE id = ?').run(id).changes > 0; }
-
-  // Role improvement proposals (a member proposes new text for its own role file; never applied automatically).
-
-  createRoleProposal({ member_id, text }, now = isoNow()) {
-    const { lastInsertRowid } = this.db.prepare(
-      "INSERT INTO role_proposals (member_id, text, status, created_at) VALUES (?, ?, 'pending', ?)",
-    ).run(member_id, text, now);
-    return this.getRoleProposal(Number(lastInsertRowid));
-  }
-
-  getRoleProposal(id) {
-    return this.db.prepare(`SELECT rp.*, m.name AS member_name FROM role_proposals rp
-      LEFT JOIN members m ON m.id = rp.member_id WHERE rp.id = ?`).get(id) ?? null;
-  }
-
-  listRoleProposals({ memberId = null, teamId = null, status = null } = {}) {
-    return this.db.prepare(`SELECT rp.*, m.name AS member_name FROM role_proposals rp
-      LEFT JOIN members m ON m.id = rp.member_id
-      WHERE (? IS NULL OR rp.member_id = ?) AND (? IS NULL OR m.team_id = ?)
-      AND (? IS NULL OR rp.status = ?) ORDER BY rp.id`).all(memberId, memberId, teamId, teamId, status, status);
-  }
-
-  decideRoleProposal(id, status, { decidedBy = null, now = isoNow() } = {}) {
-    if (!this.getRoleProposal(id)) return null;
-    this.db.prepare('UPDATE role_proposals SET status = ?, decided_at = ?, decided_by = ? WHERE id = ?')
-      .run(status, now, decidedBy, id);
-    return this.getRoleProposal(id);
-  }
 
   listLatestRunsByTask(taskIds) {
     if (!taskIds.length) return new Map();
@@ -3749,7 +3728,6 @@ export class Store {
     if (!row) return null;
     return {
       name: row.name,
-      role: row.role,
       created_at: row.created_at,
       identities: this.#userIdentities(row.name),
     };
@@ -3760,14 +3738,13 @@ export class Store {
     return Number(this.db.prepare('SELECT COUNT(*) AS n FROM users').get().n);
   }
 
-  createUser({ name, role, token = null }, now = isoNow()) {
+  createUser({ name, token = null }, now = isoNow()) {
     const validName = validateUserName(name);
-    const validRole = validateRole(role);
     const plaintext = token ?? generateApiToken();
     const tokenHash = hashToken(plaintext);
     try {
-      this.db.prepare('INSERT INTO users (name, role, token_hash, created_at) VALUES (?, ?, ?, ?)')
-        .run(validName, validRole, tokenHash, now);
+      this.db.prepare('INSERT INTO users (name, token_hash, created_at) VALUES (?, ?, ?)')
+        .run(validName, tokenHash, now);
     } catch (err) {
       if (/UNIQUE constraint failed: users\.name/.test(err.message)) {
         throw new StoreError(`user already exists: ${validName}`);
@@ -3779,22 +3756,14 @@ export class Store {
 
   getUser(name) {
     if (this.version < 37) return null;
-    const row = this.db.prepare('SELECT name, role, created_at FROM users WHERE name = ?').get(name);
+    const row = this.db.prepare('SELECT name, created_at FROM users WHERE name = ?').get(name);
     return this.#userView(row);
   }
 
   listUsers() {
     if (this.version < 37) return [];
-    const rows = this.db.prepare('SELECT name, role, created_at FROM users ORDER BY created_at, name').all();
+    const rows = this.db.prepare('SELECT name, created_at FROM users ORDER BY created_at, name').all();
     return rows.map((row) => this.#userView(row));
-  }
-
-  updateUser(name, { role }) {
-    const validRole = validateRole(role);
-    const existing = this.getUser(name);
-    if (!existing) return null;
-    this.db.prepare('UPDATE users SET role = ? WHERE name = ?').run(validRole, name);
-    return this.getUser(name);
   }
 
   removeUser(name) {
@@ -3814,7 +3783,7 @@ export class Store {
   /** Constant-time token lookup across all stored user token hashes. */
   findUserByToken(token) {
     if (this.version < 37 || typeof token !== 'string' || !token) return null;
-    const rows = this.db.prepare('SELECT name, role, token_hash, created_at FROM users ORDER BY name').all();
+    const rows = this.db.prepare('SELECT name, token_hash, created_at FROM users ORDER BY name').all();
     let matched = null;
     for (const row of rows) {
       if (verifyTokenHash(token, row.token_hash)) matched = row;
@@ -3849,117 +3818,12 @@ export class Store {
 
   getUserByIdentity(identity) {
     if (this.version < 37 || typeof identity !== 'string' || !identity) return null;
-    const row = this.db.prepare(`SELECT u.name, u.role, u.created_at
+    const row = this.db.prepare(`SELECT u.name, u.created_at
       FROM user_identities i JOIN users u ON u.name = i.user_name
       WHERE i.identity = ?`).get(identity);
     return this.#userView(row);
   }
 
-  // ---- Approvals (migration 38) ---------------------------------------------------------
-
-  #approvalView(row) {
-    if (!row) return null;
-    const { updated_seq: _seq, run_name, team_id, team_name, member_name, ...rest } = row;
-    return {
-      ...rest,
-      run_name: run_name ?? null,
-      member_name: member_name ?? null,
-      team: team_id ? { id: team_id, name: team_name } : null,
-    };
-  }
-
-  #approvalSelect() {
-    return `SELECT a.*,
-      r.name AS run_name,
-      m.name AS member_name,
-      COALESCE(t.id, mt.id) AS team_id,
-      COALESCE(t.name, mt.name) AS team_name
-      FROM approvals a
-      LEFT JOIN runs r ON r.id = a.run_id
-      LEFT JOIN tasks tk ON r.kind = 'task' AND tk.id = r.task_id
-      LEFT JOIN members m ON m.id = COALESCE(r.member_id, tk.member_id)
-      LEFT JOIN teams t ON r.kind = 'team' AND t.id = r.team_id
-      LEFT JOIN teams mt ON mt.id = m.team_id`;
-  }
-
-  /** Expire all pending approvals whose expires_at <= now, transitioning them to denied. */
-  expireApprovals(now = isoNow()) {
-    if (this.version < 38) return 0;
-    const res = this.db.prepare(`UPDATE approvals
-      SET status = 'denied', decided_by = 'system', note = 'expired', decided_at = ?
-      WHERE status = 'pending' AND julianday(expires_at) <= julianday(?)`).run(now, now);
-    return res.changes;
-  }
-
-  createApproval({ runId = null, action, detail = '', expiresAt }, now = isoNow()) {
-    if (typeof action !== 'string' || !action.trim()) throw new StoreError('approval action must not be empty');
-    if (runId !== null && runId !== undefined) {
-      const run = this.db.prepare('SELECT id FROM runs WHERE id = ?').get(runId);
-      if (!run) throw new StoreError(`run not found: ${runId}`);
-    }
-    const { lastInsertRowid } = this.db.prepare(`INSERT INTO approvals
-      (run_id, action, detail, status, note, decided_by, created_at, expires_at, decided_at)
-      VALUES (?, ?, ?, 'pending', '', NULL, ?, ?, NULL)`)
-      .run(runId ?? null, action.trim(), String(detail ?? ''), now, expiresAt);
-    return this.getApproval(Number(lastInsertRowid), now);
-  }
-
-  getApproval(id, now = isoNow()) {
-    if (this.version < 38) return null;
-    this.expireApprovals(now);
-    const row = this.db.prepare(`${this.#approvalSelect()} WHERE a.id = ?`).get(id);
-    return this.#approvalView(row);
-  }
-
-  listApprovals({ status = null, runId = null, sinceId = 0, limit = 100, order = null } = {}, now = isoNow()) {
-    if (this.version < 38) return [];
-    this.expireApprovals(now);
-    const where = ['a.id > ?'];
-    const params = [sinceId];
-    if (status && status !== 'all') {
-      if (!APPROVAL_STATUSES.includes(status)) throw new StoreError(`invalid approval status: ${status}`);
-      where.push('a.status = ?');
-      params.push(status);
-    }
-    if (runId !== null && runId !== undefined) {
-      where.push('a.run_id = ?');
-      params.push(runId);
-    }
-    const dir = order === 'ASC' || order === 'DESC' ? order : (sinceId > 0 ? 'ASC' : 'DESC');
-    const rows = this.db.prepare(`${this.#approvalSelect()} WHERE ${where.join(' AND ')} ORDER BY a.id ${dir} LIMIT ?`)
-      .all(...params, limit);
-    return rows.map((row) => this.#approvalView(row));
-  }
-
-  answerApproval(id, { approve, note = '', decidedBy = 'user' }, now = isoNow()) {
-    if (typeof approve !== 'boolean') throw new StoreError('approve must be a boolean');
-    return inTransaction(this.db, () => {
-      this.expireApprovals(now);
-      const existing = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id);
-      if (!existing) throw new StoreError(`approval not found: ${id}`);
-      if (existing.status !== 'pending') {
-        throw new StoreError(`approval ${id} is already ${existing.status}`);
-      }
-      const nextStatus = approve ? 'approved' : 'denied';
-      this.db.prepare(`UPDATE approvals
-        SET status = ?, note = ?, decided_by = ?, decided_at = ?
-        WHERE id = ?`).run(nextStatus, String(note ?? ''), decidedBy, now, id);
-      const updated = this.db.prepare(`${this.#approvalSelect()} WHERE a.id = ?`).get(id);
-      return this.#approvalView(updated);
-    });
-  }
-
-  lastApprovalId() {
-    if (this.version < 38) return 0;
-    return Number(this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM approvals').get().id);
-  }
-
-  listStreamApprovals(sinceSeq, limit = 200) {
-    if (this.version < 38) return [];
-    const rows = this.db.prepare(`${this.#approvalSelect()} WHERE a.updated_seq > ? ORDER BY a.updated_seq ASC LIMIT ?`)
-      .all(sinceSeq, limit);
-    return rows.map((row) => ({ ...this.#approvalView(row), updated_seq: row.updated_seq }));
-  }
 }
 
 /** Open the store of a workspace root: <root>/.crewboss/crewboss.db. */

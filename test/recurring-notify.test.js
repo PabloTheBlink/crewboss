@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
-import { claudeAllowedTools, communicationSection, recordFinished } from '../src/events.js';
+import { communicationSection, recordFinished } from '../src/events.js';
 import { sayToTask, sayToTeam } from '../src/recurring.js';
 import { runRecurringTask } from '../src/round.js';
 import { ownerFromAddress } from '../src/session.js';
@@ -70,10 +70,6 @@ test('a recurring task round puts its own task:<id> address in the environment o
 
 // 3. a duty or team address does not promise SendMessage to the agent
 test('a task, team, or member address does not promise SendMessage to the agent', () => {
-  assert.ok(!claudeAllowedTools([], { notify: 'task:ab12cd34' }).includes('SendMessage'));
-  assert.ok(!claudeAllowedTools([], { notify: 'team:ab12cd34' }).includes('SendMessage'));
-  assert.ok(!claudeAllowedTools([], { notify: 'member:m1234567' }).includes('SendMessage'));
-  assert.ok(claudeAllowedTools([], { notify: 'uds:/tmp/x.sock' }).includes('SendMessage'));
   assert.doesNotMatch(communicationSection('', { notify: 'task:ab12cd34', claude: true }), /SendMessage/);
   assert.doesNotMatch(communicationSection('', { notify: 'team:ab12cd34', claude: true }), /SendMessage/);
   assert.doesNotMatch(communicationSection('', { notify: 'member:m1234567', claude: true }), /SendMessage/);

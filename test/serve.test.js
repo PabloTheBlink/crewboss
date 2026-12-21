@@ -137,18 +137,18 @@ test('API PATCH /api/tasks/:id updates recurring task fields, clears with null, 
   const host = { Host: 'api.example.test:4317' };
   const created = await request(srv, 'POST', '/api/tasks', {
     headers: host,
-    body: { goal: 'Watch queue', title: 'Queue', member: 'Worker', adaptive: true, persona: 'dev', size: 'small', mode: 'read', project: 'p1' },
+    body: { goal: 'Watch queue', title: 'Queue', member: 'Worker', adaptive: true, persona: 'dev', size: 'small', project: 'p1' },
   });
   assert.equal(created.status, 201);
   const { id } = created.json;
   const updated = await request(srv, 'PATCH', `/api/tasks/${id}`, {
     headers: host,
-    body: { title: 'Renamed', goal: 'Clear queue', mode: 'write', size: 'large' },
+    body: { title: 'Renamed', goal: 'Clear queue', size: 'large' },
   });
   assert.equal(updated.status, 200);
   assert.equal(updated.json.title, 'Renamed');
   assert.equal(updated.json.goal, 'Clear queue');
-  assert.equal(updated.json.mode, 'write');
+  assert.equal('mode' in updated.json, false);
   assert.equal(updated.json.size, 'large');
   const cleared = await request(srv, 'PATCH', `/api/tasks/${id}`, {
     headers: host,

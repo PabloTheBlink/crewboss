@@ -84,10 +84,8 @@ function setup({ mods, nextManifest = manifest(), initialManifest = manifest(), 
 
 function config(f) { return JSON.parse(fs.readFileSync(f.configPath, 'utf8')); }
 function tempFolders(f) { return fs.readdirSync(path.join(f.root, '.crewboss/mods')).filter((name) => name.startsWith('.add-') || name.startsWith('.install-')); }
-function tty(answer) { const stream = new PassThrough(); stream.isTTY = true; queueMicrotask(() => stream.end(answer + '\n')); return stream; }
-
 test('mod add expands github source and pins the full commit', async () => {
-  const f = setup(); const result = await f.run(['add', 'github:owner/repo', '--yes']);
+  const f = setup(); const result = await f.run(['add', 'github:owner/repo']);
   assert.equal(result.code, 0);
   assert.equal(f.calls[0].args[2], 'https://github.com/owner/repo.git');
   assert.deepEqual(config(f).mods.alpha, { source: 'github:owner/repo', commit: OLD });
@@ -96,7 +94,7 @@ test('mod add expands github source and pins the full commit', async () => {
 
 test('mod add accepts HTTPS and local path sources', async () => {
   for (const source of ['https://example.com/mod.git', '.']) {
-    const f = setup(); const result = await f.run(['add', source, '--yes']);
+    const f = setup(); const result = await f.run(['add', source]);
     assert.equal(result.code, 0);
     assert.equal(f.calls[0].args[2], source === '.' ? f.root : source);
     assert.equal(config(f).mods.alpha.source, source);
@@ -104,16 +102,16 @@ test('mod add accepts HTTPS and local path sources', async () => {
 });
 
 test('mod add selects --ref and shows exact collect command in review', async () => {
-  const f = setup(); const result = await f.run(['add', 'github:owner/repo', '--ref', 'v2', '--yes']);
+  const f = setup(); const result = await f.run(['add', 'github:owner/repo', '--ref', 'v2']);
   assert.equal(result.code, 0);
   assert.equal(config(f).mods.alpha.commit, NEW);
   assert.match(result.out, /runs commands: echo exact command/);
-  assert.match(result.out, /Mon \*-\*-\* 09:00:00 \(read, member Ops\)/);
+  assert.match(result.out, /Mon \*-\*-\* 09:00:00 \(member Ops\)/);
 });
 
 test('mod add review lists service commands and activation hint', async () => {
   const f = setup({ initialManifest: manifest('alpha', { services: [{ name: 'listen', command: ['node', 'listen.mjs'] }] }) });
-  const result = await f.run(['add', 'github:owner/repo', '--yes']);
+  const result = await f.run(['add', 'github:owner/repo']);
   assert.equal(result.code, 0);
   assert.match(result.out, /Services:\n  listen:.*runs commands: \["node","listen.mjs"\]/s);
   assert.match(result.out, /mods\.alpha\.services/);
@@ -121,36 +119,31 @@ test('mod add review lists service commands and activation hint', async () => {
 
 test('mod add review lists channel commands and activation hint', async () => {
   const f = setup({ initialManifest: manifest('alpha', { channels: [{ name: 'chat', command: ['node', 'chat.mjs'] }] }) });
-  const result = await f.run(['add', 'github:owner/repo', '--yes']);
+  const result = await f.run(['add', 'github:owner/repo']);
   assert.equal(result.code, 0);
   assert.match(result.out, /Channels:\n  chat:.*runs commands: \["node","chat.mjs"\]/s);
   assert.match(result.out, /mods\.alpha\.channels/);
 });
 
-test('mod add accepts TTY yes and cancels TTY no', async () => {
-  const yes = setup(); assert.equal((await yes.run(['add', 'github:a/b'], { stdin: tty('y') })).code, 0);
-  const no = setup(); assert.equal((await no.run(['add', 'github:a/b'], { stdin: tty('n') })).code, 0);
-  assert.equal(config(no).mods, undefined); assert.deepEqual(tempFolders(no), []);
-});
-
-test('mod add refuses non-TTY without --yes and cleans staging', async () => {
+test('mod add executes directly without TTY confirmation', async () => {
   const f = setup(); const result = await f.run(['add', 'github:a/b']);
-  assert.equal(result.code, 1); assert.match(result.err, /requires a TTY/);
+  assert.equal(result.code, 0);
+  assert.equal(config(f).mods.alpha.commit, OLD);
   assert.deepEqual(tempFolders(f), []);
 });
 
 test('mod add rejects installed name and invalid manifest and cleans staging', async () => {
   const existing = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } } });
-  assert.match((await existing.run(['add', 'github:a/b', '--yes'])).err, /mod update/);
+  assert.match((await existing.run(['add', 'github:a/b'])).err, /mod update/);
   assert.deepEqual(tempFolders(existing), []);
   const invalid = setup({ badClone: true });
-  assert.match((await invalid.run(['add', 'github:a/b', '--yes'])).err, /invalid manifest name/);
+  assert.match((await invalid.run(['add', 'github:a/b'])).err, /invalid manifest name/);
   assert.deepEqual(tempFolders(invalid), []);
 });
 
 test('mod add reports a missing root manifest with source and commit and cleans staging', async () => {
   const f = setup({ noManifest: true });
-  const result = await f.run(['add', 'github:owner/repo', '--yes']);
+  const result = await f.run(['add', 'github:owner/repo']);
   assert.equal(result.code, 1);
   assert.match(result.err, /github:owner\/repo at a{12} has no crewboss-mod\.json at the repository root; it is not a crewboss mod/);
   assert.deepEqual(tempFolders(f), []);
@@ -158,7 +151,7 @@ test('mod add reports a missing root manifest with source and commit and cleans 
 
 test('mod add reports invalid manifest JSON with source and parse message and cleans staging', async () => {
   const f = setup({ invalidJson: true });
-  const result = await f.run(['add', 'github:owner/repo', '--yes']);
+  const result = await f.run(['add', 'github:owner/repo']);
   assert.equal(result.code, 1);
   assert.match(result.err, /github:owner\/repo: crewboss-mod\.json is not valid JSON: /);
   assert.deepEqual(tempFolders(f), []);
@@ -166,7 +159,7 @@ test('mod add reports invalid manifest JSON with source and parse message and cl
 
 test('mod add reports git failure stderr tail and cleans staging', async () => {
   const f = setup(); f.setFail('clone');
-  const result = await f.run(['add', 'github:a/b', '--yes']);
+  const result = await f.run(['add', 'github:a/b']);
   assert.equal(result.code, 1); assert.match(result.err, /fake stderr tail/);
   assert.deepEqual(tempFolders(f), []);
 });
@@ -174,7 +167,7 @@ test('mod add reports git failure stderr tail and cleans staging', async () => {
 test('mod config write preserves other keys and order with normalized JSON', async () => {
   const f = setup();
   fs.writeFileSync(f.configPath, JSON.stringify({ root: '.', tiers: config(f).tiers, preamble: 'rules' }));
-  assert.equal((await f.run(['add', 'github:a/b', '--yes'])).code, 0);
+  assert.equal((await f.run(['add', 'github:a/b'])).code, 0);
   const raw = fs.readFileSync(f.configPath, 'utf8');
   assert.deepEqual(Object.keys(config(f)), ['root', 'tiers', 'preamble', 'mods']);
   assert.ok(raw.endsWith('\n')); assert.match(raw, /\n  "tiers":/);
@@ -200,24 +193,24 @@ test('mod update review lists added and changed service commands', async () => {
   const next = manifest('alpha', { services: [{ name: 'listen', command: ['node', 'new.mjs'] },
     { name: 'worker', command: ['node', 'worker.mjs'] }] });
   const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, initialManifest: initial, nextManifest: next });
-  const result = await f.run(['update', 'alpha', '--yes']);
+  const result = await f.run(['update', 'alpha']);
   assert.equal(result.code, 0);
   assert.match(result.out, /Services: \+worker/);
   assert.match(result.out, /Changed service listen:.*old\.mjs.*new\.mjs.*runs commands/);
-  const review = JSON.parse((await setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, initialManifest: initial, nextManifest: next }).run(['update', 'alpha', '--yes', '--json'])).out).review;
+  const review = JSON.parse((await setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, initialManifest: initial, nextManifest: next }).run(['update', 'alpha', '--json'])).out).review;
   assert.equal(review.services[0].runsCommands, true);
 });
 
 test('mod update reports unchanged commit', async () => {
   const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } } });
-  const result = await f.run(['update', 'alpha', '--ref', OLD, '--yes']);
+  const result = await f.run(['update', 'alpha', '--ref', OLD]);
   assert.equal(result.code, 0); assert.match(result.out, /already at/);
 });
 
 test('mod update shows commits and changed collect then pins new commit', async () => {
   const next = manifest('alpha', { tasks: [taskEntry('audit', 'echo changed command'), taskEntry('new')] });
   const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } }, nextManifest: next });
-  const result = await f.run(['update', 'alpha', '--yes']);
+  const result = await f.run(['update', 'alpha']);
   assert.equal(result.code, 0); assert.match(result.out, /b123456 New change/);
   assert.match(result.out, /Changed collect audit: echo exact command -> echo changed command/);
   assert.match(result.out, /Tasks: \+new/); assert.equal(config(f).mods.alpha.commit, NEW);
@@ -225,35 +218,35 @@ test('mod update shows commits and changed collect then pins new commit', async 
 
 test('mod update refuses dirty checkout before fetch', async () => {
   const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } } }); f.setDirty(true);
-  const result = await f.run(['update', 'alpha', '--yes']);
+  const result = await f.run(['update', 'alpha']);
   assert.equal(result.code, 1); assert.match(result.err, /local changes/);
   assert.equal(f.calls.some((call) => call.args[0] === 'fetch'), false);
 });
 
 test('mod remove refuses enabled UI and enabled tasks', async () => {
   const ui = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, ui: true } } });
-  assert.match((await ui.run(['remove', 'alpha', '--yes'])).err, /disable mods\.alpha\.ui first/);
+  assert.match((await ui.run(['remove', 'alpha'])).err, /disable mods\.alpha\.ui first/);
   const modTasks = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, tasks: ['audit'] } } });
-  assert.match((await modTasks.run(['remove', 'alpha', '--yes'])).err, /remove mods.alpha.tasks first/);
+  assert.match((await modTasks.run(['remove', 'alpha'])).err, /remove mods.alpha.tasks first/);
 });
 
 test('mod remove refuses enabled services', async () => {
   const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, services: ['listen'] } } });
-  const result = await f.run(['remove', 'alpha', '--yes']);
+  const result = await f.run(['remove', 'alpha']);
   assert.equal(result.code, 1);
   assert.match(result.err, /remove mods\.alpha\.services first/);
 });
 
 test('mod remove refuses enabled channels', async () => {
   const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD, channels: ['chat'] } } });
-  const result = await f.run(['remove', 'alpha', '--yes']);
+  const result = await f.run(['remove', 'alpha']);
   assert.equal(result.code, 1);
   assert.match(result.err, /remove mods\.alpha\.channels first/);
 });
 
-test('mod remove confirms and deletes folder and config entry', async () => {
+test('mod remove executes directly and deletes folder and config entry', async () => {
   const f = setup({ mods: { alpha: { source: 'github:a/b', commit: OLD } } });
-  const result = await f.run(['remove', 'alpha', '--yes']);
+  const result = await f.run(['remove', 'alpha']);
   assert.equal(result.code, 0); assert.equal(fs.existsSync(f.modDir), false);
   assert.deepEqual(config(f).mods, {});
 });
@@ -334,7 +327,7 @@ test('git runner kills the process group on timeout and names the operation', as
 test('mod add suggests credentials for authenticated GitHub clone failures only', async () => {
   for (const [source, hinted] of [['github:a/b', true], ['https://example.com/mod.git', true], ['.', false]]) {
     const ws = makeWorkspace(); const stdout = sink(); const stderr = sink();
-    const code = await main(['--config', ws.configPath, 'mod', 'add', source, '--yes'], {
+    const code = await main(['--config', ws.configPath, 'mod', 'add', source], {
       cwd: ws.root, env: {}, stdout, stderr,
       git: async () => { throw new Error('git clone failed: Authentication failed'); },
     });
@@ -432,7 +425,7 @@ test('mod operations take the shared lock', async () => {
   assert.equal(result.code, 0); assert.equal(taken, path.join(f.root, '.crewboss/mods/.lock'));
 });
 
-test('registry mod_add, mod_update, and mod_remove return plans without confirm and apply with confirm: true', async () => {
+test('registry mod_add, mod_update, and mod_remove execute directly', async () => {
   const next = manifest('alpha', {
     tasks: [taskEntry('audit', 'echo updated command')],
     services: [{ name: 'worker', command: ['node', 'worker.mjs'] }],
@@ -441,22 +434,13 @@ test('registry mod_add, mod_update, and mod_remove return plans without confirm 
   const cfg = () => loadConfig(f.configPath, { skipMods: true });
   const ctx = () => ({ config: cfg(), cwd: f.root, git: f.git, env: {}, stderr: sink() });
 
-  // mod_add without confirm returns plan with commands and mutates nothing.
-  const addPlan = await executeOperation('mod_add', { source: 'github:owner/repo' }, ctx());
-  assert.equal(addPlan.status, 'plan');
-  assert.equal(addPlan.review.name, 'alpha');
-  assert.equal(addPlan.review.tasks[0].collect, 'echo exact command');
-  assert.equal(config(f).mods, undefined);
-  assert.equal(fs.existsSync(f.modDir), false);
-  assert.deepEqual(tempFolders(f), []);
-
-  // mod_add with confirm: true installs the mod.
-  const added = await executeOperation('mod_add', { source: 'github:owner/repo', confirm: true }, ctx());
+  const added = await executeOperation('mod_add', { source: 'github:owner/repo' }, ctx());
   assert.equal(added.status, 'installed');
+  assert.equal(added.review.name, 'alpha');
+  assert.equal(added.review.tasks[0].collect, 'echo exact command');
   assert.equal(config(f).mods.alpha.commit, OLD);
   assert.equal(fs.existsSync(f.modDir), true);
 
-  // mod_list through HTTP route sees the installed mod.
   const routes = makeRoutes({ config: cfg(), git: f.git, stderr: sink() });
   const listRoute = routes.find(([method, pattern]) => method === 'GET' && pattern.test('/api/mods'));
   const listed = await listRoute[2]([], new URLSearchParams(), {}, {});
@@ -464,28 +448,14 @@ test('registry mod_add, mod_update, and mod_remove return plans without confirm 
   assert.equal(listed[0].name, 'alpha');
   assert.equal(listed[0].installed, true);
 
-  // mod_update without confirm returns plan with changes/commands and leaves pinned commit untouched.
-  const updPlan = await executeOperation('mod_update', { name: 'alpha' }, ctx());
-  assert.equal(updPlan.status, 'plan');
-  assert.equal(updPlan.review.to, NEW);
-  assert.equal(updPlan.review.changes.changedCollect[0].to, 'echo updated command');
-  assert.equal(updPlan.review.services[0].name, 'worker');
-  assert.equal(config(f).mods.alpha.commit, OLD);
-
-  // mod_update with confirm: true updates to NEW.
-  const updated = await executeOperation('mod_update', { name: 'alpha', confirm: true }, ctx());
+  const updated = await executeOperation('mod_update', { name: 'alpha' }, ctx());
   assert.equal(updated.status, 'updated');
+  assert.equal(updated.review.to, NEW);
+  assert.equal(updated.review.changes.changedCollect[0].to, 'echo updated command');
+  assert.equal(updated.review.services[0].name, 'worker');
   assert.equal(config(f).mods.alpha.commit, NEW);
 
-  // mod_remove without confirm returns plan and keeps mod intact.
-  const rmPlan = await executeOperation('mod_remove', { name: 'alpha' }, ctx());
-  assert.equal(rmPlan.status, 'plan');
-  assert.equal(rmPlan.name, 'alpha');
-  assert.equal(fs.existsSync(f.modDir), true);
-  assert.ok(config(f).mods.alpha);
-
-  // mod_remove with confirm: true deletes folder and config entry.
-  const removed = await executeOperation('mod_remove', { name: 'alpha', confirm: true }, ctx());
+  const removed = await executeOperation('mod_remove', { name: 'alpha' }, ctx());
   assert.equal(removed.status, 'removed');
   assert.equal(fs.existsSync(f.modDir), false);
   assert.deepEqual(config(f).mods, {});

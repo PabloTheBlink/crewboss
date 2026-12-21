@@ -55,55 +55,6 @@ export function clearEl(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
-/** Accessible confirmation dialog naming the operation and its target. */
-export function confirmDestructive({ title, target, description = '', confirmLabel = 'Confirm' }) {
-  return new Promise((resolve) => {
-    const dialog = el('dialog', { className: 'confirm-dialog', 'aria-labelledby': 'confirm-title' });
-    const heading = el('h2', { id: 'confirm-title', className: 'confirm-title', textContent: title });
-    const body = el('p', { className: 'confirm-body' },
-      'This action is marked destructive. Target: ',
-      el('strong', { textContent: String(target) }),
-      '.',
-    );
-    const detail = description ? el('p', { className: 'muted small', textContent: description }) : null;
-
-    let settled = false;
-    const finish = (accepted) => {
-      if (settled) return;
-      settled = true;
-      if (dialog.open) dialog.close();
-      dialog.remove();
-      resolve(accepted);
-    };
-
-    const cancelBtn = el('button', {
-      type: 'button',
-      className: 'btn',
-      textContent: 'Cancel',
-      onClick: () => finish(false),
-    });
-    const okBtn = el('button', {
-      type: 'button',
-      className: 'btn btn-danger',
-      textContent: confirmLabel,
-      onClick: () => finish(true),
-    });
-
-    dialog.addEventListener('cancel', (ev) => {
-      ev.preventDefault();
-      finish(false);
-    });
-    dialog.addEventListener('close', () => finish(false));
-
-    const actions = el('div', { className: 'confirm-actions' }, cancelBtn, okBtn);
-    dialog.append(heading, body, ...(detail ? [detail] : []), actions);
-    document.body.appendChild(dialog);
-    if (typeof dialog.showModal === 'function') dialog.showModal();
-    else dialog.setAttribute('open', '');
-    cancelBtn.focus();
-  });
-}
-
 function buildFieldControl(field, initialValue) {
   const inputId = nextId(`field-${field.name}`);
   const descId = field.description ? `${inputId}-desc` : null;
@@ -287,16 +238,16 @@ export function renderOperationForm(op, {
     className: btnClass,
     textContent: btnText,
     disabled,
-    title: disabled ? (disabledReason ?? `Requires role: ${op.role ?? 'operator'}`) : null,
+    title: disabled ? (disabledReason ?? null) : null,
   });
 
   const errorBox = el('div', { className: 'alert alert-error', role: 'alert', hidden: true });
   const resultBox = el('div', { className: 'op-result', 'aria-live': 'polite', hidden: true });
 
-  const roleHint = disabled
-    ? el('span', { className: 'muted small', textContent: disabledReason ?? `Requires role: ${op.role ?? 'operator'}` })
+  const disabledHint = disabled
+    ? el('span', { className: 'muted small', textContent: disabledReason ?? '' })
     : null;
-  const actionRow = el('div', { className: 'form-actions' }, submitBtn, roleHint);
+  const actionRow = el('div', { className: 'form-actions' }, submitBtn, disabledHint);
   form.append(actionRow, errorBox, resultBox);
 
   form.addEventListener('submit', async (ev) => {
@@ -320,17 +271,6 @@ export function renderOperationForm(op, {
       errorBox.textContent = errorEntries.map(([, msg]) => msg).join('; ');
       errorBox.hidden = false;
       return;
-    }
-
-    if (!skipConfirm && !op.readOnly && op.destructive) {
-      const target = describeOperationTarget(op, values);
-      const ok = await confirmDestructive({
-        title: `Confirm ${op.name}`,
-        target,
-        description: op.description,
-        confirmLabel: btnText,
-      });
-      if (!ok) return;
     }
 
     submitBtn.disabled = true;

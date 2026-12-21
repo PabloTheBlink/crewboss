@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-21
+
+### Changed
+
+- All authenticated users and agents can execute every registered operation through the CLI, HTTP panel/API, MCP, and linked chat channels. Authentication and identity mapping remain in place.
+- Runner subprocesses now launch with full access: Codex `danger-full-access`, Claude `bypassPermissions`, agy permission bypass, and opencode `--auto`.
+- Legacy task/persona `mode`, tool-list, and approval configuration is accepted with an obsolete-setting warning and ignored. Tasks always run with full access.
+
+### Removed
+
+- User permission roles and role checks, role proposals, approval queues and prompts, approval panel/routes/events, tool allowlists and denylists, and read-mode runner restrictions. Store migration 39 drops the retired fields and tables while preserving users, tokens, and linked channel identities.
+- The panel's role and approval controls. Actions execute immediately; conversational agent questions remain available.
+
+### Migration note
+
+- Upgrade by installing 1.2.0 and starting `crewboss serve` or another normal CLI command; startup applies migration 39 automatically. Back up the workspace store before upgrading. Existing users and their API tokens remain valid. Remove obsolete `mode`, `allowed_tools`, `disallowed_tools`, and `approval` keys from config/persona files when convenient; they are ignored with warnings.
+
 ## [Unreleased]
 
 ### Added

@@ -8,7 +8,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { ConfigError } from './errors.js';
 import { isValidScope } from './memory.js';
 import { ownerFromAddress, sessionFromEnv } from './session.js';
 import { openStore } from './store.js';
@@ -19,9 +18,7 @@ export const CONFIG_ENV = 'CREWBOSS_CONFIG';
 export const NOTIFY_ENV = 'CREWBOSS_NOTIFY';
 export const EVENTS_ACTIONS = ['notify', 'inbox', 'events', 'say'];
 /** The Claude Code permissions that let an agent use the two commands. */
-export const COMMUNICATION_TOOLS = ['Bash(crewboss notify:*)', 'Bash(crewboss inbox:*)'];
 /** Added for Claude Code when a live session was named with --notify. */
-export const SESSION_TOOLS = ['SendMessage', 'ListAgents'];
 export const FOLLOW_POLL_MS = 1000;
 const TASK_CHARS = 200;
 const ID_RE = /^[1-9][0-9]*$/;
@@ -87,30 +84,6 @@ export async function sayToRun(store, run, message, {
 /** What the runners put in the agent's environment so notify/inbox know their run and config. */
 export function runEnv(runId, config) {
   return { [RUN_ID_ENV]: String(runId), [CONFIG_ENV]: path.resolve(config.path) };
-}
-
-// ---- Permissions (Claude Code) ----------------------------------------------------------
-
-const BARE_BASH = new Set(['Bash', 'Bash(*)', 'Bash(*:*)']);
-
-/** Fail with a clear config error when the persona or task forbids the two commands. */
-export function assertCommunicationAllowed(disallowedTools = [], where = 'disallowed_tools') {
-  const blocked = COMMUNICATION_TOOLS.filter((tool) => disallowedTools.includes(tool));
-  if (blocked.length) {
-    throw new ConfigError(`${where} forbids ${blocked.join(', ')}, which agents need to talk to whoever launched them; remove it`);
-  }
-}
-
-/** Notes for agent.log about the channel being unusable with a tool restriction. */
-export function communicationNotes(disallowedTools = []) {
-  return disallowedTools.some((tool) => BARE_BASH.has(tool))
-    ? ['note: disallowed_tools forbids Bash, so this agent cannot run `crewboss notify` / `crewboss inbox`']
-    : [];
-}
-
-/** allowed_tools for `claude`: the caller's list plus the channel commands (and SendMessage with a session). */
-export function claudeAllowedTools(allowedTools = [], { notify = null } = {}) {
-  return [...new Set([...allowedTools, ...COMMUNICATION_TOOLS, ...(notify && !ownerFromAddress(notify) ? SESSION_TOOLS : [])])];
 }
 
 // ---- Prompt section ---------------------------------------------------------------------

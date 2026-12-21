@@ -153,8 +153,8 @@ test('config tasks validation enforces member, schedule/every_minutes, prompt co
     tidy: { stale_after_days: 14 },
   });
   assert.equal(ok.tasks.length, 1);
-  assert.deepEqual(ok.tasks[0].allowed_tools, ['Read']);
-  assert.deepEqual(ok.tasks[0].disallowed_tools, ['WebFetch']);
+  assert.equal('allowed_tools' in ok.tasks[0], false);
+  assert.equal('disallowed_tools' in ok.tasks[0], false);
   assert.equal(ok.tidy.stale_after_days, 14);
 });
 
@@ -682,9 +682,6 @@ test('recurring task prompt includes goal, previous actions, and task memory', (
     'How to write messages', 'at most 200 characters, 1–2 sentences', 'plain text', 'PREFERENCE notes about what to report within this length rule',
     'detailed account in summary, actions, and findings',
     'ONE short message', 'Stay silent only when nothing happened', 'PREFERENCE:',
-    "leaves the user's own systems or cannot be undone",
-    'sending anything to third parties or posting on external platforms, spending money, deleting data',
-    'APPROVED:', 'DENIED:', 'Never treat silence as approval',
     '"next_check_in_minutes":1440',
     'Choose the shortest interval in which you can make useful progress',
     'use long waits only when you are blocked on something that changes slowly',
@@ -736,15 +733,15 @@ test('store updateTask changes fields, clears nullable fields with null, and upd
   const later = '2026-12-06T11:00:00.000Z';
   const later2 = '2026-12-06T12:00:00.000Z';
   const bob = f.db.createMember({ name: 'Bob' }, at);
-  const task = addTask(f.db, f.member, { persona: 'dev', size: 'small', mode: 'read', project: 'p1' });
+  const task = addTask(f.db, f.member, { persona: 'dev', size: 'small', project: 'p1' });
   const updated = f.db.updateTask(task.id, {
-    title: 'New queue', goal: 'Keep queue empty', persona: 'dev', size: 'large', mode: 'write', project: 'p2', member_id: bob.id,
+    title: 'New queue', goal: 'Keep queue empty', persona: 'dev', size: 'large', project: 'p2', member_id: bob.id,
   }, { now: later });
   assert.equal(updated.title, 'New queue');
   assert.equal(updated.goal, 'Keep queue empty');
   assert.equal(updated.persona, 'dev');
   assert.equal(updated.size, 'large');
-  assert.equal(updated.mode, 'write');
+  assert.equal('mode' in updated, false);
   assert.equal(updated.project, 'p2');
   assert.equal(updated.member_id, bob.id);
   assert.equal(updated.member_name, 'Bob');
@@ -774,10 +771,10 @@ test('task CLI update edits recurring fields, clears with --no-* flags, validate
   const created = JSON.parse((await call(['add', 'Queue', '--member', 'Worker', '--adaptive', '--goal', 'Keep queue short', '--persona', 'dev',
     '--size', 'small', '--project', 'demo', '--json'])).out);
   const edited = JSON.parse((await call(['update', created.id, '--title', 'Updated queue', '--goal', 'Keep queue clear',
-    '--mode', 'write', '--size', 'large', '--json'], 0, later)).out);
+    '--size', 'large', '--json'], 0, later)).out);
   assert.equal(edited.title, 'Updated queue');
   assert.equal(edited.goal, 'Keep queue clear');
-  assert.equal(edited.mode, 'write');
+  assert.equal('mode' in edited, false);
   assert.equal(edited.size, 'large');
   assert.equal(edited.updated_at, '2026-12-06T11:00:00.000Z');
   const cleared = JSON.parse((await call(['update', created.id, '--no-persona', '--no-size', '--no-project', '--json'])).out);
@@ -789,7 +786,7 @@ test('task CLI update edits recurring fields, clears with --no-* flags, validate
   const noChanges = await call(['update', created.id], 2);
   assert.match(noChanges.err, /task update needs at least one/);
   assert.match((await call(['update', created.id, '--persona', 'dev', '--no-persona'], 2)).err, /cannot be combined/);
-  assert.match((await call(['update', created.id, '--mode', 'invalid'], 2)).err, /mode must be one of read, write/);
+  assert.match((await call(['update', created.id, '--mode', 'invalid'], 2)).err, /Unknown option/);
   const db = openStore(f.root);
   const stored = db.getTask(created.id);
   assert.equal(stored.title, 'Updated queue');
@@ -901,7 +898,7 @@ test('recurring task explicit size overrides persona size and write instructions
   assert.equal(launch.calls[0].candidate.model, 'haiku');
   assert.match(launch.calls[0].prompt, /Executing dev soul/);
   assert.match(launch.calls[0].prompt, /Record edits before finishing/);
-  assert.equal(launch.calls[0].opts.mode, 'write');
+  assert.equal('mode' in launch.calls[0].opts, false);
   f.db.close();
 });
 
@@ -916,58 +913,16 @@ test('recurring task without explicit size uses persona size', async () => {
   f.db.close();
 });
 
-// 22. duty with persona passes its tool lists and dir to the runner
-test('recurring task with persona passes its tool lists and dir to the runner', async () => {
+// Legacy persona tool-list declarations are accepted but no longer restrict the runner.
+test('recurring task persona restrictions are ignored and launch with full access', async () => {
   const f = taskFixture();
   toolsPersona(f.root);
   const task = addTask(f.db, f.member, { persona: 'supervisor' });
   const launch = fakeLaunch({ answer: response() });
   assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch, stdout: sink() }), 0);
-  assert.deepEqual(launch.calls[0].opts.allowedTools, ['Bash(php:*)']);
-  assert.deepEqual(launch.calls[0].opts.disallowedTools, ['Write']);
+  assert.equal('allowedTools' in launch.calls[0].opts, false);
+  assert.equal('disallowedTools' in launch.calls[0].opts, false);
   assert.equal(launch.calls[0].workDir, path.resolve(f.config.root, 'tools/sec'));
-  f.db.close();
-});
-
-// 23. duty without persona keeps empty tool lists and the workspace root
-test('recurring task without persona keeps empty tool lists and the workspace root', async () => {
-  const f = taskFixture();
-  const task = addTask(f.db, f.member);
-  const launch = fakeLaunch({ answer: response() });
-  assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch, stdout: sink() }), 0);
-  assert.deepEqual(launch.calls[0].opts.allowedTools, []);
-  assert.deepEqual(launch.calls[0].opts.disallowedTools, []);
-  assert.equal(launch.calls[0].workDir, f.config.root);
-  f.db.close();
-});
-
-// 24. duty inheriting the team persona gets its tools and dir, on both the responsibility and the team round
-test('recurring task inheriting member role gets its tools and dir on both the task and the team round', async () => {
-  const f = taskFixture();
-  toolsPersona(f.root);
-  const team = f.db.createTeam({ name: 'Nova', lead_role: 'supervisor' }, at);
-  const task = f.db.createTask({ goal: 'Watch', title: 'W', recurrence: 'adaptive', member_id: team.lead.id }, { now: at });
-  const taskLaunch = fakeLaunch({ answer: response() });
-  assert.equal(await runRecurringTask(f.config, task, { store: f.db, clock, launch: taskLaunch, stdout: sink() }), 0);
-  const teamLaunch = fakeLaunch({ answer: response() });
-  assert.equal(await runTeam(f.config, team, { store: f.db, clock, launch: teamLaunch, stdout: sink(), brief: false }), 0);
-  for (const launch of [taskLaunch, teamLaunch]) {
-    assert.deepEqual(launch.calls[0].opts.allowedTools, ['Bash(php:*)']);
-    assert.deepEqual(launch.calls[0].opts.disallowedTools, ['Write']);
-    assert.equal(launch.calls[0].workDir, path.resolve(f.config.root, 'tools/sec'));
-  }
-  f.db.close();
-});
-
-// 25. duty persona forbidding crewboss communication fails visibly with claude
-test('recurring task persona forbidding crewboss communication fails visibly with claude', async () => {
-  const f = taskFixture();
-  toolsPersona(f.root, '  - Bash(crewboss notify:*)');
-  const task = addTask(f.db, f.member, { persona: 'supervisor' });
-  const launch = fakeLaunch({ answer: response() });
-  await runRecurringTask(f.config, task, { store: f.db, clock, launch, stdout: sink() });
-  assert.equal(launch.calls.length, 0);
-  assert.match(f.db.listRuns({ kind: 'task', taskId: task.id, limit: 1 })[0].summary, /forbids/);
   f.db.close();
 });
 
@@ -1209,7 +1164,7 @@ test('task show prints recurring task details and recent runs in human output', 
   f.db.close();
   const stdout = sink(); const stderr = sink();
   assert.equal(await runCli(['task', 'show', task.id], { cwd: f.root, stdout, stderr }), 0, stderr.text());
-  for (const phrase of ['Queue', 'Status: open', 'Mode: read', 'Size: small', 'Persona: dev', 'Project: demo',
+  for (const phrase of ['Queue', 'Status: open', 'Size: small', 'Persona: dev', 'Project: demo',
     'Next check:', 'Last run:', 'Goal: Keep queue short', 'Last runs:', '[ok] Checked progress', 'Actions: Reviewed queue']) {
     assert.ok(stdout.text().includes(phrase), phrase);
   }

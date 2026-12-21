@@ -4,7 +4,7 @@
  * Security, even on localhost (other sites in the browser can reach it):
  * - all API and mod UI requests require an authenticated store user (Bearer token, session cookie,
  *   or configured trusted proxy header from loopback only); no anonymous access except /health and login assets;
- * - every operation enforces its minimum role (read < operator < owner);
+ * - every authenticated user can run every registered operation;
  * - the Host header must be exactly the configured host and port (DNS rebinding);
  * - a foreign Origin is refused, and writes must send JSON with its Content-Type;
  * - strict security headers (CSP 'self', same-origin framing only, no sniffing, no referrer).
@@ -70,7 +70,7 @@ export function isLoopback(host) {
 export function exposureWarning(host) {
   if (isLoopback(host)) return null;
   return `warning: crewboss serve listens on ${host} and is reachable from the network; `
-    + 'anyone with a valid user token can access crewboss according to their role';
+    + 'anyone with a valid user token can access every crewboss operation';
 }
 
 /** 0.0.0.0 and :: listen on every interface: no Host can be derived from them. */
@@ -193,7 +193,7 @@ export function makeRoutes(ctx) {
   return buildHttpRoutes((req) => serveOperationContext({ ...ctx, taskCache }, { actor: req?.actor }));
 }
 
-const BOOTSTRAP_MESSAGE = 'no users configured; create the first owner with: crewboss user add <name> --role owner';
+const BOOTSTRAP_MESSAGE = 'no users configured; create the first user with: crewboss user add <name>';
 
 /**
  * Authenticate an HTTP request in strict order:
@@ -463,8 +463,6 @@ export async function startServer(config, {
   agentsDir = undefined,
   binPath = undefined,
   checkWritable = undefined,
-  approvalPollTimeoutMs = undefined,
-  approvalPollIntervalMs = undefined,
   stderr = process.stderr,
   schedulerOptions = {},
   serviceOptions = {},
@@ -536,8 +534,6 @@ export async function startServer(config, {
     agentsDir,
     binPath,
     checkWritable,
-    approvalPollTimeoutMs,
-    approvalPollIntervalMs,
     serveStatus: buildServeStatus,
     taskCache: new Map(),
     stderr,

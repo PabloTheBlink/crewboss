@@ -5,12 +5,12 @@
 import { NAME_RE } from './config.js';
 
 export const DEFAULT_MEMORY_MAX_BYTES = 8192;
-const OVER_LIMIT_HINT = 'Memory is over its limit: merge duplicate or outdated notes with `crewboss memory rm <id>` and `crewboss memory add` (keep RULE/PREFERENCE/APPROVED/DENIED notes).';
+const OVER_LIMIT_HINT = 'Memory is over its limit: merge duplicate or outdated notes with `crewboss memory rm <id>` and `crewboss memory add` (keep RULE/PREFERENCE notes).';
 /** How many recent notes are considered for a prompt before the byte cap applies. */
 const PROMPT_CANDIDATES = 500;
 
-/** The unified durable-note convention: a note (or incoming message) starting with one of these is a standing rule. */
-export const DURABLE_PREFIXES = ['RULE:', 'PREFERENCE:', 'APPROVED:', 'DENIED:'];
+/** The unified durable-note convention: a note (or incoming message) starting with one of these is a standing rule or preference. */
+export const DURABLE_PREFIXES = ['RULE:', 'PREFERENCE:'];
 export const isDurableNote = (text) => DURABLE_PREFIXES.some((prefix) => text.startsWith(prefix));
 
 export function isValidScope(scope) {

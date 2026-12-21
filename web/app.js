@@ -1,7 +1,7 @@
 /**
  * Integrated web panel bootstrap: checks current session via /api/whoami (showing a
  * dedicated Login page when unauthenticated), fetches /api/schema and config_get,
- * filters navigation and controls by viewer role, opens one EventSource to /api/stream,
+ * shows authenticated operations, opens one EventSource to /api/stream,
  * and mounts views.
  */
 import { createApiClient } from './api.js';
@@ -9,7 +9,6 @@ import { createAuthController, isGroupVisible, visibleGroups } from './auth.js';
 import { clearEl, el } from './forms.js';
 import { buildUiModel } from './schema.js';
 import { createEventStreamClient } from './stream.js';
-import { renderApprovalsView } from './views/approvals.js';
 import { renderConfigView } from './views/config.js';
 import { renderDetailView, renderGroupView } from './views/generic.js';
 import { renderModUiView } from './views/mod-ui.js';
@@ -173,8 +172,8 @@ function initWebPanel() {
       el('h1', { className: 'page-title', textContent: 'crewboss' }),
       bootstrap
         ? el('div', { className: 'alert alert-warn', role: 'status' },
-          el('p', { textContent: 'No users exist yet. Create the first owner from the terminal:' }),
-          el('pre', { className: 'code-block mono', textContent: 'crewboss user add <name> --role owner' }),
+          el('p', { textContent: 'No users exist yet. Create the first user from the terminal:' }),
+          el('pre', { className: 'code-block mono', textContent: 'crewboss user add <name>' }),
         )
         : el('p', { className: 'muted', textContent: 'Sign in with your user API token.' }),
       form,
@@ -189,7 +188,7 @@ function initWebPanel() {
       logoutBtn.hidden = true;
       return;
     }
-    viewerBadge.textContent = `${viewer.name} (${viewer.role})`;
+    viewerBadge.textContent = viewer.name;
     viewerBadge.hidden = false;
     logoutBtn.hidden = false;
   };
@@ -221,7 +220,6 @@ function initWebPanel() {
 
   const renderNav = () => {
     clearEl(navEl);
-    const viewerRole = viewer?.role ?? 'read';
     const topList = el('ul', { className: 'nav-list' },
       el('li', {}, el('a', { href: '#/', className: 'nav-link', dataset: { navKey: 'overview' }, textContent: 'Overview' })),
       el('li', {}, el('a', { href: '#/chat', className: 'nav-link', dataset: { navKey: 'chat' }, textContent: 'Conversation' })),
@@ -252,7 +250,7 @@ function initWebPanel() {
     const groupHeading = el('div', { className: 'nav-section-title', textContent: 'Groups' });
     const groupList = el('ul', { className: 'nav-list' });
 
-    for (const group of visibleGroups(model, viewerRole)) {
+    for (const group of visibleGroups(model)) {
       groupList.appendChild(
         el('li', {},
           el('a', {
@@ -299,7 +297,6 @@ function initWebPanel() {
     if (!model || !viewer) return;
     updateNavHighlight();
     const route = parseHashRoute(window.location.hash);
-    const viewerRole = viewer.role;
 
     if (route.kind === 'chat' && activeView?.kind === 'chat' && typeof activeView.view.onRouteChange === 'function') {
       activeView.view.onRouteChange(route.threadId);
@@ -338,8 +335,8 @@ function initWebPanel() {
       }
       const group = model.groupsById.get(route.groupId);
       const detailOp = (route.opMcp ? model.operationsByMcp.get(route.opMcp) : null) ?? group?.primaryDetail;
-      if (!group || !detailOp || !isGroupVisible(group, viewerRole)) {
-        mountView({ element: el('div', { className: 'alert alert-error', role: 'alert', textContent: `Unknown or forbidden detail view for group "${route.groupId}".` }) });
+      if (!group || !detailOp || !isGroupVisible(group)) {
+        mountView({ element: el('div', { className: 'alert alert-error', role: 'alert', textContent: `Unknown detail view for group "${route.groupId}".` }) });
         return;
       }
       mountView(renderDetailView({ group, detailOp, itemId: route.itemId, api, viewer, navigate }), 'detail');
@@ -347,16 +344,12 @@ function initWebPanel() {
     }
     if (route.kind === 'group') {
       const group = model.groupsById.get(route.groupId);
-      if (!group || !isGroupVisible(group, viewerRole)) {
-        mountView({ element: el('div', { className: 'alert alert-error', role: 'alert', textContent: `Unknown or forbidden group "${route.groupId}".` }) });
+      if (!group || !isGroupVisible(group)) {
+        mountView({ element: el('div', { className: 'alert alert-error', role: 'alert', textContent: `Unknown group "${route.groupId}".` }) });
         return;
       }
       if (group.id === 'user') {
         mountView(renderUsersView({ group, model, api, viewer }), 'group');
-        return;
-      }
-      if (group.id === 'approval') {
-        mountView(renderApprovalsView({ group, model, api, stream, viewer }), 'group');
         return;
       }
       if (group.id === 'config') {

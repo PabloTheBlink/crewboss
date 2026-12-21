@@ -498,7 +498,7 @@ test('incoming message normalizers fall back to User when author is null or unde
 
 // ---- Header model -----------------------------------------------------------------------
 
-test('buildTeamHeaderModel shapes goal, metric, members today, questions, proposals, and working count', () => {
+test('buildTeamHeaderModel shapes goal, metric, members today, questions, and working count', () => {
   const header = buildTeamHeaderModel({
     id: 't1',
     name: 'Platform',
@@ -520,7 +520,6 @@ test('buildTeamHeaderModel shapes goal, metric, members today, questions, propos
       },
     ],
     questions: [{ id: 11, source: 'team', text: 'Ship v2?', at: '2026-12-13T10:10:00Z' }],
-    proposals: [{ id: 3, member_id: 'm2', member_name: 'Bob', text: 'Add benchmark step before merging.' }],
     working: { count: 2, rounds: [{ id: 20, kind: 'team', name: 'Platform' }], agents: [{ id: 21, kind: 'agent', name: 'dev' }] },
   });
 
@@ -532,7 +531,6 @@ test('buildTeamHeaderModel shapes goal, metric, members today, questions, propos
   assert.equal(header.members[0].latestFailedAt, '2026-12-13T10:00:00Z');
   assert.equal(header.members[1].todaySummary, 'Fixed cache bug');
   assert.equal(header.questions.length, 1);
-  assert.equal(header.proposals[0].memberName, 'Bob');
   assert.equal(header.working.count, 2);
   assert.equal(header.working.label, '2 working');
 });
@@ -560,7 +558,7 @@ test('team_overview registry operation exposes schema, annotations, HTTP, CLI, a
   assert.ok(schemaEntry);
   assert.deepEqual(schemaEntry.http, { method: 'GET', path: '/api/teams/:id/overview' });
 
-  // Populate team with metric, members, today vs yesterday runs, questions, proposal, and running work.
+  // Populate team with metric, members, today vs yesterday runs, questions and running work.
   const now = new Date('2026-12-13T15:00:00.000Z');
   const todayIso = '2026-12-13T13:00:00.000Z';
   const yesterdayIso = '2026-12-12T10:00:00.000Z';
@@ -591,9 +589,6 @@ test('team_overview registry operation exposes schema, annotations, HTTP, CLI, a
   const recTask = store.createTask({ title: 'Release check', member_id: bob.id, recurrence: 'adaptive', goal: 'Check' });
   store.deliver('task', recTask.id, { direction: 'out', kind: 'question', text: 'Tag v1.2?', at: todayIso });
   store.db.prepare('UPDATE tasks SET awaiting_reply = 1 WHERE id = ?').run(recTask.id);
-
-  // Pending role proposal
-  const proposal = store.createRoleProposal({ member_id: bob.id, text: 'Run linter before tests.' }, todayIso);
 
   // Active running round + running agent notified to this team
   const activeRound = store.startRun({ kind: 'team', teamId: team.id, name: 'Platform', startedAt: todayIso });
@@ -635,7 +630,6 @@ test('team_overview registry operation exposes schema, annotations, HTTP, CLI, a
     ['team', 'Approve rollout?'],
     ['task', 'Tag v1.2?'],
   ]);
-  assert.deepEqual(ov.proposals.map((p) => p.id), [proposal.id]);
   assert.equal(ov.working.count, 2);
   assert.deepEqual(ov.working.rounds.map((r) => r.id), [activeRound]);
   assert.deepEqual(ov.working.agents.map((a) => a.id), [activeAgent]);

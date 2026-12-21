@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/crewboss)](https://www.npmjs.com/package/crewboss) [![License: MIT](https://img.shields.io/github/license/PabloTheBlink/crewboss)](#license)
 
-crewboss is a self-hosted, zero-dependency orchestrator that turns the AI coding CLIs you already have (`claude`, `codex`, `opencode`, `agy`) into a personal assistant and a team of agents you can talk to from a built-in web panel or a chat channel, with persistent memory, recurring schedules, human approvals, and token/cost tracking.
+crewboss is a self-hosted, zero-dependency orchestrator that turns the AI coding CLIs you already have (`claude`, `codex`, `opencode`, `agy`) into a personal assistant and a team of agents you can talk to from a built-in web panel or a chat channel, with persistent memory, recurring schedules, and token/cost tracking. Authenticated users and agents can run every operation; runners launch with full access.
 
 ## Requirements
 
@@ -28,9 +28,9 @@ crewboss install    # or run `crewboss serve` in the foreground
 `crewboss init` bootstraps a working workspace in one command:
 
 - detects installed CLIs and builds model `tiers` in `crewboss.json` (plus `server` defaults and `skills_dir: "skills"`);
-- creates starter roles (`agents/assistant.md`, `agents/dev.md`), the starter skill (`skills/remember/SKILL.md`), `logs/crewboss/`, and `.gitignore` entries;
+- creates starter personas (`agents/assistant.md`, `agents/dev.md`), the starter skill (`skills/remember/SKILL.md`), `logs/crewboss/`, and `.gitignore` entries;
 - creates the default `Assistant` team and lead member;
-- creates your first `owner` user and prints its one-time API token and first-login URL (`http://127.0.0.1:4317/?token=...`).
+- creates your first user and prints its one-time API token and first-login URL (`http://127.0.0.1:4317/?token=...`).
 
 Real flags for `crewboss init`:
 
@@ -75,12 +75,12 @@ Open the printed URL in your browser and start talking to **Assistant** in **Con
 - **Tasks** — one-off tasks (`--project`, `--member`) and recurring tasks (`--schedule "<OnCalendar>"`, `--every N`, or `--adaptive`) stored in one SQLite table (`crewboss task add`).
 - **Shifts** — a work round where a member reads its inbox, picks the highest-priority open or due task, runs the cheapest available model in its tier (with startup fallback), logs output, updates memory, and posts results.
 - **Watches** — cheap read-only shell commands run on an interval (`crewboss watch add`); when output changes they wake the team lead with the diff. One watch per team can be marked `--metric` as the team's headline KPI.
-- **Memory and durable rules** — scoped notes (`global`, `team:<id>`, `member:<id>`, `persona:<name>`, `project:<id>`, `task:<id>`) injected into prompts up to `memory_max_bytes`. Notes or user messages starting with `RULE:`, `PREFERENCE:`, `APPROVED:`, or `DENIED:` are durable rules and are always injected ahead of ordinary notes.
+- **Memory and durable rules** — scoped notes (`global`, `team:<id>`, `member:<id>`, `persona:<name>`, `project:<id>`, `task:<id>`) injected into prompts up to `memory_max_bytes`. Notes or user messages starting with `RULE:` or `PREFERENCE:` are durable rules and are always injected ahead of ordinary notes.
 
 ## Memory
 
 Memory uses the workspace SQLite store by default. A trusted mod can provide an alternate store; see [Memory provider mods](#memory-provider-mods). Both stores support the same async operations, and note IDs are opaque strings (SQLite IDs continue to look numeric).
-- **Personas** — Markdown files in `agents/` (or mods) with YAML front matter (`name`, `size`, `mode`, `dir`, `skills`, `allowed_tools`, `disallowed_tools`, `approval`) and an instruction body.
+- **Personas** — Markdown files in `agents/` (or mods) with YAML front matter (`name`, `size`, `dir`, `skills`) and an instruction body.
 - **Skills** — folders `<skills_dir>/<name>/SKILL.md` (with front matter `name` matching the folder and a `description`) plus optional supporting files. Prompts inject a progressive-disclosure `# Skills` index (name, description, absolute path) without inlining bodies. Inspect them with `crewboss skill list` and `crewboss skill show <name>`.
 
 For the complete specification (store schema, routing, policy knobs, sync/quota plugins, team export/import), see [CLAUDE.md](CLAUDE.md).
@@ -88,55 +88,24 @@ For the complete specification (store schema, routing, policy knobs, sync/quota 
 ## Talking to crewboss
 
 - **Web panel (`/`)**: served directly by `crewboss serve`, generated from `GET /api/schema` and updated live over `GET /api/stream` (SSE). Purpose-built views:
-  - **Conversation**: team threads and 24-hour interactive session threads, team header (goal, metric, today's completed member work, inline role proposal Approve/Reject, pause/resume), question Yes/No buttons, live approval banners, Stop buttons, Activity toggle, and composer syntax (`plain text`, `@Member`, `@Team`, `@persona`, `@persona#id`).
-  - **Approvals**: pending and historical approval requests with Approve/Deny and optional note.
+  - **Conversation**: team threads and 24-hour interactive session threads, team header (goal, metric, today's completed member work, pause/resume), conversational question replies, Stop buttons, Activity toggle, and composer syntax (`plain text`, `@Member`, `@Team`, `@persona`, `@persona#id`).
   - **Runs**: live-tailed `agent.log`, `prompt.txt`, `answer.md`, token usage and USD cost, **Stop** (`run stop`), **Steer** (`run steer`), and reply/resume (`say`).
   - **Usage**: token and USD cost totals grouped by `tool`, `model`, `member`, `team`, or `persona` (using CLI-reported cost or your `prices` table).
-  - **Users** (owner): create users, rotate tokens, change roles, and manage external identities.
-  - **Config** (owner) and **Mods** (owner): validated JSON editor and two-step plan/apply mod management, plus embedded mod UIs at `/mods/<mod>/`.
-- **Chat channel mods**: any chat platform (Telegram, Discord, Slack, Matrix, etc.) plugs in as a mod — a git repository with a `crewboss-mod.json` declaring `channels`. `serve` spawns and supervises activated channels over newline-delimited JSON on stdin/stdout, delivering team messages, run events, and approval requests and routing replies back with sender identity verification.
-- **CLI**: every registry operation is available from the terminal (`crewboss --help`, `crewboss team say`, `crewboss run stop`, `crewboss run steer`, `crewboss usage summary`, `crewboss approval answer`, `crewboss doctor`, `crewboss --version`). Local CLI always runs as `owner`.
-- **MCP**: `crewboss mcp [--user NAME | --token TOKEN]` exposes the same operations over stdio JSON-RPC 2.0, filtered to the chosen user's role (`owner` by default; also supports `CREWBOSS_MCP_USER` / `CREWBOSS_MCP_TOKEN`).
+  - **Users**: create users, rotate tokens, and manage external identities.
+  - **Config** and **Mods**: validated JSON editor and two-step plan/apply mod management, plus embedded mod UIs at `/mods/<mod>/`.
+- **Chat channel mods**: any chat platform (Telegram, Discord, Slack, Matrix, etc.) plugs in as a mod — a git repository with a `crewboss-mod.json` declaring `channels`. `serve` spawns and supervises activated channels over newline-delimited JSON on stdin/stdout, delivering team messages and run events and routing replies back with sender identity verification.
+- **CLI**: every registry operation is available from the terminal (`crewboss --help`, `crewboss team say`, `crewboss run stop`, `crewboss run steer`, `crewboss usage summary`, `crewboss doctor`, `crewboss --version`). Local CLI has full access.
+- **MCP**: `crewboss mcp [--user NAME | --token TOKEN]` exposes the same operations over stdio JSON-RPC 2.0, authenticated as the chosen user (`CREWBOSS_MCP_USER` / `CREWBOSS_MCP_TOKEN`); identity does not restrict operations.
 
 ## Safety
 
-### Users and roles
+### Access and migration
 
-There is no anonymous HTTP access anywhere (even on loopback), except `GET /health` and the login page assets. Every user has one of three roles (`read` < `operator` < `owner`):
+The panel, HTTP API, MCP, channels, and CLI expose the same operations to every authenticated user and agent. Login, API/MCP tokens, and linked channel identities remain so only known people and agents can control the workspace; they do not assign permissions. The panel has no role or approval screens, and actions execute directly.
 
-- `read` — read-only queries (`status`, `doctor`, `team list|show|overview`, `runs list`, `run show|log`, `usage summary`, `whoami`, etc.).
-- `operator` — everyday operations (`team say`, `task add|done`, `run start|stop|steer`, `approval answer`, `proposal approve|reject`, etc.).
-- `owner` — administrative operations (`config set`, all `mod *` commands, all `user *` commands).
+Runner subprocesses launch with full access: Codex `danger-full-access`, Claude `bypassPermissions`, agy permission bypass, and opencode `--auto`. Legacy `mode`, `allowed_tools`, `disallowed_tools`, and `approval` settings are accepted where they existed, warned as obsolete, and ignored. Remove these keys from workspace and persona configuration when convenient. Startup migration 39 removes user roles, approval queues, role proposals, and obsolete task/member restriction columns while preserving users, tokens, and linked identities.
 
-API tokens are 32-byte random secrets stored only as SHA-256 hashes and verified in constant time. Every authenticated write records the user's name as author or decider.
-
-### Approvals
-
-Configure tool/command patterns requiring human sign-off in `policy.approval` (global), persona front matter (`approval:`), `member add/update --approval`, or recurring tasks (`approval:`):
-
-```json
-{
-  "policy": {
-    "approval": ["Bash(git push:*)", "Bash(rm:*)"],
-    "approval_timeout_minutes": 30
-  }
-}
-```
-
-When an action matches, crewboss creates a pending approval request, notifies the web panel and active channels with **Yes/No** actions, and blocks until an `operator`/`owner` answers (or denies automatically on timeout).
-
-### Tool restrictions and sandbox modes per runner
-
-Personas and recurring tasks can set `mode: read | write`, `allowed_tools`, `disallowed_tools`, and `approval`. Each runner enforces them as natively as its CLI allows, emitting per-pattern warnings in `agent.log` only for patterns it cannot express:
-
-| Runner | `mode: read` vs `write` sandbox | Tool lists (`allowed_tools` / `disallowed_tools`) | Approvals (`approval`) |
-|---|---|---|---|
-| `claude` | `--permission-mode plan` vs `acceptEdits` | **Native** (`tool`, `bash_prefix`, `mcp_tool`) via `--allowedTools` / `--disallowedTools` | **Native** via `--mcp-config` (`crewboss mcp --permission-prompt`), `--permission-prompt-tool`, and `--settings` `permissions.ask` |
-| `opencode` | `--agent plan` vs `--auto` | **Native** (`tool`, `bash_prefix`) via `OPENCODE_CONFIG_CONTENT` `permission` rules | **Instruction** (`crewboss approval request` in prompt) |
-| `agy` | `--sandbox` (+ `--mode plan`) vs `--mode accept-edits` / `--dangerously-skip-permissions` | **Native** (`bash_prefix`, `write_sandbox`) via `--settings` `command(...)` rules and read-only sandbox when `Edit`+`Write` are disallowed | **Instruction** (`crewboss approval request` in prompt) |
-| `codex` | `-s read-only` vs `-s workspace-write` | **Native partial** (`write_sandbox`, `shell_toggle`, `bash_prefix_deny`) via `-s read-only`, `-c features.shell_tool=false`, and per-run `$CODEX_HOME/rules/crewboss.rules` Starlark `prefix_rule` | **Instruction** (`crewboss approval request` in prompt) |
-
-All four runners support session resume, live output streaming, `run stop`, `run steer`, and token usage tracking (`claude` and `opencode` report USD cost directly; `codex` and `agy` compute cost from your `prices` table).
+API tokens are 32-byte random secrets stored only as SHA-256 hashes and verified in constant time. Authenticated writes record the user's name as author.
 
 ## Mods
 
@@ -196,7 +165,7 @@ Activate only what you want in `crewboss.json`:
 
 `serve` spawns each active channel with `cwd` = workspace root, `CREWBOSS_CONFIG`, `CREWBOSS_MOD_DIR`, and `CREWBOSS_CHANNEL=<mod>-<channel>`, sending stderr to `<logs_dir>/channels/<mod>-<channel>.log`. Stdin and stdout carry one JSON object per line:
 
-- **core → channel**: `{"type":"send","id":1,"message":{...}}` (reply with `{"type":"sent","id":1,"ref":"<remote-id>"}` or `{"type":"error","id":1,"error":"..."}`), and `{"type":"event","event":{...}}` (run events and `approval_requested`).
+- **core → channel**: `{"type":"send","id":1,"message":{...}}` (reply with `{"type":"sent","id":1,"ref":"<remote-id>"}` or `{"type":"error","id":1,"error":"..."}`), and `{"type":"event","event":{...}}` (run events ).
 - **channel → core**: `{"type":"message","id":1,"from":{"id":"<sender-id>","name":"<display>"},"text":"...","reply_to":null,"target":{"team":"Assistant"}}` or `{"type":"call","id":2,"from":{...},"operation":"<mcp_name>","input":{...}}` (reply `{"type":"result","id":...,"result":...}` or `"error"`).
 
 Every inbound `message` and `call` must include `from: {id, name}`; map senders with `crewboss user identity-add <user> <mod>-<channel>:<sender-id>`. See [Canales de mods in CLAUDE.md](CLAUDE.md#canales-de-mods) for the full protocol.
@@ -208,11 +177,11 @@ Declare `memory` in `crewboss-mod.json` as `{ "command": ["node", "./memory.js"]
 Stdin and stdout use one JSON object per line. The provider is a long-running process and must reply once to each request, using the same numeric request `id`:
 
 ```json
-{"id":1,"op":"add","input":{"scope":"global","text":"RULE: verify changes","author":"owner"}}
-{"id":1,"result":{"id":"opaque-note-id","scope":"global","text":"RULE: verify changes","author":"owner","created_at":"2026-01-01T00:00:00.000Z","updated_at":"2026-01-01T00:00:00.000Z"}}
+{"id":1,"op":"add","input":{"scope":"global","text":"RULE: verify changes","author":"alice"}}
+{"id":1,"result":{"id":"opaque-note-id","scope":"global","text":"RULE: verify changes","author":"alice","created_at":"2026-01-01T00:00:00.000Z","updated_at":"2026-01-01T00:00:00.000Z"}}
 ```
 
-Supported operations are `add` (`input` has `scope`, `text`, `author`), `get` (`id`), `list` (`scopes` or null, `limit`), `list_durable` (`scopes` or null), `search` (`query`, `scopes` or null, `limit`), and `remove` (`id`). Replies are `{"id":N,"result":...}`: a note or null for `get`, newest-first note arrays for both list operations and search, and a boolean for remove. Durable notes are those starting with `RULE:`, `PREFERENCE:`, `APPROVED:`, or `DENIED:`. Errors use `{"id":N,"error":"message"}`. Every note has `{id, scope, text, author, created_at, updated_at}`.
+Supported operations are `add` (`input` has `scope`, `text`, `author`), `get` (`id`), `list` (`scopes` or null, `limit`), `list_durable` (`scopes` or null), `search` (`query`, `scopes` or null, `limit`), and `remove` (`id`). Replies are `{"id":N,"result":...}`: a note or null for `get`, newest-first note arrays for both list operations and search, and a boolean for remove. Durable notes are those starting with `RULE:` or `PREFERENCE:`. Errors use `{"id":N,"error":"message"}`. Every note has `{id, scope, text, author, created_at, updated_at}`.
 
 ## Configuration, upgrading, and development
 

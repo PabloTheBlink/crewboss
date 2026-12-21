@@ -1,44 +1,14 @@
 /**
- * Users, roles, API token hashing/constant-time verification, and identity validation.
- *
- * Roles form a strict hierarchy: read < operator < owner.
+ * API token hashing/constant-time verification and identity validation.
  * API tokens are 32-byte random secrets stored only as SHA-256 hashes and verified
  * in constant time with crypto.timingSafeEqual.
  */
 import crypto from 'node:crypto';
 
-export const ROLES = ['read', 'operator', 'owner'];
-export const ROLE_RANK = Object.freeze({ read: 0, operator: 1, owner: 2 });
-
 export const USER_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N}._@-]{0,79}$/u;
 export const IDENTITY_RE = /^([a-z0-9][a-z0-9_-]*):([^\r\n\t]+)$/;
 const HASH_PREFIX = 'sha256:';
 const HEX_64_RE = /^[0-9a-f]{64}$/;
-
-/** True when `userRole` meets or exceeds `requiredRole`. */
-export function hasRole(userRole, requiredRole) {
-  if (!(userRole in ROLE_RANK) || !(requiredRole in ROLE_RANK)) return false;
-  return ROLE_RANK[userRole] >= ROLE_RANK[requiredRole];
-}
-
-/**
- * Resolve the minimum role required for a registry operation.
- * Explicit `op.role` wins; otherwise derived from `annotations.readOnlyHint`
- * (`true` -> `read`, `false` -> `operator`). Throws if neither is valid.
- */
-export function operationRole(op) {
-  if (!op || typeof op !== 'object') throw new Error('operation must be an object');
-  if (op.role !== undefined) {
-    if (!ROLES.includes(op.role)) {
-      throw new Error(`operation '${op.mcp ?? op.name}' has invalid role '${op.role}'`);
-    }
-    return op.role;
-  }
-  if (op.annotations && typeof op.annotations.readOnlyHint === 'boolean') {
-    return op.annotations.readOnlyHint ? 'read' : 'operator';
-  }
-  throw new Error(`operation '${op.mcp ?? op.name}' has no resolvable role`);
-}
 
 /** Validate a user name (nonempty, URL-safe, at most 80 characters). */
 export function validateUserName(name) {
@@ -46,14 +16,6 @@ export function validateUserName(name) {
     throw new Error('user name must be 1..80 characters (letters, digits, ., _, @, -; no spaces)');
   }
   return name;
-}
-
-/** Validate a role name. */
-export function validateRole(role) {
-  if (typeof role !== 'string' || !ROLES.includes(role)) {
-    throw new Error(`role must be one of ${ROLES.join(', ')}`);
-  }
-  return role;
 }
 
 /** Validate an external identity `<provider>:<id>`. */
@@ -98,12 +60,11 @@ export function isLoopbackAddress(remoteAddress) {
   return /^(?:::ffff:)?127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(addr);
 }
 
-/** Default actor for local CLI/MCP processes (filesystem access equals owner). */
-export function localOwnerActor(env = process.env) {
+/** Identity context for local CLI/MCP processes. */
+export function localActor(env = process.env) {
   const user = typeof env?.USER === 'string' && env.USER.trim() ? env.USER.trim() : 'local';
   return {
     name: user,
-    role: 'owner',
     identities: [],
     auth: 'local',
     authenticated: false,

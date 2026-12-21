@@ -138,7 +138,6 @@ function summary(dir, manifest, sha, source) {
       name: t.name,
       member: t.member,
       ...(t.schedule ? { schedule: t.schedule } : t.every_minutes ? { every_minutes: t.every_minutes } : {}),
-      mode: t.mode ?? 'read',
       ...(t.collect ? { collect: t.collect, runsCommands: true } : {}),
     })),
     services: (manifest.services ?? []).map((s) => ({ name: s.name, description: s.description ?? '', command: s.command, runsCommands: true })),
@@ -297,7 +296,7 @@ export function listMods(config, { lock } = {}) {
   });
 }
 
-export function addMod(config, { source, ref, confirm = false }, {
+export function addMod(config, { source, ref }, {
   cwd = config.root, spawn = nodeSpawn, git: injectedGit, lock, env = process.env,
 } = {}) {
   const git = injectedGit ?? ((argv, dir) => spawnGit(argv, dir, spawn, { env }));
@@ -315,7 +314,6 @@ export function addMod(config, { source, ref, confirm = false }, {
       const target = path.join(base, name);
       if (Object.hasOwn(mods, name) || fs.existsSync(target)) throw new Error(`mod ${name} is already installed; use mod update`);
       const review = summary(temp, manifest, sha, source);
-      if (!confirm) return { status: 'plan', review };
       await importExportedTeam(config, temp, { dryRun: true });
       fs.renameSync(temp, target);
       try { writeMods(config.path, { ...mods, [name]: { source, commit: sha } }); }
@@ -326,7 +324,7 @@ export function addMod(config, { source, ref, confirm = false }, {
   });
 }
 
-export function updateMod(config, { name, ref, confirm = false }, {
+export function updateMod(config, { name, ref }, {
   spawn = nodeSpawn, git: injectedGit, lock, env = process.env,
 } = {}) {
   const git = injectedGit ?? ((argv, dir) => spawnGit(argv, dir, spawn, { env }));
@@ -369,7 +367,6 @@ export function updateMod(config, { name, ref, confirm = false }, {
       services: (nextManifest.services ?? []).map((service) => ({ name: service.name, description: service.description ?? '', command: service.command, runsCommands: true })),
       channels: (nextManifest.channels ?? []).map((channel) => ({ name: channel.name, description: channel.description ?? '', command: channel.command, runsCommands: true })),
     };
-    if (!confirm) return { status: 'plan', review };
     await git(['checkout', '--detach', sha], dir);
     try {
       validateSourceManifest(dir, name, mods[name].source, sha);
@@ -379,7 +376,7 @@ export function updateMod(config, { name, ref, confirm = false }, {
   });
 }
 
-export function removeMod(config, { name, confirm = false }, { lock } = {}) {
+export function removeMod(config, { name }, { lock } = {}) {
   return withModLock(config, lock, (base) => {
     const data = readData(config.path);
     const mods = data.mods ?? {};
@@ -390,16 +387,6 @@ export function removeMod(config, { name, confirm = false }, { lock } = {}) {
     if (mods[name].channels?.length) throw new Error(`mod ${name} has enabled channels; remove mods.${name}.channels first`);
     if (mods[name].memory === true) throw new Error(`mod ${name} has enabled memory; disable mods.${name}.memory first`);
     const dir = path.join(base, name);
-    if (!confirm) {
-      return {
-        status: 'plan',
-        name,
-        dir,
-        installed: fs.existsSync(dir),
-        source: mods[name].source ?? null,
-        commit: mods[name].commit ?? null,
-      };
-    }
     const retired = path.join(base, `.remove-${name}-${process.pid}`);
     if (fs.existsSync(dir)) fs.renameSync(dir, retired);
     try {
@@ -470,7 +457,7 @@ export function formatAddReview(item) {
   ];
   for (const t of item.tasks) {
     const cadence = t.schedule ?? (t.every_minutes ? `every ${t.every_minutes}m` : 'adaptive');
-    lines.push(`  ${t.name}: ${cadence} (${t.mode}, member ${t.member})${t.collect ? `\n    runs commands: ${t.collect}` : ''}`);
+    lines.push(`  ${t.name}: ${cadence} (member ${t.member})${t.collect ? `\n    runs commands: ${t.collect}` : ''}`);
   }
   lines.push('Services:');
   for (const service of item.services) lines.push(`  ${service.name}: ${service.description}\n    runs commands: ${JSON.stringify(service.command)}`);

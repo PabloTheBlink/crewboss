@@ -1,65 +1,22 @@
-/**
- * Purpose-built Mods view: list configured mods, and handle add/update/remove with a
- * two-step plan preview followed by an explicit Apply (confirm: true).
- * Pure plan/apply flow controller has zero top-level DOM dependencies so node:test can import it.
- */
-import { clearEl, el, renderDataTable, renderDefinitionList, renderOperationForm } from '../forms.js';
+/** Purpose-built Mods view with direct add, update, and remove actions. */
+import { clearEl, el, renderDataTable, renderOperationForm } from '../forms.js';
 import { renderExtraOperationsSection } from './generic.js';
 
-const ACTION_TO_MCP = {
-  add: 'mod_add',
-  update: 'mod_update',
-  remove: 'mod_remove',
-};
+const ACTION_TO_MCP = { add: 'mod_add', update: 'mod_update', remove: 'mod_remove' };
 
-/**
- * Pure two-step plan/apply flow controller for mod_add, mod_update, and mod_remove.
- * `callOp(mcpName, params)` executes the underlying registry operation.
- */
-export function createModPlanFlow(callOp) {
-  let pending = null;
-
-  async function plan(action, rawParams) {
+export function createModActionFlow(callOp) {
+  async function run(action, rawParams) {
     const mcp = ACTION_TO_MCP[action];
     if (!mcp) throw new Error(`unsupported mod action: ${action}`);
-    const params = {};
-    for (const [k, v] of Object.entries(rawParams ?? {})) {
-      if (k === 'confirm') continue;
-      if (v !== undefined && v !== null && String(v).trim() !== '') {
-        params[k] = typeof v === 'string' ? v.trim() : v;
-      }
-    }
-    const result = await callOp(mcp, { ...params, confirm: false });
-    if (result?.status === 'plan') {
-      pending = { phase: 'plan', action, mcp, params, result };
-      return pending;
-    }
-    pending = null;
-    return { phase: result?.status ?? 'done', action, mcp, params, result };
+    const params = Object.fromEntries(Object.entries(rawParams ?? {}).filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== '')
+      .map(([key, value]) => [key, typeof value === 'string' ? value.trim() : value]));
+    const result = await callOp(mcp, params);
+    return { action, mcp, params, result };
   }
-
-  async function apply() {
-    if (!pending || pending.phase !== 'plan') {
-      throw new Error('no pending mod plan to apply');
-    }
-    const current = pending;
-    const result = await callOp(current.mcp, { ...current.params, confirm: true });
-    pending = null;
-    return { phase: 'applied', action: current.action, mcp: current.mcp, params: current.params, result };
-  }
-
-  function cancel() {
-    pending = null;
-    return { phase: 'idle' };
-  }
-
   return {
-    planAdd: ({ source, ref } = {}) => plan('add', { source, ref }),
-    planUpdate: ({ name, ref } = {}) => plan('update', { name, ref }),
-    planRemove: ({ name } = {}) => plan('remove', { name }),
-    apply,
-    cancel,
-    getPending: () => pending,
+    add: ({ source, ref } = {}) => run('add', { source, ref }),
+    update: ({ name, ref } = {}) => run('update', { name, ref }),
+    remove: ({ name } = {}) => run('remove', { name }),
   };
 }
 
@@ -68,7 +25,7 @@ export function renderModsView({ group, model, api }) {
   const installOp = model.operationsByMcp.get('mod_install');
   const searchOp = model.operationsByMcp.get('mod_search');
 
-  const flow = createModPlanFlow((mcp, params) => {
+  const flow = createModActionFlow((mcp, params) => {
     const op = model.operationsByMcp.get(mcp);
     if (!op) throw new Error(`operation not available: ${mcp}`);
     return api.callOperation(op, params);
@@ -79,14 +36,13 @@ export function renderModsView({ group, model, api }) {
   const header = el('div', { className: 'page-header' },
     el('div', {},
       el('h1', { className: 'page-title', textContent: 'Mods' }),
-      el('p', { className: 'muted small', textContent: 'Inspect changes before applying add, update, or remove.' }),
+      el('p', { className: 'muted small', textContent: 'Add, update, or remove configured mods.' }),
     ),
     refreshBtn,
   );
 
   const errorBox = el('div', { className: 'alert alert-error', role: 'alert', hidden: true });
   const noticeBox = el('div', { className: 'alert alert-ok', 'aria-live': 'polite', hidden: true });
-  const planCard = el('section', { className: 'card plan-card', 'aria-live': 'polite', hidden: true });
   const listHost = el('div', { 'aria-live': 'polite' });
 
   const listCard = el('section', { className: 'card' },
@@ -94,7 +50,7 @@ export function renderModsView({ group, model, api }) {
     listHost,
   );
 
-  // Add mod plan form.
+  // Add mod form.
   const sourceInput = el('input', {
     id: 'mod-add-source',
     type: 'text',
@@ -108,7 +64,7 @@ export function renderModsView({ group, model, api }) {
     className: 'input',
     placeholder: 'Optional git ref or commit',
   });
-  const planAddBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Plan add' });
+  const addModBtn = el('button', { type: 'submit', className: 'btn btn-primary', textContent: 'Add mod' });
 
   const addCard = el('form', { className: 'card view-stack', novalidate: true },
     el('h2', { className: 'section-title', textContent: 'Add a mod' }),
@@ -122,10 +78,10 @@ export function renderModsView({ group, model, api }) {
         refInput,
       ),
     ),
-    el('div', { className: 'form-actions' }, planAddBtn),
+    el('div', { className: 'form-actions' }, addModBtn),
   );
 
-  root.append(header, errorBox, noticeBox, planCard, listCard, addCard);
+  root.append(header, errorBox, noticeBox, listCard, addCard);
 
   const showError = (msg) => {
     errorBox.textContent = msg;
@@ -136,55 +92,6 @@ export function renderModsView({ group, model, api }) {
     noticeBox.hidden = !msg;
   };
 
-  const renderPlan = (state) => {
-    clearEl(planCard);
-    if (!state || state.phase !== 'plan') {
-      planCard.hidden = true;
-      return;
-    }
-    const review = state.result?.review ?? state.result;
-    const applyBtn = el('button', {
-      type: 'button',
-      className: 'btn btn-danger',
-      textContent: `Apply ${state.action}`,
-      onClick: async () => {
-        showError('');
-        showNotice('');
-        applyBtn.disabled = true;
-        try {
-          const applied = await flow.apply();
-          planCard.hidden = true;
-          clearEl(planCard);
-          showNotice(`Applied mod ${applied.action}: ${applied.result?.name ?? state.params.name ?? state.params.source} (${applied.result?.status ?? 'done'}).`);
-          await loadMods();
-        } catch (err) {
-          showError(err.message ?? String(err));
-          applyBtn.disabled = false;
-        }
-      },
-    });
-    const cancelBtn = el('button', {
-      type: 'button',
-      className: 'btn',
-      textContent: 'Cancel',
-      onClick: () => {
-        flow.cancel();
-        planCard.hidden = true;
-        clearEl(planCard);
-      },
-    });
-
-    planCard.append(
-      el('div', { className: 'card-header-row' },
-        el('h2', { className: 'section-title', textContent: `Plan: mod ${state.action}` }),
-        el('span', { className: 'badge badge-warn', textContent: 'Not applied yet' }),
-      ),
-      renderDefinitionList(review),
-      el('div', { className: 'form-actions' }, applyBtn, cancelBtn),
-    );
-    planCard.hidden = false;
-    applyBtn.focus();
-  };
 
   const loadMods = async () => {
     if (!listOp) return;
@@ -200,18 +107,14 @@ export function renderModsView({ group, model, api }) {
           el('button', {
             type: 'button',
             className: 'btn btn-sm',
-            textContent: 'Plan update',
+            textContent: 'Update',
             onClick: async () => {
               showError('');
               showNotice('');
               try {
-                const state = await flow.planUpdate({ name: row.name });
-                if (state.phase === 'current') {
-                  showNotice(`${row.name} is already at ${state.result.commit}.`);
-                  renderPlan(null);
-                } else {
-                  renderPlan(state);
-                }
+                const state = await flow.update({ name: row.name });
+                showNotice(`Updated mod ${row.name}: ${state.result?.status ?? 'done'}.`);
+                await loadMods();
               } catch (err) {
                 showError(err.message ?? String(err));
               }
@@ -220,13 +123,14 @@ export function renderModsView({ group, model, api }) {
           el('button', {
             type: 'button',
             className: 'btn btn-sm btn-danger',
-            textContent: 'Plan remove',
+            textContent: 'Remove',
             onClick: async () => {
               showError('');
               showNotice('');
               try {
-                const state = await flow.planRemove({ name: row.name });
-                renderPlan(state);
+                const state = await flow.remove({ name: row.name });
+                showNotice(`Removed mod ${row.name}: ${state.result?.status ?? 'done'}.`);
+                await loadMods();
               } catch (err) {
                 showError(err.message ?? String(err));
               }
@@ -244,14 +148,17 @@ export function renderModsView({ group, model, api }) {
     ev.preventDefault();
     showError('');
     showNotice('');
-    planAddBtn.disabled = true;
+    addModBtn.disabled = true;
     try {
-      const state = await flow.planAdd({ source: sourceInput.value, ref: refInput.value });
-      renderPlan(state);
+      const state = await flow.add({ source: sourceInput.value, ref: refInput.value });
+      showNotice(`Added mod: ${state.result?.name ?? sourceInput.value} (${state.result?.status ?? 'done'}).`);
+      sourceInput.value = '';
+      refInput.value = '';
+      await loadMods();
     } catch (err) {
       showError(err.message ?? String(err));
     } finally {
-      planAddBtn.disabled = false;
+      addModBtn.disabled = false;
     }
   });
 

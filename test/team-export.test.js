@@ -127,7 +127,7 @@ test('mod add of an exported team imports its team data into the destination wor
     throw new Error(`unexpected git ${args[0]}`);
   };
   const stdout = sink(); const stderr = sink();
-  assert.equal(await runCli(['mod', 'add', exported, '--yes'],
+  assert.equal(await runCli(['mod', 'add', exported],
     { cwd: target.root, stdout, stderr, git }), 0, stderr.text());
   assert.match(stdout.text(), /Imported team Ops/);
   const imported = target.db.getTeam('Ops');
@@ -151,7 +151,7 @@ test('mod add refuses an exported team name clash before installing the mod', as
     throw new Error(`unexpected git ${args[0]}`);
   };
   const stderr = sink();
-  assert.equal(await runCli(['mod', 'add', exported, '--yes'],
+  assert.equal(await runCli(['mod', 'add', exported],
     { cwd: target.root, stdout: sink(), stderr, git }), 1);
   assert.match(stderr.text(), /team already exists: Ops/);
   assert.equal(fs.existsSync(path.join(target.root, '.crewboss/mods/ops')), false);

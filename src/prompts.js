@@ -25,19 +25,19 @@ function numberWord(n) {
 
 const FRAME_TOP = `# Recurring task
 
-You own this task over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes.
+You own this task over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now.
 After every run in which you did something or learned something new, send ONE short message with what you did, what you found (with numbers when you have them), and what you will do next. Stay silent only when nothing happened. The user's stated preferences about how often or how much to report override this; record them in memory with a note starting PREFERENCE: and follow them.`;
 
-function taskApprovalFrame({ adaptive = true, allowDone = true, defaultNextCheckMinutes = 1440 } = {}) {
+function recurringTaskFrame({ adaptive = true, allowDone = true, defaultNextCheckMinutes = 1440 } = {}) {
   const nextCheckField = adaptive ? `,"next_check_in_minutes":${defaultNextCheckMinutes}` : '';
   const statusGuidance = allowDone ? 'Use status done only when the goal is complete. ' : '';
   const cadenceGuidance = adaptive
     ? 'Choose the shortest interval in which you can make useful progress (keep working on the next actions instead of waiting for new metrics); use long waits only when you are blocked on something that changes slowly.'
     : 'This task runs on a fixed cadence; you do not need to set next_check_in_minutes.';
-  return `Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory with a note starting APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.
+  return `Carry out requested actions directly. Ask the user a question only when you need information to complete the task.
 End your answer with ONE fenced \`\`\`json block containing:
 {"summary":"...","actions":["..."],"digest":"rolling conversation summary"${nextCheckField},"status":"active","memory":["durable lesson or preference"],"messages":["optional message"],"question":"optional question","findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}
-Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. When the conversation has something new, update digest (at most 1200 characters) with decisions, approvals, the user's open requests and pending questions; it replaces the previous digest and is how you remember older messages.
+Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. When the conversation has something new, update digest (at most 1200 characters) with decisions, the user's open requests and pending questions; it replaces the previous digest and is how you remember older messages.
 ${statusGuidance}${cadenceGuidance}
 Actions, memory, findings, messages, and question are optional. Omit them when empty or when there is nothing to send or ask.
 `;
@@ -206,7 +206,7 @@ function teamFrame(team, lead = null, policy = {}, pendingQuestions = []) {
     'Decide what to do: answer from what you know, create or adjust a recurring task, hand work to a team member, launch an agent, manage tasks, or remember a preference.',
     'As lead, run a daily review on your own schedule (see the metric, tasks, and member updates below) and plan ahead: if a member has no open task, or the metric is not moving, create or reassign a task through the commands below instead of waiting to be asked.',
     'You can manage your team, recurring tasks, and tools with the crewboss CLI available on PATH (CREWBOSS_CONFIG is already set):',
-    `- crewboss task add "<title>" --member "${leadName}" (--every N | --schedule "<OnCalendar>" | --adaptive) [--goal "..."] [--mode read|write] [--size S] [--project P]`,
+    `- crewboss task add "<title>" --member "${leadName}" (--every N | --schedule "<OnCalendar>" | --adaptive) [--goal "..."] [--size S] [--project P]`,
     '- crewboss task add "<clear outcome>" --project <project> --member <teammate>  (assign one-off work to an idle member)',
     `- crewboss task list --recurring --member "${leadName}"`,
     '- crewboss task show|update|pause|resume|rm <id>',
@@ -216,20 +216,18 @@ function teamFrame(team, lead = null, policy = {}, pendingQuestions = []) {
     `- crewboss watch add --team ${team.id} --name "Signal" --every 15 "read-only command" [--metric]`,
     `- crewboss watch list --team ${team.id} | crewboss watch show|pause|resume|rm <id>`,
     'Create watches yourself for signals that matter to the user’s goals: sales, signups, traffic, errors, new comments, deadlines. Use read-only commands that print a short stable summary; omit timestamps that change on every run. Remove noisy watches. Mark at most one of them `--metric` as your team\'s headline number.',
-    'On every round, check dates and deadlines in your tasks’ goals, memory and conversation. If anything is due within about 48 hours, act now or ask for approval now instead of waiting.',
+    'On every round, check dates and deadlines in your tasks’ goals, memory and conversation. If anything is due within about 48 hours, act now instead of waiting.',
     '- crewboss agent <persona> "<task>" | crewboss agent --member <name> "<task>"',
     '- crewboss task list|show|add|update|done|comment ...',
-    '- crewboss member proposals <name> | crewboss proposal approve|reject <id>',
     `- crewboss memory add "<text>" --scope team:${team.id} | crewboss memory list|search|rm ...`,
     '- crewboss memory list --scope global | crewboss memory add "<shared fact>" --scope global  (shared company wiki)',
     'Record user preferences in memory starting with PREFERENCE:.',
-    "Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for the user's answer. Record granted permission in memory starting with APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.",
+    'Carry out requested actions directly. Ask the user a question only when you need information to complete the task.',
     `Set next_check_in_minutes for your next useful check (15 minutes to 7 days); if you omit it or use null, your next team round is in ${heartbeat} minutes.`,
-    'In read mode, only investigate and propose actions; do not make changes.',
     'End your answer with ONE fenced ```json block containing:',
-    '{"summary":"...","actions":["..."],"digest":"rolling conversation summary","messages":["reply to the user"],"question":"optional question","memory":["PREFERENCE: ..."],"next_check_in_minutes":null,"status":"active","role_proposal":{"text":"optional: proposed new text for your own role file"}}',
-    "Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. When the conversation has something new, update digest (at most 1200 characters) with decisions, approvals, the user's open requests and pending questions; it replaces the previous digest and is how you remember older messages.",
-    `next_check_in_minutes is optional for the team conversation (omit or null for a ${heartbeat}-minute heartbeat; otherwise 15 minutes to 7 days). actions, digest, memory, question, findings, and role_proposal are optional.`,
+    '{"summary":"...","actions":["..."],"digest":"rolling conversation summary","messages":["reply to the user"],"question":"optional question","memory":["PREFERENCE: ..."],"next_check_in_minutes":null,"status":"active"}',
+    "Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. When the conversation has something new, update digest (at most 1200 characters) with decisions, the user's open requests and pending questions; it replaces the previous digest and is how you remember older messages.",
+    `next_check_in_minutes is optional for the team conversation (omit or null for a ${heartbeat}-minute heartbeat; otherwise 15 minutes to 7 days). actions, digest, memory, question, and findings are optional.`,
   ].join('\n'));
   parts.push(`# Watches\n\n${team.watches?.length ? team.watches.map((w) => `- ${w.name} (${w.id})${w.metric ? ' [metric]' : ''}: every ${w.every_minutes} min, last change ${w.last_change_at ?? 'never'}, last error ${w.last_error ?? 'none'} [${w.status}]`).join('\n') : 'None.'}`);
   return parts.join('\n\n');
@@ -279,7 +277,7 @@ function formatTeamTasks(tasks) {
     const cadence = r.schedule ? `schedule: ${r.schedule}` : r.every_minutes ? `every ${r.every_minutes}m` : 'adaptive';
     const next = r.next_check_at ?? 'none';
     const last = r.last_run ? `${r.last_run.started_at} [${r.last_run.status}] ${r.last_run.summary || '(no summary)'}` : 'no runs yet';
-    lines.push(`- ${r.id} "${r.title}" [${state}, ${cadence}, mode: ${r.mode}] next_check: ${next}; last run: ${last}`);
+    lines.push(`- ${r.id} "${r.title}" [${state}, ${cadence}] next_check: ${next}; last run: ${last}`);
     if (r.recent_runs?.length > 1) {
       for (const run of r.recent_runs.slice(1)) {
         lines.push(`  - earlier run ${run.started_at} [${run.status}]: ${run.summary || '(no summary)'}`);
@@ -334,11 +332,10 @@ function memberFrame(member, team = null, lead = null, policy = {}, teammates = 
     deliveryNote,
     'Work on ONE task per shift: the task shown under # Current task (marked in_progress at shift start). Do not try to finish your whole queue in one shift. Before ending your shift, close it (`crewboss task done <id>` or `"status":"done"` in your JSON report) or leave a progress note or question on it (`crewboss task comment <id> "..."`). Review # Open tasks for your full queue and tell your lead if you are overloaded.',
     ...commandLines,
-    'In read mode, only investigate and propose actions; do not make changes.',
-    "Before an action that leaves the user's own systems or cannot be undone and has not been approved (sending anything to third parties or posting on external platforms, spending money, deleting data), use question and wait for an answer. Record granted permission in memory starting with APPROVED:, or a refusal with DENIED:, so you do not ask twice. Never treat silence as approval.",
+    'Carry out requested actions directly. Ask the user a question only when you need information to complete the task.',
     'End your answer with ONE fenced ```json block containing:',
-    '{"summary":"...","status":"active|done","actions":["..."],"messages":["optional message"],"question":"optional question","memory":["durable lesson or preference"],"findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}],"role_proposal":{"text":"optional: proposed new text for your own role file"}}',
-    'Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. Use status "done" only when your current task is complete; otherwise omit status or use "active". actions, messages, question, memory, findings, and role_proposal are optional.',
+    '{"summary":"...","status":"active|done","actions":["..."],"messages":["optional message"],"question":"optional question","memory":["durable lesson or preference"],"findings":[{"severity":"high|medium|low","title":"...","evidence":"...","proposal":"..."}]}',
+    'Keep summary to at most 600 characters: what changed and why it matters. Put details in actions. Use status "done" only when your current task is complete; otherwise omit status or use "active". actions, messages, question, memory, and findings are optional.',
   ].join('\n'));
   return parts.join('\n\n');
 }
@@ -455,8 +452,8 @@ function formatMemberOpenTasks(tasks, currentTaskId = null, { hasLead = false } 
   return lines.join('\n');
 }
 
-export function buildTeamPrompt(config, team, { lead = null, persona = null, mode = 'write', members = [], otherTeams = [],
-  tasks = [], brief = false, memory = '', messages = [], unread = [], updates = [], memberUpdates = [], proposals = [],
+export function buildTeamPrompt(config, team, { lead = null, persona = null, members = [], otherTeams = [],
+  tasks = [], brief = false, memory = '', messages = [], unread = [], updates = [], memberUpdates = [],
   wakeReasons = [], heldMessages = [], pendingQuestions = null, now = new Date() } = {}) {
   const parts = [];
   const unresolvedQuestions = pendingQuestions ?? unansweredUserQuestions(messages);
@@ -467,7 +464,6 @@ export function buildTeamPrompt(config, team, { lead = null, persona = null, mod
   parts.push(teamFrame(team, lead, config.policy, unresolvedQuestions));
   parts.push(formatTeamMembers(members, now));
   if (lead) parts.push(formatLeadOpenTasks(members));
-  if (proposals.length) parts.push(`# Pending role proposals\n\n${proposals.map((p) => `- #${p.id} ${p.member_name}: ${clipChars(p.text, 500)}; approve with \`crewboss proposal approve ${p.id}\` or reject with \`crewboss proposal reject ${p.id}\``).join('\n')}`);
   const agents = agentsSection(config);
   if (agents) parts.push(agents);
   const peers = otherTeams.filter((other) => other.id !== team.id).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 12);
@@ -493,12 +489,12 @@ export function buildTeamPrompt(config, team, { lead = null, persona = null, mod
     parts.push(`# Conversation\n\n${digest ? `Summary so far: ${digest}\n\n` : ''}Recent messages:\n${recent || 'None'}\n\nUnread user messages (newest last):\n${fresh || 'None'}`);
   }
   if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
-  if (mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
+  if (config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
   parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
   return `${parts.join('\n\n')}\n`;
 }
 
-export function buildMemberPrompt(config, member, { persona = null, team = null, lead = null, mode = 'write',
+export function buildMemberPrompt(config, member, { persona = null, team = null, lead = null,
   memory = '', runs = [], openTasks = [], currentTask = undefined, currentTaskComments = [],
   messages = [], unread = [], wakeReasons = [], teammates = [], pendingQuestions = null, now = new Date() } = {}) {
   const parts = [];
@@ -526,7 +522,7 @@ export function buildMemberPrompt(config, member, { persona = null, team = null,
   if (focus) parts.push(formatMemberCurrentTask(focus, currentTaskComments));
   parts.push(formatMemberOpenTasks(orderedTasks, focus?.id ?? null, { hasLead: Boolean(team && !member.lead) }));
   if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
-  if (mode === 'write' && config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
+  if (config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
   parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
   return `${parts.join('\n\n')}\n`;
 }
@@ -548,7 +544,7 @@ export function resolveTaskPromptPath(config, task) {
  * and goal-driven ongoing recurring tasks).
  */
 export function buildTaskPrompt(config, task, {
-  persona = null, member = null, team = null, lead = null, mode = task.mode,
+  persona = null, member = null, team = null, lead = null,
   memory = '', communication = '', runs = [], openTasks = [],
   messages = [], unread = [], wakeReasons = [], roundKind = null,
   collected = '', collectPath = null, now = new Date(),
@@ -574,7 +570,7 @@ export function buildTaskPrompt(config, task, {
         ? `Your proactive messages go ${config.policy?.coordinatorTeam && config.policy.coordinatorTeam !== team.name ? `to the lead of ${config.policy.coordinatorTeam}` : `to the user in team ${team.name}'s conversation thread`}. Put one short note in messages saying what changed and why it matters. Keep the detailed account in summary, actions, and findings.`
         : '';
     const top = isNonLead
-      ? `# Recurring task\n\nYou are ${member.name} on team ${team.name}. You own this task over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. In read mode, only investigate and propose actions; do not make changes. After a run with meaningful work or a new finding, write a short note for your team lead in messages. Stay silent only when nothing happened.`
+      ? `# Recurring task\n\nYou are ${member.name} on team ${team.name}. You own this task over time. Check what your previous actions achieved. Pick the 1–3 highest-impact next actions and do them now. After a run with meaningful work or a new finding, write a short note for your team lead in messages. Stay silent only when nothing happened.`
       : FRAME_TOP;
     const frameParts = [top, messageStyle(config.policy)];
     if (deliveryNote) frameParts.push(deliveryNote);
@@ -582,9 +578,9 @@ export function buildTaskPrompt(config, task, {
       frameParts.push('You are the only voice to the user for proactive team updates. Merge other teams’ results; group questions needing the user in one message naming each team. When relaying a question, include the decision, concrete options, and recommendation so it stands on its own. Answer team questions yourself when you can.');
     }
     if (team?.rules?.trim()) {
-      frameParts.push(`# Rules\n\n${team.rules.trim()}\n\nFollow the rules above before applying the general approval guidance below.`);
+      frameParts.push(`# Rules\n\n${team.rules.trim()}`);
     }
-    frameParts.push(taskApprovalFrame({ adaptive, allowDone: task.source === 'store',
+    frameParts.push(recurringTaskFrame({ adaptive, allowDone: task.source === 'store',
       defaultNextCheckMinutes: config.policy?.defaultNextCheckMinutes ?? 1440 }));
     parts.push(frameParts.join('\n\n'));
     if (task.goal?.trim()) parts.push(`# Goal\n\n${task.goal.trim()}`);
@@ -620,12 +616,8 @@ export function buildTaskPrompt(config, task, {
   }
   if (wakeReasons.length) parts.push(formatWakeReasons(wakeReasons));
   if (roundKind) parts.push(roundKindSection(config.preamble, roundKind, config.policy));
-  if (mode === 'write') {
-    if (config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
-    if (task.prompt_file) parts.push('Return the Markdown report and fenced JSON block specified above, documenting what you changed.');
-  } else if (task.prompt_file) {
-    parts.push('Return the Markdown report and fenced JSON block specified above. Do not edit files or run writing commands.');
-  }
+  if (config.writeInstructions?.trim()) parts.push(config.writeInstructions.trim());
+  if (task.prompt_file) parts.push('Return the Markdown report and fenced JSON block specified above, documenting what you changed.');
   if (!task.prompt_file) {
     parts.push(`Current local time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
   }

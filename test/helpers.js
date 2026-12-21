@@ -97,18 +97,18 @@ export function sink() {
   return { write: (chunk) => chunks.push(String(chunk)), text: () => chunks.join('') };
 }
 
-/** Create an owner user in the store (or workspace root) and return `{ user, token }`. */
+/** Create a user in the store (or workspace root) and return `{ user, token }`. */
 export function seedOwner(storeOrRoot, name = 'owner') {
   if (typeof storeOrRoot === 'string') {
     const db = openStore(storeOrRoot);
     try {
-      const created = db.createUser({ name, role: 'owner' });
+      const created = db.createUser({ name });
       return { user: created, token: created.token };
     } finally {
       db.close();
     }
   }
-  const created = storeOrRoot.createUser({ name, role: 'owner' });
+  const created = storeOrRoot.createUser({ name });
   return { user: created, token: created.token };
 }
 

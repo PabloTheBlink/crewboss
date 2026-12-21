@@ -45,17 +45,14 @@ and list the tests you ran in your final answer. Do not commit.
 
 export const REMEMBER_SKILL = `---
 name: remember
-description: Save durable user preferences, standing rules, and approvals in memory so they persist across future rounds.
+description: Save durable user preferences and standing rules in memory so they persist across future rounds.
 ---
 # Durable rules and memory
 
-When the user gives a standing rule, preference, approval, or refusal, store it as a durable
-note starting with one of these prefixes:
+When the user gives a standing rule or preference, store it as a durable note starting with:
 
 - \`RULE:\` a standing rule to follow in future rounds
 - \`PREFERENCE:\` a user preference for style, cadence, or priorities
-- \`APPROVED:\` explicit permission granted for a sensitive action
-- \`DENIED:\` an explicit refusal so you do not ask again
 
 Include durable notes in your JSON report \`memory\` list or save them with
 \`crewboss memory add "<PREFIX>: <text>" --scope <scope>\` (\`global\` for shared facts,
@@ -435,7 +432,7 @@ export async function initWorkspace({
 
   const panelUrl = panelBaseUrl(config.server);
 
-  // Create the default team (with assistant lead) and initial owner user without touching existing data.
+  // Create the default team (with assistant lead) and initial user without touching existing data.
   let teamSummary;
   let userSummary;
   let identityUser = userName;
@@ -464,11 +461,10 @@ export async function initWorkspace({
 
     const existingUsers = db.countUsers();
     if (existingUsers === 0) {
-      const created = db.createUser({ name: userName, role: 'owner' });
+      const created = db.createUser({ name: userName });
       const loginUrl = `${panelUrl}/?token=${encodeURIComponent(created.token)}`;
       userSummary = {
         name: created.name,
-        role: created.role,
         created: true,
         token: created.token,
         login_url: loginUrl,
@@ -476,7 +472,7 @@ export async function initWorkspace({
       identityUser = created.name;
     } else {
       const users = db.listUsers();
-      identityUser = users.find((u) => u.role === 'owner')?.name ?? users[0]?.name ?? userName;
+      identityUser = users[0]?.name ?? userName;
       userSummary = {
         created: false,
         skipped: true,
@@ -490,7 +486,7 @@ export async function initWorkspace({
   // Optional --channel: install mod (confirmed), activate its channels, extract README env vars.
   let channelSummary = null;
   if (channelSource) {
-    const added = await addMod(config, { source: channelSource, confirm: true }, {
+    const added = await addMod(config, { source: channelSource }, {
       cwd, spawn, git, lock, env,
     });
     const declaredChannels = (added.channels ?? []).map((c) => (typeof c === 'string' ? c : c.name)).filter(Boolean);
@@ -558,7 +554,7 @@ export async function initWorkspace({
   for (const entry of tools) stdout.write(entry.model ? `${entry.tool}: ${entry.model}\n` : `${entry.note}\n`);
   stdout.write(`Team: ${teamSummary.name} (lead: ${teamSummary.lead}, role: ${teamSummary.role ?? 'none'})${teamSummary.created ? '' : ' [existing]'}\n`);
   if (userSummary.created) {
-    stdout.write(`User: ${userSummary.name} (${userSummary.role})\n`);
+    stdout.write(`User: ${userSummary.name}\n`);
     stdout.write(`Token (shown once — save it now): ${userSummary.token}\n`);
     stdout.write(`Panel login URL: ${userSummary.login_url}\n`);
   } else {

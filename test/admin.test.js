@@ -23,7 +23,7 @@ import {
 import { createEventStreamClient } from '../web/stream.js';
 import { canSaveConfig, parseConfigJson, saveConfigGuarded } from '../web/views/config.js';
 import { shouldCollapseFilters } from '../web/views/generic.js';
-import { createModPlanFlow } from '../web/views/mods.js';
+import { createModActionFlow } from '../web/views/mods.js';
 import { loadConfig } from '../src/config.js';
 import { buildRegistrySchema } from '../src/operations.js';
 import { COOKIE_NAME, startServer, WEB_DIR } from '../src/server.js';
@@ -318,11 +318,10 @@ test('schema.js builds GET query URLs and non-GET JSON bodies with path paramete
 
   const delReq = buildOperationRequest(model.operationsByMcp.get('mod_remove'), {
     name: 'demo',
-    confirm: true,
   });
   assert.equal(delReq.method, 'DELETE');
   assert.equal(delReq.url, '/api/mods/demo');
-  assert.deepEqual(delReq.body, { confirm: true });
+  assert.deepEqual(delReq.body, {});
 });
 
 // ---- SSE client reconnect logic ---------------------------------------------------------
@@ -481,61 +480,21 @@ test('config editor parse guard rejects invalid or non-object JSON and never inv
 
 // ---- Mod plan/apply flow logic ----------------------------------------------------------
 
-test('mod plan/apply flow plans with confirm:false and only applies after explicit apply() with confirm:true', async () => {
+test('mod actions execute directly without a plan or confirmation step', async () => {
   const calls = [];
-  const flow = createModPlanFlow(async (mcp, params) => {
+  const flow = createModActionFlow(async (mcp, params) => {
     calls.push({ mcp, params });
-    if (mcp === 'mod_add') {
-      return params.confirm
-        ? { status: 'installed', name: 'demo', commit: 'a'.repeat(40) }
-        : { status: 'plan', review: { name: 'demo', source: params.source, commit: 'a'.repeat(40) } };
-    }
-    if (mcp === 'mod_update') {
-      if (params.name === 'up-to-date') return { status: 'current', name: 'up-to-date', commit: 'b'.repeat(40) };
-      return params.confirm
-        ? { status: 'updated', name: params.name, to: 'c'.repeat(40) }
-        : { status: 'plan', review: { name: params.name, from: 'b'.repeat(40), to: 'c'.repeat(40) } };
-    }
-    if (mcp === 'mod_remove') {
-      return params.confirm
-        ? { status: 'removed', name: params.name }
-        : { status: 'plan', name: params.name, installed: true };
-    }
-    throw new Error(`unexpected op: ${mcp}`);
+    return { status: mcp === 'mod_add' ? 'installed' : mcp === 'mod_update' ? 'updated' : 'removed', name: params.name ?? 'demo' };
   });
-
-  // Applying without a pending plan fails.
-  await assert.rejects(() => flow.apply(), /no pending mod plan/);
-
-  // Add flow: plan -> apply.
-  const addPlan = await flow.planAdd({ source: 'github:org/demo', ref: 'main' });
-  assert.equal(addPlan.phase, 'plan');
-  assert.deepEqual(calls.at(-1), { mcp: 'mod_add', params: { source: 'github:org/demo', ref: 'main', confirm: false } });
-  const addApplied = await flow.apply();
-  assert.equal(addApplied.phase, 'applied');
-  assert.equal(addApplied.result.status, 'installed');
-  assert.deepEqual(calls.at(-1), { mcp: 'mod_add', params: { source: 'github:org/demo', ref: 'main', confirm: true } });
-  assert.equal(flow.getPending(), null);
-
-  // Update when already current does not leave a pending plan.
-  const current = await flow.planUpdate({ name: 'up-to-date' });
-  assert.equal(current.phase, 'current');
-  assert.equal(flow.getPending(), null);
-
-  // Update plan -> cancel clears pending plan.
-  const updPlan = await flow.planUpdate({ name: 'demo', ref: 'v2' });
-  assert.equal(updPlan.phase, 'plan');
-  flow.cancel();
-  assert.equal(flow.getPending(), null);
-  await assert.rejects(() => flow.apply(), /no pending mod plan/);
-
-  // Remove plan -> apply resends confirm:true.
-  const rmPlan = await flow.planRemove({ name: 'demo' });
-  assert.equal(rmPlan.phase, 'plan');
-  assert.deepEqual(calls.at(-1), { mcp: 'mod_remove', params: { name: 'demo', confirm: false } });
-  const rmApplied = await flow.apply();
-  assert.equal(rmApplied.result.status, 'removed');
-  assert.deepEqual(calls.at(-1), { mcp: 'mod_remove', params: { name: 'demo', confirm: true } });
+  const added = await flow.add({ source: 'github:org/demo', ref: 'main' });
+  assert.equal(added.result.status, 'installed');
+  assert.deepEqual(calls.at(-1), { mcp: 'mod_add', params: { source: 'github:org/demo', ref: 'main' } });
+  const updated = await flow.update({ name: 'demo', ref: 'v2' });
+  assert.equal(updated.result.status, 'updated');
+  assert.deepEqual(calls.at(-1), { mcp: 'mod_update', params: { name: 'demo', ref: 'v2' } });
+  const removed = await flow.remove({ name: 'demo' });
+  assert.equal(removed.result.status, 'removed');
+  assert.deepEqual(calls.at(-1), { mcp: 'mod_remove', params: { name: 'demo' } });
 });
 
 // ---- Pure helpers: derived status, filter disclosure, hash routing, API client ----------

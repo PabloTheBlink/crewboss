@@ -735,13 +735,7 @@ export function buildTeamHeaderModel(overview) {
     at: q.at ?? null,
   }));
 
-  const proposals = (overview.proposals ?? []).map((p) => ({
-    id: p.id,
-    memberId: p.member_id,
-    memberName: p.member_name ?? p.member_id,
-    text: String(p.text ?? ''),
-    preview: String(p.text ?? '').slice(0, 160),
-  }));
+
 
   const rounds = overview.working?.rounds ?? [];
   const agents = overview.working?.agents ?? [];
@@ -760,7 +754,6 @@ export function buildTeamHeaderModel(overview) {
     metric,
     members,
     questions,
-    proposals,
     working: {
       count,
       label: workingLabel,

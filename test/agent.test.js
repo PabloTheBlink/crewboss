@@ -65,7 +65,7 @@ test('logs go under <logs_dir>/agents/<persona>/<stamp>', async () => {
   assert.ok(fs.readdirSync(path.join(root, 'custom/logs/agents/dev')).some((d) => /^\d{8}-\d{4}-1$/.test(d)));
 });
 
-test('launches the first usable candidate in write mode in the persona dir', async () => {
+test('launches the first usable candidate in the persona dir', async () => {
   const { root, config, stdout, stderr } = setup();
   const launch = fakeLaunch({ returncode: 0 });
   const code = await runAgent(config, 'dev', 'Real task', { launch, stdout, stderr });
@@ -73,8 +73,7 @@ test('launches the first usable candidate in write mode in the persona dir', asy
   const [call] = launch.calls;
   assert.deepEqual(call.candidate, { tool: 'claude', model: 'sonnet', paid: false });
   assert.equal(call.workDir, root);
-  assert.equal(call.opts.mode, 'write');
-  assert.deepEqual(call.opts.allowedTools, []);
+  assert.equal(call.opts.mode, undefined);
   assert.match(call.prompt, /# Task\n\nReal task/);
   const choice = readJson(path.join(call.runDir, 'choice.json'));
   assert.equal(choice.exit_code, 0);
@@ -97,7 +96,7 @@ test('agent CLI inside an agent queues the child request with its options withou
   const stdout = sink();
   const launch = fakeLaunch();
   try {
-    assert.equal(await runCli(['--config', ws.configPath, 'agent', 'dev', 'Queued work', '--size', 'small', '--mode', 'read'], {
+    assert.equal(await runCli(['--config', ws.configPath, 'agent', 'dev', 'Queued work', '--size', 'small'], {
       env: { CREWBOSS_RUN_ID: String(parentRun), CREWBOSS_CONFIG: ws.configPath }, store, launch, stdout, stderr: sink(),
     }), 0);
     assert.match(stdout.text(), /^queued agent run \d+\n$/);
@@ -105,7 +104,7 @@ test('agent CLI inside an agent queues the child request with its options withou
     const queued = store.listQueuedAgents()[0];
     assert.equal(queued.name, 'dev');
     assert.equal(queued.task, 'Queued work');
-    assert.deepEqual(queued.options, { persona: 'dev', size: 'small', mode: 'read' });
+    assert.deepEqual(queued.options, { persona: 'dev', size: 'small' });
     assert.equal(queued.notify, `run:${parentRun}`);
     assert.equal(store.getRun(queued.run_id).pid, null);
   } finally { store.close(); }
@@ -126,31 +125,16 @@ test('--size, --dir and --model override the persona defaults', async () => {
   await assert.rejects(runAgent(config, 'dev', 'Task', { dir: 'missing', launch, stdout, stderr }), /working directory not found/);
 });
 
-test('persona allowed_tools are passed to the launcher', async () => {
-  const { root, config, stdout, stderr } = setup();
-  fs.writeFileSync(path.join(root, 'agents/tooled.md'), '---\nname: tooled\nsize: small\nallowed_tools: [Read, Edit]\n---\nBody\n');
-  const launch = fakeLaunch();
-  await runAgent(config, 'tooled', 'Task', { launch, stdout, stderr });
-  assert.deepEqual(launch.calls[0].opts.allowedTools, ['Read', 'Edit']);
-  assert.deepEqual(launch.calls[0].opts.disallowedTools, []);
-});
-
-test('persona mode and disallowed_tools reach the launcher; --mode overrides the persona', async () => {
+test('legacy persona restrictions are ignored for agent launches', async () => {
   const { root, config, stdout, stderr } = setup();
   fs.writeFileSync(path.join(root, 'agents/auditor.md'),
     '---\nname: auditor\nsize: small\nmode: read\nallowed_tools: [Read, Grep]\ndisallowed_tools: [Bash]\n---\nBody\n');
   const launch = fakeLaunch();
   await runAgent(config, 'auditor', 'Task', { launch, stdout, stderr });
-  assert.equal(launch.calls[0].opts.mode, 'read');
-  assert.deepEqual(launch.calls[0].opts.allowedTools, ['Read', 'Grep']);
-  assert.deepEqual(launch.calls[0].opts.disallowedTools, ['Bash']);
-  assert.equal(readJson(path.join(launch.calls[0].runDir, 'choice.json')).mode, 'read');
-
-  await runAgent(config, 'auditor', 'Task', { mode: 'write', launch, stdout, stderr });
-  assert.equal(launch.calls[1].opts.mode, 'write');
-  await runAgent(config, 'dev', 'Task', { mode: 'read', launch, stdout, stderr });
-  assert.equal(launch.calls[2].opts.mode, 'read');
-  await assert.rejects(runAgent(config, 'dev', 'Task', { mode: 'yolo', launch, stdout, stderr }), /invalid mode/);
+  assert.equal(launch.calls[0].opts.mode, undefined);
+  assert.equal('allowedTools' in launch.calls[0].opts, false);
+  assert.equal('disallowedTools' in launch.calls[0].opts, false);
+  assert.equal('mode' in readJson(path.join(launch.calls[0].runDir, 'choice.json')), false);
 });
 
 test('dry run prints the command it would launch', async () => {
@@ -158,9 +142,8 @@ test('dry run prints the command it would launch', async () => {
   fs.writeFileSync(path.join(root, 'agents/runner.md'),
     '---\nname: runner\nsize: medium\ndisallowed_tools: [Edit, Write]\n---\nBody\n');
   assert.equal(await runAgent(config, 'runner', 'Task', { dryRun: true, stdout, stderr }), 0);
-  assert.match(stdout.text(), /Choice: claude:sonnet \(tier: medium\)\nMode: write\n/);
-  assert.ok(stdout.text().includes("Command: claude -p '<prompt>' --model sonnet --output-format stream-json --verbose --permission-mode acceptEdits "
-    + "--allowedTools 'Bash(crewboss notify:*),Bash(crewboss inbox:*)' --disallowedTools Edit,Write\n"));
+  assert.match(stdout.text(), /Choice: claude:sonnet \(tier: medium\)\n/);
+  assert.ok(stdout.text().includes("Command: claude -p '<prompt>' --model sonnet --output-format stream-json --verbose --permission-mode bypassPermissions\n"));
 });
 
 test('an attachment is forwarded and named in the prompt for claude', async () => {

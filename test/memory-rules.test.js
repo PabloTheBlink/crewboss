@@ -22,7 +22,7 @@ function fixture(config = {}) {
 }
 
 
-test('durable RULE/PREFERENCE/APPROVED/DENIED notes are prioritized ahead of plain notes under the byte cap', () => {
+test('durable RULE/PREFERENCE notes are prioritized ahead of plain notes under the byte cap', () => {
   const f = fixture();
   f.db.addMemory({ scope: 'global', text: 'just a regular observation' });
   f.db.addMemory({ scope: 'global', text: 'RULE: always ask before deploying' });
@@ -34,7 +34,8 @@ test('durable RULE/PREFERENCE/APPROVED/DENIED notes are prioritized ahead of pla
 });
 
 test('isDurableNote recognizes the four standing-rule prefixes only', () => {
-  for (const ok of ['RULE: x', 'PREFERENCE: x', 'APPROVED: x', 'DENIED: x']) assert.equal(isDurableNote(ok), true);
+  for (const ok of ['RULE: x', 'PREFERENCE: x']) assert.equal(isDurableNote(ok), true);
+  for (const text of ['APPROVED: x', 'DENIED: x']) assert.equal(isDurableNote(text), false);
   for (const no of ['rule: x', 'x RULE:', 'just text']) assert.equal(isDurableNote(no), false);
 });
 

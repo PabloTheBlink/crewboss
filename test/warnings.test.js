@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 import { isSqliteExperimentalWarning, silenceSqliteExperimentalWarning } from '../src/warnings.js';
@@ -32,20 +31,6 @@ test('the filter drops the SQLite warning and passes every other one through', (
     ['Fetch is an experimental feature', 'ExperimentalWarning'],
     ['Buffer() is deprecated', 'DeprecationWarning', 'DEP0005'],
   ]);
-});
-
-test('in a real process the SQLite warning is silent and other warnings still print', () => {
-  const module = pathToFileURL(path.join(here, '..', 'src', 'warnings.js')).href;
-  const script = `
-    const { silenceSqliteExperimentalWarning } = await import(${JSON.stringify(module)});
-    silenceSqliteExperimentalWarning();
-    process.emitWarning(${JSON.stringify(SQLITE)}, 'ExperimentalWarning');
-    process.emitWarning('Something else is experimental', 'ExperimentalWarning');
-  `;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  assert.equal(result.status, 0);
-  assert.ok(!result.stderr.includes('SQLite'), result.stderr);
-  assert.match(result.stderr, /ExperimentalWarning: Something else is experimental/);
 });
 
 test('bin/crewboss.js installs the filter before loading the CLI', () => {

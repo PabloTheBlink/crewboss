@@ -261,8 +261,8 @@ test('skill_list and skill_show work through CLI, MCP, HTTP, and schema/UI model
   const schemaRes = await srv.server.dispatch('GET', '/api/schema', { headers: auth });
   assert.equal(schemaRes.status, 200);
   assert.ok(schemaRes.json.groups.includes('skill'));
-  assert.ok(schemaRes.json.operations.some((op) => op.mcp === 'skill_list' && op.view === 'list' && op.role === 'read'));
-  assert.ok(schemaRes.json.operations.some((op) => op.mcp === 'skill_show' && op.view === 'detail' && op.role === 'read'));
+  assert.ok(schemaRes.json.operations.some((op) => op.mcp === 'skill_list' && op.view === 'list' && !('role' in op)));
+  assert.ok(schemaRes.json.operations.some((op) => op.mcp === 'skill_show' && op.view === 'detail' && !('role' in op)));
 
   const uiModel = buildUiModel(buildRegistrySchema());
   const skillGroup = uiModel.groupsById.get('skill');

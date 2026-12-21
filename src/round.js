@@ -5,9 +5,7 @@ import path from 'node:path';
 
 import { formatCandidateLabel } from './candidates.js';
 import { collectData } from './collect.js';
-import {
-  assertCommunicationAllowed, communicationSection, detectLanguage, recordFinished, recordStarted,
-} from './events.js';
+import { communicationSection, detectLanguage, recordFinished, recordStarted } from './events.js';
 import { findBinary, isDir, writeJson } from './fsutil.js';
 import { acquireLock } from './lock.js';
 import { memorySection, taskMemoryScopes, taskReportScopes } from './memory.js';
@@ -25,7 +23,6 @@ import { parseReport } from './report-parser.js';
 import { agentMarkdown, publishTaskReport, reportBody, taskAlert } from './reports.js';
 import { humanStamp, newRunDir } from './rundir.js';
 import * as runners from './runners/index.js';
-import { approvalPromptSection, mergeApprovalPatterns } from './runners/patterns.js';
 import { isRecurringTask, openStore, storePath } from './store.js';
 import { flushOutbox, syncExtensionNames } from './sync/index.js';
 import { computeCostUsd } from './usage.js';
@@ -70,10 +67,6 @@ export function beginRound(store, { kind, name, base = null, when = undefined,
 
 export function writeRoundPrompt(runDir, prompt) {
   fs.writeFileSync(path.join(runDir, 'prompt.txt'), prompt, 'utf8');
-}
-
-export function assertRoundCommunication(candidates, disallowedTools = [], where = '') {
-  if (candidates.some((candidate) => candidate.tool === 'claude')) assertCommunicationAllowed(disallowedTools, where);
 }
 
 export async function launchRound({ candidates, prompt, runDir, workDir, options = {},
@@ -132,17 +125,9 @@ function extractRunMetrics(result, config) {
   };
 }
 
-function appendInstructionApprovalPrompt(prompt, usable, approval = [], preamble = '') {
-  if (!approval?.length) return prompt;
-  const needsInstruction = usable.some((c) => runners.runnerCapabilities(c.tool).approvals === 'instruction');
-  if (!needsInstruction) return prompt;
-  const section = approvalPromptSection(approval, preamble);
-  return section ? `${prompt.trimEnd()}\n\n${section}` : prompt;
-}
-
 async function launchWithSession({
   db = null, runId = null,
-  usable, prompt, runDir, workDir, mode, attachment, allowedTools, disallowedTools, approval = [], notify = null,
+  usable, prompt, runDir, workDir, attachment, notify = null,
   config, env, timeoutSeconds, checkStartup, session, setSession, launch,
   stdout, stderr, runnerClock, nowMs, ownerLabel,
 }) {
@@ -157,11 +142,7 @@ async function launchWithSession({
     runDir,
     workDir,
     options: {
-      mode,
       attachment,
-      allowedTools,
-      disallowedTools,
-      approval,
       notify,
       storeDir: path.dirname(storePath(config.root)),
       configPath: config.path,
@@ -478,14 +459,8 @@ export async function executeRound(config, spec, options = {}) {
       recordSkippedCandidates(runDir, skipped);
       const prepared = await spec.prepare({ db, runId: id, runDir, usable, skipped, now: new Date(nowMs()) });
       const { attachment = null, session: preparedSession = undefined } = prepared;
-      const prompt = appendInstructionApprovalPrompt(prepared.prompt, usable, spec.approval ?? [], config.preamble);
-      try {
-        assertRoundCommunication(usable, spec.disallowedTools ?? [], spec.toolsWhere ?? '');
-        if (!spec.steer) writeRoundPrompt(runDir, prompt);
-      } catch (err) {
-        finishRound(db, id, { status: 'error', exitCode: 1, summary: err.message });
-        throw err;
-      }
+      const prompt = prepared.prompt;
+      if (!spec.steer) writeRoundPrompt(runDir, prompt);
 
       if (dryRun) {
         return spec.onDryRun({ db, runId: id, runDir, usable, skipped, prompt, attachment, session: preparedSession ?? null, stdout });
@@ -512,8 +487,7 @@ export async function executeRound(config, spec, options = {}) {
       try {
         result = await launchWithSession({
           db, runId: id,
-          usable, prompt, runDir, workDir: spec.workDir, mode: spec.mode, attachment,
-          allowedTools: spec.allowedTools ?? [], disallowedTools: spec.disallowedTools ?? [], approval: spec.approval ?? [], notify: spec.notify ?? null,
+          usable, prompt, runDir, workDir: spec.workDir, attachment, notify: spec.notify ?? null,
           config, env: spec.env(id), timeoutSeconds: spec.timeoutSeconds,
           checkStartup: spec.checkStartup ?? true, session: agentSession, setSession: null,
           launch, stdout, stderr, runnerClock, nowMs, ownerLabel: spec.ownerLabel,
@@ -608,7 +582,7 @@ export async function executeRound(config, spec, options = {}) {
         now: new Date(nowMs()), collect,
       });
       const { attachment = null, session = null, extraDryRun = {} } = promptResult;
-      const prompt = appendInstructionApprovalPrompt(promptResult.prompt, usable, spec.approval ?? [], config.preamble);
+      const prompt = promptResult.prompt;
       unreadIds = promptResult.unreadIds ?? [];
       readUpdateIds = promptResult.readUpdateIds ?? [];
       readLeadMessageIds = promptResult.readLeadMessageIds ?? [];
@@ -649,9 +623,6 @@ export async function executeRound(config, spec, options = {}) {
         summary = `No usable candidate: ${skippedReasons(skipped)}`;
       } else {
         if (!isDir(spec.workDir)) throw new Error(`working directory not found: ${spec.workDir}`);
-        if ((spec.disallowedTools?.length ?? 0) > 0) {
-          assertRoundCommunication(usable, spec.disallowedTools, spec.toolsWhere ?? '');
-        }
         if (spec.startedMessage !== undefined && spec.startedMessage !== null) {
           recordStarted(db, runId, spec.startedMessage);
         }
@@ -667,11 +638,7 @@ export async function executeRound(config, spec, options = {}) {
           prompt,
           runDir,
           workDir: spec.workDir,
-          mode: spec.mode,
           attachment,
-          allowedTools: spec.allowedTools ?? [],
-          disallowedTools: spec.disallowedTools ?? [],
-          approval: spec.approval ?? [],
           notify: spec.notify ?? null,
           config,
           env: spec.env(runId),
@@ -755,11 +722,6 @@ export async function executeRound(config, spec, options = {}) {
       }
     }
 
-    // 4b. A role improvement proposal: stored pending, never applied automatically.
-    if (report.role_proposal && spec.ownerIds?.memberId) {
-      db.createRoleProposal({ member_id: spec.ownerIds.memberId, text: report.role_proposal.text }, endedIso);
-    }
-
     // 5. Post-step nextCheckAt override (e.g. schedule / every_minutes recurring tasks).
     const finalNextCheckAt = spec.computeNextCheckAt
       ? spec.computeNextCheckAt({ status, parsed: report, currentNextCheckAt: nextCheckAt, endedDate })
@@ -841,16 +803,12 @@ export async function runRecurringTask(config, task, options = {}) {
     const lead = team ? db.getTeamLead(team.id) : null;
 
     const effectivePersonaName = current.persona ?? member.role ?? null;
-    const persona = effectivePersonaName ? loadConfiguredPersona(config, effectivePersonaName, { runMode: current.mode }) : null;
-    const mode = options.dryRun ? 'read' : current.mode;
+    const persona = effectivePersonaName ? loadConfiguredPersona(config, effectivePersonaName) : null;
     const fixed = current.tool && current.model
       ? { tool: current.tool, model: current.model, ...(current.effort ? { effort: current.effort } : {}) }
       : null;
     const size = fixed ? null : (current.size ?? member.size ?? persona?.size ?? 'medium');
     const adaptive = !current.schedule && !current.every_minutes;
-    const allowedTools = [...new Set([...(persona?.allowedTools ?? []), ...(current.allowed_tools ?? [])])];
-    const disallowedTools = [...new Set([...(persona?.disallowedTools ?? []), ...(current.disallowed_tools ?? [])])];
-    const approval = mergeApprovalPatterns(config.policy?.approval, persona?.approval, member?.approval, current.approval);
     const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
     const allUnread = db.unreadMessages('task', current.id);
     const unread = allUnread.filter((m) => m.kind !== 'wake');
@@ -866,7 +824,6 @@ export async function runRecurringTask(config, task, options = {}) {
       logBase: path.join(config.logsDir, 'tasks', current.id),
       ownerIds: { taskId: current.id, memberId: member.id },
       workDir,
-      mode,
       selection: {
         tier: size,
         fixed,
@@ -878,12 +835,8 @@ export async function runRecurringTask(config, task, options = {}) {
           plan: ({ db: storeRef, runId, now }) => planRound(storeRef, current, { wakeReasons: planWakes, runId, now }),
         } : null,
       },
-      allowedTools,
-      disallowedTools,
-      approval,
-      toolsWhere: persona ? `persona '${persona.name}' disallowed_tools` : `task '${current.name ?? current.id}' disallowed_tools`,
       notify: `task:${current.id}`,
-      startedMessage: `${mode} mode${current.project ? `, project ${current.project}` : ''}`,
+      startedMessage: current.project ? `project ${current.project}` : '',
       recordEvents: true,
       env: (runId) => ({ CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `task:${current.id}`,
         ...(config.tasks?.find((task) => task.name === current.name)?.temporary_codex_home === true
@@ -941,7 +894,7 @@ export async function runRecurringTask(config, task, options = {}) {
           : '';
         const roundKind = !current.deep_size ? null : deepCandidates.length ? 'deep' : 'sweep';
         const { prompt, attachment } = buildTaskPrompt(config, current, {
-          persona, member, team, lead, mode, memory, communication,
+          persona, member, team, lead, memory, communication,
           runs: storeRef.listRuns({ kind: 'task', taskId: current.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
           openTasks,
           messages: storeRef.listMessages('task', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
@@ -988,8 +941,7 @@ export async function runMember(config, member, options = {}) {
     const team = current.team_id ? db.getTeam(current.team_id) : null;
     if (!options.dryRun && (current.paused_at || team?.paused_at)) return 0;
     const lead = team ? db.getTeamLead(team.id) : null;
-    const persona = current.role ? loadConfiguredPersona(config, current.role, { runMode: current.mode ?? null }) : null;
-    const mode = current.mode ?? persona?.mode ?? 'write';
+    const persona = current.role ? loadConfiguredPersona(config, current.role) : null;
     const size = current.size ?? persona?.size ?? 'medium';
     const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
     const allUnread = db.unreadMessages('member', current.id);
@@ -1009,12 +961,7 @@ export async function runMember(config, member, options = {}) {
       logBase: path.join(config.logsDir, 'members', current.id),
       ownerIds: { memberId: current.id },
       workDir,
-      mode,
       selection: { tier: size, allowPaid: false },
-      allowedTools: persona?.allowedTools ?? [],
-      disallowedTools: persona?.disallowedTools ?? [],
-      approval: mergeApprovalPatterns(config.policy?.approval, persona?.approval, current.approval),
-      toolsWhere: persona ? `persona '${persona.name}' disallowed_tools` : '',
       notify: `member:${current.id}`,
       env: (runId) => ({ CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `member:${current.id}` }),
       timeoutSeconds: DEFAULT_ROUND_TIMEOUT_MINUTES * 60,
@@ -1057,7 +1004,7 @@ export async function runMember(config, member, options = {}) {
           }
         }
         const prompt = buildMemberPrompt(config, current, {
-          persona, team, lead, mode,
+          persona, team, lead,
           memory: await memorySection(storeRef, scopes, config.memoryMaxBytes),
           runs: storeRef.listRuns({ memberId: current.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
           openTasks,
@@ -1109,8 +1056,7 @@ export async function runTeam(config, team, options = {}) {
     if (!current) throw new Error(`team not found: ${team.id ?? team}`);
     if (!options.dryRun && current.paused_at) return 0;
     const lead = db.getTeamLead(current.id);
-    const persona = lead?.role ? loadConfiguredPersona(config, lead.role, { runMode: lead.mode ?? null }) : null;
-    const mode = lead?.mode ?? persona?.mode ?? 'write';
+    const persona = lead?.role ? loadConfiguredPersona(config, lead.role) : null;
     const size = lead?.size ?? persona?.size ?? 'medium';
     const workDir = persona ? path.resolve(config.root, persona.dir) : config.root;
     const allUnread = db.unreadMessages('team', current.id);
@@ -1127,12 +1073,7 @@ export async function runTeam(config, team, options = {}) {
       logBase: path.join(config.logsDir, 'teams', current.id),
       ownerIds: { teamId: current.id, memberId: lead?.id ?? null },
       workDir,
-      mode,
       selection: { tier: size, allowPaid: false },
-      allowedTools: persona?.allowedTools ?? [],
-      disallowedTools: persona?.disallowedTools ?? [],
-      approval: mergeApprovalPatterns(config.policy?.approval, persona?.approval, lead?.approval),
-      toolsWhere: persona ? `persona '${persona.name}' disallowed_tools` : '',
       notify: `team:${current.id}`,
       env: (runId) => ({ CREWBOSS_RUN_ID: String(runId), CREWBOSS_CONFIG: config.path, CREWBOSS_NOTIFY: `team:${current.id}` }),
       timeoutSeconds: (current.timeout_minutes ?? DEFAULT_ROUND_TIMEOUT_MINUTES) * 60,
@@ -1188,7 +1129,6 @@ export async function runTeam(config, team, options = {}) {
           last_run: memberLatestRuns.get(m.id) ?? null,
           review_runs: memberReviewRuns.get(m.id) ?? [],
         }));
-        const proposals = storeRef.listRoleProposals({ teamId: current.id, status: 'pending' });
         const owned = storeRef.listTasks({ recurring: true, status: 'all', teamId: current.id, includeRetired: false });
         const ownedIds = owned.map((t) => t.id);
         const latestRuns = storeRef.listLatestRunsByTask(ownedIds);
@@ -1205,7 +1145,7 @@ export async function runTeam(config, team, options = {}) {
         const heldMessages = isBrief ? storeRef.heldTeamMessages(current.id) : [];
         briefHeldIds = heldMessages.map((m) => m.id);
         const prompt = buildTeamPrompt(config, fullTeam, {
-          lead, persona, mode, members, otherTeams: storeRef.listTeams(), tasks, brief: isBrief, proposals,
+          lead, persona, members, otherTeams: storeRef.listTeams(), tasks, brief: isBrief,
           heldMessages,
           pendingQuestions: storeRef.listPendingUserQuestions('team', current.id),
           memory: await memorySection(storeRef, scopes, config.memoryMaxBytes),

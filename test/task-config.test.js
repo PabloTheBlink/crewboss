@@ -14,12 +14,12 @@ delete sized.tool;
 delete sized.model;
 
 // 1. loads a valid routine with a fixed tool and defaults mode, allowed_tools
-test('loads a valid config task with a fixed tool and defaults mode, allowed_tools', () => {
+test('loads a valid config task with a fixed tool', () => {
   const [task] = load([RECURRING_TASK]);
   assert.equal(task.name, 'audit');
   assert.equal(task.member, 'Ops');
-  assert.equal(task.mode, 'read');
-  assert.deepEqual(task.allowed_tools, []);
+  assert.equal('mode' in task, false);
+  assert.equal('allowed_tools' in task, false);
 });
 
 // 2. loads a valid routine with a size
@@ -73,7 +73,7 @@ test('rejects a prompt outside the root and other invalid fields', () => {
   assert.throws(() => load([{ ...RECURRING_TASK, tool: 'unknown' }]), /invalid tool/);
   assert.throws(() => load([{ ...RECURRING_TASK, enabled: 'yes' }]), /enabled/);
   assert.throws(() => load([{ ...RECURRING_TASK, schedule: 'a\nb' }]), /schedule/);
-  assert.throws(() => load([{ ...RECURRING_TASK, mode: 'admin' }]), /mode/);
+  assert.equal('mode' in load([{ ...RECURRING_TASK, mode: 'admin' }])[0], false);
   assert.throws(() => load([{ ...RECURRING_TASK, collect: ' ' }]), /collect/);
   assert.throws(() => load([{ ...RECURRING_TASK, effort: 'extreme' }]), /effort/);
   assert.throws(() => load([{ ...RECURRING_TASK, concurrency: 2 }]), /unknown keys: concurrency/);
@@ -90,10 +90,13 @@ test('collect_timeout_minutes is validated against timeout_minutes', () => {
   }
 });
 
-// 9. allowed_tools and options are accepted for routines
-test('allowed_tools and options are accepted for config tasks', () => {
-  const [task] = load([{ ...RECURRING_TASK, allowed_tools: ['Read'], options: { concurrency: 2 } }]);
-  assert.deepEqual(task.allowed_tools, ['Read']);
+// Legacy permission fields are tolerated but omitted from loaded tasks.
+test('legacy task permission fields are warned and ignored', () => {
+  const [task] = load([{ ...RECURRING_TASK, mode: 'read', allowed_tools: ['Read'], disallowed_tools: ['Bash'], approval: ['Bash(rm:*)'], options: { concurrency: 2 } }]);
+  assert.equal('mode' in task, false);
+  assert.equal('allowed_tools' in task, false);
+  assert.equal('disallowed_tools' in task, false);
+  assert.equal('approval' in task, false);
   assert.deepEqual(task.options, { concurrency: 2 });
   assert.throws(() => load([{ ...RECURRING_TASK, options: [] }]), /options must be an object/);
 });
@@ -102,13 +105,6 @@ test('temporary_codex_home is opt-in and must be boolean', () => {
   assert.equal(load([RECURRING_TASK])[0].temporary_codex_home, undefined);
   assert.equal(load([{ ...RECURRING_TASK, temporary_codex_home: true }])[0].temporary_codex_home, true);
   assert.throws(() => load([{ ...RECURRING_TASK, temporary_codex_home: 'yes' }]), /temporary_codex_home must be a boolean/);
-});
-
-// 10. disallowed_tools is accepted for routines and defaults to an empty list
-test('disallowed_tools is accepted for config tasks and defaults to an empty list', () => {
-  assert.deepEqual(load([RECURRING_TASK])[0].disallowed_tools, []);
-  assert.deepEqual(load([{ ...RECURRING_TASK, disallowed_tools: ['Edit', 'Write'] }])[0].disallowed_tools, ['Edit', 'Write']);
-  assert.throws(() => load([{ ...RECURRING_TASK, disallowed_tools: 'Edit' }]), /disallowed_tools must be a list of names/);
 });
 
 // 11. loadRoutines requires a list

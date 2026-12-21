@@ -7,7 +7,6 @@ import {
   validateMemberUpdate, validateMessage, validateMessageAfter, validateMessageAuthor,
 } from '../recurring.js';
 import { isLockHeld } from '../lock.js';
-import { PERSONA_MODES } from '../personas.js';
 import {
   badRequest, bool, conflict, detached, limit, notFound, nullableStr, num, schema, str, strArray, text,
 } from './schema.js';
@@ -32,7 +31,6 @@ function formatMember(view) {
     `Lead: ${view.lead ? 'yes' : 'no'}`,
     `Role: ${view.role ?? 'none'}`,
     `Size: ${view.size ?? 'automatic'}`,
-    `Mode: ${view.mode ?? 'automatic'}`,
     'Recurring tasks:',
   ];
   if (!view.tasks.length) lines.push('  none');
@@ -48,10 +46,6 @@ function formatMember(view) {
   if (!view.messages.length) lines.push('  none');
   for (const m of view.messages) {
     lines.push(`  ${local(m.at)} ${m.direction} ${m.kind} [${m.origin}]${m.author ? ` [${m.author}]` : ''}: ${m.text}`);
-  }
-  if (view.proposals?.length) {
-    lines.push('Pending role proposals:');
-    for (const p of view.proposals) lines.push(`  #${p.id} ${p.text}`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -87,8 +81,6 @@ export const MEMBER_OPERATIONS = [
       role: str('Persona name.'),
       lead: bool('Whether this member is the team lead (at most one per team).'),
       size: str('Model tier override.', { enum: TIER_SIZES }),
-      mode: str('Mode override.', { enum: PERSONA_MODES }),
-      approval: strArray('Tool/command patterns requiring operator approval (e.g. Bash(git push:*)).'),
     }, ['name']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     validate: (a) => { validateMember(a); },
@@ -101,7 +93,7 @@ export const MEMBER_OPERATIONS = [
       if (member.lead && !team_id) throw badRequest('a lead member must belong to a team');
       try {
         return ctx.store.createMember({
-          name: member.name, team_id, role: member.role, lead: member.lead, size: member.size, mode: member.mode, approval: member.approval,
+          name: member.name, team_id, role: member.role, lead: member.lead, size: member.size,
         }, ctx.nowIso);
       } catch (err) {
         if (/already exists|already has a lead/.test(err.message)) throw conflict(err.message);
@@ -150,7 +142,7 @@ export const MEMBER_OPERATIONS = [
     name: 'member.update',
     mcp: 'member_update',
     group: 'member',
-    description: 'Update member fields; pass null to clear team, role, size, or mode.',
+    description: 'Update member fields; pass null to clear team, role, or size.',
     inputSchema: schema({
       id: memberId,
       name: text,
@@ -158,8 +150,6 @@ export const MEMBER_OPERATIONS = [
       role: nullableStr('Persona name, or null to clear.'),
       lead: bool('Whether this member is the team lead.'),
       size: nullableStr('Model tier override, or null to clear.', { enum: [...TIER_SIZES, null] }),
-      mode: nullableStr('Mode override, or null to clear.', { enum: [...PERSONA_MODES, null] }),
-      approval: strArray('Tool/command patterns requiring operator approval.'),
     }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     validate(a) {
@@ -174,7 +164,6 @@ export const MEMBER_OPERATIONS = [
         'no-team': 'team',
         'no-role': 'role',
         'no-size': 'size',
-        'no-mode': 'mode',
       },
       boolPairs: { lead: ['lead', 'no-lead'] },
       format: formatMemberLine,
@@ -187,7 +176,7 @@ export const MEMBER_OPERATIONS = [
         changes.team_id = changes.team === null ? null : needTeam(ctx.store, changes.team).id;
         delete changes.team;
       }
-      if (changes.role !== undefined || changes.mode !== undefined) {
+      if (changes.role !== undefined) {
         checkRole(ctx.config, { ...existing, ...changes });
       }
       try { return ctx.store.updateMember(existing.id, changes, ctx.nowIso); }

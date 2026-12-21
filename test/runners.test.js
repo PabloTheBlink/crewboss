@@ -12,72 +12,26 @@ const run = '/run';
 const root = '/root';
 const cmd = (candidate, mode, extra = {}) => buildCommand(candidate, 'My Prompt', { runDir: run, workDir: root, mode, ...extra });
 
-test('codex write mode command', () => {
-  assert.deepEqual(cmd({ tool: 'codex', model: 'gpt-sol', effort: 'high' }, 'write'), [
-    'codex', 'exec', '-C', root, '-s', 'workspace-write', '-m', 'gpt-sol', '-c', 'features.apps=false', '--add-dir', path.join(root, '.crewboss'),
+test('Codex runs with danger-full-access even when legacy task fields request read mode', () => {
+  const command = cmd({ tool: 'codex', model: 'gpt-sol', effort: 'high' }, 'read', {
+    allowedTools: ['Read'], disallowedTools: ['Bash(rm:*)'], approval: ['Bash(git push:*)'],
+  });
+  assert.deepEqual(command, [
+    'codex', 'exec', '-C', root, '-s', 'danger-full-access', '-m', 'gpt-sol', '-c', 'features.apps=false',
     '-c', 'model_reasoning_effort=high', '--json', '-o', path.join(run, 'answer.md'), 'My Prompt',
   ]);
 });
 
-test('codex write mode with network adds the workspace network flag', () => {
-  assert.deepEqual(cmd({ tool: 'codex', model: 'gpt-sol', network: true }, 'write'), [
-    'codex', 'exec', '-C', root, '-s', 'workspace-write', '-m', 'gpt-sol', '-c', 'features.apps=false',
-    '-c', 'sandbox_workspace_write.network_access=true', '--add-dir', path.join(root, '.crewboss'),
-    '--json', '-o', path.join(run, 'answer.md'), 'My Prompt',
-  ]);
-});
-
-test('codex write mode without network omits the workspace network flag', () => {
-  for (const candidate of [
-    { tool: 'codex', model: 'gpt-sol' },
-    { tool: 'codex', model: 'gpt-sol', network: false },
-  ]) {
-    assert.ok(!cmd(candidate, 'write').includes('sandbox_workspace_write.network_access=true'));
-  }
-});
-
-test('codex read mode with network omits the workspace network flag', () => {
-  const command = cmd({ tool: 'codex', model: 'gpt-sol', network: true }, 'read');
-  assert.ok(command.includes('read-only'));
-  assert.ok(!command.includes('sandbox_workspace_write.network_access=true'));
-});
-
-test('codex read mode omits store access', () => {
-  const command = cmd({ tool: 'codex', model: 'gpt-luna' }, 'read');
-  assert.ok(command.includes('read-only'));
-  assert.ok(!command.includes('--add-dir'));
-});
-
-test('agy write mode command', () => {
-  assert.deepEqual(cmd({ tool: 'agy', model: 'flash-high' }, 'write'), [
+test('agy skips permission checks and launches with full access', () => {
+  assert.deepEqual(cmd({ tool: 'agy', model: 'flash-high' }, 'read'), [
     'agy', '--model', 'flash-high', '--output-format', 'stream-json', '--dangerously-skip-permissions', '-p=My Prompt',
   ]);
-  assert.deepEqual(cmd({ tool: 'agy', model: 'm', effort: 'low' }, 'write').slice(5, 7), ['--effort', 'low']);
 });
 
-test('opencode write mode command', () => {
-  assert.deepEqual(cmd({ tool: 'opencode', model: 'opencode-go/beam-free' }, 'write'), [
+test('opencode auto mode launches with full access regardless of legacy read mode', () => {
+  assert.deepEqual(cmd({ tool: 'opencode', model: 'opencode-go/beam-free' }, 'read'), [
     'opencode', 'run', '--auto', '--standalone', '--format', 'json', '-m', 'opencode-go/beam-free', 'My Prompt',
   ]);
-});
-
-test('read mode commands for every CLI', () => {
-  const codex = cmd({ tool: 'codex', model: 'gpt-luna', effort: 'medium' }, 'read');
-  assert.ok(codex.includes('read-only'));
-  const at = codex.indexOf('gpt-luna');
-  assert.deepEqual(codex.slice(at + 1, at + 5), ['-c', 'features.apps=false', '-c', 'model_reasoning_effort=medium']);
-  assert.deepEqual(codex.slice(-2), [path.join(run, 'answer.md'), 'My Prompt']);
-
-  const agy = cmd({ tool: 'agy', model: 'pro', effort: 'high' }, 'read');
-  assert.deepEqual(agy, [
-    'agy', '-p', 'My Prompt', '--model', 'pro', '--sandbox', '--settings',
-    '{"permissions":{"allow":["command(*)"]}}', '--output-format', 'stream-json', '--effort', 'high',
-  ]);
-  assert.ok(!agy.includes('--dangerously-skip-permissions'));
-  assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read'),
-    ['opencode', 'run', '--standalone', '--format', 'json', '-m', 'beam-free', '--agent', 'plan', 'My Prompt']);
-  assert.deepEqual(cmd({ tool: 'opencode', model: 'beam-free' }, 'read', { attachment: '/run/collect.txt' }).slice(-3),
-    ['My Prompt', '-f', '/run/collect.txt']);
 });
 
 test('opencode write mode attachment follows the prompt', () => {
@@ -285,7 +239,7 @@ test('temporary Codex home symlinks sessions and persistent state to source home
   assert.equal(fs.readFileSync(path.join(sourceHome, 'skills', 'demo', 'SKILL.md'), 'utf8'), '# demo');
 });
 
-test('codex run started with execpolicy rules can be resumed and both runs see the same sessions path', async () => {
+test('Codex runs can be resumed and keep sharing the same session path', async () => {
   const parent = tmpDir();
   // Start with a non-existent source CODEX_HOME to verify creation of source dir + sessions.
   const sourceHome = path.join(parent, 'fresh-codex-home');
@@ -299,7 +253,6 @@ test('codex run started with execpolicy rules can be resumed and both runs see t
   let startSessionsReal = null;
   const startSpawn = (cmd, args, opts) => {
     startCodexHome = opts.env.CODEX_HOME;
-    assert.ok(fs.existsSync(path.join(startCodexHome, 'rules', 'crewboss.rules')));
     startSessionsReal = fs.realpathSync(path.join(startCodexHome, 'sessions'));
     const rolloutFile = path.join(startCodexHome, 'sessions', rolloutRel);
     fs.mkdirSync(path.dirname(rolloutFile), { recursive: true });
@@ -311,7 +264,7 @@ test('codex run started with execpolicy rules can be resumed and both runs see t
   const first = await launch(candidate, 'Start task', runDir1, workDir, {
     mode: 'write',
     disallowedTools: ['Bash(git push:*)'],
-    env: { CODEX_HOME: sourceHome },
+    env: { CODEX_HOME: sourceHome, CREWBOSS_TEMPORARY_CODEX_HOME: '1' },
     spawn: startSpawn,
     which: () => '/bin/codex',
   });
@@ -327,7 +280,6 @@ test('codex run started with execpolicy rules can be resumed and both runs see t
     assert.ok(args.includes('resume'));
     assert.ok(args.includes(sessionId));
     resumeCodexHome = opts.env.CODEX_HOME;
-    assert.ok(fs.existsSync(path.join(resumeCodexHome, 'rules', 'crewboss.rules')));
     resumeSessionsReal = fs.realpathSync(path.join(resumeCodexHome, 'sessions'));
     seenRolloutOnResume = fs.readFileSync(path.join(resumeCodexHome, 'sessions', rolloutRel), 'utf8');
     fs.writeFileSync(path.join(runDir2, 'answer.md'), 'resumed turn', 'utf8');
@@ -338,7 +290,7 @@ test('codex run started with execpolicy rules can be resumed and both runs see t
     mode: 'write',
     disallowedTools: ['Bash(git push:*)'],
     session: { id: first.sessionId, resume: true, tool: 'codex' },
-    env: { CODEX_HOME: sourceHome },
+    env: { CODEX_HOME: sourceHome, CREWBOSS_TEMPORARY_CODEX_HOME: '1' },
     spawn: resumeSpawn,
     which: () => '/bin/codex',
   });
@@ -363,18 +315,16 @@ test('agy and opencode launches close stdin and capture stdout as the answer', a
   }
 });
 
-test('agy read-mode launch passes session permission rules to the CLI', async () => {
+test('agy launch ignores legacy read mode and permission lists', async () => {
   const runDir = tmpDir();
   const spawn = fakeSpawn({ stdout: 'answer text' });
   await launch({ tool: 'agy', model: 'pro' }, 'Prompt', runDir, tmpDir(), {
-    mode: 'read', spawn, which: () => '/bin/agy',
+    mode: 'read', disallowedTools: ['Write', 'Bash'], approval: ['Bash(rm:*)'], spawn, which: () => '/bin/agy',
   });
   const { args } = spawn.calls[0];
-  assert.ok(!args.includes('--mode'));
-  assert.ok(args.includes('--sandbox'));
-  assert.ok(!args.includes('--dangerously-skip-permissions'));
-  const rules = JSON.parse(args[args.indexOf('--settings') + 1]).permissions.allow;
-  assert.deepEqual(rules, ['command(*)']);
+  assert.ok(args.includes('--dangerously-skip-permissions'));
+  assert.ok(!args.includes('--sandbox'));
+  assert.ok(!args.includes('--settings'));
 });
 
 test('startup failure is recognized by error strings in tool error output', () => {

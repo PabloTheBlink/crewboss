@@ -1168,23 +1168,6 @@ a:hover {
   margin-left: 6px;
 }
 
-.conv-proposal-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 5px 8px;
-  background: var(--warn-bg);
-  border: 1px solid #ecd3a5;
-  border-radius: var(--radius);
-}
-
-.conv-proposal-text {
-  flex: 1 1 200px;
-  word-break: break-word;
-}
-
 .conv-alert {
   margin: 8px 14px 0;
 }
@@ -1511,7 +1494,7 @@ a:hover {
   }
 }
 
-/* Login screen, user management, and approval banners */
+/* Login screen and user management */
 .login-screen {
   min-height: 100vh;
   display: flex;
@@ -1528,15 +1511,6 @@ a:hover {
 
 .login-form {
   margin-top: 16px;
-}
-
-.approval-banner {
-  border-left: 4px solid var(--warn, #d97706);
-}
-
-.approval-banner-item + .approval-banner-item {
-  border-top: 1px solid var(--border);
-  padding-top: 8px;
 }
 
 .user-row {

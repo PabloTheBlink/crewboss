@@ -5,7 +5,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { communicationNotes } from '../events.js';
 import { findBinary } from '../fsutil.js';
 import { formatCandidateLabel } from '../label.js';
 import { DEFAULT_STOP_GRACE_MS, killGroup, signalGroup, waitForExit } from '../process.js';
@@ -19,7 +18,6 @@ import * as opencode from './opencode.js';
 
 export const RUNNERS = { claude, codex, agy, opencode };
 export const TOOLS = new Set(Object.keys(RUNNERS));
-export const MODES = new Set(['read', 'write']);
 export const STARTUP_ERROR_STRINGS = ['429', 'model_not_found', 'Free usage limit', 'quota'];
 const STARTUP_WINDOW_SECONDS = 60;
 
@@ -100,45 +98,24 @@ export function runnerCapabilities(tool) {
 }
 
 export function buildCommand(candidate, prompt, {
-  runDir, workDir, storeDir = null, mode = 'write', attachment = null,
-  allowedTools = [], disallowedTools = [], approval = [], notify = null,
+  runDir, workDir, attachment = null, notify = null,
   session = null, configPath = null,
 } = {}) {
-  if (!MODES.has(mode)) throw new Error(`invalid mode '${mode}'`);
-  const resolvedStoreDir = storeDir ?? (
-    candidate.tool === 'codex' && mode === 'write' && workDir ? path.dirname(storePath(workDir)) : null
-  );
   return getRunner(candidate.tool).buildCommand(candidate, prompt, {
-    runDir, workDir, storeDir: resolvedStoreDir, mode, attachment,
-    allowedTools, disallowedTools, approval, notify, session, configPath,
+    runDir, workDir, attachment, notify, session, configPath,
   });
 }
 
 /** Extra environment variables produced by the runner (e.g. OPENCODE_CONFIG_CONTENT for opencode). */
-export function buildEnv(candidate, {
-  mode = 'write', allowedTools = [], disallowedTools = [], approval = [], notify = null, configPath = null,
-} = {}) {
-  const runner = getRunner(candidate.tool);
-  return typeof runner.buildEnv === 'function'
-    ? runner.buildEnv(candidate, { mode, allowedTools, disallowedTools, approval, notify, configPath })
-    : {};
+export function buildEnv(candidate) {
+  getRunner(candidate.tool);
+  return {};
 }
 
-/** Notes for agent.log: the runner's own warnings, unmappable tool patterns, and approval mechanism notes. */
-export function launchWarnings(candidate, { mode = 'write', allowedTools = [], disallowedTools = [], approval = [] } = {}) {
+/** Notes for agent.log from the selected runner. */
+export function launchWarnings(candidate) {
   const runner = getRunner(candidate.tool);
   const notes = [...runner.warnings(candidate)];
-  const channel = runner.communicationNote(mode);
-  if (channel) notes.push(channel);
-  if (candidate.tool === 'claude') notes.push(...communicationNotes(disallowedTools));
-  if (typeof runner.toolListWarnings === 'function') {
-    notes.push(...runner.toolListWarnings({ mode, allowedTools, disallowedTools, approval }));
-  } else if (!runner.SUPPORTS_TOOL_LISTS) {
-    if (allowedTools.length) notes.push(`warning: allowed_tools is not supported by ${candidate.tool} and was ignored`);
-    if (disallowedTools.length) notes.push(`warning: disallowed_tools is not supported by ${candidate.tool} and was ignored`);
-  }
-  const appNote = typeof runner.approvalNote === 'function' ? runner.approvalNote(approval) : null;
-  if (appNote) notes.push(appNote);
   return notes;
 }
 
@@ -149,11 +126,7 @@ export function launchWarnings(candidate, { mode = 'write', allowedTools = [], d
  * there for every runner). Resolves with `{returncode, duration, sessionId, usage, costUsd, actualModel}`.
  */
 export async function launch(candidate, prompt, runDir, workDir, {
-  mode = 'write',
   attachment = null,
-  allowedTools = [],
-  disallowedTools = [],
-  approval = [],
   notify = null,
   storeDir = null,
   configPath = null,
@@ -173,13 +146,10 @@ export async function launch(candidate, prompt, runDir, workDir, {
   }
   const effectiveConfigPath = configPath ?? env.CREWBOSS_CONFIG ?? null;
   const cmd = buildCommand(candidate, prompt, {
-    runDir, workDir, storeDir, mode, attachment,
-    allowedTools, disallowedTools, approval, notify, session, configPath: effectiveConfigPath,
+    runDir, workDir, attachment, notify, session, configPath: effectiveConfigPath,
   });
   cmd[0] = binary;
-  const runnerEnv = buildEnv(candidate, {
-    mode, allowedTools, disallowedTools, approval, notify, configPath: effectiveConfigPath,
-  });
+  const runnerEnv = {};
 
   const answerPath = path.join(runDir, 'answer.md');
   const logPath = path.join(runDir, 'agent.log');
@@ -192,7 +162,7 @@ export async function launch(candidate, prompt, runDir, workDir, {
     }
   };
   try {
-    for (const note of launchWarnings(candidate, { mode, allowedTools, disallowedTools, approval })) fs.writeSync(logFd, `${note}\n`);
+    for (const note of launchWarnings(candidate)) fs.writeSync(logFd, `${note}\n`);
     const stdio = ['ignore', 'pipe', 'pipe'];
     const start = performance.now();
     const childEnv = withoutSessionCredentials({ ...process.env, ...env, ...runnerEnv });
@@ -218,10 +188,7 @@ export async function launch(candidate, prompt, runDir, workDir, {
       try { fs.writeSync(logFd, chunk); } catch { /* ignore log write errors after close */ }
     };
     try {
-      const codexRules = candidate.tool === 'codex'
-        ? codex.buildCodexPolicy({ mode, allowedTools, disallowedTools, approval }).execpolicyRules
-        : null;
-      if (candidate.tool === 'codex' && (childEnv.CREWBOSS_TEMPORARY_CODEX_HOME === '1' || codexRules)) {
+      if (candidate.tool === 'codex' && childEnv.CREWBOSS_TEMPORARY_CODEX_HOME === '1') {
         delete childEnv.CREWBOSS_TEMPORARY_CODEX_HOME;
         temporaryHome = fs.mkdtempSync(path.join(os.tmpdir(), 'crewboss-codex-'));
         fs.chmodSync(temporaryHome, 0o700);
@@ -241,11 +208,6 @@ export async function launch(candidate, prompt, runDir, workDir, {
           }
         }
         linkCodexPersistentState(sourceHome, temporaryHome, warn);
-        if (codexRules) {
-          const rulesDir = path.join(temporaryHome, 'rules');
-          fs.mkdirSync(rulesDir, { mode: 0o700 });
-          fs.writeFileSync(path.join(rulesDir, 'crewboss.rules'), codexRules, { encoding: 'utf8', mode: 0o600 });
-        }
         childEnv.CODEX_HOME = temporaryHome;
       }
       // Always spawn the runner CLI in its own process group (`detached: true`) so
@@ -439,11 +401,7 @@ function sessionForCandidate(candidate, session) {
  * when every candidate failed at startup.
  */
 export async function launchWithFallback(candidates, prompt, runDir, workDir, {
-  mode = 'write',
   attachment = null,
-  allowedTools = [],
-  disallowedTools = [],
-  approval = [],
   notify = null,
   storeDir = null,
   configPath = null,
@@ -476,7 +434,7 @@ export async function launchWithFallback(candidates, prompt, runDir, workDir, {
     let error = null;
     try {
       proc = await launcher(candidate, prompt, runDir, workDir, {
-        mode, attachment, allowedTools, disallowedTools, approval, notify, storeDir, configPath, env, timeoutSeconds,
+        attachment, notify, storeDir, configPath, env, timeoutSeconds,
         session: candidateSession,
         onSessionId,
         onSpawn,

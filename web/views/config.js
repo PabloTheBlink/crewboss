@@ -3,7 +3,6 @@
  * and config_set with exact inline validation error.
  * Pure parse/save guard exports have zero top-level DOM dependencies so node:test can import them.
  */
-import { canUseOperation } from '../auth.js';
 import { clearEl, el, renderDefinitionList } from '../forms.js';
 import { renderExtraOperationsSection } from './generic.js';
 
@@ -49,8 +48,6 @@ export async function saveConfigGuarded(rawText, saveFn) {
 export function renderConfigView({ group, model, api, viewer = null, onConfigUpdated = null }) {
   const getOp = model.operationsByMcp.get('config_get');
   const setOp = model.operationsByMcp.get('config_set');
-  const viewerRole = viewer?.role ?? 'owner';
-  const canEdit = canUseOperation(setOp, viewerRole);
 
   const root = el('div', { className: 'view-stack' });
   const reloadBtn = el('button', { type: 'button', className: 'btn btn-sm', textContent: 'Reload' });
@@ -68,7 +65,7 @@ export function renderConfigView({ group, model, api, viewer = null, onConfigUpd
     className: 'input textarea mono config-editor',
     rows: 22,
     spellcheck: 'false',
-    disabled: !canEdit,
+    disabled: false,
   });
   const parseErrorBox = el('div', { className: 'alert alert-error', role: 'alert', hidden: true });
   const saveOkBox = el('div', { className: 'alert alert-ok', 'aria-live': 'polite', hidden: true });
@@ -76,8 +73,7 @@ export function renderConfigView({ group, model, api, viewer = null, onConfigUpd
     type: 'submit',
     className: 'btn btn-primary',
     textContent: 'Save config',
-    disabled: !canEdit,
-    title: canEdit ? null : 'Requires role: owner',
+    disabled: false,
   });
 
   const form = el('form', { className: 'card view-stack', novalidate: true },
@@ -169,7 +165,7 @@ export function renderConfigView({ group, model, api, viewer = null, onConfigUpd
 
   // Render any newly added registry operations in the config group automatically.
   const extraOps = (group?.operations ?? []).filter((op) => op.mcp !== 'config_get' && op.mcp !== 'config_set');
-  const extraSection = renderExtraOperationsSection({ operations: extraOps, api, viewerRole });
+  const extraSection = renderExtraOperationsSection({ operations: extraOps, api });
   if (extraSection) root.appendChild(extraSection);
 
   loadConfig();

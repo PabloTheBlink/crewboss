@@ -81,9 +81,6 @@ export function parseReport(answer, {
   if ('notify' in raw && (!isObject(raw.notify) || typeof raw.notify.send !== 'boolean' || typeof raw.notify.message !== 'string')) {
     throw new Error('notify must contain boolean send and string message');
   }
-  if (raw.role_proposal !== undefined && (!isObject(raw.role_proposal) || !text(raw.role_proposal.text))) {
-    throw new Error(`${kind} report role_proposal needs nonempty text`);
-  }
 
   const findings = validList(raw.findings === undefined ? [] : raw.findings,
     (entry) => validateFinding(entry, { allowString: tolerantFindings }),

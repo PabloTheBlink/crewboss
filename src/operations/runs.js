@@ -5,7 +5,7 @@ import path from 'node:path';
 import { TIER_SIZES } from '../config.js';
 import { eventView, recordFinished, sayToRun } from '../events.js';
 import { isDir } from '../fsutil.js';
-import { loadConfiguredPersona, PERSONA_MODES } from '../personas.js';
+import { loadConfiguredPersona } from '../personas.js';
 import {
   DEFAULT_STOP_GRACE_MS, pidAlive, stopProcess, stopProcessGroup, waitUntilGone,
 } from '../process.js';
@@ -375,7 +375,6 @@ export const RUN_OPERATIONS = [
       task: text,
       member: str('Member ID or name to attribute the run to.'),
       size: str('Model tier.', { enum: TIER_SIZES }),
-      mode: str('Agent mode.', { enum: PERSONA_MODES }),
       model: str('Forced tool:model[@effort].'),
       dir: str('Working directory relative to the workspace root.'),
       notify: str('Notification target (e.g. team:<id>, member:<id>, task:<id>, or session name).'),
@@ -397,13 +396,13 @@ export const RUN_OPERATIONS = [
         if (!member) throw notFound(`member not found: ${a.member}`);
       }
       let persona;
-      try { persona = loadConfiguredPersona(config, a.persona, { runMode: a.mode ?? member?.mode ?? null }); }
+      try { persona = loadConfiguredPersona(config, a.persona); }
       catch (err) { throw badRequest(err.message); }
       const workDir = path.resolve(config.root, a.dir ?? persona.dir);
       if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) {
         throw badRequest(`working directory not found: ${workDir}`);
       }
-      const runMode = a.mode ?? member?.mode ?? persona.mode;
+      const runMode = 'write';
       const runName = member ? member.name : persona.name;
       let explicitNotify = null;
       if (a.notify !== undefined) {
@@ -420,7 +419,6 @@ export const RUN_OPERATIONS = [
             persona: a.persona,
             ...(member ? { member: member.name } : {}),
             ...(a.size !== undefined ? { size: a.size } : {}),
-            ...(a.mode !== undefined ? { mode: a.mode } : {}),
             ...(a.model !== undefined ? { model: a.model } : {}),
             ...(a.dir !== undefined ? { dir: a.dir } : {}),
             ...(a.allow_paid ? { allowPaid: true } : {}),
@@ -442,7 +440,7 @@ export const RUN_OPERATIONS = [
       const args = ['agent', a.persona, a.task, '--run-id', String(runId)];
       if (member) args.push('--member', member.name);
       if (explicitNotify) args.push('--notify', explicitNotify);
-      for (const [key, flag] of [['size', '--size'], ['mode', '--mode'], ['model', '--model'], ['dir', '--dir']]) {
+      for (const [key, flag] of [['size', '--size'], ['model', '--model'], ['dir', '--dir']]) {
         if (a[key] !== undefined) args.push(flag, a[key]);
       }
       if (a.allow_paid) args.push('--allow-paid');

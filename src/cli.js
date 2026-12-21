@@ -6,14 +6,13 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.js';
-import { localOwnerActor } from './auth.js';
+import { localActor } from './auth.js';
 import { findConfig, loadConfig, TIER_SIZES } from './config.js';
 import { ConfigError, UnsupportedError } from './errors.js';
 import { resolveRunId, runEventsCommand } from './events.js';
 import { initWorkspace } from './init.js';
 import { startMcpServer } from './mcp.js';
 import { executeOperation, operationUsage, ParamsError, parseCliOperation } from './operations.js';
-import { PERSONA_MODES } from './personas.js';
 import { LOG_NAME, logPresenceError, PRESENCE_ACTIONS, runPresenceCommand } from './presence.js';
 import { memberView, syncConfigTasks, taskView, teamView } from './recurring.js';
 import { runMember, runRecurringTask, runTeam } from './round.js';
@@ -29,7 +28,7 @@ export const USAGE = `usage: crewboss [--config PATH] [--version|-v] <command> .
 
 cli-only commands (local process, hooks, or service lifecycle; not in MCP or HTTP):
   init [--dir DIR] [--team NAME] [--goal TEXT] [--user NAME] [--channel SOURCE] [--install] [--interactive|-i] [--force] [--json]
-  agent <persona> "<task>" [--member NAME] [--size small|medium|large] [--mode read|write]
+  agent <persona> "<task>" [--member NAME] [--size small|medium|large]
         [--model tool:model[@effort]] [--dir DIR] [--allow-paid] [--dry-run] [--attachment FILE]
         [--notify SESSION] [--run-id ID] (reserved run)
         (with --member <name>, <persona> may be omitted to use the member's role)
@@ -44,13 +43,13 @@ cli-only commands (local process, hooks, or service lifecycle; not in MCP or HTT
   team run <id> [--dry-run] [--json]
   member run <id> [--dry-run] [--json]
   serve
-  mcp [--user NAME | --token TOKEN | --permission-prompt]                     (stdio MCP server)
+  mcp [--user NAME | --token TOKEN]                                            (stdio MCP server)
 
 registry commands (shared with MCP and HTTP; generated from src/operations.js):
 ${operationUsage()}
 
 All tasks (one-off and recurring) live in the store with 8-hex IDs (config/mod recurring tasks also match by name).
-The local CLI acts as owner (filesystem access = owner). Create the first user with: crewboss user add <name> --role owner.
+The local CLI has full access. Create the first user with: crewboss user add <name>.
 Memory scopes: global (default for add), persona:<name>, project:<id>, task:<id>, team:<id>, member:<id>.
 presence is silent and always exits 0 (errors go to <logs_dir>/presence.log); the session is --session, else
 uds:$CLAUDE_CODE_MESSAGING_SOCKET, else claude-<first 8 characters of session_id> read from the hook JSON on stdin;
@@ -64,7 +63,6 @@ class UsageError extends Error {}
 const AGENT_OPTIONS = {
   member: { type: 'string' },
   size: { type: 'string' },
-  mode: { type: 'string' },
   model: { type: 'string' },
   dir: { type: 'string' },
   'allow-paid': { type: 'boolean' },
@@ -112,7 +110,6 @@ function parseAgent(rest) {
   const { values, positionals } = parseArgs({ args: rest, options: AGENT_OPTIONS, allowPositionals: true, strict: true });
   if (values.help) return { help: true };
   if (values.size && !TIER_SIZES.includes(values.size)) throw new UsageError(`--size must be one of ${TIER_SIZES.join(', ')}`);
-  if (values.mode && !PERSONA_MODES.includes(values.mode)) throw new UsageError(`--mode must be one of ${PERSONA_MODES.join(', ')}`);
   if (values['run-id'] !== undefined && !/^[1-9][0-9]*$/.test(values['run-id'])) throw new UsageError('--run-id must be a positive integer');
   if (values.member !== undefined) {
     if (!values.member.trim()) throw new UsageError('--member must not be empty');
@@ -208,22 +205,6 @@ function parseMemberRun(rest) {
   return { memberId: positionals[0], dryRun: Boolean(values['dry-run']), json: Boolean(values.json) };
 }
 
-function promptConfirm({ stdin, stderr, action }) {
-  if (!stdin?.isTTY) throw new Error('confirmation requires a TTY; use --yes to proceed');
-  stderr.write(`${action}? [y/N] `);
-  return new Promise((resolve) => {
-    let answer = '';
-    const onData = (chunk) => {
-      answer += chunk;
-      if (!answer.includes('\n') && !answer.includes('\r')) return;
-      stdin.off('data', onData);
-      resolve(/^y(?:es)?$/i.test(answer.trim()));
-    };
-    stdin.on('data', onData);
-    stdin.once('end', () => resolve(false));
-    stdin.resume?.();
-  });
-}
 
 function parseEvents(action, rest) {
   const spec = EVENTS_SPECS[action];
@@ -286,7 +267,6 @@ function parseMcp(rest) {
     options: {
       user: { type: 'string' },
       token: { type: 'string' },
-      'permission-prompt': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true, strict: true,
@@ -298,7 +278,6 @@ function parseMcp(rest) {
     mcpArgs: {
       user: values.user ?? null,
       token: values.token ?? null,
-      permissionPrompt: Boolean(values['permission-prompt']),
     },
   };
 }
@@ -375,24 +354,13 @@ async function runCliOperation(config, parsed, { cwd, env, stdin, stdout, stderr
       checkWritable: deps.checkWritable,
       env,
       stderr,
-      actor: localOwnerActor(env),
+      actor: localActor(env),
       now,
       nowIso: now.toISOString(),
       clock: currentDate,
       trimTaskFields: false,
     };
-    let result = await executeOperation(activeOperation.mcp, input, opCtx);
-    if (activeOperation.cli.confirmPrompt && input.confirm !== true && result?.status === 'plan') {
-      if (!operationJson) stdout.write(activeOperation.cli.format(result, input, opCtx));
-      const confirmed = await promptConfirm({ stdin, stderr, action: activeOperation.cli.confirmPrompt });
-      if (!confirmed) {
-        const cancelled = { status: 'cancelled' };
-        stdout.write(operationJson ? `${JSON.stringify(cancelled, null, 2)}\n` : activeOperation.cli.format(cancelled, input, opCtx));
-        return 0;
-      }
-      opCtx.alreadyReviewed = true;
-      result = await executeOperation(activeOperation.mcp, { ...input, confirm: true }, opCtx);
-    }
+    const result = await executeOperation(activeOperation.mcp, input, opCtx);
     stdout.write(operationJson ? `${JSON.stringify(result, null, 2)}\n` : activeOperation.cli.format(result, input, opCtx));
     return activeOperation.cli.exitCode ? activeOperation.cli.exitCode(result, input) : 0;
   } finally {
@@ -541,8 +509,8 @@ export async function main(argv, {
         env, stderr, ...deps.serve,
       });
       if (server.needsBootstrap) {
-        stderr.write('crewboss serve: no users configured; API access is refused until you create an owner:\n');
-        stderr.write('  crewboss user add <name> --role owner\n');
+        stderr.write('crewboss serve: no users configured; API access is refused until you create a user:\n');
+        stderr.write('  crewboss user add <name>\n');
       }
       stdout.write(`crewboss serve: open ${server.url}\n`);
       stdout.write('Press Ctrl+C to stop.\n');
@@ -554,7 +522,7 @@ export async function main(argv, {
     const resolved = resolveNotify(values.notify, env);
     return await runAgent(config, parsed.persona, parsed.task, {
       member: parsed.member ?? null,
-      size: values.size, mode: values.mode, model: values.model, dir: values.dir,
+      size: values.size, model: values.model, dir: values.dir,
       allowPaid: values['allow-paid'] ?? false, dryRun: values['dry-run'] ?? false,
       runId: values['run-id'] ? Number(values['run-id']) : null,
       parentRunId: env.CREWBOSS_RUN_ID ? Number(env.CREWBOSS_RUN_ID) : null,

@@ -138,13 +138,13 @@ test('a dry run never sends a team or task alert', async () => {
   ctx.store.close();
 });
 
-// 6 (was 8). a routine with size runs the agent read-only and publishes one ok report
-test('a recurring task with size runs the agent read-only and publishes one ok report', async () => {
+// 6 (was 8). a task with size runs with unrestricted runner access and publishes one report
+test('a recurring task with size runs with unrestricted runner access and publishes one ok report', async () => {
   const ctx = setup(sizedTask());
   const launch = fakeLaunch({ answer: OK });
   assert.equal(await run(ctx, { launch }), 0);
   const [call] = launch.calls;
-  assert.equal(call.opts.mode, 'read');
+  assert.equal('mode' in call.opts, false);
   assert.equal(call.candidate.model, 'sonnet');
   assert.equal(call.workDir, ctx.root);
   assert.equal(call.opts.timeoutSeconds, 15 * 60);
@@ -185,14 +185,14 @@ test('collect timeout defaults to ten minutes and uses the configured value', as
   }
 });
 
-// 9 (was 11). the prompt has preamble, routine prompt, open tasks, collected data and the read instruction
-test('the prompt has preamble, task prompt, open tasks, collected data and the read instruction', async () => {
+// 9 (was 11). the prompt has preamble, task prompt, open tasks and collected data
+test('the prompt has preamble, task prompt, open tasks, and collected data', async () => {
   const ctx = setup({ ...RECURRING_TASK, collect: 'x' }, { preamble: 'Workspace rules.' });
   const existing = ctx.store.createTask({ title: 'Known issue', project: 'project-20' });
   const launch = fakeLaunch({ answer: OK });
   await run(ctx, { launch, collect: async () => 'collected rows' });
   const { prompt } = launch.calls[0];
-  const parts = ['Workspace rules.', 'Audit', `${existing.id}: Known issue`, '# Collected data\n\ncollected rows', 'Do not edit files'];
+  const parts = ['Workspace rules.', 'Audit', `${existing.id}: Known issue`, '# Collected data\n\ncollected rows'];
   const positions = parts.map((p) => prompt.indexOf(p));
   assert.ok(positions.every((i) => i >= 0), prompt);
   assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
@@ -200,8 +200,8 @@ test('the prompt has preamble, task prompt, open tasks, collected data and the r
   ctx.store.close();
 });
 
-// 10 (was 12). write mode adds write_instructions and launches in write mode with allowed_tools
-test('write mode adds write_instructions and launches in write mode with allowed_tools and disallowed_tools', async () => {
+// 10 (was 12). legacy restrictions are ignored and the agent launches without mode or tool filters
+test('legacy mode and tool restrictions are ignored for recurring tasks', async () => {
   const ctx = setup(
     { ...RECURRING_TASK, mode: 'write', allowed_tools: ['Edit'], disallowed_tools: ['Write'] },
     { write_instructions: 'Fix what you are sure of.' },
@@ -209,11 +209,10 @@ test('write mode adds write_instructions and launches in write mode with allowed
   const launch = fakeLaunch({ answer: OK });
   await run(ctx, { launch });
   const [call] = launch.calls;
-  assert.equal(call.opts.mode, 'write');
-  assert.deepEqual(call.opts.allowedTools, ['Edit']);
-  assert.deepEqual(call.opts.disallowedTools, ['Write']);
+  assert.equal('mode' in call.opts, false);
+  assert.equal('allowedTools' in call.opts, false);
+  assert.equal('disallowedTools' in call.opts, false);
   assert.match(call.prompt, /Fix what you are sure of\.\n\nReturn the Markdown report/);
-  assert.ok(!call.prompt.includes('Do not edit files'));
   ctx.store.close();
 });
 
@@ -541,15 +540,15 @@ test('a recurring task retries an empty first answer and publishes the next cand
   ctx.store.close();
 });
 
-// 33 (was 35). dry run of a write routine prepares the prompt in read mode
-test('dry run of a write recurring task prepares the prompt in read mode without write_instructions', async () => {
+// 33 (was 35). dry run ignores legacy read mode and prepares a full-access prompt
+test('dry run ignores legacy read mode for recurring tasks', async () => {
   const ctx = setup({ ...RECURRING_TASK, mode: 'write' }, { write_instructions: 'Fix things.' });
   const launch = fakeLaunch({ answer: OK });
   assert.equal(await run(ctx, { launch, dryRun: true }), 0);
   assert.equal(launch.calls.length, 0);
   const dry = JSON.parse(ctx.stdout.text());
-  assert.match(dry.prompt, /Do not edit files or run writing commands/);
-  assert.ok(!dry.prompt.includes('Fix things.'));
+  assert.equal(typeof dry.prompt, 'string');
+  assert.ok(!dry.prompt.includes('Do not edit files or run writing commands'));
   assert.equal(ctx.sync.reports().length, 0);
   ctx.store.close();
 });

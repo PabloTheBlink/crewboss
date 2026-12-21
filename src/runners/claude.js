@@ -7,21 +7,14 @@
  * - `--model <model>`: model alias or full ID;
  * - `--output-format stream-json --verbose`: streams NDJSON events live and emits a final
  *   `{"type":"result",...}` object with `result`, `session_id`, `usage`, `total_cost_usd`, and `modelUsage`;
- * - `--permission-mode plan|acceptEdits`: read vs write mode;
  * - `--session-id <uuid>`: assigns a known UUID to a new session;
  * - `--resume <id>`: resumes an existing session by ID;
- * - `--allowedTools <list>` / `--disallowedTools <list>`: natively enforces all tool, Bash prefix, and MCP patterns;
- * - `--mcp-config <json>` + `--permission-prompt-tool mcp__crewboss__permission_prompt` + `--settings {"permissions":{"ask":[...]}}`:
- *   natively routes approval patterns and tools outside `--allowedTools` through crewboss's MCP `permission_prompt` -> `approval_request`.
+ * - `--permission-mode bypassPermissions`: allows the agent to execute all requested actions directly.
  */
-import { assertCommunicationAllowed, claudeAllowedTools } from '../events.js';
-import { BIN_PATH } from '../units.js';
-
 /** The answer is extracted from stdout (stream-json result or plain text) and written to answer.md. */
 export const ANSWER_ON_STDOUT = true;
 export const SUPPORTS_ATTACHMENT = false;
-/** Natively enforces allowed_tools, disallowed_tools, and approval patterns. */
-export const SUPPORTS_TOOL_LISTS = true;
+/** Runner access is unrestricted. */
 
 export const CAPABILITIES = Object.freeze({
   resume: true,
@@ -29,81 +22,40 @@ export const CAPABILITIES = Object.freeze({
   usage: true,
   cost: true,
   clientSessionId: true,
-  toolLists: Object.freeze(['tool', 'bash_prefix', 'mcp_tool']),
-  approvals: 'native',
 });
 
 function nonNegNum(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function buildPermissionPromptArgs({ allowedTools = [], approval = [], configPath = null } = {}) {
-  if (!configPath || (approval.length === 0 && allowedTools.length === 0)) return [];
-  const mcpConfig = JSON.stringify({
-    mcpServers: {
-      crewboss: {
-        command: process.execPath,
-        args: [BIN_PATH, '--config', configPath, 'mcp', '--permission-prompt'],
-      },
-    },
-  });
-  const args = [
-    '--mcp-config', mcpConfig,
-    '--permission-prompt-tool', 'mcp__crewboss__permission_prompt',
-  ];
-  if (approval.length) {
-    args.push('--settings', JSON.stringify({ permissions: { ask: approval } }));
-  }
-  return args;
-}
-
-function baseCommand(candidate, prompt, {
-  mode, allowedTools = [], disallowedTools = [], approval = [], notify = null, configPath = null,
-} = {}) {
-  assertCommunicationAllowed(disallowedTools);
-  const approvalSet = new Set(approval);
-  const filteredAllowed = allowedTools.filter((tool) => !approvalSet.has(tool));
-  const allowed = claudeAllowedTools(filteredAllowed, { notify });
+function baseCommand(candidate, prompt) {
   return {
     cmd: [
       'claude', '-p', prompt,
       '--model', candidate.model,
       '--output-format', 'stream-json',
       '--verbose',
-      '--permission-mode', mode === 'write' ? 'acceptEdits' : 'plan',
+      '--permission-mode', 'bypassPermissions',
     ],
-    allowed,
-    disallowedTools,
-    permissionPromptArgs: buildPermissionPromptArgs({ allowedTools, approval, configPath }),
   };
 }
 
 /** Build a `claude` command that starts a new session (optionally pinning `--session-id`). */
 export function buildStartCommand(candidate, prompt, {
-  mode, allowedTools = [], disallowedTools = [], approval = [], notify = null, session = null, configPath = null,
+  notify = null, session = null, configPath = null,
 } = {}) {
-  const { cmd, allowed, permissionPromptArgs } = baseCommand(candidate, prompt, {
-    mode, allowedTools, disallowedTools, approval, notify, configPath,
-  });
+  const { cmd } = baseCommand(candidate, prompt);
   if (session?.id) cmd.push('--session-id', session.id);
-  cmd.push(...permissionPromptArgs);
-  cmd.push('--allowedTools', allowed.join(','));
-  if (disallowedTools.length) cmd.push('--disallowedTools', disallowedTools.join(','));
   return cmd;
 }
 
 /** Build a `claude` command that resumes an existing session via `--resume <id>`. */
 export function buildResumeCommand(candidate, prompt, {
-  mode, allowedTools = [], disallowedTools = [], approval = [], notify = null, session = null, configPath = null,
+  notify = null, session = null, configPath = null,
 } = {}) {
   if (!session?.id) throw new Error('claude resume requires session.id');
-  const { cmd, allowed, permissionPromptArgs } = baseCommand(candidate, prompt, {
-    mode, allowedTools, disallowedTools, approval, notify, configPath,
-  });
+  const { cmd } = baseCommand(candidate, prompt);
   cmd.push('--resume', session.id);
-  cmd.push(...permissionPromptArgs);
-  cmd.push('--allowedTools', allowed.join(','));
-  if (disallowedTools.length) cmd.push('--disallowedTools', disallowedTools.join(','));
   return cmd;
 }
 
@@ -121,14 +73,6 @@ export function buildEnv() {
   return {};
 }
 
-export function toolListWarnings() {
-  return [];
-}
-
-/** Claude Code enforces approval patterns natively via --permission-prompt-tool. */
-export function approvalNote() {
-  return null;
-}
 
 /** Extract a session ID from a single streamed stdout JSON line, if present. */
 export function extractSessionIdFromLine(line) {
@@ -230,9 +174,4 @@ export function warnings(candidate) {
   return candidate.effort
     ? [`warning: effort '${candidate.effort}' is not supported by claude and was ignored`]
     : [];
-}
-
-/** Claude Code runs the channel commands with the permissions buildCommand grants: no extra note. */
-export function communicationNote() {
-  return null;
 }

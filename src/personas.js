@@ -8,11 +8,10 @@ import { isDir, isFile } from './fsutil.js';
 import { resolveSkill, skillsSection } from './skills.js';
 
 export { parseFrontMatter };
-export const PERSONA_MODES = ['read', 'write'];
 
 /** Load <personasDir>/<name>.md and validate its front matter, referenced skills, and body. */
 export function loadPersona(name, personasDir, root, {
-  mod = null, preflightRoot = root, skillsDir = path.join(root, 'skills'), mods = {}, runMode = null,
+  mod = null, preflightRoot = root, skillsDir = path.join(root, 'skills'), mods = {},
 } = {}) {
   if (!NAME_RE.test(name)) throw new Error(`invalid persona name: '${name}'`);
   const file = path.resolve(personasDir, `${name}.md`);
@@ -51,15 +50,11 @@ export function loadPersona(name, personasDir, root, {
     }
   });
 
-  const mode = metadata.mode ?? 'write';
-  if (!PERSONA_MODES.includes(mode)) {
-    throw new Error(`persona '${name}' front matter invalid mode: ${JSON.stringify(mode)} (expected read or write)`);
+  if ('mode' in metadata || 'allowed_tools' in metadata || 'disallowed_tools' in metadata || 'approval' in metadata) {
+    process.emitWarning(`persona '${name}': mode, allowed_tools, disallowed_tools, and approval are obsolete and ignored`);
   }
-
-  // Read-only personas ignore preflight entirely, including malformed declarations.
-  const preflightMode = runMode ?? mode;
-  const preflight = preflightMode === 'read' ? [] : metadata.preflight ?? [];
-  if (preflightMode !== 'read') {
+  const preflight = metadata.preflight ?? [];
+  {
     if (!Array.isArray(preflight)) throw new Error(`persona '${name}' front matter preflight must be a list`);
     for (const rule of preflight) {
       if (typeof rule !== 'string' || !rule.trim()) throw new Error(`persona '${name}' invalid preflight path: ${JSON.stringify(rule)}`);
@@ -78,29 +73,14 @@ export function loadPersona(name, personasDir, root, {
   const dir = metadata.dir ?? '.';
   if (typeof dir !== 'string' || !dir.trim()) throw new Error(`persona '${name}' invalid dir: ${JSON.stringify(dir)}`);
 
-  const toolList = (key) => {
-    const list = metadata[key] ?? [];
-    if (!Array.isArray(list) || !list.every((t) => typeof t === 'string' && t.trim())) {
-      throw new Error(`persona '${name}' ${key} must be a list of names`);
-    }
-    return list;
-  };
-  const allowedTools = toolList('allowed_tools');
-  const disallowedTools = toolList('disallowed_tools');
-  const approval = toolList('approval');
-
   return {
     name: mod ? `${mod}/${name}` : personaName,
     mod,
     preflightRoot,
     size: metadata.size,
-    mode,
     skills,
     preflight,
     dir,
-    allowedTools,
-    disallowedTools,
-    approval,
     body,
   };
 }
@@ -117,8 +97,8 @@ export function writePersonaBody(file, newBody) {
 }
 
 /** Workspace personas win unqualified lookups; mod personas can always be qualified. */
-export function loadConfiguredPersona(config, name, { runMode = null } = {}) {
-  const shared = { skillsDir: config.skillsDir, mods: config.mods, runMode };
+export function loadConfiguredPersona(config, name) {
+  const shared = { skillsDir: config.skillsDir, mods: config.mods };
   const parts = name.split('/');
   if (parts.length === 2) {
     const [mod, persona] = parts;
@@ -163,7 +143,7 @@ function describeBody(body) {
 }
 
 /**
- * Sorted summaries of every persona for clients: {name, mod, mode, size, dir, description}.
+ * Sorted summaries of every persona for clients: {name, mod, size, dir, description}.
  * A persona that fails to load does not stop the listing: it appears with an `error` instead.
  */
 export function describeConfiguredPersonas(config) {
@@ -172,19 +152,19 @@ export function describeConfiguredPersonas(config) {
       const p = loadPersona(s.name, s.dir, config.root, {
         mod: s.mod, preflightRoot: s.preflightRoot, skillsDir: config.skillsDir, mods: config.mods,
       });
-      return { name: p.name, mod: p.mod, mode: p.mode, size: p.size, dir: p.dir, description: describeBody(p.body) };
+      return { name: p.name, mod: p.mod, size: p.size, dir: p.dir, description: describeBody(p.body) };
     } catch (err) {
-      return { name: s.mod ? `${s.mod}/${s.name}` : s.name, mod: s.mod, mode: null, size: null, dir: null, description: '', error: err.message };
+      return { name: s.mod ? `${s.mod}/${s.name}` : s.name, mod: s.mod, size: null, dir: null, description: '', error: err.message };
     }
   });
   return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
-/** Prompt = preamble + persona body + preflight (write mode) + `# Skills` index + memory + communication + `# Task`. */
-export function buildPrompt(persona, task, root, preamble = '', memory = '', communication = '', mode = persona.mode) {
+/** Prompt = preamble + persona body + preflight + `# Skills` index + memory + communication + `# Task`. */
+export function buildPrompt(persona, task, root, preamble = '', memory = '', communication = '') {
   const parts = preamble.trim() ? [preamble.trim()] : [];
   if (persona.body?.trim()) parts.push(persona.body);
-  if (mode === 'write' && persona.preflight?.length) {
+  if (persona.preflight?.length) {
     const rules = persona.preflight.map((rule) => `## ${rule}\n\n${fs.readFileSync(path.resolve(persona.preflightRoot ?? root, rule), 'utf8').trim()}`);
     parts.push(`# Before you edit\n\nRead and follow these rules before changing files:\n\n${rules.join('\n\n')}\n\nBefore changing any file, send \`crewboss notify --kind note "PLAN: ..."\` naming the exact existing files and functions you will extend, or the new file and why nothing existing fits. If a rule conflicts with the task, or you cannot name what your change extends, send \`crewboss notify --kind question\` and wait for the answer via \`crewboss inbox\` instead of guessing.`);
   }

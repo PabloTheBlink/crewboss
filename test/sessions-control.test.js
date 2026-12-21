@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn as realSpawn } from 'node:child_process';
+import { spawn as realSpawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,6 +24,7 @@ import { startEventStream, STREAM_OUTPUT_THROTTLE_MS, STREAM_POLL_INTERVAL_MS } 
 import { answerWith, cleanTestEnv, fakeHttpServer, fakeLaunch, fakeSpawn, makeWorkspace, seedOwner, sink, tmpDir } from './helpers.js';
 
 const CREWBOSS_BIN = fileURLToPath(new URL('../bin/crewboss.js', import.meta.url));
+const SUBPROCESS_AVAILABLE = spawnSync(process.execPath, ['-e', ''], { encoding: 'utf8' }).error?.code !== 'EPERM';
 
 const RUN_DIR = '/run';
 const WORK_DIR = '/work';
@@ -876,6 +877,7 @@ function waitForChildExit(child, timeoutMs = 8000) {
 }
 
 test('real integration: run_stop kills a fake runner child started from a non-leader shell group and finishes run cleanly', async (t) => {
+  if (!SUBPROCESS_AVAILABLE) return t.skip('this environment forbids test subprocesses');
   const ws = makeWorkspace();
   const binDir = tmpDir();
   writeFakeRunnerScript(binDir, 'claude');
@@ -948,6 +950,7 @@ test('real integration: run_stop kills a fake runner child started from a non-le
 });
 
 test('real integration: run_stop escalates SIGINT -> SIGTERM -> SIGKILL when fake runner ignores SIGINT and SIGTERM', async (t) => {
+  if (!SUBPROCESS_AVAILABLE) return t.skip('this environment forbids test subprocesses');
   const ws = makeWorkspace();
   const binDir = tmpDir();
   writeFakeRunnerScript(binDir, 'claude', { ignoreSignals: ['SIGINT', 'SIGTERM'] });
@@ -990,6 +993,7 @@ test('real integration: run_stop escalates SIGINT -> SIGTERM -> SIGKILL when fak
 });
 
 test('real integration: killing parent crewboss process kills its detached runner child group', async (t) => {
+  if (!SUBPROCESS_AVAILABLE) return t.skip('this environment forbids test subprocesses');
   const ws = makeWorkspace();
   const binDir = tmpDir();
   writeFakeRunnerScript(binDir, 'claude');
