@@ -361,7 +361,7 @@ test('say to a finished run resumes the same session end-to-end with a fake runn
   // 2. Call `say` on that finished run and capture the detached command it spawns.
   const spawned = [];
   const spawn = (_cmd, args) => { spawned.push(args); return { pid: 8080, unref() {} }; };
-  const reply = executeOperation('say', { run_id: firstRun.id, message: 'Now fix the bug' }, {
+  const reply = await executeOperation('say', { run_id: firstRun.id, message: 'Now fix the bug' }, {
     config, store, spawn, env: {}, nowIso: '2026-12-13T10:05:00.000Z',
   });
   assert.equal(reply.continued, true);
@@ -386,7 +386,7 @@ test('say to a finished run resumes the same session end-to-end with a fake runn
 
   // 4. When the runner does not support resume, `say` starts a new run with a transcript summary.
   const spawnedFallback = [];
-  const nonResumeReply = executeOperation('say', { run_id: firstRun.id, message: 'Retry without resume' }, {
+  const nonResumeReply = await executeOperation('say', { run_id: firstRun.id, message: 'Retry without resume' }, {
     config,
     store,
     spawn: (_cmd, args) => { spawnedFallback.push(args); return { pid: 8081, unref() {} }; },

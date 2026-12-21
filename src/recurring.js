@@ -806,8 +806,8 @@ export function spawnMemberRun(config, memberRef, { dryRun = false, spawn = node
 // ---- Messaging -------------------------------------------------------------------------
 
 /** A user message starting with RULE:/PREFERENCE:/APPROVED:/DENIED: is also stored right away as a durable note, so it is always injected even before the agent's next round. */
-function captureRuleFromMessage(db, scope, text, now) {
-  if (isDurableNote(text)) db.addMemory({ scope, text, author: 'user' });
+function captureRuleFromMessage(db, scope, text) {
+  return isDurableNote(text) ? db.addMemory({ scope, text, author: 'user' }) : null;
 }
 
 export function sayToTask(config, db, taskId, text, { now = new Date().toISOString(), author = undefined, env = process.env } = {}) {
@@ -815,11 +815,12 @@ export function sayToTask(config, db, taskId, text, { now = new Date().toISOStri
   if (!task) throw new Error(`task not found: ${taskId}`);
   if (!isRecurringTask(task)) throw new Error(`task ${task.id} is not a recurring task`);
   const validated = validateMessage(text);
-  captureRuleFromMessage(db, task.member_id ? `member:${task.member_id}` : `task:${task.id}`, validated, now);
-  return db.deliver('task', task.id, {
+  const saved = captureRuleFromMessage(db, task.member_id ? `member:${task.member_id}` : `task:${task.id}`, validated);
+  const deliver = () => db.deliver('task', task.id, {
     direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author),
     origin: env.CREWBOSS_RUN_ID ? 'agent' : 'user', at: now,
   });
+  return saved?.then ? saved.then(deliver) : deliver();
 }
 
 export function sayToMember(config, db, memberIdOrName, text, { now = new Date().toISOString(), author = undefined, env = process.env } = {}) {
@@ -829,11 +830,12 @@ export function sayToMember(config, db, memberIdOrName, text, { now = new Date()
   const team = member.lead && member.team_id ? db.getTeam(member.team_id) : null;
   const ownerKind = team ? 'team' : 'member';
   const ownerId = team?.id ?? member.id;
-  captureRuleFromMessage(db, team ? `team:${team.id}` : `member:${member.id}`, validated, now);
-  return db.deliver(ownerKind, ownerId, {
+  const saved = captureRuleFromMessage(db, team ? `team:${team.id}` : `member:${member.id}`, validated);
+  const deliver = () => db.deliver(ownerKind, ownerId, {
     direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author),
     origin: env.CREWBOSS_RUN_ID ? 'agent' : 'user', at: now,
   });
+  return saved?.then ? saved.then(deliver) : deliver();
 }
 
 export function sayToTeam(config, db, teamId, text, {
@@ -842,14 +844,17 @@ export function sayToTeam(config, db, teamId, text, {
   const team = db.getTeam(teamId);
   if (!team) throw new Error(`team not found: ${teamId}`);
   const validated = validateMessage(text);
-  captureRuleFromMessage(db, `team:${team.id}`, validated, now);
-  const message = db.deliver('team', team.id, {
-    direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author),
-    origin: env.CREWBOSS_RUN_ID ? 'agent' : 'user', at: now,
-  });
-  if (!team.paused_at && !isLockHeld(path.join(config.logsDir, 'teams', `${team.id}.lock`), lock)) {
-    if (spawnTeam) spawnTeam(config, team.id, false);
-    else spawnTeamRun(config, team.id, { spawn, env });
-  }
-  return message;
+  const saved = captureRuleFromMessage(db, `team:${team.id}`, validated);
+  const deliver = () => {
+    const message = db.deliver('team', team.id, {
+      direction: 'in', kind: 'message', text: validated, author: validateMessageAuthor(author),
+      origin: env.CREWBOSS_RUN_ID ? 'agent' : 'user', at: now,
+    });
+    if (!team.paused_at && !isLockHeld(path.join(config.logsDir, 'teams', `${team.id}.lock`), lock)) {
+      if (spawnTeam) spawnTeam(config, team.id, false);
+      else spawnTeamRun(config, team.id, { spawn, env });
+    }
+    return message;
+  };
+  return saved?.then ? saved.then(deliver) : deliver();
 }

@@ -1,0 +1,13 @@
+setInterval(() => {}, 60_000);
+let buffer = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  const messages = buffer.split('\n');
+  buffer = messages.pop();
+  for (const line of messages) {
+    if (!line) continue;
+    const { id } = JSON.parse(line);
+  process.stdout.write(`${JSON.stringify({ id, error: 'test provider failure' })}\n`);
+  }
+});

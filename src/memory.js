@@ -49,18 +49,30 @@ export const taskReportScopes = (task) => [
  * Durable notes (RULE:, PREFERENCE:, APPROVED:, DENIED:) are always included
  * first, ahead of other notes, so they survive both the byte and recent-note caps.
  */
-export function memorySection(store, scopes, maxBytes = DEFAULT_MEMORY_MAX_BYTES) {
+export function memorySection(store, scopes, maxBytes = DEFAULT_MEMORY_MAX_BYTES, { onError = (err) => process.stderr.write(`crewboss: could not load memory: ${err.message}\n`) } = {}) {
   const lines = [];
   let used = 0;
   let dropped = false;
-  const durable = store.listDurableMemory({ scopes });
-  const normal = maxBytes ? store.listMemory({ scopes, limit: PROMPT_CANDIDATES }).filter((note) => !isDurableNote(note.text)) : [];
-  for (const note of [...durable, ...normal]) {
-    const line = `- [${note.scope}] ${note.text.replace(/\s*\n\s*/g, ' ')}`;
-    const size = Buffer.byteLength(`${line}\n`, 'utf8');
-    if (!isDurableNote(note.text) && used + size > maxBytes) { dropped = true; break; }
-    lines.push(line);
-    used += size;
+  const render = (durable, normal) => {
+    for (const note of [...durable, ...normal]) {
+      const line = `- [${note.scope}] ${note.text.replace(/\s*\n\s*/g, ' ')}`;
+      const size = Buffer.byteLength(`${line}\n`, 'utf8');
+      if (!isDurableNote(note.text) && used + size > maxBytes) { dropped = true; break; }
+      lines.push(line);
+      used += size;
+    }
+    return lines.length || dropped ? `# Memory\n\n${lines.length ? `${lines.join('\n')}\n` : ''}${dropped ? `${OVER_LIMIT_HINT}\n` : ''}` : '';
+  };
+  try {
+    const durableResult = store.listDurableMemory({ scopes });
+    const normalResult = maxBytes ? store.listMemory({ scopes, limit: PROMPT_CANDIDATES }) : [];
+    if (durableResult?.then || normalResult?.then) {
+      return Promise.all([durableResult, normalResult]).then(([durable, normal]) => render(durable, normal.filter((note) => !isDurableNote(note.text))))
+        .catch((err) => { onError(err); return ''; });
+    }
+    return render(durableResult, normalResult.filter((note) => !isDurableNote(note.text)));
+  } catch (err) {
+    onError(err);
+    return '';
   }
-  return lines.length || dropped ? `# Memory\n\n${lines.length ? `${lines.join('\n')}\n` : ''}${dropped ? `${OVER_LIMIT_HINT}\n` : ''}` : '';
 }

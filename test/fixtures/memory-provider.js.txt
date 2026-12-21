@@ -1,0 +1,38 @@
+const notes = [];
+let nextId = 1;
+const durable = (text) => /^(RULE:|PREFERENCE:|APPROVED:|DENIED:)/.test(text);
+const scopesMatch = (note, scopes) => scopes === null || scopes.includes(note.scope);
+setInterval(() => {}, 60_000);
+
+let buffer = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  const messages = buffer.split('\n');
+  buffer = messages.pop();
+  for (const line of messages) {
+    if (!line) continue;
+  let request;
+  try {
+    request = JSON.parse(line);
+    const { id, op, input = {} } = request;
+    let result;
+    if (op === 'add') {
+      const now = new Date().toISOString();
+      result = { id: `fake-${nextId++}`, scope: input.scope, text: input.text, author: input.author ?? '', created_at: now, updated_at: now };
+      notes.unshift(result);
+    } else if (op === 'get') result = notes.find((note) => note.id === input.id) ?? null;
+    else if (op === 'list') result = notes.filter((note) => scopesMatch(note, input.scopes)).slice(0, input.limit);
+    else if (op === 'list_durable') result = notes.filter((note) => scopesMatch(note, input.scopes) && durable(note.text));
+    else if (op === 'search') result = notes.filter((note) => scopesMatch(note, input.scopes) && input.query.toLowerCase().split(/\s+/).every((word) => note.text.toLowerCase().includes(word))).slice(0, input.limit);
+    else if (op === 'remove') {
+      const index = notes.findIndex((note) => note.id === input.id);
+      result = index >= 0;
+      if (result) notes.splice(index, 1);
+    } else throw new Error(`unsupported: ${op}`);
+    process.stdout.write(`${JSON.stringify({ id, result })}\n`);
+  } catch (error) {
+    process.stdout.write(`${JSON.stringify({ id: request?.id, error: error.message })}\n`);
+  }
+  }
+});

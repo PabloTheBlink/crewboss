@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+
+import { loadConfig } from '../src/config.js';
+import { memorySection } from '../src/memory.js';
+import { withMemoryStore } from '../src/memory-store.js';
+import { makeWorkspace } from './helpers.js';
+
+function providerWorkspace({ source = 'memory-provider.js', providers = ['alpha'] } = {}) {
+  const mods = Object.fromEntries(providers.map((name) => [name, { memory: name === 'alpha' }]));
+  const ws = makeWorkspace({ mods });
+  for (const name of providers) {
+    const dir = path.join(ws.root, '.crewboss/mods', name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(new URL(`./fixtures/${source}.txt`, import.meta.url), path.join(dir, 'memory.js'));
+    fs.writeFileSync(path.join(dir, 'crewboss-mod.json'), JSON.stringify({
+      name, memory: { command: ['node', './memory.js'], description: 'Test memory provider' },
+    }));
+  }
+  return { ...ws, config: loadConfig(ws.configPath) };
+}
+
+function fakeSpawn({ fail = false } = {}) {
+  const notes = [];
+  let nextId = 1;
+  return () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.killed = false;
+    child.exitCode = null;
+    child.kill = () => { child.killed = true; child.exitCode = 0; child.emit('close', 0, null); };
+    let input = '';
+    child.stdin.on('data', (chunk) => {
+      input += chunk;
+      const lines = input.split('\n');
+      input = lines.pop();
+      for (const line of lines) {
+        const { id, op, input: args } = JSON.parse(line);
+        let result;
+        if (fail) child.stdout.write(`${JSON.stringify({ id, error: 'test provider failure' })}\n`);
+        else if (op === 'add') {
+          const now = '2026-01-01T00:00:00.000Z';
+          result = { id: `fake-${nextId++}`, ...args, created_at: now, updated_at: now };
+          notes.unshift(result);
+        } else if (op === 'get') result = notes.find((note) => note.id === args.id) ?? null;
+        else if (op === 'list') result = notes.filter((note) => args.scopes === null || args.scopes.includes(note.scope)).slice(0, args.limit);
+        else if (op === 'list_durable') result = notes.filter((note) => (args.scopes === null || args.scopes.includes(note.scope)) && /^(RULE:|PREFERENCE:|APPROVED:|DENIED:)/.test(note.text));
+        else if (op === 'search') result = notes.filter((note) => (args.scopes === null || args.scopes.includes(note.scope)) && args.query.toLowerCase().split(/\s+/).every((word) => note.text.toLowerCase().includes(word))).slice(0, args.limit);
+        else if (op === 'remove') { const index = notes.findIndex((note) => note.id === args.id); result = index >= 0; if (result) notes.splice(index, 1); }
+        child.stdout.write(`${JSON.stringify({ id, result })}\n`);
+      }
+    });
+    return child;
+  };
+}
+
+test('memory provider implements add, scopes, durable list, search, remove, and prompt building', async () => {
+  const ws = providerWorkspace();
+  const store = withMemoryStore({}, ws.config, { spawn: fakeSpawn() });
+  const ordinary = await store.addMemory({ scope: 'persona:dev', text: 'Keep deploy notes', author: 'ana' });
+  const durable = await store.addMemory({ scope: 'global', text: 'RULE: verify the rollout', author: 'ops' });
+  assert.equal(ordinary.id, 'fake-1');
+  assert.equal(typeof ordinary.id, 'string');
+  assert.deepEqual((await store.listMemory({ scopes: ['persona:dev'] })).map((note) => note.text), ['Keep deploy notes']);
+  assert.deepEqual((await store.listDurableMemory({ scopes: ['global'] })).map((note) => note.id), [durable.id]);
+  assert.deepEqual((await store.searchMemory('deploy notes', { scopes: ['persona:dev'] })).map((note) => note.id), [ordinary.id]);
+  assert.match(await memorySection(store, ['global', 'persona:dev']), /RULE: verify the rollout/);
+  assert.deepEqual(await store.getMemory(ordinary.id), ordinary);
+  assert.equal(await store.removeMemory(ordinary.id), true);
+  assert.equal(await store.getMemory(ordinary.id), null);
+  store.closeMemoryProvider();
+});
+
+test('provider failure omits memory from prompt and leaves writes as visible errors', async () => {
+  const ws = providerWorkspace({ source: 'memory-provider-fail.js' });
+  const store = withMemoryStore({}, ws.config, { spawn: fakeSpawn({ fail: true }) });
+  const errors = [];
+  assert.equal(await memorySection(store, ['global'], 8192, { onError: (error) => errors.push(error.message) }), '');
+  assert.match(errors[0], /test provider failure/);
+  await assert.rejects(store.addMemory({ scope: 'global', text: 'visible failure' }), /test provider failure/);
+});
+
+test('manifest validates provider shape and permits only one activated memory provider', () => {
+  const ws = providerWorkspace({ providers: ['alpha', 'beta'] });
+  const cfg = JSON.parse(fs.readFileSync(ws.configPath, 'utf8'));
+  cfg.mods.beta.memory = true;
+  fs.writeFileSync(ws.configPath, JSON.stringify(cfg));
+  assert.throws(() => loadConfig(ws.configPath), /only one memory provider/);
+
+  const manifestPath = path.join(ws.root, '.crewboss/mods/alpha/crewboss-mod.json');
+  const original = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  for (const memory of [null, {}, { command: [], description: 'bad' }, { command: ['node', './missing.js'], description: 'bad' },
+    { command: ['node', './memory.js'], description: 'ok', extra: true }]) {
+    fs.writeFileSync(manifestPath, JSON.stringify({ ...original, memory }));
+    assert.throws(() => loadConfig(ws.configPath), /memory/);
+  }
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...original, memory: undefined }));
+  cfg.mods.beta.memory = false;
+  cfg.mods.alpha.memory = true;
+  fs.writeFileSync(ws.configPath, JSON.stringify(cfg));
+  assert.throws(() => loadConfig(ws.configPath), /manifest has no memory provider/);
+});

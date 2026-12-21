@@ -195,21 +195,23 @@ export function exportTeam(config, db, team, { dir = null, withMemory = false } 
   fs.writeFileSync(path.join(targetDir, 'crewboss-mod.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
   let memoryNotes = 0;
+  let pendingMemory = null;
   if (withMemory) {
-    const notes = [];
-    for (const n of db.listMemory({ scopes: [`team:${team.id}`], limit: 100_000 })) {
-      notes.push({ owner: 'team', text: n.text, author: n.author, created_at: n.created_at });
-    }
-    for (const member of members) {
-      for (const n of db.listMemory({ scopes: [`member:${member.id}`], limit: 100_000 })) {
-        notes.push({ owner: 'member', member: member.name, text: n.text, author: n.author, created_at: n.created_at });
+    const finishMemory = (groups) => {
+      const notes = groups[0].map((n) => ({ owner: 'team', text: n.text, author: n.author, created_at: n.created_at }));
+      for (let i = 0; i < members.length; i++) {
+        notes.push(...groups[i + 1].map((n) => ({ owner: 'member', member: members[i].name, text: n.text, author: n.author, created_at: n.created_at })));
       }
-    }
-    fs.writeFileSync(path.join(targetDir, 'memory.json'), `${JSON.stringify(notes, null, 2)}\n`, 'utf8');
-    memoryNotes = notes.length;
+      fs.writeFileSync(path.join(targetDir, 'memory.json'), `${JSON.stringify(notes, null, 2)}\n`, 'utf8');
+      memoryNotes = notes.length;
+    };
+    const reads = [db.listMemory({ scopes: [`team:${team.id}`], limit: 100_000 }),
+      ...members.map((member) => db.listMemory({ scopes: [`member:${member.id}`], limit: 100_000 }))];
+    if (reads.some((read) => read?.then)) pendingMemory = Promise.all(reads).then(finishMemory);
+    else finishMemory(reads);
   }
 
-  return {
+  const result = {
     dir: targetDir,
     team: team.name,
     members: members.length,
@@ -218,6 +220,7 @@ export function exportTeam(config, db, team, { dir = null, withMemory = false } 
     watches: watches.length,
     memoryNotes,
   };
+  return pendingMemory ? pendingMemory.then(() => ({ ...result, memoryNotes })) : result;
 }
 
 /** Create a team, its members, roles, skills, recurring tasks, watches, and optional memory from an exported folder. */
@@ -416,6 +419,7 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
   });
 
   let memoryNotes = 0;
+  const pendingMemory = [];
   const memoryPath = path.join(sourceDir, 'memory.json');
   if (isFile(memoryPath)) {
     let notes = [];
@@ -424,17 +428,17 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
       for (const n of notes) {
         if (!n || typeof n.text !== 'string') continue;
         if (n.owner === 'team') {
-          db.addMemory({ scope: `team:${team.id}`, text: n.text, author: n.author ?? '' });
+          pendingMemory.push(db.addMemory({ scope: `team:${team.id}`, text: n.text, author: n.author ?? '' }));
           memoryNotes += 1;
         } else if (n.owner === 'member' && memberByName.has(n.member)) {
-          db.addMemory({ scope: `member:${memberByName.get(n.member).id}`, text: n.text, author: n.author ?? '' });
+          pendingMemory.push(db.addMemory({ scope: `member:${memberByName.get(n.member).id}`, text: n.text, author: n.author ?? '' }));
           memoryNotes += 1;
         }
       }
     }
   }
 
-  return {
+  const result = {
     team: db.getTeam(team.id),
     members: memberByName.size,
     skills: skillNames.size,
@@ -442,4 +446,5 @@ export function importTeam(config, db, dir, { rename = false, dryRun = false, no
     watches: createdWatches.length,
     memoryNotes,
   };
+  return pendingMemory.some((pending) => pending?.then) ? Promise.all(pendingMemory).then(() => result) : result;
 }

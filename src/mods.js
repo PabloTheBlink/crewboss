@@ -7,6 +7,7 @@ import { NAME_RE, validateModManifest } from './config.js';
 import { importTeam } from './export.js';
 import { isDir, isFile } from './fsutil.js';
 import { acquireLock } from './lock.js';
+import { withMemoryStore } from './memory-store.js';
 import { openStore } from './store.js';
 
 const SHA = /^[0-9a-f]{40}$/i;
@@ -87,10 +88,10 @@ function writeMods(file, mods) {
 
 function manifestAt(dir) { return readData(path.join(dir, 'crewboss-mod.json')); }
 
-function importExportedTeam(config, dir, { dryRun = false } = {}) {
+async function importExportedTeam(config, dir, { dryRun = false } = {}) {
   if (!isFile(path.join(dir, 'team.json'))) return null;
   const store = openStore(config.root);
-  try { return importTeam(config, store, dir, { dryRun }); }
+  try { return await importTeam(config, withMemoryStore(store, config), dir, { dryRun }); }
   finally { store.close(); }
 }
 
@@ -142,6 +143,7 @@ function summary(dir, manifest, sha, source) {
     })),
     services: (manifest.services ?? []).map((s) => ({ name: s.name, description: s.description ?? '', command: s.command, runsCommands: true })),
     channels: (manifest.channels ?? []).map((c) => ({ name: c.name, description: c.description ?? '', command: c.command, runsCommands: true })),
+    memory: manifest.memory ?? null,
     ui: manifest.ui ?? null,
   };
 }
@@ -314,11 +316,11 @@ export function addMod(config, { source, ref, confirm = false }, {
       if (Object.hasOwn(mods, name) || fs.existsSync(target)) throw new Error(`mod ${name} is already installed; use mod update`);
       const review = summary(temp, manifest, sha, source);
       if (!confirm) return { status: 'plan', review };
-      importExportedTeam(config, temp, { dryRun: true });
+      await importExportedTeam(config, temp, { dryRun: true });
       fs.renameSync(temp, target);
       try { writeMods(config.path, { ...mods, [name]: { source, commit: sha } }); }
       catch (err) { fs.renameSync(target, temp); throw err; }
-      const team = importExportedTeam(config, target);
+      const team = await importExportedTeam(config, target);
       return { status: 'installed', ...review, review, ...(team ? { team: team.team.name } : {}) };
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   });
@@ -386,6 +388,7 @@ export function removeMod(config, { name, confirm = false }, { lock } = {}) {
     if (mods[name].tasks?.length) throw new Error(`mod ${name} has enabled tasks; remove mods.${name}.tasks first`);
     if (mods[name].services?.length) throw new Error(`mod ${name} has enabled services; remove mods.${name}.services first`);
     if (mods[name].channels?.length) throw new Error(`mod ${name} has enabled channels; remove mods.${name}.channels first`);
+    if (mods[name].memory === true) throw new Error(`mod ${name} has enabled memory; disable mods.${name}.memory first`);
     const dir = path.join(base, name);
     if (!confirm) {
       return {

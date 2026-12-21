@@ -91,7 +91,7 @@ test('mod add expands github source and pins the full commit', async () => {
   assert.equal(result.code, 0);
   assert.equal(f.calls[0].args[2], 'https://github.com/owner/repo.git');
   assert.deepEqual(config(f).mods.alpha, { source: 'github:owner/repo', commit: OLD });
-  assert.match(result.out, /Tasks, services, and channels are disabled/);
+  assert.match(result.out, /Tasks, services, channels, and memory providers are disabled/);
 });
 
 test('mod add accepts HTTPS and local path sources', async () => {

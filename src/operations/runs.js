@@ -247,7 +247,7 @@ function modelArgForRun(run) {
 }
 
 /** Continue a finished run: resume the same runner session when supported, else start a new run with a transcript summary. */
-function continueFinishedRun(ctx, run, message) {
+async function continueFinishedRun(ctx, run, message) {
   const { config, store, spawn, env = process.env } = ctx;
   const lookupRunner = ctx.getRunner ?? runners.getRunner;
   const runner = run.tool && runners.TOOLS.has(run.tool) ? lookupRunner(run.tool) : null;
@@ -255,7 +255,7 @@ function continueFinishedRun(ctx, run, message) {
 
   if (run.kind === 'team' && run.team_id) {
     if (canResume) store.setTeamSession(run.team_id, run.session_id, ctx.nowIso);
-    const delivered = sayToTeam(config, store, run.team_id, message, {
+    const delivered = await sayToTeam(config, store, run.team_id, message, {
       now: ctx.nowIso, spawnTeam: ctx.spawnTeam, spawn, env, lock: ctx.lock,
     });
     return {
@@ -269,7 +269,7 @@ function continueFinishedRun(ctx, run, message) {
   }
   if (run.kind === 'task' && run.task_id) {
     if (canResume) store.setTaskSession(run.task_id, run.session_id, ctx.nowIso);
-    const delivered = sayToTask(config, store, run.task_id, message, { now: ctx.nowIso, env });
+    const delivered = await sayToTask(config, store, run.task_id, message, { now: ctx.nowIso, env });
     return {
       continued: true,
       owner_kind: 'task',
@@ -280,7 +280,7 @@ function continueFinishedRun(ctx, run, message) {
     };
   }
   if (run.kind === 'member' && run.member_id) {
-    const delivered = sayToMember(config, store, run.member_id, message, {
+    const delivered = await sayToMember(config, store, run.member_id, message, {
       now: ctx.nowIso, spawnTeam: ctx.spawnTeam, spawn, env, lock: ctx.lock,
     });
     return {
@@ -822,12 +822,12 @@ export const RUN_OPERATIONS = [
         ? `continued run ${event.run_id}${event.continued_run_id ? ` -> run #${event.continued_run_id}` : ''}${event.resumed_session ? ` (resumed session ${event.session_id})` : ''} (event #${event.id})\n`
         : `sent to run ${event.run_id} (event #${event.id})\n`),
     },
-    handler(ctx, a) {
+    async handler(ctx, a) {
       const { config, store, stderr } = ctx;
       const run = store.getRun(a.run_id);
       if (!run) throw notFound(`run not found: ${a.run_id}`);
       let warning = null;
-      const result = sayToRun(store, run, a.message.trim(), {
+      const result = await sayToRun(store, run, a.message.trim(), {
         remember: a.remember !== false && config.rememberAnswers,
         memoryMaxBytes: config.memoryMaxBytes,
         origin: ctx.env?.CREWBOSS_RUN_ID ? 'agent' : 'user',
@@ -836,7 +836,7 @@ export const RUN_OPERATIONS = [
       });
       const base = { ...eventViews(store, [result])[0], ...(warning ? { warning } : {}) };
       if (run.status === 'running') return base;
-      const continuation = continueFinishedRun(ctx, run, a.message.trim());
+      const continuation = await continueFinishedRun(ctx, run, a.message.trim());
       return { ...base, ...continuation };
     },
   },

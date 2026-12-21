@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Mods can provide the workspace memory store through a validated long-running JSON-lines process; SQLite remains the default. The shared async interface covers add, get, list, durable list, search, and remove, with opaque IDs and prompt fallback when provider reads fail.
+- Added `crewboss memory get <id>` and documented the provider protocol and configuration in the README and CLAUDE.md.
+
 ## [1.1.0] - 2026-12-14
 
 ### Changed

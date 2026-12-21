@@ -438,7 +438,7 @@ test('agent --member uses member role, tier, mode, and memory, stores member_id,
   const activeRunId = f.db.startRun({ kind: 'agent', name: 'Bob', memberId: bob.id });
   f.db.deliver('run', activeRunId, { direction: 'out', kind: 'question', text: 'Use staging?' });
   const activeRun = f.db.getRun(activeRunId);
-  const reply = sayToRun(f.db, activeRun, 'Yes, use staging');
+  const reply = await sayToRun(f.db, activeRun, 'Yes, use staging');
   assert.equal(reply.remembered, true);
   assert.ok(f.db.listMemory({ scopes: [`member:${bob.id}`] }).some((n) => n.text === 'Q: Use staging? A: Yes, use staging'));
   assert.equal(f.db.listMemory({ scopes: ['persona:dev'] }).length, 0);

@@ -8,6 +8,7 @@ import { CONFIG_OPERATIONS } from './operations/config.js';
 import { TEAM_OPERATIONS } from './operations/teams.js';
 import { MEMBER_OPERATIONS } from './operations/members.js';
 import { MEMORY_OPERATIONS } from './operations/memory.js';
+import { withMemoryStore } from './memory-store.js';
 import { MOD_OPERATIONS } from './operations/mods.js';
 import { PROPOSAL_OPERATIONS } from './operations/proposals.js';
 import { RUN_OPERATIONS } from './operations/runs.js';
@@ -104,7 +105,7 @@ export function executeScheduledOperation(mcpName, input, ctx, triggerScheduler 
 export function serveOperationContext(ctx, extra = {}) {
   const now = new Date(ctx.clock?.() ?? Date.now());
   return {
-    config: ctx.config, store: ctx.store,
+    config: ctx.config, store: ctx.store ? withMemoryStore(ctx.store, ctx.config, { env: ctx.env ?? process.env }) : ctx.store,
     cwd: ctx.cwd ?? ctx.config?.root,
     syncExtensions: ctx.syncExtensions, syncSpawn: ctx.syncSpawn, syncKill: ctx.syncKill,
     taskCache: ctx.taskCache, spawn: ctx.spawn ?? nodeSpawn,

@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml/badge.svg)](https://github.com/PabloTheBlink/crewboss/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/crewboss)](https://www.npmjs.com/package/crewboss) [![License: MIT](https://img.shields.io/github/license/PabloTheBlink/crewboss)](#license)
 
-crewboss is a self-hosted, zero-dependency orchestrator that turns the AI coding CLIs you already have (`claude`, `codex`, `opencode`, `agy`) into a personal assistant and a team of agents you can talk to from a built-in web panel or a chat channel, with persistent memory, recurring schedules, human approvals, and token/cost tracking in a single local SQLite store.
+crewboss is a self-hosted, zero-dependency orchestrator that turns the AI coding CLIs you already have (`claude`, `codex`, `opencode`, `agy`) into a personal assistant and a team of agents you can talk to from a built-in web panel or a chat channel, with persistent memory, recurring schedules, human approvals, and token/cost tracking.
 
 ## Requirements
 
@@ -76,6 +76,10 @@ Open the printed URL in your browser and start talking to **Assistant** in **Con
 - **Shifts** — a work round where a member reads its inbox, picks the highest-priority open or due task, runs the cheapest available model in its tier (with startup fallback), logs output, updates memory, and posts results.
 - **Watches** — cheap read-only shell commands run on an interval (`crewboss watch add`); when output changes they wake the team lead with the diff. One watch per team can be marked `--metric` as the team's headline KPI.
 - **Memory and durable rules** — scoped notes (`global`, `team:<id>`, `member:<id>`, `persona:<name>`, `project:<id>`, `task:<id>`) injected into prompts up to `memory_max_bytes`. Notes or user messages starting with `RULE:`, `PREFERENCE:`, `APPROVED:`, or `DENIED:` are durable rules and are always injected ahead of ordinary notes.
+
+## Memory
+
+Memory uses the workspace SQLite store by default. A trusted mod can provide an alternate store; see [Memory provider mods](#memory-provider-mods). Both stores support the same async operations, and note IDs are opaque strings (SQLite IDs continue to look numeric).
 - **Personas** — Markdown files in `agents/` (or mods) with YAML front matter (`name`, `size`, `mode`, `dir`, `skills`, `allowed_tools`, `disallowed_tools`, `approval`) and an instruction body.
 - **Skills** — folders `<skills_dir>/<name>/SKILL.md` (with front matter `name` matching the folder and a `description`) plus optional supporting files. Prompts inject a progressive-disclosure `# Skills` index (name, description, absolute path) without inlining bodies. Inspect them with `crewboss skill list` and `crewboss skill show <name>`.
 
@@ -143,6 +147,7 @@ A mod is a Git repository installed under `.crewboss/mods/<name>/` with a `crewb
 - `tasks` — recurring task definitions (activated via `mods.<mod>.tasks`).
 - `services` — long-running background commands supervised by `serve` (`mods.<mod>.services`).
 - `channels` — two-way chat bridges supervised by `serve` (`mods.<mod>.channels`).
+- `memory` — optional memory provider process (`mods.<mod>.memory: true`). Only one provider can be active; SQLite remains the default.
 - `ui` — static web folder with `index.html`, mounted at `/mods/<mod>/` inside the panel (`mods.<mod>.ui: true`).
 
 Manage mods from CLI (or the panel's **Mods** page):
@@ -166,6 +171,7 @@ crewboss mod install
   "channels": [
     { "name": "bot", "description": "Chat bot bridge", "command": ["node", "./bot.js"] }
   ],
+  "memory": { "command": ["node", "./memory.js"], "description": "Shared workspace memory" },
   "ui": "web"
 }
 ```
@@ -179,6 +185,7 @@ Activate only what you want in `crewboss.json`:
       "source": "https://github.com/example/crewboss-my-chat",
       "commit": "<40-char-sha>",
       "channels": ["bot"],
+      "memory": true,
       "ui": true
     }
   }
@@ -193,6 +200,19 @@ Activate only what you want in `crewboss.json`:
 - **channel → core**: `{"type":"message","id":1,"from":{"id":"<sender-id>","name":"<display>"},"text":"...","reply_to":null,"target":{"team":"Assistant"}}` or `{"type":"call","id":2,"from":{...},"operation":"<mcp_name>","input":{...}}` (reply `{"type":"result","id":...,"result":...}` or `"error"`).
 
 Every inbound `message` and `call` must include `from: {id, name}`; map senders with `crewboss user identity-add <user> <mod>-<channel>:<sender-id>`. See [Canales de mods in CLAUDE.md](CLAUDE.md#canales-de-mods) for the full protocol.
+
+### Memory provider mods
+
+Declare `memory` in `crewboss-mod.json` as `{ "command": ["node", "./memory.js"], "description": "..." }` and activate it with `mods.<mod>.memory: true`. The command runs without a shell from the workspace root with `CREWBOSS_CONFIG`, `CREWBOSS_MOD_DIR`, and the inherited process environment. Stderr is appended to `<logs_dir>/mods/<mod>-memory.log`. The provider starts on the first memory request and restarts on a later request after it exits. Each request has a 10 second timeout. A read failure omits the prompt memory section and is logged; a write failure is returned to the caller.
+
+Stdin and stdout use one JSON object per line. The provider is a long-running process and must reply once to each request, using the same numeric request `id`:
+
+```json
+{"id":1,"op":"add","input":{"scope":"global","text":"RULE: verify changes","author":"owner"}}
+{"id":1,"result":{"id":"opaque-note-id","scope":"global","text":"RULE: verify changes","author":"owner","created_at":"2026-01-01T00:00:00.000Z","updated_at":"2026-01-01T00:00:00.000Z"}}
+```
+
+Supported operations are `add` (`input` has `scope`, `text`, `author`), `get` (`id`), `list` (`scopes` or null, `limit`), `list_durable` (`scopes` or null), `search` (`query`, `scopes` or null, `limit`), and `remove` (`id`). Replies are `{"id":N,"result":...}`: a note or null for `get`, newest-first note arrays for both list operations and search, and a boolean for remove. Durable notes are those starting with `RULE:`, `PREFERENCE:`, `APPROVED:`, or `DENIED:`. Errors use `{"id":N,"error":"message"}`. Every note has `{id, scope, text, author, created_at, updated_at}`.
 
 ## Configuration, upgrading, and development
 

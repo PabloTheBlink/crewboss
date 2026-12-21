@@ -20,8 +20,8 @@ const TOP_LEVEL_KEYS = new Set([
 ]);
 const MAX_MEMORY_BYTES = 1_000_000;
 const CANDIDATE_KEYS = new Set(['tool', 'model', 'effort', 'paid', 'network']);
-const MOD_KEYS = new Set(['name', 'description', 'personas', 'skills', 'tasks', 'services', 'channels', 'ui']);
-const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'tasks', 'services', 'channels', 'ui']);
+const MOD_KEYS = new Set(['name', 'description', 'personas', 'skills', 'tasks', 'services', 'channels', 'ui', 'memory']);
+const MOD_CONFIG_KEYS = new Set(['source', 'commit', 'tasks', 'services', 'channels', 'ui', 'memory']);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v === undefined ? 'undefined' : JSON.stringify(v));
@@ -414,6 +414,7 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
   const serviceUnits = new Set();
   const channelNames = new Set();
   const names = new Set(tasks.map((task) => task.name));
+  let memoryProviders = 0;
   for (const [name, settings] of Object.entries(data)) {
     if (!NAME_RE.test(name)) throw new ConfigError(`invalid mod name: ${show(name)}`);
     if (!isObject(settings)) throw new ConfigError(`mod ${name}: settings must be an object`);
@@ -433,6 +434,8 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
       }
       return selected;
     };
+    if ('memory' in settings && typeof settings.memory !== 'boolean') throw new ConfigError(`mod ${name}: memory must be a boolean`);
+    if (settings.memory === true && ++memoryProviders > 1) throw new ConfigError('only one memory provider mod may be enabled at a time');
     const selected = selection('tasks');
     const selectedServices = selection('services');
     const selectedChannels = selection('channels');
@@ -442,7 +445,8 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
     if (!isDir(dir) || !isFile(manifestPath)) {
       throw new ConfigError(`mod ${name} is not installed at ${dir}; run \`crewboss mod install\``);
     }
-    const { manifest, personasDir, skillsDir, uiDir, declared, declaredServices, declaredChannels } = validateModManifest(dir, name);
+    const { manifest, personasDir, skillsDir, uiDir, memory, declared, declaredServices, declaredChannels } = validateModManifest(dir, name);
+    if (settings.memory === true && !memory) throw new ConfigError(`mod ${name}: manifest has no memory provider`);
     for (const item of selected) {
       const task = declared.find((entry) => entry.name === item);
       if (!task) throw new ConfigError(`mod ${name}: unknown task ${show(item)}`);
@@ -483,7 +487,8 @@ export function loadMods(data, root, workspaceTasks, { skipMods = false } = {}) 
         path: `/mods/${name}/`,
       });
     }
-    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, skillsDir, uiDir, uiEnabled, tasks: declared,
+    mods[name] = { name, dir, description: manifest.description ?? '', personasDir, skillsDir, uiDir, uiEnabled,
+      memory, memoryEnabled: settings.memory === true, tasks: declared,
       services: declaredServices, channels: declaredChannels, source: settings.source ?? null, commit: settings.commit ?? null };
   }
   return { mods, tasks, services, channels, uis };
@@ -504,6 +509,16 @@ export function validateModManifest(dir, name) {
   const personasDir = 'personas' in manifest ? insideMod(dir, manifest.personas, `mod ${name}: personas`, { directory: true }) : null;
   const skillsDir = 'skills' in manifest ? insideMod(dir, manifest.skills, `mod ${name}: skills`, { directory: true }) : null;
   const uiDir = 'ui' in manifest ? insideMod(dir, manifest.ui, `mod ${name}: ui`, { directory: true }) : null;
+  let memory = null;
+  if ('memory' in manifest) {
+    if (!isObject(manifest.memory)) throw new ConfigError(`mod ${name}: memory must be an object`);
+    const unknownMemory = unknownKeys(manifest.memory, new Set(['command', 'description']));
+    if (unknownMemory.length) throw new ConfigError(`mod ${name}: unknown memory keys: ${unknownMemory.join(', ')}`);
+    if (typeof manifest.memory.description !== 'string' || !manifest.memory.description.trim()) throw new ConfigError(`mod ${name}: memory description must be a nonempty string`);
+    const command = validateCommand(manifest.memory.command, `mod ${name}: memory`).map((arg) =>
+      arg.startsWith('./') ? insideMod(dir, arg, `mod ${name}: memory command`) : arg);
+    memory = { command, description: manifest.memory.description };
+  }
   if (uiDir) {
     const index = path.join(uiDir, 'index.html');
     if (!isFile(index) || !fs.realpathSync(index).startsWith(`${fs.realpathSync(uiDir)}${path.sep}`)) {
@@ -535,7 +550,7 @@ export function validateModManifest(dir, name) {
   };
   const declaredServices = declarations('services');
   const declaredChannels = declarations('channels');
-  return { manifest, personasDir, skillsDir, uiDir, declared, declaredServices, declaredChannels };
+  return { manifest, personasDir, skillsDir, uiDir, memory, declared, declaredServices, declaredChannels };
 }
 
 /**

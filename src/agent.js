@@ -12,6 +12,7 @@ import { executeRound, finishRound, skippedReasons } from './round.js';
 import * as runners from './runners/index.js';
 import { mergeApprovalPatterns } from './runners/patterns.js';
 import { openStore, storePath } from './store.js';
+import { withMemoryStore } from './memory-store.js';
 
 function printSkipped(stderr, header, skipped) {
   stderr.write(`${header}\n`);
@@ -53,7 +54,7 @@ export async function runAgent(config, personaName, task, {
   stdout = process.stdout,
   stderr = process.stderr,
 } = {}) {
-  const history = store ?? openStore(config.root);
+  const history = withMemoryStore(store ?? openStore(config.root), config);
   try {
     const memberRow = member ? history.getMember(member) : null;
     if (member && !memberRow) throw new Error(`member not found: ${member}`);
@@ -145,7 +146,7 @@ export async function runAgent(config, personaName, task, {
       startedMessage: task,
       env: (id) => runEnv(id, config),
       onNoCandidates: (skipped, errStream) => printSkipped(errStream, `No usable agent candidate in tier '${tier}':`, skipped),
-      prepare: ({ db, usable }) => {
+      prepare: async ({ db, usable }) => {
         if (resumeSession) {
           const sid = typeof resumeSession === 'string' ? resumeSession : resumeSession.id;
           const tool = (typeof resumeSession === 'object' ? resumeSession.tool : null) ?? forced?.tool ?? usable[0]?.tool ?? null;
@@ -156,7 +157,7 @@ export async function runAgent(config, personaName, task, {
         const scopes = memberRow
           ? ['global', `member:${memberRow.id}`, ...(memberRow.team_id ? [`team:${memberRow.team_id}`] : []), ...(effectivePersonaName ? [`persona:${persona.name}`] : [])]
           : agentScopes(persona.name);
-        const memory = memorySection(db, scopes, config.memoryMaxBytes);
+        const memory = await memorySection(db, scopes, config.memoryMaxBytes);
         const communication = communicationSection(config.preamble, { notify, claude: usable[0].tool === 'claude' });
         let prompt = buildPrompt(persona, task, config.root, config.preamble, memory, communication, runMode);
         if (attachment) prompt += `\n# Attachment\n\nRead the attached context file: ${attachment}\n`;

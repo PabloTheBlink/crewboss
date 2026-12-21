@@ -1,5 +1,5 @@
 /** Scoped memory note operations. */
-import { id, limit, notFound, parseIntParam, schema, scope, str, text } from './schema.js';
+import { isValidMemoryId, limit, memoryId, notFound, parseIntParam, schema, scope, str, text } from './schema.js';
 
 function formatNote(note) {
   return `#${note.id} [${note.scope}] ${note.text} (${note.author || 'anonymous'}, ${note.created_at})`;
@@ -33,6 +33,27 @@ export const MEMORY_OPERATIONS = [
       text: a.text,
       author: a.author ?? (ctx.actor?.authenticated ? ctx.actor.name : (ctx.env?.USER ?? '')),
     }),
+  },
+  {
+    name: 'memory.get',
+    mcp: 'memory_get',
+    group: 'memory',
+    description: 'Get one memory note by opaque ID.',
+    inputSchema: schema({ id: memoryId }, ['id']),
+    validate: (a) => { if (!isValidMemoryId(a.id)) throw new Error('id must be a nonempty opaque ID'); },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    http: {
+      method: 'GET',
+      path: '/api/memory/:id',
+      paramPatterns: { id: '[^/]+' },
+      input: ([noteId]) => ({ id: /^[0-9]+$/.test(noteId) ? parseIntParam(noteId, 'id') : noteId }),
+    },
+    cli: { words: 'memory get', positionals: ['id'], format: (note) => `${JSON.stringify(note, null, 2)}\n` },
+    async handler(ctx, a) {
+      const note = await ctx.store.getMemory(a.id);
+      if (!note) throw notFound(`memory note not found: ${a.id}`);
+      return note;
+    },
   },
   {
     name: 'memory.list',
@@ -96,21 +117,22 @@ export const MEMORY_OPERATIONS = [
     mcp: 'memory_remove',
     group: 'memory',
     description: 'Delete a memory note.',
-    inputSchema: schema({ id }, ['id']),
+    inputSchema: schema({ id: memoryId }, ['id']),
+    validate: (a) => { if (!isValidMemoryId(a.id)) throw new Error('id must be a positive integer or UUID'); },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'DELETE',
       path: '/api/memory/:id',
-      paramPatterns: { id: '[0-9]+' },
-      input: ([noteId]) => ({ id: parseIntParam(noteId, 'id') }),
+      paramPatterns: { id: '(?:[0-9]+|[0-9a-fA-F-]{36})' },
+      input: ([noteId]) => ({ id: /^[0-9]+$/.test(noteId) ? parseIntParam(noteId, 'id') : noteId }),
     },
     cli: {
       words: 'memory rm',
       positionals: ['id'],
       format: ({ id: noteId }) => `removed #${noteId}\n`,
     },
-    handler(ctx, a) {
-      if (!ctx.store.removeMemory(a.id)) throw notFound(`memory note not found: ${a.id}`);
+    async handler(ctx, a) {
+      if (!await ctx.store.removeMemory(a.id)) throw notFound(`memory note not found: ${a.id}`);
       return { id: a.id, removed: true };
     },
   },

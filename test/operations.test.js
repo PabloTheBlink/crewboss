@@ -11,7 +11,8 @@ import { openStore } from '../src/store.js';
 import { makeWorkspace, sink } from './helpers.js';
 
 function sampleUrl(http) {
-  return http.path.replace(/:([a-zA-Z0-9_]+)/g, (_, name) => (http.paramPatterns?.[name] === '[0-9]+' ? '42' : 'sample-id'));
+  return http.path.replace(/:([a-zA-Z0-9_]+)/g, (_, name) => (http.paramPatterns?.[name] === '[0-9]+' ? '42'
+    : http.paramPatterns?.[name]?.includes('36') ? '00000000-0000-4000-8000-000000000001' : 'sample-id'));
 }
 
 function route(routes, method, url) {
@@ -135,7 +136,7 @@ test('HTTP watch pause, resume, run and memory search routes close REST gaps', a
     assert.equal(route(routes, 'POST', `/api/watches/${watch.id}/resume`)([watch.id]).status, 'active');
     const ran = await route(routes, 'POST', `/api/watches/${watch.id}/run`)([watch.id]);
     assert.equal(ran.output, 'hi');
-    const found = route(routes, 'GET', '/api/memory/search')([], new URLSearchParams('q=haystack'));
+    const found = await route(routes, 'GET', '/api/memory/search')([], new URLSearchParams('q=haystack'));
     assert.deepEqual(found.map((row) => row.id), [note.id]);
   } finally { store.close(); }
 });

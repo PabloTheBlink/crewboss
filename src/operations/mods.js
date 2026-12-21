@@ -34,7 +34,7 @@ function formatModAdd(result, _input, ctx) {
   if (result.status === 'plan') return formatAddReview(result.review);
   if (result.status === 'cancelled') return 'Cancelled.\n';
   const review = result.review && !ctx?.alreadyReviewed ? formatAddReview(result.review) : '';
-  return `${review}Installed ${result.name} at ${result.commit}.${result.team ? ` Imported team ${result.team}.` : ''} Tasks, services, and channels are disabled. Enable them in mods.${result.name}.tasks, mods.${result.name}.services, or mods.${result.name}.channels in crewboss.json, then run crewboss install.\n`;
+  return `${review}Installed ${result.name} at ${result.commit}.${result.team ? ` Imported team ${result.team}.` : ''} Tasks, services, channels, and memory providers are disabled. Enable tasks, services, and channels in mods.${result.name}.tasks, mods.${result.name}.services, and mods.${result.name}.channels, or memory with mods.${result.name}.memory, then run crewboss install.\n`;
 }
 
 function formatModUpdate(result, _input, ctx) {

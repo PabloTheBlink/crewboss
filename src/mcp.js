@@ -10,6 +10,7 @@ import {
 } from './operations.js';
 import { syncConfigTasks } from './recurring.js';
 import { openStore } from './store.js';
+import { withMemoryStore } from './memory-store.js';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -135,7 +136,7 @@ export async function startMcpServer(config, {
           refresh();
           const now = new Date(clock());
           const opCtx = {
-            config: current, cwd: current.root, store: db,
+            config: current, cwd: current.root, store: withMemoryStore(db, current, { env }),
             syncExtensions, syncSpawn, syncKill, spawn, kill, isAlive, stopGraceMs, sleep, getRunner, git, fetch, lock,
             which, platform, unitDir, agentsDir, binPath, checkWritable,
             approvalPollTimeoutMs, approvalPollIntervalMs,

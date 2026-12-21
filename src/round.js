@@ -11,6 +11,7 @@ import {
 import { findBinary, isDir, writeJson } from './fsutil.js';
 import { acquireLock } from './lock.js';
 import { memorySection, taskMemoryScopes, taskReportScopes } from './memory.js';
+import { withMemoryStore } from './memory-store.js';
 import { loadConfiguredPersona } from './personas.js';
 import {
   buildMemberPrompt, buildTaskPrompt, buildTeamPrompt, compareMemberTasks, isBriefDue,
@@ -418,7 +419,7 @@ export async function executeRound(config, spec, options = {}) {
   } = options;
 
   const nowMs = typeof clock === 'function' ? clock : Date.now;
-  const db = store ?? openStore(config.root);
+  const db = withMemoryStore(store ?? openStore(config.root), config);
   const release = !dryRun && spec.lockPath ? acquireLock(spec.lockPath, lock) : null;
   let terminatedSignal = null;
   const onSigInt = () => { terminatedSignal = terminatedSignal ?? 'SIGINT'; };
@@ -750,7 +751,7 @@ export async function executeRound(config, spec, options = {}) {
     if (spec.memory) {
       for (const note of report.memory ?? []) {
         const entry = typeof note === 'string' ? { scope: spec.memory.defaultScope, text: note } : note;
-        db.addMemory({ scope: entry.scope, text: entry.text, author: spec.memory.author });
+        await db.addMemory({ scope: entry.scope, text: entry.text, author: spec.memory.author });
       }
     }
 
@@ -934,7 +935,7 @@ export async function runRecurringTask(config, task, options = {}) {
         }
         const openTasks = current.project ? storeRef.openTasks(current.project) : [];
         const scopes = taskMemoryScopes(current, { member, team, personaName: effectivePersonaName });
-        const memory = memorySection(storeRef, scopes, config.memoryMaxBytes);
+        const memory = await memorySection(storeRef, scopes, config.memoryMaxBytes);
         const communication = current.prompt_file
           ? communicationSection(config.preamble, { claude: usable[0]?.tool === 'claude' })
           : '';
@@ -1057,7 +1058,7 @@ export async function runMember(config, member, options = {}) {
         }
         const prompt = buildMemberPrompt(config, current, {
           persona, team, lead, mode,
-          memory: memorySection(storeRef, scopes, config.memoryMaxBytes),
+          memory: await memorySection(storeRef, scopes, config.memoryMaxBytes),
           runs: storeRef.listRuns({ memberId: current.id, limit: 6 }).filter((r) => r.id !== runId && r.ended_at).slice(0, 5),
           openTasks,
           currentTask: focusTask,
@@ -1207,7 +1208,7 @@ export async function runTeam(config, team, options = {}) {
           lead, persona, mode, members, otherTeams: storeRef.listTeams(), tasks, brief: isBrief, proposals,
           heldMessages,
           pendingQuestions: storeRef.listPendingUserQuestions('team', current.id),
-          memory: memorySection(storeRef, scopes, config.memoryMaxBytes),
+          memory: await memorySection(storeRef, scopes, config.memoryMaxBytes),
           messages: storeRef.listMessages('team', current.id, { limit: RECENT_MESSAGE_LIMIT, conversationOnly: true }),
           unread, updates, memberUpdates, wakeReasons: [...wakeReasons, ...memberWakeReasons], now,
         });

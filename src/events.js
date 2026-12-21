@@ -12,6 +12,7 @@ import { ConfigError } from './errors.js';
 import { isValidScope } from './memory.js';
 import { ownerFromAddress, sessionFromEnv } from './session.js';
 import { openStore } from './store.js';
+import { withMemoryStore } from './memory-store.js';
 
 export const RUN_ID_ENV = 'CREWBOSS_RUN_ID';
 export const CONFIG_ENV = 'CREWBOSS_CONFIG';
@@ -58,7 +59,7 @@ export function eventView(db, event, run = db.getRun(event.run_id)) {
 }
 
 /** Reply to a run and retain the answer in that run's task, member, or persona memory. */
-export function sayToRun(store, run, message, {
+export async function sayToRun(store, run, message, {
   remember = true, memoryMaxBytes = 8192, warn = () => {}, origin = process.env[RUN_ID_ENV] ? 'agent' : 'user', author = null,
 } = {}) {
   const event = runEvent(store.deliver('run', run.id, { direction: 'in', kind: 'reply', text: message, origin, author }));
@@ -71,7 +72,7 @@ export function sayToRun(store, run, message, {
       const previous = store.listRunEvents({ runId: run.id, direction: 'out' })
         .reverse().find((item) => item.kind === 'question' || item.kind === 'blocked');
       const text = `${previous ? `Q: ${previous.message} ` : ''}A: ${message}`;
-      const note = store.addMemory({ scope, text, author: author || 'say' });
+      const note = await store.addMemory({ scope, text, author: author || 'say' });
       remembered = true;
       memoryId = note.id;
     } catch (err) {
@@ -261,7 +262,7 @@ function pause(ms, stopped) {
 export async function runEventsCommand(config, action, args, {
   store = undefined, stdout = process.stdout, stderr = process.stderr, env = process.env, stopped = new Promise(() => {}), pollMs = FOLLOW_POLL_MS,
 } = {}) {
-  const db = store ?? openStore(config.root, { reap: action !== 'notify' && action !== 'inbox' && !env[RUN_ID_ENV] });
+  const db = withMemoryStore(store ?? openStore(config.root, { reap: action !== 'notify' && action !== 'inbox' && !env[RUN_ID_ENV] }), config, { env });
   try {
     const needRun = (id) => {
       const run = db.getRun(id);
@@ -292,7 +293,7 @@ export async function runEventsCommand(config, action, args, {
     if (action === 'say') {
       const run = needRun(Number(args.run));
       if (run.status !== 'running') throw new Error(`run ${run.id} already finished (${run.status}); nobody will read it`);
-      const event = sayToRun(db, run, args.message, {
+      const event = await sayToRun(db, run, args.message, {
         remember: !args['no-remember'] && config.rememberAnswers,
         memoryMaxBytes: config.memoryMaxBytes,
         origin: env[RUN_ID_ENV] ? 'agent' : 'user',

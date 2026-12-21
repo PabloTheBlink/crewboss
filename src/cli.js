@@ -21,6 +21,7 @@ import { manageSchedules } from './schedule.js';
 import { exposureWarning, startServer } from './server.js';
 import { resolveNotify } from './session.js';
 import { isRecurringTask, NOTIFY_KINDS, openStore } from './store.js';
+import { withMemoryStore } from './memory-store.js';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
@@ -349,7 +350,7 @@ async function runCliOperation(config, parsed, { cwd, env, stdin, stdout, stderr
       configPath,
       configError,
       cwd,
-      store: db,
+      store: db ? withMemoryStore(db, config, { env }) : db,
       syncExtensions: deps.syncExtensions,
       syncSpawn: deps.syncSpawn,
       syncKill: deps.syncKill,
