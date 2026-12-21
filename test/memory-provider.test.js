@@ -7,10 +7,11 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import { memorySection } from '../src/memory.js';
 import { withMemoryStore } from '../src/memory-store.js';
-import { makeWorkspace } from './helpers.js';
+import { cleanTestEnv, makeWorkspace, sink } from './helpers.js';
 
 function providerWorkspace({ source = 'memory-provider.js', providers = ['alpha'] } = {}) {
   const mods = Object.fromEntries(providers.map((name) => [name, { memory: name === 'alpha' }]));
@@ -26,7 +27,7 @@ function providerWorkspace({ source = 'memory-provider.js', providers = ['alpha'
   return { ...ws, config: loadConfig(ws.configPath) };
 }
 
-function fakeSpawn({ fail = false } = {}) {
+function fakeSpawn({ fail = false, noteId = null } = {}) {
   const notes = [];
   let nextId = 1;
   return () => {
@@ -47,7 +48,7 @@ function fakeSpawn({ fail = false } = {}) {
         if (fail) child.stdout.write(`${JSON.stringify({ id, error: 'test provider failure' })}\n`);
         else if (op === 'add') {
           const now = '2026-01-01T00:00:00.000Z';
-          result = { id: `fake-${nextId++}`, ...args, created_at: now, updated_at: now };
+          result = { id: noteId ?? `fake-${nextId++}`, ...args, created_at: now, updated_at: now };
           notes.unshift(result);
         } else if (op === 'get') result = notes.find((note) => note.id === args.id) ?? null;
         else if (op === 'list') result = notes.filter((note) => args.scopes === null || args.scopes.includes(note.scope)).slice(0, args.limit);
@@ -93,7 +94,7 @@ test('one-shot memory CLI commands exit promptly and close their provider child'
   const modDir = path.join(ws.root, '.crewboss/mods/alpha');
 
   for (const args of [['memory', 'list'], ['memory', 'add', 'test note']]) {
-    const env = { ...process.env };
+    const env = cleanTestEnv();
     delete env.NODE_TEST_CONTEXT;
     const child = spawn(process.execPath, [bin, '--config', ws.configPath, ...args], {
       cwd: ws.root,
@@ -132,6 +133,27 @@ test('one-shot memory CLI commands exit promptly and close their provider child'
     }
     assert.equal(providerAlive, false, 'provider child is no longer alive');
   }
+});
+
+test('CLI removes a UUID note from a memory provider mod', async () => {
+  const ws = providerWorkspace();
+  const id = '00000000-0000-4000-8000-000000000001';
+  const spawn = fakeSpawn({ noteId: id });
+  const run = async (...args) => {
+    const stdout = sink();
+    const stderr = sink();
+    const code = await main(['--config', ws.configPath, 'memory', ...args], {
+      cwd: ws.root, env: cleanTestEnv(), stdout, stderr, memorySpawn: spawn,
+    });
+    return { code, out: stdout.text(), err: stderr.text() };
+  };
+
+  const added = await run('add', 'provider UUID note');
+  assert.equal(added.code, 0, added.err);
+  assert.equal(added.out.trim(), id);
+  const removed = await run('rm', id);
+  assert.equal(removed.code, 0, removed.err);
+  assert.equal(removed.out, `removed #${id}\n`);
 });
 
 test('manifest validates provider shape and permits only one activated memory provider', () => {

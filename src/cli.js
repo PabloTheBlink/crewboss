@@ -336,6 +336,7 @@ async function runCliOperation(config, parsed, { cwd, env, stdin, stdout, stderr
   const needMode = typeof operation.needsStore === 'function' ? operation.needsStore(operationInput) : operation.needsStore;
   const openLocalStore = needMode === false || !config ? false : deps.store === undefined;
   const db = openLocalStore ? openStore(config.root, { reap: !env.CREWBOSS_RUN_ID }) : deps.store;
+  const operationStore = db ? withMemoryStore(db, config, { env, spawn: deps.memorySpawn ?? nodeSpawn }) : db;
   try {
     const currentDate = () => {
       const value = deps.now ? deps.now() : Date.now();
@@ -350,7 +351,7 @@ async function runCliOperation(config, parsed, { cwd, env, stdin, stdout, stderr
       configPath,
       configError,
       cwd,
-      store: db ? withMemoryStore(db, config, { env }) : db,
+      store: operationStore,
       syncExtensions: deps.syncExtensions,
       syncSpawn: deps.syncSpawn,
       syncKill: deps.syncKill,
@@ -395,6 +396,7 @@ async function runCliOperation(config, parsed, { cwd, env, stdin, stdout, stderr
     stdout.write(operationJson ? `${JSON.stringify(result, null, 2)}\n` : activeOperation.cli.format(result, input, opCtx));
     return activeOperation.cli.exitCode ? activeOperation.cli.exitCode(result, input) : 0;
   } finally {
+    operationStore?.closeMemoryProvider?.();
     if (openLocalStore && db) db.close();
   }
 }

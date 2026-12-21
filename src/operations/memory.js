@@ -40,7 +40,7 @@ export const MEMORY_OPERATIONS = [
     group: 'memory',
     description: 'Get one memory note by opaque ID.',
     inputSchema: schema({ id: memoryId }, ['id']),
-    validate: (a) => { if (!isValidMemoryId(a.id)) throw new Error('id must be a nonempty opaque ID'); },
+    validate: (a) => { if (!isValidMemoryId(a.id)) throw new Error('id must be a positive integer or UUID'); },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     http: {
       method: 'GET',

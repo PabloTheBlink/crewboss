@@ -114,7 +114,9 @@ function resolveSchemaType(rule) {
   const raw = rule?.type;
   if (Array.isArray(raw)) {
     const nonNull = raw.filter((t) => t !== 'null');
-    return { baseType: nonNull[0] ?? 'string', nullable: raw.includes('null') };
+    // A union containing string is an opaque value, even when numeric values are
+    // also accepted by the API (for example provider-backed memory IDs).
+    return { baseType: nonNull.includes('string') ? 'string' : (nonNull[0] ?? 'string'), nullable: raw.includes('null') };
   }
   return { baseType: raw ?? 'string', nullable: false };
 }

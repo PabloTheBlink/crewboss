@@ -15,9 +15,10 @@ export const strArray = (description) => prop('array', description, { items: { t
 export const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
 export const id = num('Positive run or memory note ID.', { minimum: 1 });
-export const memoryId = prop(['integer', 'string'], 'Opaque memory note ID.');
+export const memoryId = prop(['integer', 'string'], 'Opaque memory note ID (positive integer or UUID).');
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const isValidMemoryId = (value) => Number.isSafeInteger(value) && value > 0
-  || typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\r\n]/.test(value);
+  || typeof value === 'string' && ((/^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value))) || UUID.test(value));
 export const limit = num('Maximum results, from 1 to 500.', { minimum: 1, maximum: 500 });
 export const text = str('Nonempty text.');
 export const taskId = str('Task ID.');

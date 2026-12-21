@@ -158,7 +158,12 @@ function queryToInput(operation, paramNames, params, query) {
 
 function isIntegerRule(rule) {
   if (!rule) return false;
-  return rule.type === 'integer' || (Array.isArray(rule.type) && rule.type.includes('integer'));
+  return rule.type === 'integer'
+    || (Array.isArray(rule.type) && rule.type.includes('integer') && !rule.type.includes('string'));
+}
+
+function isIntegerStringRule(rule) {
+  return Array.isArray(rule?.type) && rule.type.includes('integer') && rule.type.includes('string');
 }
 
 function finishHttpResult(value, status, format, ctx, req) {
@@ -310,6 +315,9 @@ export function parseCliOperation(command, rest, { extraGroupActions = {} } = {}
 
   const parseCliValue = (rawValue, key, rule) => {
     if (isIntegerRule(rule)) return parseIntParam(rawValue, key, rule);
+    // Opaque IDs may be either a numeric SQLite ID or a provider-defined string ID.
+    // Preserve the latter instead of routing every value through integer parsing.
+    if (isIntegerStringRule(rule) && /^[0-9]+$/.test(rawValue)) return parseIntParam(rawValue, key);
     if (rule?.type === 'object') {
       try {
         const obj = JSON.parse(rawValue);
