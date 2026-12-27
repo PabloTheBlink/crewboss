@@ -5,6 +5,7 @@ import { TIER_SIZES } from '../config.js';
 import { isDue } from '../due.js';
 import { nextRunAt } from '../launchd.js';
 import { isLockHeld } from '../lock.js';
+import { deliverPauseNotice } from '../pause-notice.js';
 import {
   computeNextCheckAt, DEFAULT_ROUND_TIMEOUT_MINUTES, MAX_EVERY_MINUTES, MAX_ROUND_TIMEOUT_MINUTES,
   resolveMember, resolveTask, resolveTeam, sayToTask, taskView, validateMessage, validateMessageAfter,
@@ -552,7 +553,11 @@ export const TASK_OPERATIONS = [
           const merged = { ...existing, ...changes };
           changes.next_check_at = merged.schedule ? computeNextCheckAt(merged, ctx.now ?? new Date()) : ctx.nowIso;
         }
-        return ctx.store.updateTask(existing.id, changes, { now: ctx.nowIso });
+        const updated = ctx.store.updateTask(existing.id, changes, { now: ctx.nowIso });
+        if (existing.status !== 'paused' && updated.status === 'paused') {
+          deliverPauseNotice(ctx.store, ctx.config, 'task', updated, { actor: ctx.actor, at: ctx.nowIso });
+        }
+        return updated;
       }
       for (const key of RECURRING_ONLY_UPDATE_FIELDS) {
         if (rawChanges[key] !== undefined) throw badRequest(`${key} only applies to recurring tasks`);
@@ -570,6 +575,9 @@ export const TASK_OPERATIONS = [
         }
       }
       const updated = ctx.store.updateTask(existing.id, changes, { now: ctx.nowIso, syncExtensions: activeSyncNames(ctx) });
+      if (existing.status !== 'paused' && updated.status === 'paused') {
+        deliverPauseNotice(ctx.store, ctx.config, 'task', updated, { actor: ctx.actor, at: ctx.nowIso });
+      }
       await flushBestEffort(ctx);
       return updated;
     },
@@ -646,15 +654,17 @@ export const TASK_OPERATIONS = [
     mcp: 'task_pause',
     group: 'task',
     description: 'Pause a task (works on store, config, and mod tasks).',
-    inputSchema: schema({ id: taskId }, ['id']),
+    inputSchema: schema({ id: taskId, reason: str('Reason for pausing the task.') }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    http: { method: 'POST', path: '/api/tasks/:id/pause', input: ([id]) => ({ id }) },
+    http: { method: 'POST', path: '/api/tasks/:id/pause', input: ([id], _, body) => ({ id, ...(body?.reason !== undefined ? { reason: body.reason } : {}) }) },
     cli: { words: 'task pause', positionals: ['id'], format: formatRecurringShort },
     async handler(ctx, a) {
       const task = needTask(ctx.store, a.id);
       if (task.status === 'retired') throw conflict(`task ${task.id} is retired`);
+      if (task.status === 'paused') return task;
       const syncExts = isRecurringTask(task) ? [] : activeSyncNames(ctx);
       const updated = ctx.store.setTaskStatus(task.id, 'paused', { now: ctx.nowIso, syncExtensions: syncExts });
+      deliverPauseNotice(ctx.store, ctx.config, 'task', updated, { reason: a.reason, actor: ctx.actor, at: ctx.nowIso });
       if (syncExts.length) await flushBestEffort(ctx);
       return updated;
     },

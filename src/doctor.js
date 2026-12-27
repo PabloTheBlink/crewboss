@@ -15,6 +15,7 @@ import { LATEST_SCHEMA_VERSION, storePath } from './store.js';
 import { BIN_PATH, defaultUnitDir, unitName } from './units.js';
 
 export const SERVE_HEALTHY_MAX_AGE_MS = 180_000;
+export const STALE_PAUSE_THRESHOLD_MS = 3 * 60 * 60 * 1000;
 
 function result(check, ok, detail, fix = null) {
   return { check, ok: Boolean(ok), detail, fix: ok ? null : fix };
@@ -334,6 +335,39 @@ function checkLogsDir(config, { checkWritable }) {
   }
 }
 
+export function checkStalePauses(config, { store = null, nowMs, thresholdMs = STALE_PAUSE_THRESHOLD_MS }) {
+  const handle = inspectStoreReadOnly(config, store);
+  try {
+    if (handle.missing || handle.openError) {
+      return result('stale_pauses', false, handle.missing ? `store not found: ${handle.file}`
+        : `cannot open store: ${handle.openError}`, 'Inspect the store and re-run `crewboss doctor`.');
+    }
+    const teams = store?.listTeams ? store.listTeams()
+      : handle.db.prepare('SELECT name, paused_at FROM teams').all();
+    const tasks = store?.listTasks ? store.listTasks({ recurring: true, status: 'paused', includeRetired: false })
+      : handle.db.prepare("SELECT title, paused_at FROM tasks WHERE recurrence IS NOT NULL AND status = 'paused'").all();
+    const paused = [];
+    const stale = [];
+    for (const [kind, rows] of [['team', teams], ['task', tasks]]) {
+      for (const row of rows) {
+        if (kind === 'team' && !row.paused_at) continue;
+        const at = row.paused_at;
+        const label = `${kind} ${kind === 'team' ? row.name : row.title} since ${at ?? 'unknown'}`;
+        paused.push(label);
+        const pausedMs = Date.parse(at);
+        if (!Number.isFinite(pausedMs) || nowMs - pausedMs > thresholdMs) stale.push(label);
+      }
+    }
+    return stale.length
+      ? result('stale_pauses', false, stale.join('; '), 'Review these pauses and resume work when appropriate.')
+      : result('stale_pauses', true, paused.length ? `paused within threshold: ${paused.join('; ')}` : 'no paused teams or recurring tasks');
+  } catch (err) {
+    return result('stale_pauses', false, `cannot inspect pauses: ${err.message}`, 'Inspect the store and re-run `crewboss doctor`.');
+  } finally {
+    handle.close();
+  }
+}
+
 /** Run all read-only doctor checks and return `{ ok, checks }`. */
 export async function runDoctor({
   config = null,
@@ -379,6 +413,7 @@ export async function runDoctor({
       skipped('serve'),
       skipped('store_integrity'),
       skipped('schema_version'),
+      skipped('stale_pauses'),
       skipped('logs_dir'),
     ];
     return { ok: false, checks };
@@ -395,6 +430,7 @@ export async function runDoctor({
   const skillsCheck = checkSkills(validConfig);
   const serviceCheck = checkServiceUnit(validConfig, { platform, unitDir, agentsDir, binPath });
   const { serveCheck, integrityCheck, schemaCheck } = checkStoreAndServe(validConfig, { store, serveStatus, nowMs });
+  const pausesCheck = checkStalePauses(validConfig, { store, nowMs, thresholdMs: STALE_PAUSE_THRESHOLD_MS });
   const logsCheck = checkLogsDir(validConfig, { checkWritable });
 
   const checks = [
@@ -406,6 +442,7 @@ export async function runDoctor({
     serveCheck,
     integrityCheck,
     schemaCheck,
+    pausesCheck,
     logsCheck,
   ];
   return { ok: checks.every((item) => item.ok), checks };

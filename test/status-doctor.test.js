@@ -7,7 +7,7 @@ import { test } from 'node:test';
 
 import { main } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
-import { runDoctor, SERVE_HEALTHY_MAX_AGE_MS } from '../src/doctor.js';
+import { runDoctor, SERVE_HEALTHY_MAX_AGE_MS, STALE_PAUSE_THRESHOLD_MS } from '../src/doctor.js';
 import { renderPlist } from '../src/launchd.js';
 import { startServer } from '../src/server.js';
 import { MIGRATIONS, openStore, Store, storePath } from '../src/store.js';
@@ -146,7 +146,7 @@ test('serve persists status snapshot on passes and supervisor changes, and CLI r
   assert.match(textOut.text(), /sync outbox backlog: 1/);
 });
 
-test('doctor passes all 9 checks when workspace is healthy (Linux systemd and macOS launchd)', async () => {
+test('doctor passes all 10 checks when workspace is healthy (Linux systemd and macOS launchd)', async () => {
   const pinned = 'a'.repeat(40);
   const ws = makeWorkspace({ mods: { alpha: { source: 'github:o/r', commit: pinned } } });
   createMod(ws.root, 'alpha', { name: 'alpha', description: 'Alpha mod' });
@@ -185,7 +185,7 @@ test('doctor passes all 9 checks when workspace is healthy (Linux systemd and ma
     assert.equal(report.ok, true);
     assert.deepEqual(
       report.checks.map((c) => c.check),
-      ['config', 'runners', 'mods', 'skills', 'service', 'serve', 'store_integrity', 'schema_version', 'logs_dir'],
+      ['config', 'runners', 'mods', 'skills', 'service', 'serve', 'store_integrity', 'schema_version', 'stale_pauses', 'logs_dir'],
     );
     for (const check of report.checks) {
       assert.equal(check.ok, true, `${platform} ${check.check}: ${check.detail}`);
@@ -193,6 +193,45 @@ test('doctor passes all 9 checks when workspace is healthy (Linux systemd and ma
       assert.ok(typeof check.detail === 'string' && check.detail.length > 0);
     }
   }
+});
+
+test('doctor reports stale team and recurring task pauses with their timestamps', async () => {
+  const ws = makeWorkspace();
+  const store = openStore(ws.root);
+  try {
+    const now = Date.parse('2026-12-13T10:00:00.000Z');
+    const pausedAt = new Date(now - STALE_PAUSE_THRESHOLD_MS - 1).toISOString();
+    const team = store.createTeam({ name: 'Platform' });
+    store.setTeamPaused(team.id, true, pausedAt);
+    const task = store.createTask({ title: 'Daily review', member_id: team.lead.id, recurrence: 'adaptive' });
+    store.setTaskStatus(task.id, 'paused', { now: pausedAt });
+    store.updateTask(task.id, { title: 'Daily review' }, { now: new Date(now - 1000).toISOString() });
+    assert.equal(store.getTask(task.id).paused_at, pausedAt);
+    const report = await runDoctor({ config: loadConfig(ws.configPath), store, clock: () => now, which: () => '/bin/claude' });
+    const check = report.checks.find((item) => item.check === 'stale_pauses');
+    assert.equal(check.ok, false);
+    assert.match(check.detail, new RegExp(`team Platform since ${pausedAt}`));
+    assert.match(check.detail, new RegExp(`task Daily review since ${pausedAt}`));
+  } finally { store.close(); }
+});
+
+test('doctor accepts pauses at or below the three hour threshold', async () => {
+  const ws = makeWorkspace();
+  const store = openStore(ws.root);
+  try {
+    const now = Date.parse('2026-12-13T10:00:00.000Z');
+    const at = new Date(now - STALE_PAUSE_THRESHOLD_MS).toISOString();
+    const recent = new Date(now - STALE_PAUSE_THRESHOLD_MS + 1).toISOString();
+    const team = store.createTeam({ name: 'Platform' });
+    store.setTeamPaused(team.id, true, at);
+    const task = store.createTask({ title: 'Daily review', member_id: team.lead.id, recurrence: 'adaptive' });
+    store.setTaskStatus(task.id, 'paused', { now: recent });
+    const report = await runDoctor({ config: loadConfig(ws.configPath), store, clock: () => now, which: () => '/bin/claude' });
+    const check = report.checks.find((item) => item.check === 'stale_pauses');
+    assert.equal(check.ok, true);
+    assert.match(check.detail, new RegExp(`team Platform since ${at}`));
+    assert.match(check.detail, new RegExp(`task Daily review since ${recent}`));
+  } finally { store.close(); }
 });
 
 test('doctor reports failures with fix hints and non-zero exit code for every check', async () => {
@@ -217,6 +256,7 @@ test('doctor reports failures with fix hints and non-zero exit code for every ch
   assert.equal(badCfg.code, 1);
   assert.equal(badCfg.report.ok, false);
   assert.equal(find(badCfg.report, 'config').ok, false);
+  assert.equal(find(badCfg.report, 'stale_pauses').detail, 'skipped: config is invalid');
   assert.match(find(badCfg.report, 'config').detail, /unknown config keys: bogus/);
   assert.ok(find(badCfg.report, 'config').fix);
 

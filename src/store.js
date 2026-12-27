@@ -1509,6 +1509,19 @@ export const MIGRATIONS = [
     ALTER TABLE tasks DROP COLUMN disallowed_tools;
     ALTER TABLE tasks DROP COLUMN mode;`,
   },
+  {
+    // Keep the start of a pause separate from updated_at, which config sync may refresh.
+    version: 40,
+    sql: `ALTER TABLE tasks ADD COLUMN paused_at TEXT;
+    UPDATE tasks SET paused_at = updated_at WHERE status = 'paused';
+    CREATE TRIGGER tasks_paused_ai AFTER INSERT ON tasks WHEN NEW.status = 'paused' BEGIN
+      UPDATE tasks SET paused_at = NEW.updated_at WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER tasks_paused_au AFTER UPDATE OF status ON tasks
+    WHEN NEW.status IS NOT OLD.status BEGIN
+      UPDATE tasks SET paused_at = CASE WHEN NEW.status = 'paused' THEN NEW.updated_at ELSE NULL END WHERE id = NEW.id;
+    END;`,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.at(-1).version;

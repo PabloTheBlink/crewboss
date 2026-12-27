@@ -7,6 +7,7 @@ import {
   validateMessageAuthor, validateTeam, validateTeamUpdate,
 } from '../recurring.js';
 import { isLockHeld } from '../lock.js';
+import { deliverPauseNotice } from '../pause-notice.js';
 import {
   badRequest, bool, conflict, detached, limit, notFound, nullableStr, num, schema, str, text,
 } from './schema.js';
@@ -172,11 +173,17 @@ export const TEAM_OPERATIONS = [
     mcp: 'team_pause',
     group: 'team',
     description: 'Pause a team and its automatic work.',
-    inputSchema: schema({ id: teamId }, ['id']),
+    inputSchema: schema({ id: teamId, reason: str('Reason for pausing the team.') }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    http: { method: 'POST', path: '/api/teams/:id/pause', input: ([id]) => ({ id }) },
+    http: { method: 'POST', path: '/api/teams/:id/pause', input: ([id], _, body) => ({ id, ...(body?.reason !== undefined ? { reason: body.reason } : {}) }) },
     cli: { words: 'team pause', positionals: ['id'], format: formatTeamLine },
-    handler: (ctx, a) => ctx.store.setTeamPaused(needTeam(ctx.store, a.id).id, true, ctx.nowIso),
+    handler(ctx, a) {
+      const team = needTeam(ctx.store, a.id);
+      if (team.paused_at) return team;
+      const paused = ctx.store.setTeamPaused(team.id, true, ctx.nowIso);
+      deliverPauseNotice(ctx.store, ctx.config, 'team', paused, { reason: a.reason, actor: ctx.actor, at: ctx.nowIso });
+      return paused;
+    },
   },
   {
     name: 'team.resume',

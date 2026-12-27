@@ -5,10 +5,11 @@ import { test } from 'node:test';
 import { main, USAGE } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import { startMcpServer } from '../src/mcp.js';
-import { OPERATIONS, operationUsage, TOOLS } from '../src/operations.js';
+import { executeOperation, OPERATIONS, operationUsage, TOOLS } from '../src/operations.js';
+import { syncConfigTasks } from '../src/recurring.js';
 import { makeRoutes } from '../src/server.js';
 import { openStore } from '../src/store.js';
-import { makeWorkspace, sink } from './helpers.js';
+import { makeTaskWorkspace, makeWorkspace, RECURRING_TASK, sink } from './helpers.js';
 
 function sampleUrl(http) {
   return http.path.replace(/:([a-zA-Z0-9_]+)/g, (_, name) => (http.paramPatterns?.[name] === '[0-9]+' ? '42'
@@ -20,6 +21,65 @@ function route(routes, method, url) {
   assert.ok(found, `${method} ${url}`);
   return found[2];
 }
+
+test('team pause queues one channel notice with reason and actor', () => {
+  const ws = makeWorkspace({ policy: { coordinator_team: 'Control' } });
+  const store = openStore(ws.root);
+  try {
+    const config = loadConfig(ws.configPath);
+    const control = store.createTeam({ name: 'Control' });
+    const team = store.createTeam({ name: 'Platform' });
+    const ctx = { config, store, nowIso: '2026-12-13T10:00:00.000Z', actor: { name: 'operator', auth: 'bearer' } };
+    executeOperation('team_pause', { id: team.id, reason: 'maintenance' }, ctx);
+    executeOperation('team_pause', { id: team.id, reason: 'again' }, ctx);
+    const notices = store.listMessages('team', control.id, { direction: 'out' });
+    assert.deepEqual(notices.map((message) => message.text),
+      [`Team paused: Platform (${team.id}); reason: maintenance; requested by operator (bearer)`]);
+    assert.deepEqual(store.undeliveredMessages().map((message) => message.id), [notices[0].id]);
+  } finally { store.close(); }
+});
+
+test('task pause queues one channel notice with reason and actor', async () => {
+  const ws = makeWorkspace({ policy: { coordinator_team: 'Control' } });
+  const store = openStore(ws.root);
+  try {
+    const config = loadConfig(ws.configPath);
+    const control = store.createTeam({ name: 'Control' });
+    const team = store.createTeam({ name: 'Platform' });
+    const task = store.createTask({ title: 'Daily review', member_id: team.lead.id, recurrence: 'adaptive' });
+    const ctx = { config, store, nowIso: '2026-12-13T10:00:00.000Z', actor: { name: 'operator', auth: 'token' } };
+    await executeOperation('task_pause', { id: task.id, reason: 'maintenance' }, ctx);
+    await executeOperation('task_pause', { id: task.id, reason: 'again' }, ctx);
+    const notices = store.listMessages('team', control.id, { direction: 'out' });
+    assert.deepEqual(notices.map((message) => message.text),
+      [`Task paused: Daily review (${task.id}); reason: maintenance; requested by operator (token)`]);
+    assert.deepEqual(store.undeliveredMessages().map((message) => message.id), [notices[0].id]);
+  } finally { store.close(); }
+});
+
+test('task update and configuration sync queue notices only on pause transitions', async () => {
+  const ws = makeTaskWorkspace([{ ...RECURRING_TASK, team: 'Platform' }], { policy: { coordinator_team: 'Control' } });
+  const store = openStore(ws.root);
+  try {
+    const config = loadConfig(ws.configPath);
+    const control = store.createTeam({ name: 'Control' });
+    syncConfigTasks(store, config, new Date('2026-12-13T10:00:00.000Z'));
+    const configTask = store.getTask('audit');
+    const task = store.createTask({ title: 'Weekly review', member_id: store.getTeamLead(configTask.team_id).id, recurrence: 'adaptive' });
+    const ctx = { config, store, nowIso: '2026-12-13T10:01:00.000Z', actor: { name: 'operator', auth: 'bearer' } };
+    await executeOperation('task_update', { id: task.id, status: 'paused' }, ctx);
+    await executeOperation('task_update', { id: task.id, status: 'paused' }, ctx);
+    assert.equal(store.listMessages('team', control.id, { direction: 'out' }).length, 1);
+    const disabled = { ...config, tasks: config.tasks.map((item) => ({ ...item, enabled: false })) };
+    syncConfigTasks(store, disabled, new Date('2026-12-13T10:03:00.000Z'));
+    syncConfigTasks(store, disabled, new Date('2026-12-13T10:04:00.000Z'));
+    const notices = store.listMessages('team', control.id, { direction: 'out' });
+    assert.equal(notices.length, 2);
+    assert.match(notices[0].text, /Task paused: Weekly review .*requested by operator/);
+    assert.match(notices[1].text, /Task paused: audit .*requested by configuration \(sync\)/);
+    assert.equal(store.getTask(configTask.id).paused_at, '2026-12-13T10:03:00.000Z');
+  } finally { store.close(); }
+});
 
 test('every registry operation is exposed by MCP, HTTP REST routes, and CLI', () => {
   const ws = makeWorkspace();

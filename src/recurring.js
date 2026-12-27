@@ -8,6 +8,7 @@ import { isFile } from './fsutil.js';
 import { nextRunAt, onCalendarToLaunchd } from './launchd.js';
 import { isLockHeld } from './lock.js';
 import { isDurableNote } from './memory.js';
+import { deliverPauseNotice } from './pause-notice.js';
 import { loadConfiguredPersona } from './personas.js';
 import { ownerFromAddress } from './session.js';
 import { isRecurringTask, TASK_STATUSES } from './store.js';
@@ -146,6 +147,9 @@ export function syncConfigTasks(store, config, now = new Date()) {
         next_check_at: nextCheckAt,
       }, { now: nowIso });
       store.remapLegacyRoutine(cfg.name, row.id, member.id);
+      if (row.status === 'paused') deliverPauseNotice(store, config, 'task', row, {
+        reason: 'disabled in configuration', actor: { name: 'configuration', auth: 'sync' }, at: nowIso,
+      });
       created.push(row);
     } else {
       const status = cfg.enabled === false
@@ -160,6 +164,11 @@ export function syncConfigTasks(store, config, now = new Date()) {
         ...(scheduleChanged ? { next_check_at: cfg.schedule ? (nextRunAt(cfg.schedule, now)?.toISOString() ?? null) : nowIso } : {}),
       };
       const row = store.updateTask(existing.id, changes, { now: nowIso });
+      if (existing.status !== 'paused' && row.status === 'paused') {
+        deliverPauseNotice(store, config, 'task', row, {
+          reason: 'disabled in configuration', actor: { name: 'configuration', auth: 'sync' }, at: nowIso,
+        });
+      }
       store.remapLegacyRoutine(cfg.name, row.id, member.id);
       updated.push(row);
     }

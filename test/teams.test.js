@@ -1300,7 +1300,7 @@ test('team HTTP pause and resume routes keep messages and return 404 for missing
   assert.deepEqual([call('GET', `/api/teams/${team.id}`).status, call('GET', '/api/teams')[0].paused_at], ['Queue checked', paused.paused_at]);
   const resumed = call('POST', `/api/teams/${team.id}/resume`);
   assert.deepEqual([resumed.status, resumed.paused_at], ['Queue checked', null]);
-  assert.equal(call('GET', `/api/teams/${team.id}/messages`)[0].text, 'Keep this');
+  assert.ok(call('GET', `/api/teams/${team.id}/messages`).some((message) => message.text === 'Keep this'));
   assert.throws(() => call('POST', '/api/teams/missing/pause'), (err) => err.status === 404);
   assert.throws(() => call('POST', '/api/teams/missing/resume'), (err) => err.status === 404);
   f.db.close();
